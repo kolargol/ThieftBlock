@@ -33,7 +33,6 @@ public enum TBTheme {
 public struct PulsingStatusDot: View {
     public var color: Color
     public var size: CGFloat = 8
-    @State private var pulse = false
 
     public init(color: Color, size: CGFloat = 8) {
         self.color = color
@@ -41,23 +40,17 @@ public struct PulsingStatusDot: View {
     }
 
     public var body: some View {
+        // Static two-ring LED indicator: crisp aesthetic with zero continuous CoreAnimation/GPU redraw overhead
         ZStack {
             Circle()
-                .fill(color.opacity(0.35))
-                .frame(width: size * 2.3, height: size * 2.3)
-                .scaleEffect(pulse ? 1.25 : 0.65)
-                .opacity(pulse ? 0.0 : 0.75)
+                .fill(color.opacity(0.24))
+                .frame(width: size * 2.0, height: size * 2.0)
 
             Circle()
                 .fill(color)
                 .frame(width: size, height: size)
-                .shadow(color: color.opacity(0.8), radius: 4)
         }
-        .onAppear {
-            withAnimation(.easeOut(duration: 1.5).repeatForever(autoreverses: false)) {
-                pulse = true
-            }
-        }
+        .frame(width: size * 2.3, height: size * 2.3)
     }
 }
 

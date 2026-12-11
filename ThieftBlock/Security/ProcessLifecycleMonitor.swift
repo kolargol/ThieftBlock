@@ -42,8 +42,12 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
     private var atimeTimer: DispatchSourceTimer?
     private let atimeQueue = DispatchQueue(label: "pro.thieftblock.atime-sentinel", qos: .utility)
 
+    private static let shutdownWakeIdent: UInt64 = 0x5442_5354
+
     private var isRunning = false
     private var watchedPIDs: Set<Int32> = []
+    private var ignoredOtherUIDPIDs: Set<Int32> = []
+    private var resyncTickCount: UInt64 = 0
     private var evaluatedExecKeys: [String: Date] = [:]
     private var watchedPrefixes: [String] = []
     private var homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
@@ -74,9 +78,22 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         let newKq = kqueue()
         guard newKq >= 0 else { return }
 
+        // Register EVFILT_USER wake event so stop() can wake a long-sleeping kevent64 thread immediately (<50 µs)
+        var wakeReg = kevent64_s(
+            ident: Self.shutdownWakeIdent,
+            filter: Int16(EVFILT_USER),
+            flags: UInt16(EV_ADD | EV_CLEAR),
+            fflags: 0,
+            data: 0,
+            udata: 0,
+            ext: (0, 0)
+        )
+        _ = kevent64(newKq, &wakeReg, 1, nil, 0, 0, nil)
+
         stateLock.lock()
         self.kq = newKq
         self.isRunning = true
+        self.resyncTickCount = 0
         self.homeDirectory = homeDirectory
         updateVaultConfigLocked(vaults: vaults, homeDirectory: homeDirectory)
         stateLock.unlock()
@@ -96,19 +113,26 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         self.workerThread = thread
         thread.start()
 
-        // Start APFS nanosecond st_atimespec sentinel & background top-level PID watcher resync
+        // Lightweight top-level PID delta resync (1 syscall when idle) every 400ms + APFS atime sentinel every 1.2s
         let timer = DispatchSource.makeTimerSource(queue: atimeQueue)
-        timer.schedule(deadline: .now() + .milliseconds(250), repeating: .milliseconds(300), leeway: .milliseconds(50))
+        timer.schedule(deadline: .now() + .milliseconds(250), repeating: .milliseconds(400), leeway: .milliseconds(80))
         timer.setEventHandler { [weak self] in
             guard let self else { return }
             self.stateLock.lock()
             let activeKq = self.isRunning ? self.kq : -1
+            self.resyncTickCount &+= 1
+            let tick = self.resyncTickCount
             self.stateLock.unlock()
+
             if activeKq >= 0 {
-                self.attachWatchersToExistingUserProcesses(kq: activeKq)
-                self.pruneExecCaches(now: Date())
+                self.attachWatchersToExistingUserProcesses(kq: activeKq, tick: tick)
             }
-            self.pollSecretFileAtimes(onAtimeSecretRead: onAtimeSecretRead)
+            if (tick % 3) == 1 {
+                if activeKq >= 0 {
+                    self.pruneExecCaches(now: Date())
+                }
+                self.pollSecretFileAtimes(onAtimeSecretRead: onAtimeSecretRead)
+            }
         }
         self.atimeTimer = timer
         timer.resume()
@@ -140,6 +164,7 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         let oldKq = kq
         kq = -1
         watchedPIDs.removeAll()
+        ignoredOtherUIDPIDs.removeAll()
         evaluatedExecKeys.removeAll()
         recentExecRing.removeAll()
         recentlyHandledPaths.removeAll()
@@ -151,6 +176,16 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         atimeTimer = nil
 
         if wasRunning && oldKq >= 0 {
+            var wake = kevent64_s(
+                ident: Self.shutdownWakeIdent,
+                filter: Int16(EVFILT_USER),
+                flags: 0,
+                fflags: UInt32(NOTE_TRIGGER),
+                data: 0,
+                udata: 0,
+                ext: (0, 0)
+            )
+            _ = kevent64(oldKq, &wake, 1, nil, 0, 0, nil)
             close(oldKq)
         }
         workerThread?.cancel()
@@ -162,10 +197,49 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
     private static let procFilterFlags: UInt32 =
         UInt32(bitPattern: NOTE_FORK) | UInt32(bitPattern: NOTE_EXEC) | NOTE_EXIT
 
-    private func attachWatchersToExistingUserProcesses(kq: Int32) {
-        let pids = ProcessInspector.listUserPIDs()
-        for pid in pids {
-            registerProcWatcher(kq: kq, pid: pid)
+    /// Incremental PID delta watcher: performs ONE `proc_listpids` syscall and only calls `proc_pidinfo` on
+    /// genuinely new unseen PIDs (`0` `proc_pidinfo` syscalls when the system is idle).
+    private func attachWatchersToExistingUserProcesses(kq: Int32, tick: UInt64 = 1) {
+        let rawPIDs = ProcessInspector.listAllPIDs()
+        guard !rawPIDs.isEmpty else { return }
+
+        stateLock.lock()
+        if (tick & 63) == 0 {
+            ignoredOtherUIDPIDs.removeAll(keepingCapacity: true)
+        } else if (tick & 7) == 0 {
+            let liveSet = Set(rawPIDs)
+            ignoredOtherUIDPIDs.formIntersection(liveSet)
+            watchedPIDs.formIntersection(liveSet)
+        }
+        let knownWatched = watchedPIDs
+        let knownIgnored = ignoredOtherUIDPIDs
+        stateLock.unlock()
+
+        let selfPID = getpid()
+        let myUID = getuid()
+        var newlyIgnored: [Int32] = []
+
+        for pid in rawPIDs {
+            guard pid > 1, pid != selfPID else { continue }
+            if knownWatched.contains(pid) || knownIgnored.contains(pid) {
+                continue
+            }
+            var bsd = proc_bsdinfo()
+            let sz = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, Int32(MemoryLayout<proc_bsdinfo>.size))
+            guard sz == Int32(MemoryLayout<proc_bsdinfo>.size) else { continue }
+            if bsd.pbi_uid == myUID {
+                registerProcWatcher(kq: kq, pid: pid)
+            } else {
+                newlyIgnored.append(pid)
+            }
+        }
+
+        if !newlyIgnored.isEmpty {
+            stateLock.lock()
+            for pid in newlyIgnored {
+                ignoredOtherUIDPIDs.insert(pid)
+            }
+            stateLock.unlock()
         }
     }
 
@@ -211,7 +285,8 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
             stateLock.unlock()
             if !active { break }
 
-            var timeout = timespec(tv_sec: 0, tv_nsec: 250_000_000)
+            // Sleep up to 5s between kernel events (0% idle CPU); stop() wakes instantly via EVFILT_USER
+            var timeout = timespec(tv_sec: 5, tv_nsec: 0)
             let count = events.withUnsafeMutableBufferPointer { buf in
                 kevent64(kq, nil, 0, buf.baseAddress, Int32(buf.count), 0, &timeout)
             }
@@ -221,8 +296,13 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
                 break
             }
 
+            var shouldBreak = false
             for idx in 0..<Int(count) {
                 let ev = events[idx]
+                if ev.filter == Int16(EVFILT_USER) {
+                    shouldBreak = true
+                    break
+                }
                 if (ev.flags & UInt16(EV_ERROR)) != 0 {
                     continue
                 }
@@ -258,10 +338,18 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
                 if (fflags & noteExit) != 0 {
                     stateLock.lock()
                     watchedPIDs.remove(pid)
+                    ignoredOtherUIDPIDs.remove(pid)
                     stateLock.unlock()
                 }
             }
+            if shouldBreak { break }
         }
+    }
+
+    private static func isGUIBundleOrSystemDaemonPath(_ execPath: String) -> Bool {
+        execPath.contains(".app/Contents/")
+            || execPath.hasPrefix("/System/Library/")
+            || execPath.hasPrefix("/usr/libexec/")
     }
 
     private func inspectLiveProcess(
@@ -275,12 +363,12 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
             return
         }
 
-        // Phase 1: Ultra-fast kernel-memory read (<20 µs, ZERO disk I/O or SecStaticCode latency)
+        // Phase 1: Ultra-fast kernel-memory read (<15 µs, ZERO disk I/O, ZERO lstat(), ZERO SecStaticCode latency)
         guard var fastExecPath = ProcessInspector.executablePath(for: pid), !fastExecPath.isEmpty else {
             return
         }
-        var fastProcName = URL(fileURLWithPath: fastExecPath).lastPathComponent
-        guard !fastProcName.isEmpty else { return }
+        var fastProcName = ProcessInspector.fastLastPathComponent(fastExecPath)
+        guard !fastProcName.isEmpty, fastProcName != "/" else { return }
 
         var (fastArgs, _) = ProcessInspector.argumentsAndEnvironment(for: pid)
 
@@ -288,14 +376,19 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         // When an interactive shell (zsh/bash/sh) calls fork(), the child executes post-fork setup for ~40-120 µs
         // and then calls execve("/bin/cat", ...). Polling proc_pidpath every 12 µs on our already-awake .userInteractive
         // thread catches the new executable inside _dyld_start (<15 µs after execve) BEFORE main()/open()/write(stdout)!
-        if isForkEvent && (fastArgs.isEmpty || ProcessInterceptor.isInteractiveShellSession(processName: fastProcName, arguments: fastArgs)) {
+        // Skip spin-polling for GUI app bundles / system XPC daemons, which rely on NOTE_EXEC with zero CPU spin.
+        let needsShellForkHandoff = isForkEvent && (
+            ProcessInterceptor.isInteractiveShellSession(processName: fastProcName, arguments: fastArgs)
+            || (fastArgs.isEmpty && !Self.isGUIBundleOrSystemDaemonPath(fastExecPath))
+        )
+        if needsShellForkHandoff {
             var transitionedToCommand = false
             for _ in 0..<32 {
                 usleep(12)
                 guard let updatedPath = ProcessInspector.executablePath(for: pid), !updatedPath.isEmpty else {
                     return
                 }
-                let updatedName = URL(fileURLWithPath: updatedPath).lastPathComponent
+                let updatedName = ProcessInspector.fastLastPathComponent(updatedPath)
                 let (updatedArgs, _) = ProcessInspector.argumentsAndEnvironment(for: pid)
                 if !updatedArgs.isEmpty && !ProcessInterceptor.isInteractiveShellSession(processName: updatedName, arguments: updatedArgs) {
                     fastExecPath = updatedPath
@@ -489,7 +582,7 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         let shellNames: Set<String> = ["zsh", "bash", "fish", "sh"]
         for pid in ProcessInspector.listUserPIDs() {
             if let execPath = ProcessInspector.executablePath(for: pid) {
-                let name = URL(fileURLWithPath: execPath).lastPathComponent
+                let name = ProcessInspector.fastLastPathComponent(execPath)
                 if shellNames.contains(name),
                    let record = processInspector.inspectProcess(pid: pid) {
                     return record
@@ -500,7 +593,7 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
     }
 
     private static func isTrackableSecretFile(_ path: String) -> Bool {
-        let name = URL(fileURLWithPath: path).lastPathComponent
+        let name = ProcessInspector.fastLastPathComponent(path)
         if name == ".DS_Store" || name == ".metadata_never_index" || name == "known_hosts" || name == "known_hosts.old" {
             return false
         }

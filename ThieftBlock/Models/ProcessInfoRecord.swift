@@ -82,7 +82,7 @@ public struct ProcessInfoRecord: Codable, Equatable, Sendable {
         self.ppid = ppid
         self.uid = uid
         self.executablePath = executablePath
-        self.processName = processName ?? URL(fileURLWithPath: executablePath).lastPathComponent
+        self.processName = processName ?? ProcessInspector.fastLastPathComponent(executablePath)
         self.arguments = arguments
         self.suspiciousFlags = suspiciousFlags
         self.ancestry = ancestry
@@ -99,7 +99,7 @@ public struct ProcessInfoRecord: Codable, Equatable, Sendable {
     public var effectiveDisplayName: String {
         if Self.scriptRunnerNames.contains(processName.lowercased()), arguments.count >= 2 {
             for arg in arguments.dropFirst() where !arg.hasPrefix("-") && !arg.isEmpty {
-                let scriptBase = URL(fileURLWithPath: arg).lastPathComponent
+                let scriptBase = ProcessInspector.fastLastPathComponent(arg)
                 if !scriptBase.isEmpty && scriptBase.lowercased() != processName.lowercased() && !arg.contains(" ") {
                     return "\(processName) (\(scriptBase))"
                 }

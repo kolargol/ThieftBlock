@@ -148,7 +148,7 @@ public final class ProcessInterceptor: @unchecked Sendable {
     public func resumeSuspendedSystemDaemons() {
         for pid in ProcessInspector.listUserPIDs() where isProcessSuspended(pid: pid) {
             if let execPath = ProcessInspector.executablePath(for: pid) {
-                let name = URL(fileURLWithPath: execPath).lastPathComponent
+                let name = ProcessInspector.fastLastPathComponent(execPath)
                 if Self.protectedSystemNames.contains(name) || execPath.hasPrefix("/System/") {
                     _ = kill(pid, SIGCONT)
                 }

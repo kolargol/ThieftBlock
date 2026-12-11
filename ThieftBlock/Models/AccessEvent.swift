@@ -169,7 +169,7 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
     }
 
     public static func summarizeTarget(vaultName: String, path: String) -> String {
-        let last = URL(fileURLWithPath: path).lastPathComponent
+        let last = ProcessInspector.fastLastPathComponent(path)
         if last.isEmpty || last == vaultName {
             return vaultName
         }
@@ -223,7 +223,7 @@ public struct AllowedAccessGroup: Identifiable, Equatable, Sendable {
         var seen = Set<String>()
         var names: [String] = []
         for ev in events {
-            let name = URL(fileURLWithPath: ev.touchedPath).lastPathComponent
+            let name = ProcessInspector.fastLastPathComponent(ev.touchedPath)
             let label = name.isEmpty ? ev.vaultName : name
             if seen.insert(label).inserted {
                 names.append(label)

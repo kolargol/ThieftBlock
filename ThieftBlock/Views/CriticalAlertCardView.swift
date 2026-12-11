@@ -109,7 +109,7 @@ public struct CriticalAlertCardView: View {
                 // Facts Table (TOUCHED / TYPE / SIGNING)
                 VStack(spacing: 0) {
                     Divider().overlay(TBTheme.hairline)
-                    factRow(label: "TOUCHED", icon: event.vaultCategory.symbolName, value: "\(event.vaultName) · \(URL(fileURLWithPath: event.touchedPath).lastPathComponent)")
+                    factRow(label: "TOUCHED", icon: event.vaultCategory.symbolName, value: "\(event.vaultName) · \(ProcessInspector.fastLastPathComponent(event.touchedPath))")
                     Divider().overlay(TBTheme.hairline)
                     factRow(label: "TYPE", icon: event.threatKind.symbolName, value: event.threatKind.rawValue)
                     Divider().overlay(TBTheme.hairline)

@@ -82,6 +82,8 @@ public final class MenuBarController: NSObject {
         }
     }
 
+    private var lastStatusState: (mode: VaultProtectionMode, heldCount: Int)?
+
     private func observeCoordinator() {
         Publishers.CombineLatest(coordinator.$globalMode, coordinator.$pendingHeldEvents)
             .receive(on: RunLoop.main)
@@ -92,6 +94,10 @@ public final class MenuBarController: NSObject {
     }
 
     private func updateStatusIcon(mode: VaultProtectionMode, heldCount: Int) {
+        if let prev = lastStatusState, prev.mode == mode && prev.heldCount == heldCount {
+            return
+        }
+        lastStatusState = (mode, heldCount)
         guard let button = statusItem.button else { return }
         let symbolName: String
         if heldCount > 0 {

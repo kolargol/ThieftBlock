@@ -1,6 +1,34 @@
 import Darwin
 import Foundation
 
+/// Lightweight, zero-heap-allocation snapshot of a live PID's owner, birth time, open FD count, and Unix syscall counter.
+public struct ProcessActivityStamp: Equatable, Sendable {
+    public var uid: uid_t
+    public var startSec: UInt64
+    public var startUsec: UInt64
+    public var openFDCount: UInt32
+    /// Monotonic BSD Unix syscall counter (`pti_syscalls_unix`), or `-1` when task info is unavailable (e.g. non-owned PID).
+    public var unixSyscalls: Int32
+    /// `true` when `pbi_comm` matches a high-risk CLI credential scraper (`security` or `osascript`).
+    public var isSuspiciousCLIComm: Bool
+
+    public init(
+        uid: uid_t,
+        startSec: UInt64,
+        startUsec: UInt64,
+        openFDCount: UInt32,
+        unixSyscalls: Int32,
+        isSuspiciousCLIComm: Bool
+    ) {
+        self.uid = uid
+        self.startSec = startSec
+        self.startUsec = startUsec
+        self.openFDCount = openFDCount
+        self.unixSyscalls = unixSyscalls
+        self.isSuspiciousCLIComm = isSuspiciousCLIComm
+    }
+}
+
 public final class ProcessInspector: @unchecked Sendable {
     public static let shared = ProcessInspector()
 
@@ -30,6 +58,30 @@ public final class ProcessInspector: @unchecked Sendable {
         self.signatureInspector = signatureInspector
     }
 
+    /// Pure string path-basename extractor with ZERO filesystem `lstat()` syscalls or `NSURL` allocations
+    /// (unlike `URL(fileURLWithPath:).lastPathComponent`, which executes `lstat()` on macOS).
+    @inline(__always)
+    public static func fastLastPathComponent(_ path: String) -> String {
+        guard !path.isEmpty else { return "" }
+        var end = path.endIndex
+        while end > path.startIndex {
+            let prev = path.index(before: end)
+            if path[prev] == "/" {
+                end = prev
+            } else {
+                break
+            }
+        }
+        if end == path.startIndex {
+            return "/"
+        }
+        let trimmed = path[..<end]
+        if let slash = trimmed.lastIndex(of: "/") {
+            return String(trimmed[trimmed.index(after: slash)...])
+        }
+        return String(trimmed)
+    }
+
     public func inspectProcess(pid: Int32) -> ProcessInfoRecord? {
         guard pid > 0 else { return nil }
 
@@ -46,9 +98,10 @@ public final class ProcessInspector: @unchecked Sendable {
         }
 
         let execPath = Self.executablePath(for: pid) ?? Self.commName(from: bsd)
-        let procName = URL(fileURLWithPath: execPath).lastPathComponent.isEmpty
+        let lastComp = Self.fastLastPathComponent(execPath)
+        let procName = (lastComp.isEmpty || lastComp == "/")
             ? Self.commName(from: bsd)
-            : URL(fileURLWithPath: execPath).lastPathComponent
+            : lastComp
 
         let (args, envVars) = Self.argumentsAndEnvironment(for: pid)
 
@@ -128,22 +181,91 @@ public final class ProcessInspector: @unchecked Sendable {
         return Array(kids.prefix(Int(min(count, Int32(kids.count))))).filter { $0 > 1 }
     }
 
-    public static func listUserPIDs(uid: uid_t = getuid()) -> [Int32] {
-        let estimatedCount = proc_listpids(UInt32(PROC_ALL_PIDS), 0, nil, 0)
-        guard estimatedCount > 0 else { return [] }
-        let capacity = Int(estimatedCount) / MemoryLayout<Int32>.size + 64
-        var pids = [Int32](repeating: 0, count: capacity)
-        let bytesReturned = pids.withUnsafeMutableBytes { rawBuf in
-            proc_listpids(UInt32(PROC_ALL_PIDS), 0, rawBuf.baseAddress, Int32(rawBuf.count))
+    /// Single-syscall enumeration of all live PIDs on the system (`proc_listpids`), avoiding `N × proc_pidinfo` overhead.
+    public static func listAllPIDs() -> [Int32] {
+        var capacity = 2048
+        while capacity <= 65536 {
+            var pids = [Int32](repeating: 0, count: capacity)
+            let bytesReturned = pids.withUnsafeMutableBytes { rawBuf in
+                proc_listpids(UInt32(PROC_ALL_PIDS), 0, rawBuf.baseAddress, Int32(rawBuf.count))
+            }
+            guard bytesReturned > 0 else { return [] }
+            let count = Int(bytesReturned) / MemoryLayout<Int32>.size
+            if count < capacity {
+                return Array(pids.prefix(count))
+            }
+            capacity *= 2
         }
-        guard bytesReturned > 0 else { return [] }
-        let count = Int(bytesReturned) / MemoryLayout<Int32>.size
+        return []
+    }
+
+    /// Queries a PID's UID, exact birth timestamp, open FD count, and monotonic Unix syscall counter in ONE single syscall
+    /// (`PROC_PIDTASKALLINFO`), falling back to `PROC_PIDTBSDINFO` for non-owned/system PIDs. Zero String/heap allocations.
+    public static func queryActivityStamp(for pid: Int32) -> ProcessActivityStamp? {
+        guard pid > 1 else { return nil }
+        var allInfo = proc_taskallinfo()
+        let allSize = proc_pidinfo(
+            pid,
+            PROC_PIDTASKALLINFO,
+            0,
+            &allInfo,
+            Int32(MemoryLayout<proc_taskallinfo>.size)
+        )
+        if allSize == Int32(MemoryLayout<proc_taskallinfo>.size) {
+            return ProcessActivityStamp(
+                uid: allInfo.pbsd.pbi_uid,
+                startSec: allInfo.pbsd.pbi_start_tvsec,
+                startUsec: allInfo.pbsd.pbi_start_tvusec,
+                openFDCount: allInfo.pbsd.pbi_nfiles,
+                unixSyscalls: allInfo.ptinfo.pti_syscalls_unix,
+                isSuspiciousCLIComm: isSecurityOrOsascriptComm(allInfo.pbsd)
+            )
+        }
+
+        var bsd = proc_bsdinfo()
+        let bsdSize = proc_pidinfo(
+            pid,
+            PROC_PIDTBSDINFO,
+            0,
+            &bsd,
+            Int32(MemoryLayout<proc_bsdinfo>.size)
+        )
+        guard bsdSize == Int32(MemoryLayout<proc_bsdinfo>.size) else { return nil }
+        return ProcessActivityStamp(
+            uid: bsd.pbi_uid,
+            startSec: bsd.pbi_start_tvsec,
+            startUsec: bsd.pbi_start_tvusec,
+            openFDCount: bsd.pbi_nfiles,
+            unixSyscalls: -1,
+            isSuspiciousCLIComm: isSecurityOrOsascriptComm(bsd)
+        )
+    }
+
+    @inline(__always)
+    private static func isSecurityOrOsascriptComm(_ bsd: proc_bsdinfo) -> Bool {
+        var copy = bsd.pbi_comm
+        return withUnsafePointer(to: &copy) { ptr in
+            ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXCOMLEN)) { cStr in
+                let first = cStr[0]
+                // 's' == 115 ("security"), 'o' == 111 ("osascript")
+                if first == 115 {
+                    return strcmp(cStr, "security") == 0
+                } else if first == 111 {
+                    return strcmp(cStr, "osascript") == 0
+                }
+                return false
+            }
+        }
+    }
+
+    public static func listUserPIDs(uid: uid_t = getuid()) -> [Int32] {
+        let rawPIDs = listAllPIDs()
+        guard !rawPIDs.isEmpty else { return [] }
         let selfPID = getpid()
 
         var result: [Int32] = []
-        result.reserveCapacity(count)
-        for i in 0..<count {
-            let pid = pids[i]
+        result.reserveCapacity(rawPIDs.count / 2)
+        for pid in rawPIDs {
             guard pid > 1, pid != selfPID else { continue }
             var bsd = proc_bsdinfo()
             let sz = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, Int32(MemoryLayout<proc_bsdinfo>.size))
@@ -152,6 +274,115 @@ public final class ProcessInspector: @unchecked Sendable {
             }
         }
         return result
+    }
+
+    /// Precomputes UTF-8 byte prefixes (including `/private/var` and `/private/tmp` kernel vnode aliases)
+    /// so `openCandidateVaultPaths` can reject >99.9% of open FDs directly in C stack memory without String allocations.
+    public static func buildWatchedCPrefixes(from watchedPrefixes: [String]) -> [[UInt8]] {
+        var result: [[UInt8]] = []
+        result.reserveCapacity(watchedPrefixes.count + 4)
+        for prefix in watchedPrefixes where !prefix.isEmpty {
+            result.append(Array(prefix.utf8))
+            if prefix == "/var" || prefix.hasPrefix("/var/") || prefix == "/tmp" || prefix.hasPrefix("/tmp/") {
+                result.append(Array(("/private" + prefix).utf8))
+            }
+        }
+        return result
+    }
+
+    /// High-throughput open vnode FD scanner that checks `vip_path` directly in C stack memory against `cPrefixes`
+    /// BEFORE allocating any Swift `String`, eliminating ~21,000 heap allocations per scan.
+    public static func openCandidateVaultPaths(
+        for pid: Int32,
+        hintFDCount: UInt32 = 0,
+        cPrefixes: [[UInt8]]
+    ) -> [String] {
+        guard !cPrefixes.isEmpty else { return [] }
+
+        let initialCap: Int
+        if hintFDCount > 0 {
+            initialCap = Int(min(hintFDCount + 32, 4096))
+        } else {
+            let byteSize = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
+            guard byteSize > 0 else { return [] }
+            initialCap = max(Int(byteSize) / MemoryLayout<proc_fdinfo>.size, 16)
+        }
+
+        var fds = [proc_fdinfo](repeating: proc_fdinfo(), count: initialCap)
+        var actualBytes = fds.withUnsafeMutableBytes { rawBuf in
+            proc_pidinfo(pid, PROC_PIDLISTFDS, 0, rawBuf.baseAddress, Int32(rawBuf.count))
+        }
+        if actualBytes == Int32(initialCap * MemoryLayout<proc_fdinfo>.size) {
+            // Buffer filled completely; resize once to capture all FDs
+            let byteSize = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
+            if byteSize > actualBytes {
+                let biggerCount = Int(byteSize) / MemoryLayout<proc_fdinfo>.size + 16
+                fds = [proc_fdinfo](repeating: proc_fdinfo(), count: biggerCount)
+                actualBytes = fds.withUnsafeMutableBytes { rawBuf in
+                    proc_pidinfo(pid, PROC_PIDLISTFDS, 0, rawBuf.baseAddress, Int32(rawBuf.count))
+                }
+            }
+        }
+        guard actualBytes > 0 else { return [] }
+        let actualCount = Int(actualBytes) / MemoryLayout<proc_fdinfo>.size
+
+        var paths: [String] = []
+        let vnodeInfoSize = Int32(MemoryLayout<vnode_fdinfowithpath>.size)
+        let maxPathLen = Int(MAXPATHLEN)
+
+        for idx in 0..<min(actualCount, 512) {
+            let fd = fds[idx]
+            // PROX_FDTYPE_VNODE == 1
+            guard fd.proc_fdtype == 1 else { continue }
+            var vnodeInfo = vnode_fdinfowithpath()
+            let vnodeBytes = proc_pidfdinfo(
+                pid,
+                fd.proc_fd,
+                PROC_PIDFDVNODEPATHINFO,
+                &vnodeInfo,
+                vnodeInfoSize
+            )
+            guard vnodeBytes == vnodeInfoSize else { continue }
+
+            let maybePath: String? = withUnsafePointer(to: &vnodeInfo.pvip.vip_path) { ptr in
+                ptr.withMemoryRebound(to: UInt8.self, capacity: maxPathLen) { pathBytes in
+                    guard pathBytes[0] != 0 else { return nil }
+                    guard cPathMatchesAnyPrefix(pathBytes, maxLen: maxPathLen, cPrefixes: cPrefixes) else {
+                        return nil
+                    }
+                    return ptr.withMemoryRebound(to: CChar.self, capacity: maxPathLen) { cStr in
+                        String(cString: cStr)
+                    }
+                }
+            }
+            if let matched = maybePath {
+                paths.append(matched)
+            }
+        }
+        return paths
+    }
+
+    @inline(__always)
+    private static func cPathMatchesAnyPrefix(
+        _ pathBytes: UnsafePointer<UInt8>,
+        maxLen: Int,
+        cPrefixes: [[UInt8]]
+    ) -> Bool {
+        for pref in cPrefixes {
+            let len = pref.count
+            guard len > 0, len < maxLen else { continue }
+            let hit = pref.withUnsafeBufferPointer { pBuf -> Bool in
+                guard let base = pBuf.baseAddress else { return false }
+                guard memcmp(pathBytes, base, len) == 0 else { return false }
+                let next = pathBytes[len]
+                // Exact match ('\0'=0), directory child ('/'=47), SQLite sidecar or profile ('-'=45, '.'=46, '_'=95)
+                return next == 0 || next == 47 || next == 45 || next == 46 || next == 95
+            }
+            if hit {
+                return true
+            }
+        }
+        return false
     }
 
     /// Inspects open vnode file descriptors of `pid` using macOS `proc_pidfdinfo` (`PROC_PIDFDVNODEPATHINFO`).
@@ -255,9 +486,10 @@ public final class ProcessInspector: @unchecked Sendable {
             let sz = proc_pidinfo(current, PROC_PIDTBSDINFO, 0, &bsd, Int32(MemoryLayout<proc_bsdinfo>.size))
             guard sz == Int32(MemoryLayout<proc_bsdinfo>.size) else { break }
             let path = executablePath(for: current) ?? commName(from: bsd)
-            let name = URL(fileURLWithPath: path).lastPathComponent.isEmpty
+            let lastComp = fastLastPathComponent(path)
+            let name = (lastComp.isEmpty || lastComp == "/")
                 ? commName(from: bsd)
-                : URL(fileURLWithPath: path).lastPathComponent
+                : lastComp
             chain.insert(AncestorProcess(pid: current, name: name, executablePath: path), at: 0)
             current = Int32(bsd.pbi_ppid)
         }

@@ -574,7 +574,7 @@ public struct LiveAccessLogView: View {
                 Image(systemName: "doc.text.fill")
                     .font(.system(size: 10))
                     .foregroundStyle(TBTheme.textMuted)
-                Text(URL(fileURLWithPath: event.touchedPath).lastPathComponent)
+                Text(ProcessInspector.fastLastPathComponent(event.touchedPath))
                     .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                     .foregroundStyle(TBTheme.textPrimary)
                     .lineLimit(1)

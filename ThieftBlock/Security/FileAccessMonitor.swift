@@ -22,10 +22,32 @@ public final class FileAccessMonitor: @unchecked Sendable {
     private let lifecycleMonitor: ProcessLifecycleMonitor
     private let monitorQueue = DispatchQueue(label: "pro.thieftblock.monitor", qos: .userInitiated)
 
+    private struct CachedPIDState {
+        var startSec: UInt64
+        var startUsec: UInt64
+        var unixSyscalls: Int32
+        var openVaultKeys: Set<String>
+        var cliChecked: Bool
+    }
+
+    private static let extensionlessChromiumDBs: Set<String> = [
+        "Cookies", "Login Data", "Web Data", "DIPS", "Trust Tokens",
+        "QuotaManager", "History", "Favicons", "Shortcuts"
+    ]
+
     private var vnodeSources: [DispatchSourceFileSystemObject] = []
     private var vnodeFDs: [Int32] = []
     private var scanTimer: DispatchSourceTimer?
     private var watchedPrefixes: [String] = []
+    private var watchedCPrefixes: [[UInt8]] = []
+    /// Per-PID syscall-delta cache: skips FD & exec inspection completely for processes that executed 0 Unix syscalls since the last tick.
+    private var pidStateCache: [Int32: CachedPIDState] = [:]
+    /// Negative cache of non-user (root/daemon) PIDs so we never repeat `proc_pidinfo` on system processes.
+    private var knownOtherUIDPIDs: Set<Int32> = []
+    private var scanTickCounter: UInt64 = 0
+    private var vnodeScanScheduled = false
+    private var lastScanUptimeNS: UInt64 = 0
+
     /// Tracks active `(pid|canonicalPath)` file descriptors currently open so an unclosed FD
     /// (including FDs held open by long-running browsers or SIGSTOP-frozen processes) triggers ONLY on rising edge.
     private var activeOpenProcessFiles: Set<String> = []
@@ -110,10 +132,10 @@ public final class FileAccessMonitor: @unchecked Sendable {
                 )
             }
 
-            // 3. Start user-space libproc FD + CLI threat scanner (runs when ES kernel hook isn't active,
+            // 3. Start user-space libproc syscall-delta FD + CLI threat scanner (runs when ES kernel hook isn't active,
             //    and always monitors CLI attacks like `security find-generic-password` & `osascript`)
             let timer = DispatchSource.makeTimerSource(queue: self.monitorQueue)
-            timer.schedule(deadline: .now() + .milliseconds(250), repeating: .milliseconds(450), leeway: .milliseconds(80))
+            timer.schedule(deadline: .now() + .milliseconds(200), repeating: .milliseconds(900), leeway: .milliseconds(180))
             timer.setEventHandler { [weak self] in
                 self?.performProcessScanLocked(onDetection: onDetection)
             }
@@ -148,6 +170,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
 
     private func stopLocked(preserveCooldowns: Bool = false) {
         isRunning = false
+        vnodeScanScheduled = false
         scanTimer?.cancel()
         scanTimer = nil
 
@@ -160,6 +183,8 @@ public final class FileAccessMonitor: @unchecked Sendable {
         esBridge.stop()
         lifecycleMonitor.stop()
         endpointSecurityStatus = .disabled
+        pidStateCache.removeAll()
+        knownOtherUIDPIDs.removeAll()
         if !preserveCooldowns {
             activeOpenProcessFiles.removeAll()
             allowedReopenCooldown.removeAll()
@@ -193,6 +218,9 @@ public final class FileAccessMonitor: @unchecked Sendable {
             }
         }
         watchedPrefixes = prefixes
+        watchedCPrefixes = ProcessInspector.buildWatchedCPrefixes(from: prefixes)
+        // Force a fresh FD pass across all user PIDs whenever the set of watched vault prefixes changes
+        pidStateCache.removeAll()
     }
 
     private func attachVNodeWatcherLocked(path: String, onDetection: @escaping DetectionCallback) {
@@ -204,8 +232,8 @@ public final class FileAccessMonitor: @unchecked Sendable {
         let mask: DispatchSource.FileSystemEvent = [.write, .extend, .attrib, .rename, .delete, .link]
         let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: mask, queue: monitorQueue)
         source.setEventHandler { [weak self] in
-            // Immediate scan when any protected vnode changes or gets touched
-            self?.performProcessScanLocked(onDetection: onDetection)
+            // Coalesce rapid bursts of SQLite/LevelDB writes so active browsers don't trigger 30 scans/sec
+            self?.scheduleCoalescedVNodeScanLocked(onDetection: onDetection)
         }
         source.setCancelHandler {
             close(fd)
@@ -215,44 +243,123 @@ public final class FileAccessMonitor: @unchecked Sendable {
         source.resume()
     }
 
+    private func scheduleCoalescedVNodeScanLocked(onDetection: @escaping DetectionCallback) {
+        guard isRunning, !vnodeScanScheduled else { return }
+        vnodeScanScheduled = true
+
+        let nowNS = DispatchTime.now().uptimeNanoseconds
+        let minIntervalNS: UInt64 = 220_000_000 // 220 ms max vnode-triggered scan rate
+        let elapsedNS = nowNS >= lastScanUptimeNS ? (nowNS - lastScanUptimeNS) : minIntervalNS
+        let delayNS: UInt64 = elapsedNS >= minIntervalNS ? 20_000_000 : (minIntervalNS - elapsedNS)
+
+        monitorQueue.asyncAfter(deadline: .now() + .nanoseconds(Int(delayNS))) { [weak self] in
+            guard let self else { return }
+            self.vnodeScanScheduled = false
+            guard self.isRunning else { return }
+            self.performProcessScanLocked(onDetection: onDetection)
+        }
+    }
+
     private func performProcessScanLocked(onDetection: @escaping DetectionCallback) {
         guard isRunning, !watchedPrefixes.isEmpty else { return }
+        lastScanUptimeNS = DispatchTime.now().uptimeNanoseconds
+        scanTickCounter &+= 1
 
         let now = Date()
         if allowedReopenCooldown.count > 512 {
             allowedReopenCooldown = allowedReopenCooldown.filter { now.timeIntervalSince($0.value) < 900.0 }
         }
 
-        let pids = ProcessInspector.listUserPIDs()
-        let activePIDSet = Set(pids)
-        seenCLIEvents = seenCLIEvents.intersection(activePIDSet)
+        let rawPIDs = ProcessInspector.listAllPIDs()
+        guard !rawPIDs.isEmpty else { return }
+        let allPIDSet = Set(rawPIDs)
 
+        // Prune exited PIDs from caches; periodically clear non-UID cache every 64 ticks (~57s) against PID wraparound
+        if (scanTickCounter & 63) == 0 {
+            knownOtherUIDPIDs.removeAll(keepingCapacity: true)
+        } else {
+            knownOtherUIDPIDs.formIntersection(allPIDSet)
+        }
+        if !pidStateCache.isEmpty {
+            for cachedPID in Array(pidStateCache.keys) where !allPIDSet.contains(cachedPID) {
+                pidStateCache.removeValue(forKey: cachedPID)
+            }
+        }
+        if !seenCLIEvents.isEmpty {
+            seenCLIEvents.formIntersection(allPIDSet)
+        }
+
+        let myUID = getuid()
+        let selfPID = getpid()
         let currentlyHeldPIDs = ProcessInterceptor.shared.currentlyHeldPIDs()
+        let kernelBlocking = endpointSecurityStatus.isKernelBlockingActive
+        let cPrefixes = watchedCPrefixes
         var currentScanOpenFiles: Set<String> = []
 
-        for pid in pids {
-            // A. Fast open-FD vnode scan (when kernel EndpointSecurity pre-open auth isn't active)
-            if !endpointSecurityStatus.isKernelBlockingActive {
-                // If this PID is already frozen via SIGSTOP awaiting user input, keep its open entries latched
-                // and never re-emit duplicate notifications while suspended.
-                if currentlyHeldPIDs.contains(pid) {
+        for pid in rawPIDs {
+            guard pid > 1, pid != selfPID, !knownOtherUIDPIDs.contains(pid) else { continue }
+
+            // If this PID is already frozen via SIGSTOP awaiting user input, keep its open entries latched
+            // with zero syscalls and never re-emit duplicate notifications while suspended.
+            if !kernelBlocking && currentlyHeldPIDs.contains(pid) {
+                if let cached = pidStateCache[pid], !cached.openVaultKeys.isEmpty {
+                    currentScanOpenFiles.formUnion(cached.openVaultKeys)
+                } else {
                     let prefix = "\(pid)|"
                     for key in activeOpenProcessFiles where key.hasPrefix(prefix) {
                         currentScanOpenFiles.insert(key)
                     }
-                    continue
                 }
+                continue
+            }
 
-                let openPaths = ProcessInspector.openFilePaths(for: pid)
-                var inspectedActor: ProcessInfoRecord?
+            guard let stamp = ProcessInspector.queryActivityStamp(for: pid) else { continue }
+            if stamp.uid != myUID {
+                knownOtherUIDPIDs.insert(pid)
+                continue
+            }
 
-                for rawPath in openPaths {
+            let previous = pidStateCache[pid]
+            let sameProcessInstance = (
+                previous != nil
+                && previous!.startSec == stamp.startSec
+                && previous!.startUsec == stamp.startUsec
+            )
+
+            // Syscall-Delta Fast Path:
+            // If this process executed ZERO Unix syscalls (`open`/`openat`/`close`/`dup`/`execve`) since our last scan,
+            // its open file descriptor table and executable image are guaranteed unchanged — skip all FD/path syscalls!
+            if !kernelBlocking,
+               let prev = previous,
+               sameProcessInstance,
+               prev.cliChecked,
+               stamp.unixSyscalls >= 0,
+               prev.unixSyscalls == stamp.unixSyscalls {
+                if !prev.openVaultKeys.isEmpty {
+                    currentScanOpenFiles.formUnion(prev.openVaultKeys)
+                }
+                continue
+            }
+
+            var pidOpenVaultKeys: Set<String> = []
+            var inspectedActor: ProcessInfoRecord?
+
+            // A. Fast C-filtered open-FD vnode scan (only materializes Swift Strings for FDs matching watched vaults)
+            if !kernelBlocking {
+                let candidatePaths = ProcessInspector.openCandidateVaultPaths(
+                    for: pid,
+                    hintFDCount: stamp.openFDCount,
+                    cPrefixes: cPrefixes
+                )
+
+                for rawPath in candidatePaths {
                     let normPath = Self.canonicalizeSQLiteSidecar(
                         PolicyEngine.normalizePath(rawPath, homeDirectory: "")
                     )
                     guard matchesWatchedPrefix(normPath) else { continue }
 
                     let openKey = "\(pid)|\(normPath)"
+                    pidOpenVaultKeys.insert(openKey)
                     let isAlreadyOpenInThisScan = !currentScanOpenFiles.insert(openKey).inserted
                     if isAlreadyOpenInThisScan {
                         continue
@@ -263,7 +370,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
                         continue
                     }
 
-                    // Suppress noisy close+reopen churn for already-verified allowed owner reads within 60s
+                    // Suppress noisy close+reopen churn for already-verified allowed owner reads within 15m
                     // Keyed by executablePath (rather than transient XPC PID) so short-lived Apple XPC helpers don't spam the log.
                     if inspectedActor == nil {
                         inspectedActor = processInspector.inspectProcess(pid: pid)
@@ -283,21 +390,34 @@ public final class FileAccessMonitor: @unchecked Sendable {
                 }
             }
 
-            // B. Command-line infostealer check (`security find-generic-password`, `osascript`)
-            if !seenCLIEvents.contains(pid),
+            // B. Zero-overhead command-line infostealer check (`security find-generic-password`, `osascript`)
+            //    Uses `stamp.isSuspiciousCLIComm` from `pbi_comm` so non-matching processes incur 0 `proc_pidpath` syscalls!
+            if stamp.isSuspiciousCLIComm,
+               !seenCLIEvents.contains(pid),
                !currentlyHeldPIDs.contains(pid),
                let execPath = ProcessInspector.executablePath(for: pid) {
-                let last = URL(fileURLWithPath: execPath).lastPathComponent
+                let last = ProcessInspector.fastLastPathComponent(execPath)
                 if last == "security" || last == "osascript" {
                     seenCLIEvents.insert(pid)
-                    if let actor = processInspector.inspectProcess(pid: pid) {
+                    if inspectedActor == nil {
+                        inspectedActor = processInspector.inspectProcess(pid: pid)
+                    }
+                    if let actor = inspectedActor {
                         _ = onDetection(actor, execPath, "executes", "CLI Guard", false, nil)
                     }
                 }
             }
+
+            pidStateCache[pid] = CachedPIDState(
+                startSec: stamp.startSec,
+                startUsec: stamp.startUsec,
+                unixSyscalls: stamp.unixSyscalls,
+                openVaultKeys: pidOpenVaultKeys,
+                cliChecked: true
+            )
         }
 
-        if !endpointSecurityStatus.isKernelBlockingActive {
+        if !kernelBlocking {
             activeOpenProcessFiles = currentScanOpenFiles
         }
     }
@@ -309,15 +429,14 @@ public final class FileAccessMonitor: @unchecked Sendable {
             return String(path.dropLast("-journal".count))
         }
         let suffixes = ["-wal", "-shm", "-lock"]
-        let extensionlessChromiumDBs = ["Cookies", "Login Data", "Web Data", "DIPS", "Trust Tokens", "QuotaManager", "History", "Favicons", "Shortcuts"]
         for suffix in suffixes where path.hasSuffix(suffix) {
             let base = String(path.dropLast(suffix.count))
-            let baseName = URL(fileURLWithPath: base).lastPathComponent
+            let baseName = ProcessInspector.fastLastPathComponent(base)
             if base.hasSuffix(".db")
                 || base.hasSuffix(".sqlite")
                 || base.hasSuffix(".sqlite3")
                 || base.contains(".keychain")
-                || extensionlessChromiumDBs.contains(baseName) {
+                || Self.extensionlessChromiumDBs.contains(baseName) {
                 return base
             }
         }

@@ -387,4 +387,52 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertTrue(report.contains("/opt/homebrew/bin/s3cmd ls"))
         XCTAssertNotNil(s3Event.singleEventJSONString())
     }
+
+    func testZeroAllocationPathAndSyscallDeltaFastFilterPrimitives() throws {
+        // 1. Verify fastLastPathComponent matches URL(fileURLWithPath:).lastPathComponent without lstat()
+        XCTAssertEqual(ProcessInspector.fastLastPathComponent(""), "")
+        XCTAssertEqual(ProcessInspector.fastLastPathComponent("/"), "/")
+        XCTAssertEqual(ProcessInspector.fastLastPathComponent("///"), "/")
+        XCTAssertEqual(ProcessInspector.fastLastPathComponent("/usr/bin/security"), "security")
+        XCTAssertEqual(ProcessInspector.fastLastPathComponent("/Users/zbyszek/.ssh/"), ".ssh")
+        XCTAssertEqual(ProcessInspector.fastLastPathComponent("s3cmd"), "s3cmd")
+        XCTAssertEqual(ProcessInspector.fastLastPathComponent("-zsh"), "-zsh")
+        XCTAssertEqual(ProcessInspector.fastLastPathComponent("/Users/zbyszek/Library/Application Support/Google/Chrome/Default/Login Data"), "Login Data")
+
+        // 2. Verify live PROC_PIDTASKALLINFO activity stamp increments unixSyscalls when opening a file
+        let myPID = getpid()
+        let stampBefore = try XCTUnwrap(ProcessInspector.queryActivityStamp(for: myPID))
+        XCTAssertEqual(stampBefore.uid, getuid())
+        XCTAssertGreaterThan(stampBefore.unixSyscalls, 0)
+
+        let secretDir = tempRoot.appendingPathComponent(".ssh", isDirectory: true)
+        try FileManager.default.createDirectory(at: secretDir, withIntermediateDirectories: true)
+        let secretFile = secretDir.appendingPathComponent("id_ed25519")
+        try "TEST_KEY".write(to: secretFile, atomically: true, encoding: .utf8)
+
+        let secretFD = open(secretFile.path, O_RDONLY)
+        XCTAssertGreaterThanOrEqual(secretFD, 0)
+        defer { if secretFD >= 0 { close(secretFD) } }
+
+        let unrelatedFD = open("/etc/hosts", O_RDONLY)
+        defer { if unrelatedFD >= 0 { close(unrelatedFD) } }
+
+        let stampAfter = try XCTUnwrap(ProcessInspector.queryActivityStamp(for: myPID))
+        XCTAssertNotEqual(stampAfter.unixSyscalls, stampBefore.unixSyscalls)
+        XCTAssertEqual(stampAfter.startSec, stampBefore.startSec)
+        XCTAssertEqual(stampAfter.startUsec, stampBefore.startUsec)
+
+        // 3. Verify C-memory watched-prefix FD pre-filter returns ONLY matching vault paths (handling /var -> /private/var)
+        let normPrefix = PolicyEngine.normalizePath(secretDir.path, homeDirectory: tempRoot.path)
+        let cPrefixes = ProcessInspector.buildWatchedCPrefixes(from: [normPrefix])
+        let candidates = ProcessInspector.openCandidateVaultPaths(
+            for: myPID,
+            hintFDCount: stampAfter.openFDCount,
+            cPrefixes: cPrefixes
+        )
+        let normalizedCandidates = candidates.map { PolicyEngine.normalizePath($0, homeDirectory: tempRoot.path) }
+        XCTAssertTrue(normalizedCandidates.contains("\(normPrefix)/id_ed25519"))
+        XCTAssertFalse(normalizedCandidates.contains("/etc/hosts"))
+        XCTAssertFalse(normalizedCandidates.contains("/private/etc/hosts"))
+    }
 }
