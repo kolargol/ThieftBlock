@@ -1,0 +1,80 @@
+import AppKit
+import SwiftUI
+
+public final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var coordinator: ProtectionCoordinator?
+    private var menuBarController: MenuBarController?
+
+    public func applicationDidFinishLaunching(_ notification: Notification) {
+        // Tray-only enforcement: hide from Dock & Cmd+Tab switcher
+        NSApp.setActivationPolicy(.accessory)
+
+        // Skip live background scanners when loaded as XCTest host bundle
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
+            return
+        }
+
+        let liveCoordinator = ProtectionCoordinator(autoStartMonitoring: true)
+        self.coordinator = liveCoordinator
+        self.menuBarController = MenuBarController(coordinator: liveCoordinator)
+    }
+
+    public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
+            return .terminateNow
+        }
+        guard let coordinator, coordinator.confirmBeforeQuit else {
+            coordinator?.stopMonitoring()
+            return .terminateNow
+        }
+
+        menuBarController?.closePopover()
+        NSApp.activate(ignoringOtherApps: true)
+
+        let details = coordinator.quitConfirmationDetails()
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = details.title
+        alert.informativeText = details.message
+        alert.icon = NSApp.applicationIconImage ?? NSImage(systemSymbolName: "exclamationmark.shield.fill", accessibilityDescription: "Quit ThieftBlock")
+
+        let keepButton = alert.addButton(withTitle: "Keep Protecting")
+        keepButton.keyEquivalent = "\r"
+
+        let quitButton = alert.addButton(withTitle: "Quit & Stop Protection")
+        quitButton.hasDestructiveAction = true
+
+        alert.showsSuppressionButton = true
+        alert.suppressionButton?.title = "Don't ask again when quitting"
+
+        let response = alert.runModal()
+        if response == .alertSecondButtonReturn {
+            if alert.suppressionButton?.state == .on {
+                coordinator.confirmBeforeQuit = false
+            }
+            coordinator.stopMonitoring()
+            return .terminateNow
+        }
+        return .terminateCancel
+    }
+
+    public func applicationWillTerminate(_ notification: Notification) {
+        coordinator?.stopMonitoring()
+    }
+
+    public func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        // Tray-only app stays alive in menu bar when Control Center window closes
+        false
+    }
+}
+
+@main
+struct ThieftBlockApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+
+    var body: some Scene {
+        Settings {
+            EmptyView()
+        }
+    }
+}

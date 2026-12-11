@@ -1,0 +1,340 @@
+import CryptoKit
+import Darwin
+import Foundation
+
+public final class CredentialHardener: @unchecked Sendable {
+    private let signatureInspector: CodeSignatureInspector
+
+    public init(signatureInspector: CodeSignatureInspector = .shared) {
+        self.signatureInspector = signatureInspector
+    }
+
+    // MARK: - 1. Installed Browser & Password Manager Anti-Hijack Verification
+
+    public func verifyProtectedAppIdentities(
+        vaults: [ProtectedVault],
+        homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
+    ) -> [AppIdentityReport] {
+        let fm = FileManager.default
+        let appVaults = vaults.filter { $0.category == .browser || $0.category == .passwordManager }
+
+        return appVaults.map { vault in
+            let resolvedBundles = vault.appBundlePaths.map { p in
+                p.hasPrefix("~/") ? homeDirectory + String(p.dropFirst(1)) : p
+            }
+            guard let foundPath = resolvedBundles.first(where: { fm.fileExists(atPath: $0) }) else {
+                return AppIdentityReport(
+                    id: vault.id,
+                    vaultName: vault.name,
+                    vendor: vault.vendor,
+                    iconSymbol: vault.iconSymbol,
+                    appPath: resolvedBundles.first ?? "/Applications/\(vault.name).app",
+                    health: .notInstalled,
+                    signature: CodeSignatureSummary(),
+                    expectedTeamIDs: vault.ownerMatcher.allowedTeamIDs
+                )
+            }
+
+            let sig = signatureInspector.inspect(executableOrBundlePath: foundPath, computeHash: true)
+            var issues: [String] = []
+
+            if !sig.isSigned {
+                issues.append("Application bundle has no code signature.")
+            } else if !sig.isValid {
+                issues.append("Cryptographic code signature check failed (binary or framework modified).")
+            }
+            if sig.isAdHoc {
+                issues.append("Signed with ad-hoc local identity instead of vendor certificate.")
+            }
+            if !vault.ownerMatcher.allowedTeamIDs.isEmpty && !sig.isApplePlatformBinary {
+                if let actualTeam = sig.teamID {
+                    if !vault.ownerMatcher.allowedTeamIDs.contains(actualTeam) {
+                        issues.append("Team ID mismatch: found \(actualTeam), expected \(vault.ownerMatcher.allowedTeamIDs.sorted().joined(separator: "/")).")
+                    }
+                } else {
+                    issues.append("Missing Apple Developer Team ID on third-party vault application.")
+                }
+            }
+
+            let health: IdentityHealth = issues.isEmpty ? .verified : .tamperedOrHijacked
+            return AppIdentityReport(
+                id: vault.id,
+                vaultName: vault.name,
+                vendor: vault.vendor,
+                iconSymbol: vault.iconSymbol,
+                appPath: foundPath,
+                health: health,
+                signature: sig,
+                expectedTeamIDs: vault.ownerMatcher.allowedTeamIDs,
+                issues: issues
+            )
+        }
+    }
+
+    // MARK: - 2. Shell Credential Permissions & BSD Immutable Flag Hardening
+
+    public func auditShellCredentials(
+        homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
+    ) -> [CredentialAuditItem] {
+        let targets: [(id: String, label: String, relPath: String, isDirectory: Bool)] = [
+            ("ssh.dir", "SSH Directory (~/.ssh)", ".ssh", true),
+            ("ssh.id_ed25519", "SSH Ed25519 Private Key", ".ssh/id_ed25519", false),
+            ("ssh.id_rsa", "SSH RSA Private Key", ".ssh/id_rsa", false),
+            ("ssh.config", "SSH Client Config", ".ssh/config", false),
+            ("aws.dir", "AWS Directory (~/.aws)", ".aws", true),
+            ("aws.credentials", "AWS Credentials File", ".aws/credentials", false),
+            ("s3cfg", "S3cmd Credentials (~/.s3cfg)", ".s3cfg", false),
+            ("azure.dir", "Azure CLI Directory (~/.azure)", ".azure", true),
+            ("gnupg.dir", "GnuPG Keyring (~/.gnupg)", ".gnupg", true),
+            ("kube.config", "Kubernetes Config (~/.kube/config)", ".kube/config", false),
+            ("npmrc", "npm Registry Tokens (~/.npmrc)", ".npmrc", false),
+            ("netrc", "Netrc Credentials (~/.netrc)", ".netrc", false),
+            ("gitcred", "Git Plaintext Credentials (~/.git-credentials)", ".git-credentials", false)
+        ]
+
+        return targets.map { target in
+            let fullPath = (homeDirectory as NSString).appendingPathComponent(target.relPath)
+            var st = stat()
+            guard lstat(fullPath, &st) == 0 else {
+                return CredentialAuditItem(
+                    id: target.id,
+                    label: target.label,
+                    path: fullPath,
+                    exists: false,
+                    posixPermissionsOctal: "—",
+                    isImmutableLocked: false,
+                    isSecure: true,
+                    recommendation: "Not present on disk"
+                )
+            }
+
+            let perms = Int(st.st_mode & 0o777)
+            let octal = String(format: "0%03o", perms)
+            let groupOrOtherAccessible = (perms & 0o077) != 0
+            let isImmutable = (st.st_flags & UInt32(UF_IMMUTABLE)) != 0
+            let expectedOctal = target.isDirectory ? "0700" : "0600"
+
+            var securityWarnings: [String] = []
+            if groupOrOtherAccessible {
+                securityWarnings.append("Group/world readable (\(octal)) — harden to \(expectedOctal)")
+            }
+            if !target.isDirectory && st.st_nlink > 1 {
+                securityWarnings.append("Suspicious hardlink count (\(st.st_nlink)) — possible hardlink alias bypass")
+            }
+            if target.id == "ssh.config", let sshCfg = try? String(contentsOfFile: fullPath, encoding: .utf8) {
+                for rawLine in sshCfg.components(separatedBy: .newlines) {
+                    let line = rawLine.trimmingCharacters(in: .whitespaces)
+                    if line.isEmpty || line.hasPrefix("#") { continue }
+                    let lower = line.lowercased()
+                    if lower.hasPrefix("proxycommand ") || lower.hasPrefix("localcommand ") {
+                        securityWarnings.append("SSH config defines ProxyCommand/LocalCommand execution hook")
+                        break
+                    }
+                    if lower == "forwardagent yes" {
+                        securityWarnings.append("SSH config enables ForwardAgent yes (risk of remote agent socket hijacking)")
+                        break
+                    }
+                }
+            }
+
+            return CredentialAuditItem(
+                id: target.id,
+                label: target.label,
+                path: fullPath,
+                exists: true,
+                posixPermissionsOctal: octal,
+                isImmutableLocked: isImmutable,
+                isSecure: securityWarnings.isEmpty,
+                recommendation: securityWarnings.isEmpty
+                    ? "Locked to owner only (\(octal))"
+                    : securityWarnings.joined(separator: " · ")
+            )
+        }
+    }
+
+    /// Enforces strict `0700` on secret directories and `0600` on secret files inside `homeDirectory`.
+    @discardableResult
+    public func hardenPermissions(
+        homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
+    ) -> Int {
+        let fm = FileManager.default
+        var hardenedCount = 0
+
+        let secretDirs = [".ssh", ".aws", ".azure", ".gnupg", ".kube"]
+        for dir in secretDirs {
+            let dirPath = (homeDirectory as NSString).appendingPathComponent(dir)
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: dirPath, isDirectory: &isDir), isDir.boolValue {
+                if chmod(dirPath, mode_t(0o700)) == 0 {
+                    hardenedCount += 1
+                }
+                if let children = try? fm.contentsOfDirectory(atPath: dirPath) {
+                    for child in children where !child.hasSuffix(".pub") && child != "known_hosts" {
+                        let childPath = (dirPath as NSString).appendingPathComponent(child)
+                        var childIsDir: ObjCBool = false
+                        if fm.fileExists(atPath: childPath, isDirectory: &childIsDir) {
+                            let targetMode: mode_t = childIsDir.boolValue ? 0o700 : 0o600
+                            if chmod(childPath, targetMode) == 0 {
+                                hardenedCount += 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let standaloneFiles = [".s3cfg", ".npmrc", ".pypirc", ".netrc", ".git-credentials"]
+        for file in standaloneFiles {
+            let path = (homeDirectory as NSString).appendingPathComponent(file)
+            if fm.fileExists(atPath: path) {
+                if chmod(path, mode_t(0o600)) == 0 {
+                    hardenedCount += 1
+                }
+            }
+        }
+
+        return hardenedCount
+    }
+
+    /// Toggles macOS BSD `UF_IMMUTABLE` flag (`chflags uchg` / `nouchg`) on a credential file to prevent tampering.
+    public func setImmutableLock(atPath path: String, locked: Bool) -> Bool {
+        var st = stat()
+        guard stat(path, &st) == 0 else { return false }
+        var newFlags = st.st_flags
+        if locked {
+            newFlags |= UInt32(UF_IMMUTABLE)
+        } else {
+            newFlags &= ~UInt32(UF_IMMUTABLE)
+        }
+        return chflags(path, newFlags) == 0
+    }
+
+    // MARK: - 3. Canary Honeypot Tripwire Deployment
+
+    public static func canaryDirectoryPath(homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path) -> String {
+        (homeDirectory as NSString).appendingPathComponent(".thieftblock-canary")
+    }
+
+    public static func canaryCredentialFilePath(homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path) -> String {
+        (canaryDirectoryPath(homeDirectory: homeDirectory) as NSString).appendingPathComponent("aws_recovery_keys.ini")
+    }
+
+    @discardableResult
+    public func deployCanaryTrap(
+        homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
+    ) throws -> ProtectedVault {
+        let dir = Self.canaryDirectoryPath(homeDirectory: homeDirectory)
+        let file = Self.canaryCredentialFilePath(homeDirectory: homeDirectory)
+        let fm = FileManager.default
+
+        if !fm.fileExists(atPath: dir) {
+            try fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        }
+        _ = chmod(dir, mode_t(0o700))
+
+        // Prevent macOS Spotlight (`mdworker_shared`) from indexing the canary honeypot directory
+        let neverIndexMarker = (dir as NSString).appendingPathComponent(".metadata_never_index")
+        if !fm.fileExists(atPath: neverIndexMarker) {
+            _ = fm.createFile(atPath: neverIndexMarker, contents: Data())
+        }
+
+        let tokenSuffix = UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16)
+        let decoyPayload = """
+        # ThieftBlock Decoy Honeypot — DO NOT ACCESS
+        # Any process opening this file triggers an immediate infostealer alert and SIGSTOP hold.
+        [default]
+        aws_access_key_id = AKIACANARY\(tokenSuffix)
+        aws_secret_access_key = canary_trap_non_routable_\(UUID().uuidString)
+        """
+        try decoyPayload.write(toFile: file, atomically: true, encoding: .utf8)
+        _ = chmod(file, mode_t(0o600))
+
+        return Self.makeCanaryVault(homeDirectory: homeDirectory)
+    }
+
+    public func removeCanaryTrap(
+        homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
+    ) {
+        let dir = Self.canaryDirectoryPath(homeDirectory: homeDirectory)
+        try? FileManager.default.removeItem(atPath: dir)
+    }
+
+    public static func makeCanaryVault(
+        homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
+    ) -> ProtectedVault {
+        ProtectedVault(
+            id: "canary.honeypot",
+            name: "Canary Honeypot Tripwire",
+            vendor: "ThieftBlock Decoy Sensor",
+            category: .canaryTrap,
+            iconSymbol: "sensor.tag.radiowaves.forward.fill",
+            accentHex: "#FF453A",
+            monitoredPaths: [canaryDirectoryPath(homeDirectory: homeDirectory)],
+            ownerMatcher: OwnerMatcher(),
+            mode: .armedHold
+        )
+    }
+
+    // MARK: - 4. macOS Persistence & Autostart Watcher (LaunchAgents & Shell Profiles)
+
+    public func scanPersistenceEntries(
+        homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path,
+        baselineHashes: [String: String] = [:]
+    ) -> [PersistenceWatchEntry] {
+        let fm = FileManager.default
+        var entries: [PersistenceWatchEntry] = []
+
+        let launchAgentDirs: [(type: String, path: String)] = [
+            ("User LaunchAgent", (homeDirectory as NSString).appendingPathComponent("Library/LaunchAgents")),
+            ("System LaunchAgent", "/Library/LaunchAgents")
+        ]
+
+        for dir in launchAgentDirs {
+            if let files = try? fm.contentsOfDirectory(atPath: dir.path) {
+                for file in files.sorted() where file.hasSuffix(".plist") {
+                    let full = (dir.path as NSString).appendingPathComponent(file)
+                    if let entry = buildPersistenceEntry(type: dir.type, path: full, baseline: baselineHashes) {
+                        entries.append(entry)
+                    }
+                }
+            }
+        }
+
+        let shellProfiles = [".zshrc", ".zprofile", ".zshenv", ".bashrc", ".bash_profile"]
+        for profile in shellProfiles {
+            let full = (homeDirectory as NSString).appendingPathComponent(profile)
+            if fm.fileExists(atPath: full),
+               let entry = buildPersistenceEntry(type: "Shell Profile", path: full, baseline: baselineHashes) {
+                entries.append(entry)
+            }
+        }
+
+        return entries
+    }
+
+    private func buildPersistenceEntry(
+        type: String,
+        path: String,
+        baseline: [String: String]
+    ) -> PersistenceWatchEntry? {
+        guard let hash = CodeSignatureInspector.sha256Hex(forFileAt: path) else { return nil }
+        let attrs = try? FileManager.default.attributesOfItem(atPath: path)
+        let mtime = (attrs?[.modificationDate] as? Date) ?? Date()
+        let changed: Bool
+        if baseline.isEmpty {
+            changed = false
+        } else if let oldHash = baseline[path] {
+            changed = (oldHash != hash)
+        } else {
+            changed = true
+        }
+        return PersistenceWatchEntry(
+            id: path,
+            locationType: type,
+            path: path,
+            sha256: hash,
+            modifiedAt: mtime,
+            isNewlyAddedOrChanged: changed
+        )
+    }
+}

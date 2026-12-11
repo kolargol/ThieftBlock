@@ -1,0 +1,546 @@
+import Foundation
+import XCTest
+@testable import ThieftBlock
+
+final class PolicyEngineTests: XCTestCase {
+    private let engine = PolicyEngine()
+    private let home = "/Users/tester"
+    private var vaults: [ProtectedVault]!
+
+    override func setUp() {
+        super.setUp()
+        vaults = VaultCatalog.defaultVaults()
+        vaults.append(CredentialHardener.makeCanaryVault(homeDirectory: home))
+    }
+
+    func testGenuineSignedBrowserAndPasswordManagerOwnersAreAllowed() {
+        let chromeActor = ProcessInfoRecord(
+            pid: 2100,
+            executablePath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            processName: "Google Chrome",
+            codeSignature: CodeSignatureSummary(
+                isSigned: true,
+                isValid: true,
+                isApplePlatformBinary: false,
+                isAdHoc: false,
+                bundleID: "com.google.Chrome",
+                teamID: "EQHXZ8M8AV"
+            )
+        )
+        let chromeDecision = engine.evaluateFileAccess(
+            actor: chromeActor,
+            touchedPath: "\(home)/Library/Application Support/Google/Chrome/Default/Login Data",
+            vaults: vaults,
+            rules: [],
+            homeDirectory: home
+        )
+        XCTAssertEqual(chromeDecision?.verdict, .allowed)
+        XCTAssertEqual(chromeDecision?.threatKind, .ownerAccess)
+
+        let onePasswordActor = ProcessInfoRecord(
+            pid: 2200,
+            executablePath: "/Applications/1Password.app/Contents/MacOS/1Password",
+            processName: "1Password",
+            codeSignature: CodeSignatureSummary(
+                isSigned: true,
+                isValid: true,
+                bundleID: "com.1password.1password",
+                teamID: "2BUA8C4S2C"
+            )
+        )
+        let opDecision = engine.evaluateFileAccess(
+            actor: onePasswordActor,
+            touchedPath: "\(home)/Library/Group Containers/2BUA8C4S2C.com.1password/Library/Application Support/1Password/Data/1password.sqlite",
+            vaults: vaults,
+            rules: [],
+            homeDirectory: home
+        )
+        XCTAssertEqual(opDecision?.verdict, .allowed)
+
+        let protonActor = ProcessInfoRecord(
+            pid: 2300,
+            executablePath: "/Applications/Proton Pass.app/Contents/MacOS/Proton Pass",
+            processName: "Proton Pass",
+            codeSignature: CodeSignatureSummary(
+                isSigned: true,
+                isValid: true,
+                bundleID: "me.proton.pass.catalyst",
+                teamID: "2SB5Z68H26"
+            )
+        )
+        let protonDecision = engine.evaluateFileAccess(
+            actor: protonActor,
+            touchedPath: "\(home)/Library/Application Support/Proton Pass/IndexedDB/vault.db",
+            vaults: vaults,
+            rules: [],
+            homeDirectory: home
+        )
+        XCTAssertEqual(protonDecision?.verdict, .allowed)
+    }
+
+    func testUnauthorizedProcessReadingBrowserOrPasswordManagerIsHeld() {
+        let pythonStealer = ProcessInfoRecord(
+            pid: 4412,
+            executablePath: "/usr/bin/python3",
+            processName: "python3",
+            ancestry: [
+                AncestorProcess(pid: 900, name: "Terminal", executablePath: "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal"),
+                AncestorProcess(pid: 905, name: "zsh", executablePath: "/bin/zsh")
+            ],
+            codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, isApplePlatformBinary: true, bundleID: "com.apple.python3")
+        )
+
+        // Generic Apple-signed interpreter must NOT be allowed to read Safari, Chrome, Firefox, 1Password, Proton Pass, or Keychain!
+        let targets = [
+            "\(home)/Library/Safari/History.db",
+            "\(home)/Library/Application Support/Firefox/Profiles/abc.default-release/logins.json",
+            "\(home)/Library/Application Support/Google/Chrome/Default/Login Data",
+            "\(home)/Library/Group Containers/2BUA8C4S2C.com.1password/Data/1password.sqlite",
+            "\(home)/Library/Application Support/Proton Pass/config.json",
+            "\(home)/Library/Keychains/login.keychain-db"
+        ]
+
+        for path in targets {
+            let decision = engine.evaluateFileAccess(
+                actor: pythonStealer,
+                touchedPath: path,
+                vaults: vaults,
+                rules: [],
+                globalMode: .armedHold,
+                homeDirectory: home
+            )
+            XCTAssertEqual(decision?.verdict, .held, "Expected python3 to be HELD when touching \(path)")
+            XCTAssertEqual(decision?.threatKind, .unauthorizedVaultAccess)
+        }
+    }
+
+    func testHijackedOrFakeUnsignedVaultAppIsBlockedAsHijacked() {
+        let fakeChrome = ProcessInfoRecord(
+            pid: 6660,
+            executablePath: "/tmp/Google Chrome.app/Contents/MacOS/Google Chrome",
+            processName: "Google Chrome",
+            codeSignature: CodeSignatureSummary(
+                isSigned: true,
+                isValid: true,
+                isAdHoc: true,
+                bundleID: "com.google.Chrome",
+                teamID: nil
+            )
+        )
+
+        let decision = engine.evaluateFileAccess(
+            actor: fakeChrome,
+            touchedPath: "\(home)/Library/Application Support/Google/Chrome/Default/Cookies",
+            vaults: vaults,
+            rules: [],
+            globalMode: .strictStop,
+            homeDirectory: home
+        )
+        XCTAssertEqual(decision?.verdict, .stopped)
+        XCTAssertEqual(decision?.threatKind, .hijackedOrTamperedApp)
+    }
+
+    func testCodeInjectionAndRemoteDebuggingAbuseOnValidlySignedBrowserIsCaught() {
+        let injectedChrome = ProcessInfoRecord(
+            pid: 7001,
+            executablePath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            processName: "Google Chrome",
+            arguments: ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "--remote-debugging-port=9222"],
+            suspiciousFlags: ["--remote-debugging-port"],
+            codeSignature: CodeSignatureSummary(
+                isSigned: true,
+                isValid: true,
+                bundleID: "com.google.Chrome",
+                teamID: "EQHXZ8M8AV"
+            )
+        )
+
+        let decision = engine.evaluateFileAccess(
+            actor: injectedChrome,
+            touchedPath: "\(home)/Library/Application Support/Google/Chrome/Default/Login Data",
+            vaults: vaults,
+            rules: [],
+            globalMode: .armedHold,
+            homeDirectory: home
+        )
+        XCTAssertEqual(decision?.verdict, .held)
+        XCTAssertEqual(decision?.threatKind, .codeInjectionOrFlagAbuse)
+    }
+
+    func testShellCredentialsAllowLegitimateCLIsAndBlockRogueReadersAndSupplyChainScripts() {
+        let sshClient = ProcessInfoRecord(
+            pid: 3100,
+            executablePath: "/usr/bin/ssh",
+            processName: "ssh",
+            codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, isApplePlatformBinary: true, bundleID: "com.apple.openssh")
+        )
+        XCTAssertEqual(
+            engine.evaluateFileAccess(actor: sshClient, touchedPath: "\(home)/.ssh/id_ed25519", vaults: vaults, rules: [], homeDirectory: home)?.verdict,
+            .allowed
+        )
+
+        let awsClient = ProcessInfoRecord(
+            pid: 3200,
+            executablePath: "/opt/homebrew/bin/aws",
+            processName: "aws"
+        )
+        XCTAssertEqual(
+            engine.evaluateFileAccess(actor: awsClient, touchedPath: "\(home)/.aws/credentials", vaults: vaults, rules: [], homeDirectory: home)?.verdict,
+            .allowed
+        )
+
+        let azureClient = ProcessInfoRecord(
+            pid: 3300,
+            executablePath: "/opt/homebrew/bin/az",
+            processName: "az"
+        )
+        XCTAssertEqual(
+            engine.evaluateFileAccess(actor: azureClient, touchedPath: "\(home)/.azure/msal_token_cache.json", vaults: vaults, rules: [], homeDirectory: home)?.verdict,
+            .allowed
+        )
+
+        // Supply-chain attack: `npm install` postinstall script spawning `aws` or `node` reading ~/.aws/credentials
+        let poisonedPostinstall = ProcessInfoRecord(
+            pid: 3400,
+            executablePath: "/opt/homebrew/bin/aws",
+            processName: "aws",
+            ancestry: [AncestorProcess(pid: 3390, name: "npm", executablePath: "/opt/homebrew/bin/npm")],
+            supplyChainManager: "npm"
+        )
+        let supplyDecision = engine.evaluateFileAccess(
+            actor: poisonedPostinstall,
+            touchedPath: "\(home)/.aws/credentials",
+            vaults: vaults,
+            rules: [],
+            globalMode: .armedHold,
+            homeDirectory: home
+        )
+        XCTAssertEqual(supplyDecision?.verdict, .held)
+        XCTAssertEqual(supplyDecision?.threatKind, .supplyChainScript)
+    }
+
+    func testMacOSInfostealerKeychainCLIAndFakePasswordDialogDetection() {
+        let chromeKeyStealer = ProcessInfoRecord(
+            pid: 8100,
+            executablePath: "/usr/bin/security",
+            processName: "security",
+            arguments: ["security", "find-generic-password", "-wa", "Chrome Safe Storage"]
+        )
+        let cliDecision = engine.evaluateCommandLineThreat(
+            actor: chromeKeyStealer,
+            vaults: vaults,
+            rules: [],
+            globalMode: .armedHold
+        )
+        XCTAssertEqual(cliDecision?.verdict, .held)
+        XCTAssertEqual(cliDecision?.threatKind, .keychainCLIDump)
+        XCTAssertEqual(cliDecision?.vault.id, "browser.chrome")
+
+        let amosFakePrompt = ProcessInfoRecord(
+            pid: 8200,
+            executablePath: "/usr/bin/osascript",
+            processName: "osascript",
+            arguments: ["osascript", "-e", "display dialog \"macOS Update requires your password\" default answer \"\" with hidden answer"]
+        )
+        let promptDecision = engine.evaluateCommandLineThreat(
+            actor: amosFakePrompt,
+            vaults: vaults,
+            rules: [],
+            globalMode: .strictStop
+        )
+        XCTAssertEqual(promptDecision?.verdict, .stopped)
+        XCTAssertEqual(promptDecision?.threatKind, .fakePasswordPrompt)
+    }
+
+    func testCanaryTripwireAndTrustRulesAndExpiration() {
+        let curlActor = ProcessInfoRecord(
+            pid: 9100,
+            executablePath: "/usr/bin/curl",
+            processName: "curl"
+        )
+        let canaryPath = CredentialHardener.canaryCredentialFilePath(homeDirectory: home)
+
+        let canaryHit = engine.evaluateFileAccess(
+            actor: curlActor,
+            touchedPath: canaryPath,
+            vaults: vaults,
+            rules: [],
+            homeDirectory: home
+        )
+        XCTAssertEqual(canaryHit?.verdict, .held)
+        XCTAssertEqual(canaryHit?.threatKind, .canaryTripwire)
+
+        // Active Allow Rule overrides hold on ~/.ssh
+        let now = Date()
+        let validAllow = TrustRule(
+            executablePath: "/usr/bin/curl",
+            processName: "curl",
+            vaultID: "shell.ssh",
+            action: .allow,
+            createdAt: now,
+            expiresAt: now.addingTimeInterval(300)
+        )
+        let allowedByRule = engine.evaluateFileAccess(
+            actor: curlActor,
+            touchedPath: "\(home)/.ssh/config",
+            vaults: vaults,
+            rules: [validAllow],
+            homeDirectory: home,
+            now: now
+        )
+        XCTAssertEqual(allowedByRule?.verdict, .allowed)
+        XCTAssertEqual(allowedByRule?.threatKind, .trustedRule)
+
+        // Once expired, reverts to HELD
+        let afterExpiry = now.addingTimeInterval(301)
+        let expiredCheck = engine.evaluateFileAccess(
+            actor: curlActor,
+            touchedPath: "\(home)/.ssh/config",
+            vaults: vaults,
+            rules: [validAllow],
+            homeDirectory: home,
+            now: afterExpiry
+        )
+        XCTAssertEqual(expiredCheck?.verdict, .held)
+    }
+
+    func testSafariAuthenticationServicesAgentAndCryptexHelpersAreAllowed() {
+        // Exact actor observed in real macOS Safari telemetry (thieftblock-access-log.json)
+        let authServicesAgent = ProcessInfoRecord(
+            pid: 1310,
+            ppid: 1,
+            executablePath: "/System/Volumes/Preboot/Cryptexes/App/usr/libexec/AuthenticationServicesAgent",
+            processName: "AuthenticationServicesAgent",
+            arguments: ["/System/Cryptexes/App/usr/libexec/AuthenticationServicesAgent"],
+            codeSignature: CodeSignatureSummary(
+                isSigned: true,
+                isValid: true,
+                isApplePlatformBinary: true,
+                isAdHoc: false,
+                bundleID: "com.apple.AuthenticationServicesCore.AuthenticationServicesAgent",
+                signingAuthority: "macOS Software Signing"
+            )
+        )
+
+        let safariQuirksDecision = engine.evaluateFileAccess(
+            actor: authServicesAgent,
+            touchedPath: "\(home)/Library/Containers/com.apple.Safari/Data/Library/Safari/AutoFillQuirks.plist",
+            vaults: vaults,
+            rules: [],
+            globalMode: .armedHold,
+            homeDirectory: home
+        )
+        XCTAssertEqual(safariQuirksDecision?.verdict, .allowed)
+        XCTAssertEqual(safariQuirksDecision?.threatKind, .ownerAccess)
+
+        // Unsigned binary pretending to be AuthenticationServicesAgent outside Apple's signed platform must STILL be held
+        let spoofedAgent = ProcessInfoRecord(
+            pid: 9910,
+            executablePath: "/tmp/AuthenticationServicesAgent",
+            processName: "AuthenticationServicesAgent",
+            codeSignature: CodeSignatureSummary(isSigned: false, isValid: false, isApplePlatformBinary: false)
+        )
+        let spoofDecision = engine.evaluateFileAccess(
+            actor: spoofedAgent,
+            touchedPath: "\(home)/Library/Containers/com.apple.Safari/Data/Library/Safari/AutoFillQuirks.plist",
+            vaults: vaults,
+            rules: [],
+            globalMode: .armedHold,
+            homeDirectory: home
+        )
+        XCTAssertEqual(spoofDecision?.verdict, .held)
+
+        // Verified Proton Pass (me.proton.pass.electron) opening login.keychain-db via Security.framework is allowed
+        let protonElectron = ProcessInfoRecord(
+            pid: 3102,
+            executablePath: "/Applications/Proton Pass.app/Contents/MacOS/Proton Pass",
+            processName: "Proton Pass",
+            codeSignature: CodeSignatureSummary(
+                isSigned: true,
+                isValid: true,
+                bundleID: "me.proton.pass.electron",
+                teamID: "2SB5Z68H26"
+            )
+        )
+        let protonKeychainDecision = engine.evaluateFileAccess(
+            actor: protonElectron,
+            touchedPath: "\(home)/Library/Keychains/login.keychain-db",
+            vaults: vaults,
+            rules: [],
+            globalMode: .armedHold,
+            homeDirectory: home
+        )
+        XCTAssertEqual(protonKeychainDecision?.verdict, .allowed)
+    }
+
+    func testSpotlightMdworkerAndNonSecretGPUCacheHandling() {
+        // 1. Non-secret WebGL/Metal shader caches (GPUCache / DawnGraphiteCache) are ignored as non-secret noise
+        let randomActor = ProcessInfoRecord(pid: 5500, executablePath: "/usr/bin/python3", processName: "python3")
+        XCTAssertNil(
+            engine.evaluateFileAccess(
+                actor: randomActor,
+                touchedPath: "\(home)/Library/Application Support/Proton Pass/Partitions/app/GPUCache/data_2",
+                vaults: vaults,
+                rules: [],
+                homeDirectory: home
+            )
+        )
+        XCTAssertNil(
+            engine.evaluateFileAccess(
+                actor: randomActor,
+                touchedPath: "\(home)/Library/Application Support/Proton Pass/Partitions/app/DawnGraphiteCache/data_0",
+                vaults: vaults,
+                rules: [],
+                homeDirectory: home
+            )
+        )
+        // Real Proton Pass secrets (Cookies, Session Storage, IndexedDB) remain strictly HELD for non-owners
+        let realSecretDecision = engine.evaluateFileAccess(
+            actor: randomActor,
+            touchedPath: "\(home)/Library/Application Support/Proton Pass/Partitions/app/Cookies",
+            vaults: vaults,
+            rules: [],
+            homeDirectory: home
+        )
+        XCTAssertEqual(realSecretDecision?.verdict, .held)
+
+        // 2. Genuine launchd-spawned (`ppid == 1`) Apple SSV `mdworker_shared` indexing Proton Pass metadata is ALLOWED
+        let genuineMdworker = ProcessInfoRecord(
+            pid: 20153,
+            ppid: 1,
+            executablePath: "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/Metadata.framework/Versions/A/Support/mdworker_shared",
+            processName: "mdworker_shared",
+            arguments: [
+                "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/Metadata.framework/Versions/A/Support/mdworker_shared",
+                "-s", "mdworker", "-c", "MDSImporterWorker", "-m", "com.apple.mdworker.shared"
+            ],
+            codeSignature: CodeSignatureSummary(
+                isSigned: true,
+                isValid: true,
+                isApplePlatformBinary: true,
+                isAdHoc: false,
+                bundleID: "com.apple.mdworker_shared",
+                signingAuthority: "macOS Software Signing"
+            )
+        )
+        let spotlightDecision = engine.evaluateFileAccess(
+            actor: genuineMdworker,
+            touchedPath: "\(home)/Library/Application Support/Proton Pass/Partitions/app/Session Storage/000146.ldb",
+            vaults: vaults,
+            rules: [],
+            homeDirectory: home
+        )
+        XCTAssertEqual(spotlightDecision?.verdict, .allowed)
+
+        // 3. User-spawned (`ppid != 1`) or spoofed mdworker_shared MUST STILL BE HELD
+        var userSpawnedMdworker = genuineMdworker
+        userSpawnedMdworker.ppid = 4200
+        let suspiciousMdworkerDecision = engine.evaluateFileAccess(
+            actor: userSpawnedMdworker,
+            touchedPath: "\(home)/Library/Application Support/Proton Pass/Partitions/app/Session Storage/000146.ldb",
+            vaults: vaults,
+            rules: [],
+            homeDirectory: home
+        )
+        XCTAssertEqual(suspiciousMdworkerDecision?.verdict, .held)
+    }
+
+    func testNetworkServiceProxyKeychainDaemonAndTerminalTabCloseHistorySessionArchiver() {
+        // 1. Exact `networkserviceproxy` event observed in thieftblock-access-log.json (`ppid == 1`, Apple SSV `/usr/libexec/networkserviceproxy`)
+        let networkServiceProxy = ProcessInfoRecord(
+            pid: 1089,
+            ppid: 1,
+            executablePath: "/usr/libexec/networkserviceproxy",
+            processName: "networkserviceproxy",
+            arguments: ["/usr/libexec/networkserviceproxy"],
+            codeSignature: CodeSignatureSummary(
+                isSigned: true,
+                isValid: true,
+                isApplePlatformBinary: true,
+                isAdHoc: false,
+                bundleID: "com.apple.networkserviceproxy",
+                signingAuthority: "macOS Software Signing"
+            )
+        )
+        let nspDecision = engine.evaluateFileAccess(
+            actor: networkServiceProxy,
+            touchedPath: "\(home)/Library/Keychains/.fl34AC2A0A",
+            vaults: vaults,
+            rules: [],
+            homeDirectory: home
+        )
+        XCTAssertEqual(nspDecision?.verdict, .allowed, "Apple launchd networkserviceproxy accessing Keychain lock file must be allowed.")
+        XCTAssertEqual(nspDecision?.threatKind, .ownerAccess)
+
+        // User-spawned (`ppid != 1`) or `/bin/cat` reading Keychain must STILL be held!
+        var fakeParentNSP = networkServiceProxy
+        fakeParentNSP.ppid = 27415
+        XCTAssertEqual(
+            engine.evaluateFileAccess(actor: fakeParentNSP, touchedPath: "\(home)/Library/Keychains/login.keychain-db", vaults: vaults, rules: [], homeDirectory: home)?.verdict,
+            .held
+        )
+
+        // 2. Exact macOS Terminal tab-close session history archiver (`/bin/cp ~/.zsh_history ~/.zsh_sessions/<UUID>.history`)
+        let terminalExitCopy = ProcessInfoRecord(
+            pid: 31735,
+            ppid: 27415,
+            executablePath: "/bin/cp",
+            processName: "cp",
+            arguments: [
+                "/bin/cp",
+                "\(home)/.zsh_history",
+                "\(home)/.zsh_sessions/9115817B-ED75-4AB8-83CF-DC8E0E1E5E41.history"
+            ],
+            ancestry: [AncestorProcess(pid: 27415, name: "zsh", executablePath: "/bin/zsh")],
+            codeSignature: CodeSignatureSummary(
+                isSigned: true,
+                isValid: true,
+                isApplePlatformBinary: true,
+                bundleID: "com.apple.cp",
+                signingAuthority: "macOS Software Signing"
+            )
+        )
+        let tabCloseDecision = engine.evaluateFileAccess(
+            actor: terminalExitCopy,
+            touchedPath: "\(home)/.zsh_history",
+            vaults: vaults,
+            rules: [],
+            homeDirectory: home
+        )
+        XCTAssertEqual(tabCloseDecision?.verdict, .allowed, "macOS Terminal tab-close `/bin/cp ~/.zsh_history ~/.zsh_sessions/*.history` must not false-positive.")
+
+        // Copying `~/.zsh_history` to ANY path outside `~/.zsh_sessions/` (e.g. `/tmp/stolen.history`) MUST STILL BE HELD!
+        let exfilCopy = ProcessInfoRecord(
+            pid: 31736,
+            ppid: 27415,
+            executablePath: "/bin/cp",
+            processName: "cp",
+            arguments: ["/bin/cp", "\(home)/.zsh_history", "/tmp/stolen.history"],
+            codeSignature: terminalExitCopy.codeSignature
+        )
+        XCTAssertEqual(
+            engine.evaluateFileAccess(actor: exfilCopy, touchedPath: "\(home)/.zsh_history", vaults: vaults, rules: [], homeDirectory: home)?.verdict,
+            .held
+        )
+
+        // Reading `~/.zsh_sessions/<UUID>.history` directly via `cat` MUST ALSO BE HELD!
+        let catSessionHistory = ProcessInfoRecord(
+            pid: 31737,
+            ppid: 27415,
+            executablePath: "/bin/cat",
+            processName: "cat",
+            arguments: ["cat", "\(home)/.zsh_sessions/9115817B-ED75-4AB8-83CF-DC8E0E1E5E41.history"],
+            codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, isApplePlatformBinary: true, bundleID: "com.apple.cat")
+        )
+        XCTAssertEqual(
+            engine.evaluateFileAccess(
+                actor: catSessionHistory,
+                touchedPath: "\(home)/.zsh_sessions/9115817B-ED75-4AB8-83CF-DC8E0E1E5E41.history",
+                vaults: vaults,
+                rules: [],
+                homeDirectory: home
+            )?.verdict,
+            .held
+        )
+    }
+}

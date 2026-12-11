@@ -1,0 +1,850 @@
+import AppKit
+import Combine
+import Foundation
+
+private struct PolicySnapshot: Sendable {
+    var vaults: [ProtectedVault]
+    var rules: [TrustRule]
+    var globalMode: VaultProtectionMode
+    var homeDirectory: String
+}
+
+private final class SynchronizedSnapshotBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var snapshot: PolicySnapshot
+
+    init(_ initial: PolicySnapshot) {
+        self.snapshot = initial
+    }
+
+    func read() -> PolicySnapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        return snapshot
+    }
+
+    func write(_ newValue: PolicySnapshot) {
+        lock.lock()
+        snapshot = newValue
+        lock.unlock()
+    }
+
+    func consumeRuleUse(id: UUID) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let idx = snapshot.rules.firstIndex(where: { $0.id == id }),
+              let remaining = snapshot.rules[idx].remainingUses else {
+            return
+        }
+        if remaining <= 1 {
+            snapshot.rules.remove(at: idx)
+        } else {
+            snapshot.rules[idx].remainingUses = remaining - 1
+        }
+    }
+}
+
+@MainActor
+public final class ProtectionCoordinator: ObservableObject {
+    @Published public var selectedTab: ControlCenterTab = .accessLog
+    @Published public var focusedEventID: UUID?
+    @Published public var globalMode: VaultProtectionMode {
+        didSet {
+            syncSnapshot()
+            persistConfiguration()
+        }
+    }
+    @Published public var vaults: [ProtectedVault] {
+        didSet {
+            syncSnapshot()
+            persistConfiguration()
+        }
+    }
+    @Published public var trustRules: [TrustRule] {
+        didSet {
+            syncSnapshot()
+            persistConfiguration()
+        }
+    }
+    @Published public var confirmBeforeQuit: Bool {
+        didSet {
+            persistConfiguration()
+        }
+    }
+    @Published public private(set) var launchAtLoginEnabled: Bool = false
+    @Published public private(set) var launchAtLoginStatusNote: String = ""
+    @Published public private(set) var accessLog: [AccessEvent] = []
+    @Published public private(set) var pendingHeldEvents: [AccessEvent] = []
+    @Published public private(set) var identityReports: [AppIdentityReport] = []
+    @Published public private(set) var credentialAuditItems: [CredentialAuditItem] = []
+    @Published public private(set) var persistenceEntries: [PersistenceWatchEntry] = []
+    @Published public private(set) var endpointSecurityStatus: EndpointSecurityStatus = .disabled
+    @Published public private(set) var hasFullDiskAccess: Bool = false
+    @Published public private(set) var isCanaryDeployed: Bool = false
+    @Published public private(set) var lastHighlightedVaultID: String?
+
+    public var onCriticalAlert: ((AccessEvent) -> Void)?
+
+    public let homeDirectory: String
+    private let storageDirectory: URL
+    private let policyEngine: PolicyEngine
+    private let interceptor: ProcessInterceptor
+    private let hardener: CredentialHardener
+    private let autoStartManager: AutoStartManager
+    private let monitor: FileAccessMonitor
+    private let snapshotBox: SynchronizedSnapshotBox
+    private var persistenceBaselineHashes: [String: String] = [:]
+    private var selfTestProcesses: [Int32: Process] = [:]
+
+    private struct PersistedConfig: Codable {
+        var globalMode: VaultProtectionMode
+        var vaults: [ProtectedVault]
+        var trustRules: [TrustRule]
+        var persistenceBaselineHashes: [String: String]
+        var confirmBeforeQuit: Bool?
+    }
+
+    public init(
+        homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path,
+        storageDirectory: URL? = nil,
+        policyEngine: PolicyEngine = PolicyEngine(),
+        interceptor: ProcessInterceptor = .shared,
+        hardener: CredentialHardener = CredentialHardener(),
+        autoStartManager: AutoStartManager = AutoStartManager(),
+        monitor: FileAccessMonitor = FileAccessMonitor(),
+        autoStartMonitoring: Bool = true
+    ) {
+        self.homeDirectory = homeDirectory
+        let defaultStorage = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+            .appendingPathComponent("ThieftBlock", isDirectory: true)
+        self.storageDirectory = storageDirectory ?? defaultStorage
+        self.policyEngine = policyEngine
+        self.interceptor = interceptor
+        self.hardener = hardener
+        self.autoStartManager = autoStartManager
+        self.monitor = monitor
+
+        let initialVaults = VaultCatalog.defaultVaults()
+        self.globalMode = .armedHold
+        self.vaults = initialVaults
+        self.trustRules = []
+        self.confirmBeforeQuit = true
+        self.snapshotBox = SynchronizedSnapshotBox(
+            PolicySnapshot(
+                vaults: initialVaults,
+                rules: [],
+                globalMode: .armedHold,
+                homeDirectory: homeDirectory
+            )
+        )
+
+        loadConfigurationIfPresent()
+        autoStartManager.refreshExecutablePathIfNeeded(homeDirectory: homeDirectory)
+        syncLaunchAtLoginState()
+        syncCanaryState()
+        syncSnapshot()
+        refreshSecurityPosture()
+
+        if autoStartMonitoring {
+            startMonitoring()
+        }
+    }
+
+    // MARK: - Computed Dashboard Metrics
+
+    public var activeProtectedVaultCount: Int {
+        vaults.filter { $0.mode != .disabled }.count
+    }
+
+    public var installedVaultCount: Int {
+        vaults.filter { $0.mode != .disabled && $0.isInstalled(homeDirectory: homeDirectory) }.count
+    }
+
+    public var threatsBlockedTodayCount: Int {
+        let cal = Calendar.current
+        return accessLog.filter {
+            ($0.verdict == .held || $0.verdict == .stopped) && cal.isDateInToday($0.timestamp)
+        }.count
+    }
+
+    public var hijackedAppsCount: Int {
+        identityReports.filter { $0.health == .tamperedOrHijacked }.count
+    }
+
+    public var insecureCredentialsCount: Int {
+        credentialAuditItems.filter { $0.exists && !$0.isSecure }.count
+    }
+
+    // MARK: - Monitoring Lifecycle
+
+    public func startMonitoring() {
+        // Ensure no Apple system daemons (e.g. AuthenticationServicesAgent) remain suspended from a prior run
+        interceptor.resumeSuspendedSystemDaemons()
+
+        guard globalMode != .disabled else {
+            monitor.stop()
+            endpointSecurityStatus = .disabled
+            return
+        }
+
+        let preFreeze = makePreExecFreezeCallback()
+        let handler = makeDetectionCallback()
+        monitor.start(
+            vaults: vaults,
+            homeDirectory: homeDirectory,
+            shouldPreemptivelyFreeze: preFreeze,
+            onDetection: handler
+        )
+
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            guard let self else { return }
+            self.endpointSecurityStatus = self.monitor.endpointSecurityStatus
+            self.hasFullDiskAccess = self.monitor.hasFullDiskAccess
+        }
+    }
+
+    public func stopMonitoring() {
+        monitor.stop()
+        interceptor.resumeAllHeldProcesses()
+        cleanupSelfTestProcesses()
+        endpointSecurityStatus = .disabled
+    }
+
+    private func makePreExecFreezeCallback() -> ProcessLifecycleMonitor.PreExecFreezeCheck {
+        let engine = self.policyEngine
+        let procInterceptor = self.interceptor
+        let box = self.snapshotBox
+
+        return { pid, executablePath, processName, arguments, matchedVaultPaths in
+            let snap = box.read()
+            guard snap.globalMode == .armedHold || snap.globalMode == .strictStop else {
+                return false
+            }
+            guard procInterceptor.isSafeToSignal(pid: pid, processName: processName) else {
+                return false
+            }
+            guard !ProcessInterceptor.isInteractiveShellSession(processName: processName, arguments: arguments) else {
+                return false
+            }
+            // Skip installed GUI .app bundles in /Applications and Apple Signed System Volume services
+            // (never exempt CLI runtimes like Homebrew Python.framework/.../Python.app/Contents/MacOS/Python!)
+            let normHome = PolicyEngine.normalizePath(snap.homeDirectory, homeDirectory: snap.homeDirectory)
+            if executablePath.hasPrefix("/System/")
+                || executablePath.hasPrefix("/Applications/")
+                || executablePath.hasPrefix(normHome + "/Applications/") {
+                return false
+            }
+
+            // Allow macOS Terminal's built-in tab-close session history archiver (`/bin/cp ~/.zsh_history ~/.zsh_sessions/...`)
+            if PolicyEngine.isAppleTerminalShellSessionArchiverFast(
+                executablePath: executablePath,
+                arguments: arguments,
+                homeDirectory: snap.homeDirectory
+            ) {
+                return false
+            }
+
+            let now = Date()
+            let lowerName = processName.lowercased()
+
+            // A. Fast CLI credential-harvester check (`security find-generic-password`, `osascript ... hidden answer`)
+            if lowerName == "security" || lowerName == "osascript" {
+                let joinedLower = arguments.joined(separator: " ").lowercased()
+                let isSecDump = lowerName == "security" && (
+                    joinedLower.contains("dump-keychain")
+                    || joinedLower.contains("find-generic-password")
+                    || joinedLower.contains("find-internet-password")
+                    || joinedLower.contains(" export")
+                )
+                let isFakeDialog = lowerName == "osascript"
+                    && joinedLower.contains("display dialog")
+                    && joinedLower.contains("hidden answer")
+                if isSecDump || isFakeDialog {
+                    let hasAllowRule = snap.rules.contains { rule in
+                        rule.action == .allow
+                            && !rule.isExpired(at: now)
+                            && (rule.allowedPID == nil || rule.allowedPID == pid)
+                            && rule.executablePath == executablePath
+                    }
+                    return !hasAllowRule
+                }
+            }
+
+            // B. Fast vault-path target check (<5 µs) so CLI commands like `cat ~/.ssh/id_ed25519` freeze before reading/printing 1 byte
+            for path in matchedVaultPaths {
+                guard let vault = engine.matchingVault(
+                    forPath: path,
+                    in: snap.vaults,
+                    homeDirectory: snap.homeDirectory
+                ) else {
+                    continue
+                }
+                let effectiveMode = PolicyEngine.resolveEffectiveMode(
+                    globalMode: snap.globalMode,
+                    vaultMode: vault.mode
+                )
+                guard effectiveMode == .armedHold || effectiveMode == .strictStop else {
+                    continue
+                }
+
+                let hasActiveAllowRule = snap.rules.contains { rule in
+                    rule.action == .allow
+                        && !rule.isExpired(at: now)
+                        && (rule.allowedPID == nil || rule.allowedPID == pid)
+                        && (rule.vaultID == nil || rule.vaultID == vault.id)
+                        && rule.executablePath == executablePath
+                }
+                if hasActiveAllowRule {
+                    continue
+                }
+
+                let isCandidateCLI = vault.ownerMatcher.allowedExecutableNames.contains(processName)
+                    || vault.ownerMatcher.allowedAppleProcessNames.contains(processName)
+                if isCandidateCLI {
+                    let suspiciousDirs = ["/tmp/", "/private/tmp/", "/var/tmp/", "/Downloads/"]
+                    if !suspiciousDirs.contains(where: { executablePath.contains($0) }) {
+                        continue
+                    }
+                }
+
+                return true
+            }
+
+            return false
+        }
+    }
+
+    private func makeDetectionCallback() -> FileAccessMonitor.DetectionCallback {
+        let engine = self.policyEngine
+        let procInterceptor = self.interceptor
+        let box = self.snapshotBox
+
+        return { [weak self] actor, touchedPath, operation, layer, isKernelPreOpen, payloadMatch in
+            let snap = box.read()
+            let decision: PolicyDecision?
+            if layer == "CLI Guard" {
+                decision = engine.evaluateCommandLineThreat(
+                    actor: actor,
+                    vaults: snap.vaults,
+                    rules: snap.rules,
+                    globalMode: snap.globalMode
+                )
+            } else if let match = payloadMatch {
+                decision = engine.evaluatePayloadMatch(
+                    actor: actor,
+                    match: match,
+                    vaults: snap.vaults,
+                    rules: snap.rules,
+                    globalMode: snap.globalMode,
+                    homeDirectory: snap.homeDirectory
+                )
+            } else {
+                decision = engine.evaluateFileAccess(
+                    actor: actor,
+                    touchedPath: touchedPath,
+                    operation: operation,
+                    vaults: snap.vaults,
+                    rules: snap.rules,
+                    globalMode: snap.globalMode,
+                    homeDirectory: snap.homeDirectory
+                )
+            }
+
+            guard let resolvedDecision = decision else {
+                return true
+            }
+
+            if let matchedRuleID = resolvedDecision.matchedRuleID {
+                box.consumeRuleUse(id: matchedRuleID)
+            }
+
+            var isCurrentlyHeld = false
+            var finalVerdict = resolvedDecision.verdict
+            let isTopLevelInteractiveShell = ProcessInterceptor.isInteractiveShellSession(actor)
+
+            if !isKernelPreOpen && !isTopLevelInteractiveShell {
+                switch resolvedDecision.verdict {
+                case .held:
+                    if procInterceptor.currentlyHeldPIDs().contains(actor.pid) {
+                        isCurrentlyHeld = true
+                    } else {
+                        let outcome = procInterceptor.holdProcess(pid: actor.pid, processName: actor.processName)
+                        isCurrentlyHeld = (outcome == .held)
+                    }
+                case .stopped:
+                    _ = procInterceptor.terminateProcess(pid: actor.pid, processName: actor.processName)
+                    finalVerdict = .stopped
+                case .allowed, .watched:
+                    break
+                }
+            } else if isKernelPreOpen {
+                // In EndpointSecurity pre-open kernel mode, denying open() stops the access cleanly without killing
+                if resolvedDecision.verdict == .held || resolvedDecision.verdict == .stopped {
+                    finalVerdict = .stopped
+                }
+            }
+
+            let event = AccessEvent(
+                actor: actor,
+                vaultID: resolvedDecision.vault.id,
+                vaultName: resolvedDecision.vault.name,
+                vaultCategory: resolvedDecision.vault.category,
+                touchedPath: resolvedDecision.touchedPath,
+                operation: resolvedDecision.operation,
+                verdict: finalVerdict,
+                threatKind: resolvedDecision.threatKind,
+                reason: resolvedDecision.reason,
+                detectionLayer: layer,
+                isProcessCurrentlyHeld: isCurrentlyHeld
+            )
+
+            let matchedRuleID = resolvedDecision.matchedRuleID
+            Task { @MainActor [weak self] in
+                self?.ingestDetectedEvent(event, matchedRuleID: matchedRuleID)
+            }
+
+            return finalVerdict == .allowed || finalVerdict == .watched
+        }
+    }
+
+    /// Direct entry point used by live callbacks and deterministic unit tests.
+    public func ingestDetectedEvent(_ event: AccessEvent, matchedRuleID: UUID? = nil) {
+        if let ruleID = matchedRuleID,
+           let idx = trustRules.firstIndex(where: { $0.id == ruleID }),
+           let remaining = trustRules[idx].remainingUses {
+            if remaining <= 1 {
+                trustRules.remove(at: idx)
+            } else {
+                trustRules[idx].remainingUses = remaining - 1
+            }
+        }
+
+        if event.verdict == .held || event.verdict == .stopped {
+            // Avoid re-logging or re-alerting if this exact PID + vault is already awaiting user resolution
+            if event.verdict == .held,
+               pendingHeldEvents.contains(where: { $0.actor.pid == event.actor.pid && $0.vaultID == event.vaultID }) {
+                return
+            }
+        }
+
+        accessLog.insert(event, at: 0)
+        if accessLog.count > 500 {
+            accessLog.removeLast(accessLog.count - 500)
+        }
+
+        if event.verdict == .held || event.verdict == .stopped {
+            lastHighlightedVaultID = event.vaultID
+            if event.isProcessCurrentlyHeld {
+                pendingHeldEvents.removeAll { $0.actor.pid == event.actor.pid && $0.vaultID == event.vaultID }
+                pendingHeldEvents.insert(event, at: 0)
+            }
+            onCriticalAlert?(event)
+        }
+    }
+
+    // MARK: - Alert & Held Process Resolution
+
+    public func allowEvent(
+        _ event: AccessEvent,
+        duration: RuleDuration,
+        applyToAllVaults: Bool = false
+    ) {
+        let now = Date()
+        let isResumingFrozenPID = event.isProcessCurrentlyHeld || interceptor.currentlyHeldPIDs().contains(event.actor.pid)
+
+        // Suppress duplicate APFS atime notification when the resumed process finishes reading the file
+        monitor.recordAllowedPathAccess(event.touchedPath)
+
+        let pinnedPID: Int32? = (duration == .once && isResumingFrozenPID) ? event.actor.pid : nil
+        let remainingUses: Int? = (duration == .once && !isResumingFrozenPID) ? 1 : nil
+        let expiresAt: Date? = (duration == .once)
+            ? now.addingTimeInterval(isResumingFrozenPID ? 15 : 30)
+            : duration.expirationDate(from: now)
+
+        let rule = TrustRule(
+            executablePath: event.actor.executablePath,
+            processName: event.actor.processName,
+            bundleID: event.actor.codeSignature.bundleID,
+            teamID: event.actor.codeSignature.teamID,
+            requireValidSignature: event.actor.codeSignature.isValid && !event.actor.codeSignature.isAdHoc,
+            vaultID: applyToAllVaults ? nil : event.vaultID,
+            action: .allow,
+            createdAt: now,
+            expiresAt: expiresAt,
+            remainingUses: remainingUses,
+            allowedPID: pinnedPID,
+            note: "Approved from alert (\(duration.rawValue))"
+        )
+        trustRules.insert(rule, at: 0)
+
+        _ = interceptor.resumeProcess(pid: event.actor.pid)
+
+        // Automatically reap ephemeral PID-pinned resume tokens once the resumed short-lived CLI process exits
+        if let resumedPID = pinnedPID {
+            let ephemeralRuleID = rule.id
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                guard let self else { return }
+                if kill(resumedPID, 0) != 0 && errno == ESRCH {
+                    self.trustRules.removeAll { $0.id == ephemeralRuleID }
+                }
+            }
+        }
+
+        // If this PID was our benign self-test probe, terminate it cleanly shortly after resuming
+        if let testProc = selfTestProcesses.removeValue(forKey: event.actor.pid) {
+            Task {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                if testProc.isRunning { testProc.terminate() }
+            }
+        }
+
+        let resolutionMessage = isResumingFrozenPID
+            ? "Allowed (\(duration.rawValue)) — process resumed (SIGCONT)"
+            : "Allowed (\(duration.rawValue)) — rule added"
+
+        updateEventState(
+            eventID: event.id,
+            pid: event.actor.pid,
+            newVerdict: .allowed,
+            note: resolutionMessage
+        )
+    }
+
+    public func denyAndKillEvent(
+        _ event: AccessEvent,
+        createPermanentBlockRule: Bool = false
+    ) {
+        if createPermanentBlockRule {
+            let rule = TrustRule(
+                executablePath: event.actor.executablePath,
+                processName: event.actor.processName,
+                bundleID: event.actor.codeSignature.bundleID,
+                vaultID: event.vaultID,
+                action: .deny,
+                note: "Blocked permanently by user"
+            )
+            trustRules.insert(rule, at: 0)
+        }
+
+        _ = interceptor.terminateProcess(pid: event.actor.pid, processName: event.actor.processName)
+        selfTestProcesses.removeValue(forKey: event.actor.pid)
+
+        updateEventState(
+            eventID: event.id,
+            pid: event.actor.pid,
+            newVerdict: .stopped,
+            note: "Denied & terminated (SIGKILL)"
+        )
+    }
+
+    public func dismissPendingAlert(_ event: AccessEvent) {
+        pendingHeldEvents.removeAll { $0.id == event.id }
+    }
+
+    public func focusEventInAccessLog(_ eventID: UUID) {
+        selectedTab = .accessLog
+        focusedEventID = eventID
+    }
+
+    private func updateEventState(
+        eventID: UUID,
+        pid: Int32,
+        newVerdict: AccessVerdict,
+        note: String
+    ) {
+        pendingHeldEvents.removeAll { $0.id == eventID || $0.actor.pid == pid }
+        for idx in accessLog.indices where accessLog[idx].id == eventID || (accessLog[idx].actor.pid == pid && accessLog[idx].isProcessCurrentlyHeld) {
+            accessLog[idx].verdict = newVerdict
+            accessLog[idx].isProcessCurrentlyHeld = false
+            accessLog[idx].resolutionNote = note
+        }
+    }
+
+    // MARK: - Vault & Rule Management
+
+    public func setVaultMode(vaultID: String, mode: VaultProtectionMode) {
+        guard let idx = vaults.firstIndex(where: { $0.id == vaultID }) else { return }
+        vaults[idx].mode = mode
+        monitor.updateVaults(vaults, homeDirectory: homeDirectory, onDetection: makeDetectionCallback())
+    }
+
+    public func setGlobalProtectionMode(_ mode: VaultProtectionMode) {
+        globalMode = mode
+        if mode == .disabled {
+            stopMonitoring()
+        } else {
+            startMonitoring()
+        }
+    }
+
+    public func addCustomVault(name: String, path: String, allowedExecutables: [String]) {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty, !trimmedPath.isEmpty else { return }
+
+        let custom = ProtectedVault(
+            id: "custom.\(UUID().uuidString.prefix(8))",
+            name: trimmedName,
+            vendor: "Custom Secret Path",
+            category: .custom,
+            iconSymbol: "lock.doc.fill",
+            accentHex: "#BF5AF2",
+            monitoredPaths: [trimmedPath],
+            ownerMatcher: OwnerMatcher(
+                allowedExecutableNames: Set(allowedExecutables.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }),
+                requireValidCodeSignatureForApps: false
+            ),
+            mode: .armedHold
+        )
+        vaults.append(custom)
+        monitor.updateVaults(vaults, homeDirectory: homeDirectory, onDetection: makeDetectionCallback())
+    }
+
+    public func removeCustomVault(id: String) {
+        vaults.removeAll { $0.id == id && ($0.category == .custom || $0.category == .canaryTrap) }
+        monitor.updateVaults(vaults, homeDirectory: homeDirectory, onDetection: makeDetectionCallback())
+    }
+
+    public func removeTrustRule(id: UUID) {
+        trustRules.removeAll { $0.id == id }
+    }
+
+    public func purgeExpiredRules() {
+        let now = Date()
+        trustRules.removeAll { $0.isExpired(at: now) }
+    }
+
+    public func clearAccessLog() {
+        accessLog.removeAll { !$0.isProcessCurrentlyHeld }
+    }
+
+    // MARK: - Hardening, Canary & Persistence Controls
+
+    public func refreshSecurityPosture() {
+        let currentVaults = self.vaults
+        let home = self.homeDirectory
+        let baseline = self.persistenceBaselineHashes
+        let hardenerRef = self.hardener
+        let monitorRef = self.monitor
+
+        Task.detached(priority: .utility) { [weak self] in
+            let fda = monitorRef.refreshFullDiskAccessStatus()
+            let reports = hardenerRef.verifyProtectedAppIdentities(vaults: currentVaults, homeDirectory: home)
+            let audits = hardenerRef.auditShellCredentials(homeDirectory: home)
+            let scanned = hardenerRef.scanPersistenceEntries(homeDirectory: home, baselineHashes: baseline)
+
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.hasFullDiskAccess = fda
+                self.identityReports = reports
+                self.credentialAuditItems = audits
+                if self.persistenceBaselineHashes.isEmpty {
+                    var initial: [String: String] = [:]
+                    for entry in scanned {
+                        initial[entry.path] = entry.sha256
+                    }
+                    self.persistenceBaselineHashes = initial
+                    self.persistConfiguration()
+                }
+                self.persistenceEntries = scanned
+                self.syncCanaryState()
+            }
+        }
+    }
+
+    @discardableResult
+    public func hardenAllShellCredentials() -> Int {
+        let count = hardener.hardenPermissions(homeDirectory: homeDirectory)
+        credentialAuditItems = hardener.auditShellCredentials(homeDirectory: homeDirectory)
+        return count
+    }
+
+    public func toggleImmutableLock(for item: CredentialAuditItem) {
+        _ = hardener.setImmutableLock(atPath: item.path, locked: !item.isImmutableLocked)
+        credentialAuditItems = hardener.auditShellCredentials(homeDirectory: homeDirectory)
+    }
+
+    public func setCanaryTrapEnabled(_ enabled: Bool) {
+        if enabled {
+            if let canaryVault = try? hardener.deployCanaryTrap(homeDirectory: homeDirectory) {
+                if !vaults.contains(where: { $0.id == canaryVault.id }) {
+                    vaults.append(canaryVault)
+                }
+                isCanaryDeployed = true
+                monitor.updateVaults(vaults, homeDirectory: homeDirectory, onDetection: makeDetectionCallback())
+            }
+        } else {
+            hardener.removeCanaryTrap(homeDirectory: homeDirectory)
+            vaults.removeAll { $0.id == "canary.honeypot" }
+            isCanaryDeployed = false
+            monitor.updateVaults(vaults, homeDirectory: homeDirectory, onDetection: makeDetectionCallback())
+        }
+    }
+
+    public func acknowledgePersistenceChanges() {
+        var updated: [String: String] = [:]
+        for entry in persistenceEntries {
+            updated[entry.path] = entry.sha256
+        }
+        persistenceBaselineHashes = updated
+        persistConfiguration()
+        persistenceEntries = hardener.scanPersistenceEntries(
+            homeDirectory: homeDirectory,
+            baselineHashes: persistenceBaselineHashes
+        )
+    }
+
+    // MARK: - Live Benign Protection Self-Test
+
+    /// Spawns a real, isolated benign `/usr/bin/tail -f` probe against the canary decoy file
+    /// so the user can verify real-time detection, `SIGSTOP` process freezing, floating alert UI,
+    /// and Allow (`SIGCONT`) / Deny (`SIGKILL`) handling end-to-end.
+    public func runLiveProtectionSelfTest() {
+        if !isCanaryDeployed {
+            setCanaryTrapEnabled(true)
+        }
+        let canaryFile = CredentialHardener.canaryCredentialFilePath(homeDirectory: homeDirectory)
+        guard FileManager.default.fileExists(atPath: canaryFile) else { return }
+
+        let probe = Process()
+        probe.executableURL = URL(fileURLWithPath: "/usr/bin/tail")
+        probe.arguments = ["-f", canaryFile]
+        probe.standardOutput = FileHandle.nullDevice
+        probe.standardError = FileHandle.nullDevice
+
+        do {
+            try probe.run()
+            selfTestProcesses[probe.processIdentifier] = probe
+        } catch {
+            return
+        }
+    }
+
+    private func cleanupSelfTestProcesses() {
+        for (_, proc) in selfTestProcesses where proc.isRunning {
+            _ = kill(proc.processIdentifier, SIGKILL)
+        }
+        selfTestProcesses.removeAll()
+    }
+
+    public func exportAccessLogJSON() -> Data? {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        return try? encoder.encode(accessLog)
+    }
+
+    // MARK: - Autostart at macOS Login & Quit Confirmation
+
+    public func setLaunchAtLoginEnabled(_ enabled: Bool, executablePathOverride: String? = nil) {
+        let plistURL = autoStartManager.launchAgentPlistURL(homeDirectory: homeDirectory)
+        do {
+            try autoStartManager.setEnabled(
+                enabled,
+                executablePath: executablePathOverride ?? Bundle.main.executablePath,
+                homeDirectory: homeDirectory
+            )
+            if enabled, let hash = CodeSignatureInspector.sha256Hex(forFileAt: plistURL.path) {
+                persistenceBaselineHashes[plistURL.path] = hash
+                persistConfiguration()
+            } else if !enabled {
+                persistenceBaselineHashes.removeValue(forKey: plistURL.path)
+                persistConfiguration()
+            }
+            syncLaunchAtLoginState()
+            refreshSecurityPosture()
+        } catch {
+            launchAtLoginEnabled = autoStartManager.isEnabled(homeDirectory: homeDirectory)
+            launchAtLoginStatusNote = "Failed to update LaunchAgent: \(error.localizedDescription)"
+        }
+    }
+
+    private func syncLaunchAtLoginState() {
+        let enabled = autoStartManager.isEnabled(homeDirectory: homeDirectory)
+        launchAtLoginEnabled = enabled
+        let plistPath = autoStartManager.launchAgentPlistURL(homeDirectory: homeDirectory).path
+        if enabled {
+            launchAtLoginStatusNote = "Active via macOS LaunchAgent (\(plistPath))"
+        } else {
+            launchAtLoginStatusNote = "Runs strictly from the macOS menu bar tray when enabled at login."
+        }
+    }
+
+    public func quitConfirmationDetails() -> (title: String, message: String) {
+        let title = "Quit ThieftBlock and Stop Protection?"
+        var message = "Quitting ThieftBlock will disarm real-time secret monitoring across \(activeProtectedVaultCount) protected vaults (browsers, password managers, Keychain, and shell keys)."
+        if !pendingHeldEvents.isEmpty {
+            let count = pendingHeldEvents.count
+            message += "\n\nWarning: \(count) currently frozen process\(count == 1 ? "" : "es") awaiting your verdict will be resumed on exit."
+        }
+        return (title, message)
+    }
+
+    // MARK: - Persistence Helpers
+
+    private func syncCanaryState() {
+        let canaryFile = CredentialHardener.canaryCredentialFilePath(homeDirectory: homeDirectory)
+        isCanaryDeployed = FileManager.default.fileExists(atPath: canaryFile)
+        if isCanaryDeployed && !vaults.contains(where: { $0.id == "canary.honeypot" }) {
+            vaults.append(CredentialHardener.makeCanaryVault(homeDirectory: homeDirectory))
+        }
+    }
+
+    private func syncSnapshot() {
+        snapshotBox.write(
+            PolicySnapshot(
+                vaults: vaults,
+                rules: trustRules,
+                globalMode: globalMode,
+                homeDirectory: homeDirectory
+            )
+        )
+    }
+
+    private var configFileURL: URL {
+        storageDirectory.appendingPathComponent("config.json")
+    }
+
+    private func persistConfiguration() {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: storageDirectory.path) {
+            try? fm.createDirectory(at: storageDirectory, withIntermediateDirectories: true)
+        }
+        let payload = PersistedConfig(
+            globalMode: globalMode,
+            vaults: vaults,
+            trustRules: trustRules.filter { !$0.isExpired() && $0.allowedPID == nil },
+            persistenceBaselineHashes: persistenceBaselineHashes,
+            confirmBeforeQuit: confirmBeforeQuit
+        )
+        if let data = try? JSONEncoder().encode(payload) {
+            try? data.write(to: configFileURL, options: .atomic)
+        }
+    }
+
+    private func loadConfigurationIfPresent() {
+        guard let data = try? Data(contentsOf: configFileURL),
+              let decoded = try? JSONDecoder().decode(PersistedConfig.self, from: data) else {
+            return
+        }
+        self.globalMode = decoded.globalMode
+        // Merge catalog defaults with persisted modes/custom vaults so newly added built-in vaults are always present
+        var merged = VaultCatalog.defaultVaults()
+        for idx in merged.indices {
+            if let saved = decoded.vaults.first(where: { $0.id == merged[idx].id }) {
+                merged[idx].mode = saved.mode
+            }
+        }
+        for custom in decoded.vaults where custom.category == .custom || custom.category == .canaryTrap {
+            if !merged.contains(where: { $0.id == custom.id }) {
+                merged.append(custom)
+            }
+        }
+        self.vaults = merged
+        self.trustRules = decoded.trustRules.filter { !$0.isExpired() }
+        self.persistenceBaselineHashes = decoded.persistenceBaselineHashes
+        self.confirmBeforeQuit = decoded.confirmBeforeQuit ?? true
+    }
+}

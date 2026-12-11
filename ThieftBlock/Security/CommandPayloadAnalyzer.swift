@@ -1,0 +1,401 @@
+import Darwin
+import Foundation
+
+public struct PayloadTargetMatch: Equatable, Sendable {
+    public var matchedPath: String
+    public var rawArgument: String
+    public var isSymlinkAlias: Bool
+    public var isScriptBodyMatch: Bool
+
+    public init(
+        matchedPath: String,
+        rawArgument: String,
+        isSymlinkAlias: Bool = false,
+        isScriptBodyMatch: Bool = false
+    ) {
+        self.matchedPath = matchedPath
+        self.rawArgument = rawArgument
+        self.isSymlinkAlias = isSymlinkAlias
+        self.isScriptBodyMatch = isScriptBodyMatch
+    }
+}
+
+/// Inspects process command-line arguments (`argv`), current working directory (`cwd`),
+/// symlink targets, inline `-c`/`-e` code one-liners, and user script files (`./steal.sh`, `python3 steal.py`)
+/// to detect sub-millisecond CLI & script reads of protected secrets at `exec` time.
+public enum CommandPayloadAnalyzer {
+    private static let scriptInterpreters: Set<String> = [
+        "sh", "bash", "zsh", "dash", "ksh", "fish",
+        "python", "python3", "python3.11", "python3.12", "python3.13", "python3.14",
+        "node", "bun", "deno", "ruby", "perl", "php", "awk"
+    ]
+
+    private static let optionPrefixes: [String] = [
+        "if=", "of=", "--file=", "--in=", "--input=", "--key=",
+        "--identity=", "--config=", "--data=", "--data-binary=",
+        "--data-raw=", "--data-urlencode=", "--upload-file=", "file://"
+    ]
+
+    /// Pure directory/inode metadata tools (`lstat` only, never open/read secret file contents)
+    private static let metadataListingOnlyTools: Set<String> = [
+        "ls", "gls", "exa", "eza", "stat", "gstat"
+    ]
+
+    /// Relative vault markers used to detect embedded vault paths and SDK credential loaders inside inline code (`python3 -c`, `bash -c`) and script files (`s3cmd`, `steal.py`).
+    private static let embeddedVaultMarkers: [(needle: String, relativeExpanded: String)] = [
+        (".thieftblock-canary", ".thieftblock-canary"),
+        (".ssh/", ".ssh"),
+        ("/.ssh", ".ssh"),
+        ("import paramiko", ".ssh"),
+        ("from paramiko", ".ssh"),
+        (".aws/", ".aws"),
+        ("/.aws", ".aws"),
+        ("import boto3", ".aws"),
+        ("from boto3", ".aws"),
+        ("import botocore", ".aws"),
+        ("from botocore", ".aws"),
+        (".s3cfg", ".s3cfg"),
+        ("from S3 ", ".s3cfg"),
+        ("from S3.", ".s3cfg"),
+        ("import S3", ".s3cfg"),
+        (".azure/", ".azure"),
+        ("/.azure", ".azure"),
+        (".kube/", ".kube"),
+        ("/.kube", ".kube"),
+        (".config/gcloud", ".config/gcloud"),
+        (".gnupg/", ".gnupg"),
+        ("/.gnupg", ".gnupg"),
+        (".npmrc", ".npmrc"),
+        (".pypirc", ".pypirc"),
+        (".netrc", ".netrc"),
+        (".git-credentials", ".git-credentials"),
+        (".docker/config.json", ".docker/config.json"),
+        (".config/gh/hosts.yml", ".config/gh/hosts.yml"),
+        (".zsh_history", ".zsh_history"),
+        (".bash_history", ".bash_history"),
+        (".psql_history", ".psql_history"),
+        (".mysql_history", ".mysql_history"),
+        ("Library/Safari", "Library/Safari"),
+        ("Library/Cookies", "Library/Cookies"),
+        ("Google/Chrome", "Library/Application Support/Google/Chrome"),
+        ("Firefox/Profiles", "Library/Application Support/Firefox/Profiles"),
+        ("2BUA8C4S2C.com.1password", "Library/Group Containers/2BUA8C4S2C.com.1password"),
+        ("Application Support/1Password", "Library/Application Support/1Password"),
+        ("Application Support/Proton Pass", "Library/Application Support/Proton Pass"),
+        ("me.proton.pass", "Library/Containers/me.proton.pass.catalyst"),
+        ("Library/Keychains", "Library/Keychains")
+    ]
+
+    public static func extractTargetedVaultPaths(
+        actor: ProcessInfoRecord,
+        cwd: String?,
+        watchedPrefixes: [String],
+        homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
+    ) -> [PayloadTargetMatch] {
+        extractTargetedVaultPaths(
+            processName: actor.processName,
+            arguments: actor.arguments,
+            cwd: cwd,
+            watchedPrefixes: watchedPrefixes,
+            homeDirectory: homeDirectory
+        )
+    }
+
+    public static func extractTargetedVaultPaths(
+        processName: String,
+        arguments: [String],
+        cwd: String?,
+        watchedPrefixes: [String],
+        homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
+    ) -> [PayloadTargetMatch] {
+        guard !watchedPrefixes.isEmpty, arguments.count > 1 else {
+            return []
+        }
+        // Skip pure directory/inode metadata commands (`ls -la ~/.s3cfg*`, `gls`) that never read secret file contents
+        if metadataListingOnlyTools.contains(processName.lowercased()) {
+            return []
+        }
+
+        let normHome = PolicyEngine.normalizePath(homeDirectory, homeDirectory: homeDirectory)
+        let isInterpreter = scriptInterpreters.contains(processName.lowercased())
+        var results: [PayloadTargetMatch] = []
+        var seenPaths: Set<String> = []
+
+        func record(_ match: PayloadTargetMatch) {
+            if !PolicyEngine.isNonSecretRuntimeCachePath(match.matchedPath),
+               seenPaths.insert(match.matchedPath).inserted {
+                results.append(match)
+            }
+        }
+
+        let tailArgs = Array(arguments.dropFirst())
+
+        for rawArg in tailArgs {
+            let trimmed = rawArg.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+
+            // 1. Check direct, flag-attached, cwd-relative, and symlinked path arguments
+            for candidateToken in candidatePathTokens(from: trimmed) {
+                if let resolved = resolveCandidatePath(
+                    token: candidateToken,
+                    cwd: cwd,
+                    homeDirectory: normHome
+                ) {
+                    if matchesAnyPrefix(resolved.canonicalPath, prefixes: watchedPrefixes) {
+                        record(
+                            PayloadTargetMatch(
+                                matchedPath: resolved.canonicalPath,
+                                rawArgument: rawArg,
+                                isSymlinkAlias: resolved.traversedSymlinkIntoVault,
+                                isScriptBodyMatch: false
+                            )
+                        )
+                        continue
+                    }
+
+                    // 2. If this argument is a user script file being run by an interpreter (`bash steal.sh`, `python3 steal.py`),
+                    //    inspect the script body for embedded references to protected vaults!
+                    if isInterpreter,
+                       isInspectableUserScriptFile(atPath: resolved.canonicalPath) {
+                        for scriptHit in scanCodeTextForVaultTargets(
+                            loadScriptFileHead(atPath: resolved.canonicalPath),
+                            watchedPrefixes: watchedPrefixes,
+                            homeDirectory: normHome
+                        ) {
+                            record(
+                                PayloadTargetMatch(
+                                    matchedPath: scriptHit,
+                                    rawArgument: resolved.canonicalPath,
+                                    isSymlinkAlias: false,
+                                    isScriptBodyMatch: true
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 3. Check inline script payloads (`bash -c "cat ~/.ssh/id_rsa"`, `python3 -c "open('~/.ssh/key')"`, `node -e ...`)
+            if isInterpreter || trimmed.contains("/") || trimmed.contains("~") || trimmed.contains("$HOME") {
+                if trimmed.count >= 4 && (trimmed.contains(" ") || trimmed.contains("(") || trimmed.contains("$HOME") || trimmed.contains("<") || trimmed.contains(";")) {
+                    for inlineHit in scanCodeTextForVaultTargets(
+                        trimmed,
+                        watchedPrefixes: watchedPrefixes,
+                        homeDirectory: normHome
+                    ) {
+                        record(
+                            PayloadTargetMatch(
+                                matchedPath: inlineHit,
+                                rawArgument: rawArg,
+                                isSymlinkAlias: false,
+                                isScriptBodyMatch: true
+                            )
+                        )
+                    }
+                }
+            }
+        }
+
+        return results
+    }
+
+    // MARK: - Helpers
+
+    private static func candidatePathTokens(from arg: String) -> [String] {
+        var tokens: [String] = []
+        var stripped = arg
+
+        for prefix in optionPrefixes where stripped.hasPrefix(prefix) {
+            stripped = String(stripped.dropFirst(prefix.count))
+            break
+        }
+
+        // Handle curl `-F file=@/path/to/secret` or `--data @~/.ssh/id_rsa`
+        if let eqAtRange = stripped.range(of: "=@") {
+            tokens.append(String(stripped[eqAtRange.upperBound...]))
+        } else if stripped.hasPrefix("@") && stripped.count > 1 {
+            tokens.append(String(stripped.dropFirst()))
+        }
+
+        // Handle `-i/path` or `-f/path` short flags
+        if stripped.hasPrefix("-i") || stripped.hasPrefix("-f"), stripped.count > 2 {
+            let afterFlag = String(stripped.dropFirst(2))
+            if afterFlag.hasPrefix("/") || afterFlag.hasPrefix("~") {
+                tokens.append(afterFlag)
+            }
+        }
+
+        if !stripped.hasPrefix("-") {
+            tokens.append(stripped)
+        }
+        return tokens
+    }
+
+    private static func resolveCandidatePath(
+        token: String,
+        cwd: String?,
+        homeDirectory: String
+    ) -> (canonicalPath: String, traversedSymlinkIntoVault: Bool)? {
+        var cleaned = token.trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+        guard !cleaned.isEmpty else { return nil }
+
+        // Ignore remote URLs like https://... or user@host:remote
+        if cleaned.contains("://") { return nil }
+        if let colonIdx = cleaned.firstIndex(of: ":"),
+           let slashIdx = cleaned.firstIndex(of: "/"),
+           colonIdx < slashIdx {
+            return nil
+        }
+
+        if cleaned == "~" {
+            cleaned = homeDirectory
+        } else if cleaned.hasPrefix("~/") {
+            cleaned = homeDirectory + String(cleaned.dropFirst(1))
+        } else if cleaned.hasPrefix("$HOME/") {
+            cleaned = homeDirectory + String(cleaned.dropFirst("$HOME".count))
+        } else if cleaned.hasPrefix("${HOME}/") {
+            cleaned = homeDirectory + String(cleaned.dropFirst("${HOME}".count))
+        } else if !cleaned.hasPrefix("/") {
+            guard let baseDir = cwd, !baseDir.isEmpty else {
+                return nil
+            }
+            if baseDir == "/" {
+                cleaned = "/" + cleaned
+            } else {
+                cleaned = baseDir + "/" + cleaned
+            }
+        }
+
+        let lexicalStd = standardizePosixPathLexically(cleaned)
+        let lexicalNorm = PolicyEngine.normalizePath(lexicalStd, homeDirectory: homeDirectory)
+
+        // Use C POSIX realpath() (<3 µs, zero Foundation URL resource-cache cold-start latency) when the path exists on disk
+        var realBuf = [CChar](repeating: 0, count: Int(PATH_MAX))
+        let resolvedSymlink: String
+        if Darwin.realpath(lexicalStd, &realBuf) != nil {
+            resolvedSymlink = PolicyEngine.normalizePath(String(cString: realBuf), homeDirectory: homeDirectory)
+        } else {
+            resolvedSymlink = lexicalNorm
+        }
+
+        let traversedSymlink = (lexicalNorm != resolvedSymlink)
+        return (resolvedSymlink, traversedSymlink)
+    }
+
+    /// Pure in-memory POSIX lexical path normalizer (resolves `.` and `..` segments without filesystem syscalls).
+    private static func standardizePosixPathLexically(_ rawPath: String) -> String {
+        guard rawPath.contains("/.") || rawPath.contains("//") else {
+            if rawPath.count > 1 && rawPath.hasSuffix("/") {
+                return String(rawPath.dropLast())
+            }
+            return rawPath
+        }
+        let isAbs = rawPath.hasPrefix("/")
+        var stack: [Substring] = []
+        for part in rawPath.split(separator: "/", omittingEmptySubsequences: true) {
+            if part == "." {
+                continue
+            } else if part == ".." {
+                if !stack.isEmpty {
+                    stack.removeLast()
+                }
+            } else {
+                stack.append(part)
+            }
+        }
+        let joined = stack.joined(separator: "/")
+        return isAbs ? "/" + joined : joined
+    }
+
+    private static func scanCodeTextForVaultTargets(
+        _ code: String,
+        watchedPrefixes: [String],
+        homeDirectory: String
+    ) -> [String] {
+        guard !code.isEmpty else { return [] }
+        var hits: [String] = []
+
+        // Strip full-line comments (`#` in shell/Python) to avoid false hits on comments
+        let activeLines = code.components(separatedBy: .newlines).filter { line in
+            let t = line.trimmingCharacters(in: .whitespaces)
+            return !t.isEmpty && !t.hasPrefix("#") && !t.hasPrefix("//")
+        }
+        let activeBody = activeLines.joined(separator: "\n")
+        guard !activeBody.isEmpty else { return [] }
+
+        // 1. Direct watched prefix substring match (e.g. `/Users/alice/.ssh/id_ed25519` or custom vault path)
+        for prefix in watchedPrefixes {
+            if let range = activeBody.range(of: prefix) {
+                let extracted = extractPathTokenStarting(at: range.lowerBound, in: activeBody)
+                let norm = PolicyEngine.normalizePath(extracted, homeDirectory: homeDirectory)
+                if matchesAnyPrefix(norm, prefixes: watchedPrefixes), !hits.contains(norm) {
+                    hits.append(norm)
+                }
+            }
+        }
+
+        // 2. Relative / `$HOME` / `~/` / `expanduser("~/.ssh/...")` marker match
+        for marker in embeddedVaultMarkers where activeBody.contains(marker.needle) {
+            // Try extracting specific subfile after marker (e.g. `.ssh/id_ed25519` -> `/Users/alice/.ssh/id_ed25519`)
+            var resolvedCandidate = (homeDirectory as NSString).appendingPathComponent(marker.relativeExpanded)
+            if let range = activeBody.range(of: marker.needle) {
+                let tail = extractPathTokenStarting(at: range.lowerBound, in: activeBody)
+                let cleanedTail = tail.trimmingCharacters(in: CharacterSet(charactersIn: "~/"))
+                if cleanedTail.hasPrefix(marker.relativeExpanded) {
+                    resolvedCandidate = (homeDirectory as NSString).appendingPathComponent(cleanedTail)
+                }
+            }
+            let norm = PolicyEngine.normalizePath(resolvedCandidate, homeDirectory: homeDirectory)
+            if matchesAnyPrefix(norm, prefixes: watchedPrefixes), !hits.contains(norm) {
+                hits.append(norm)
+            }
+        }
+
+        return hits
+    }
+
+    private static func extractPathTokenStarting(at start: String.Index, in text: String) -> String {
+        let stopChars = CharacterSet(charactersIn: "\"'` \t\r\n);,|>}&")
+        var idx = start
+        var count = 0
+        while idx < text.endIndex && count < 260 {
+            if let scalar = text[idx].unicodeScalars.first, stopChars.contains(scalar) {
+                break
+            }
+            idx = text.index(after: idx)
+            count += 1
+        }
+        return String(text[start..<idx])
+    }
+
+    private static func isInspectableUserScriptFile(atPath path: String) -> Bool {
+        if path.hasPrefix("/System/")
+            || (path.hasPrefix("/usr/") && !path.hasPrefix("/usr/local/"))
+            || path.hasPrefix("/bin/")
+            || path.hasPrefix("/sbin/")
+            || path.hasPrefix("/Applications/") {
+            return false
+        }
+        var st = stat()
+        guard lstat(path, &st) == 0 else { return false }
+        let isRegular = (st.st_mode & S_IFMT) == S_IFREG
+        // Inspect scripts up to 512 KB (covers Homebrew CLI Python scripts such as `/opt/homebrew/bin/s3cmd` at ~168 KB)
+        return isRegular && st.st_size > 0 && st.st_size <= 524_288
+    }
+
+    private static func loadScriptFileHead(atPath path: String) -> String {
+        guard let handle = FileHandle(forReadingAtPath: path) else { return "" }
+        defer { try? handle.close() }
+        guard let data = try? handle.read(upToCount: 524_288) else { return "" }
+        return String(data: data, encoding: .utf8) ?? ""
+    }
+
+    private static func matchesAnyPrefix(_ path: String, prefixes: [String]) -> Bool {
+        for prefix in prefixes {
+            if PolicyEngine.pathMatchesVaultPrefix(path, vaultPrefix: prefix) {
+                return true
+            }
+        }
+        return false
+    }
+}

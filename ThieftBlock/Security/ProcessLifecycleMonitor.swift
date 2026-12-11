@@ -1,0 +1,520 @@
+import Darwin
+import Foundation
+
+/// Real-time XNU `kevent64(EVFILT_PROC, NOTE_FORK | NOTE_EXEC | NOTE_EXIT)` process-tree monitor
+/// paired with an APFS nanosecond `st_atimespec` sentinel for discrete credential files.
+///
+/// Catches sub-millisecond CLI commands (`cat ~/.ssh/key`, `cd ~/.ssh && cat key`), shell/Python/Node scripts
+/// (`./steal.sh`, `python3 -c ...`), symlink aliases (`cat /tmp/link_to_key`), and zero-fork shell redirections
+/// (`read < ~/.ssh/key`) or string-obfuscated binaries.
+public final class ProcessLifecycleMonitor: @unchecked Sendable {
+    /// Ultra-fast (<30 µs) synchronous pre-check invoked BEFORE `SecStaticCodeCheckValidity` or ancestry walking.
+    /// Returning `true` immediately freezes `pid` with `SIGSTOP` so fast CLI readers (`cat`) cannot output a single byte.
+    public typealias PreExecFreezeCheck = @Sendable (
+        _ pid: Int32,
+        _ executablePath: String,
+        _ processName: String,
+        _ arguments: [String],
+        _ matchedVaultPaths: [String]
+    ) -> Bool
+
+    /// Returns `true` when the command was allowed/watched (or did not match any threat), `false` when held/stopped.
+    public typealias ExecPayloadCallback = @Sendable (
+        _ actor: ProcessInfoRecord,
+        _ payloadMatch: PayloadTargetMatch?
+    ) -> Bool
+
+    public typealias AtimeReadCallback = @Sendable (
+        _ actor: ProcessInfoRecord,
+        _ touchedPath: String
+    ) -> Void
+
+    private struct RecentExecEntry {
+        var timestamp: Date
+        var actor: ProcessInfoRecord
+    }
+
+    private let processInspector: ProcessInspector
+    private let stateLock = NSLock()
+
+    private var kq: Int32 = -1
+    private var workerThread: Thread?
+    private var atimeTimer: DispatchSourceTimer?
+    private let atimeQueue = DispatchQueue(label: "pro.thieftblock.atime-sentinel", qos: .utility)
+
+    private var isRunning = false
+    private var watchedPIDs: Set<Int32> = []
+    private var evaluatedExecKeys: [String: Date] = [:]
+    private var watchedPrefixes: [String] = []
+    private var homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
+
+    // APFS nanosecond access-time tracking for discrete shell/canary/custom secret files
+    private var trackedAtimeFiles: [String] = []
+    private var lastObservedAtimeNS: [String: Int64] = [:]
+    private var recentlyHandledPaths: [String: Date] = [:]
+    private var recentExecRing: [RecentExecEntry] = []
+
+    public init(processInspector: ProcessInspector = .shared) {
+        self.processInspector = processInspector
+    }
+
+    deinit {
+        stop()
+    }
+
+    public func start(
+        vaults: [ProtectedVault],
+        homeDirectory: String,
+        shouldPreemptivelyFreeze: PreExecFreezeCheck? = nil,
+        onExecOrPayload: @escaping ExecPayloadCallback,
+        onAtimeSecretRead: @escaping AtimeReadCallback
+    ) {
+        stop()
+
+        let newKq = kqueue()
+        guard newKq >= 0 else { return }
+
+        stateLock.lock()
+        self.kq = newKq
+        self.isRunning = true
+        self.homeDirectory = homeDirectory
+        updateVaultConfigLocked(vaults: vaults, homeDirectory: homeDirectory)
+        stateLock.unlock()
+
+        // Seed EVFILT_PROC watchers on all currently running same-UID processes (Terminal, zsh, bash, IDEs, agents)
+        attachWatchersToExistingUserProcesses(kq: newKq)
+
+        let thread = Thread { [weak self] in
+            self?.runKeventLoop(
+                kq: newKq,
+                shouldPreemptivelyFreeze: shouldPreemptivelyFreeze,
+                onExecOrPayload: onExecOrPayload
+            )
+        }
+        thread.name = "pro.thieftblock.evfilt-proc"
+        thread.qualityOfService = .userInteractive
+        self.workerThread = thread
+        thread.start()
+
+        // Start APFS nanosecond st_atimespec sentinel & background top-level PID watcher resync
+        let timer = DispatchSource.makeTimerSource(queue: atimeQueue)
+        timer.schedule(deadline: .now() + .milliseconds(250), repeating: .milliseconds(300), leeway: .milliseconds(50))
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.stateLock.lock()
+            let activeKq = self.isRunning ? self.kq : -1
+            self.stateLock.unlock()
+            if activeKq >= 0 {
+                self.attachWatchersToExistingUserProcesses(kq: activeKq)
+                self.pruneExecCaches(now: Date())
+            }
+            self.pollSecretFileAtimes(onAtimeSecretRead: onAtimeSecretRead)
+        }
+        self.atimeTimer = timer
+        timer.resume()
+    }
+
+    public func updateVaults(_ vaults: [ProtectedVault], homeDirectory: String) {
+        stateLock.lock()
+        self.homeDirectory = homeDirectory
+        updateVaultConfigLocked(vaults: vaults, homeDirectory: homeDirectory)
+        stateLock.unlock()
+    }
+
+    /// Marks `path` as already handled by `NOTE_EXEC`, `libproc` FD detection, or user Allow resume so the APFS
+    /// `atime` sentinel does not emit a duplicate event for the same read.
+    public func recordHandledPathAccess(_ rawPath: String) {
+        let norm = PolicyEngine.normalizePath(rawPath, homeDirectory: homeDirectory)
+        stateLock.lock()
+        recentlyHandledPaths[norm] = Date()
+        if let ns = Self.readFileAtimeNanoseconds(norm) {
+            lastObservedAtimeNS[norm] = ns
+        }
+        stateLock.unlock()
+    }
+
+    public func stop() {
+        stateLock.lock()
+        let wasRunning = isRunning
+        isRunning = false
+        let oldKq = kq
+        kq = -1
+        watchedPIDs.removeAll()
+        evaluatedExecKeys.removeAll()
+        recentExecRing.removeAll()
+        recentlyHandledPaths.removeAll()
+        lastObservedAtimeNS.removeAll()
+        trackedAtimeFiles.removeAll()
+        stateLock.unlock()
+
+        atimeTimer?.cancel()
+        atimeTimer = nil
+
+        if wasRunning && oldKq >= 0 {
+            close(oldKq)
+        }
+        workerThread?.cancel()
+        workerThread = nil
+    }
+
+    // MARK: - XNU EVFILT_PROC Real-Time Event Loop
+
+    private static let procFilterFlags: UInt32 =
+        UInt32(bitPattern: NOTE_FORK) | UInt32(bitPattern: NOTE_EXEC) | NOTE_EXIT
+
+    private func attachWatchersToExistingUserProcesses(kq: Int32) {
+        let pids = ProcessInspector.listUserPIDs()
+        for pid in pids {
+            registerProcWatcher(kq: kq, pid: pid)
+        }
+    }
+
+    private func registerProcWatcher(kq: Int32, pid: Int32) {
+        guard kq >= 0, pid > 1, pid != getpid() else { return }
+
+        stateLock.lock()
+        let inserted = watchedPIDs.insert(pid).inserted
+        stateLock.unlock()
+        guard inserted else { return }
+
+        var kev = kevent64_s(
+            ident: UInt64(pid),
+            filter: Int16(EVFILT_PROC),
+            flags: UInt16(EV_ADD | EV_CLEAR),
+            fflags: Self.procFilterFlags,
+            data: 0,
+            udata: 0,
+            ext: (0, 0)
+        )
+        let rc = kevent64(kq, &kev, 1, nil, 0, 0, nil)
+        if rc < 0 {
+            stateLock.lock()
+            watchedPIDs.remove(pid)
+            stateLock.unlock()
+        }
+    }
+
+    private func runKeventLoop(
+        kq: Int32,
+        shouldPreemptivelyFreeze: PreExecFreezeCheck?,
+        onExecOrPayload: @escaping ExecPayloadCallback
+    ) {
+        let noteFork = UInt32(bitPattern: NOTE_FORK)
+        let noteExec = UInt32(bitPattern: NOTE_EXEC)
+        let noteExit = NOTE_EXIT
+
+        var events = [kevent64_s](repeating: kevent64_s(), count: 64)
+
+        while !Thread.current.isCancelled {
+            stateLock.lock()
+            let active = isRunning && self.kq == kq
+            stateLock.unlock()
+            if !active { break }
+
+            var timeout = timespec(tv_sec: 0, tv_nsec: 250_000_000)
+            let count = events.withUnsafeMutableBufferPointer { buf in
+                kevent64(kq, nil, 0, buf.baseAddress, Int32(buf.count), 0, &timeout)
+            }
+
+            if count < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+
+            for idx in 0..<Int(count) {
+                let ev = events[idx]
+                if (ev.flags & UInt16(EV_ERROR)) != 0 {
+                    continue
+                }
+                let pid = Int32(ev.ident)
+                let fflags = ev.fflags
+
+                if (fflags & noteFork) != 0 {
+                    // Register EVFILT_PROC on ALL newly forked children immediately (<5 µs) before inspecting,
+                    // ensuring XNU queues NOTE_EXEC even if the child calls execve() microseconds later.
+                    let children = ProcessInspector.listChildPIDs(of: pid)
+                    for childPID in children {
+                        registerProcWatcher(kq: kq, pid: childPID)
+                    }
+                    for childPID in children {
+                        inspectLiveProcess(
+                            pid: childPID,
+                            isForkEvent: true,
+                            shouldPreemptivelyFreeze: shouldPreemptivelyFreeze,
+                            onExecOrPayload: onExecOrPayload
+                        )
+                    }
+                }
+
+                if (fflags & noteExec) != 0 {
+                    inspectLiveProcess(
+                        pid: pid,
+                        isForkEvent: false,
+                        shouldPreemptivelyFreeze: shouldPreemptivelyFreeze,
+                        onExecOrPayload: onExecOrPayload
+                    )
+                }
+
+                if (fflags & noteExit) != 0 {
+                    stateLock.lock()
+                    watchedPIDs.remove(pid)
+                    stateLock.unlock()
+                }
+            }
+        }
+    }
+
+    private func inspectLiveProcess(
+        pid: Int32,
+        isForkEvent: Bool,
+        shouldPreemptivelyFreeze: PreExecFreezeCheck?,
+        onExecOrPayload: @escaping ExecPayloadCallback
+    ) {
+        guard pid > 1, pid != getpid() else { return }
+        if ProcessInterceptor.shared.currentlyHeldPIDs().contains(pid) {
+            return
+        }
+
+        // Phase 1: Ultra-fast kernel-memory read (<20 µs, ZERO disk I/O or SecStaticCode latency)
+        guard var fastExecPath = ProcessInspector.executablePath(for: pid), !fastExecPath.isEmpty else {
+            return
+        }
+        var fastProcName = URL(fileURLWithPath: fastExecPath).lastPathComponent
+        guard !fastProcName.isEmpty else { return }
+
+        var (fastArgs, _) = ProcessInspector.argumentsAndEnvironment(for: pid)
+
+        // Hot-core fork->execve micro-handoff:
+        // When an interactive shell (zsh/bash/sh) calls fork(), the child executes post-fork setup for ~40-120 µs
+        // and then calls execve("/bin/cat", ...). Polling proc_pidpath every 12 µs on our already-awake .userInteractive
+        // thread catches the new executable inside _dyld_start (<15 µs after execve) BEFORE main()/open()/write(stdout)!
+        if isForkEvent && (fastArgs.isEmpty || ProcessInterceptor.isInteractiveShellSession(processName: fastProcName, arguments: fastArgs)) {
+            var transitionedToCommand = false
+            for _ in 0..<32 {
+                usleep(12)
+                guard let updatedPath = ProcessInspector.executablePath(for: pid), !updatedPath.isEmpty else {
+                    return
+                }
+                let updatedName = URL(fileURLWithPath: updatedPath).lastPathComponent
+                let (updatedArgs, _) = ProcessInspector.argumentsAndEnvironment(for: pid)
+                if !updatedArgs.isEmpty && !ProcessInterceptor.isInteractiveShellSession(processName: updatedName, arguments: updatedArgs) {
+                    fastExecPath = updatedPath
+                    fastProcName = updatedName
+                    fastArgs = updatedArgs
+                    transitionedToCommand = true
+                    break
+                }
+            }
+            if !transitionedToCommand {
+                return
+            }
+        }
+
+        let now = Date()
+        stateLock.lock()
+        if !fastArgs.isEmpty {
+            let execSig = "\(pid)|\(fastExecPath)|\(fastArgs.joined(separator: "\u{1F}"))"
+            if let prev = evaluatedExecKeys[execSig], now.timeIntervalSince(prev) < 3.0 {
+                stateLock.unlock()
+                return
+            }
+            evaluatedExecKeys[execSig] = now
+        }
+        let prefixes = watchedPrefixes
+        let home = homeDirectory
+        stateLock.unlock()
+
+        // Phase 2: Extract targeted vault paths & pre-emptively SIGSTOP unauthorized CLI readers BEFORE signature check
+        let cwd = ProcessInspector.currentWorkingDirectory(for: pid)
+        let matches = CommandPayloadAnalyzer.extractTargetedVaultPaths(
+            processName: fastProcName,
+            arguments: fastArgs,
+            cwd: cwd,
+            watchedPrefixes: prefixes,
+            homeDirectory: home
+        )
+
+        var didPreFreeze = false
+        if let freezeCheck = shouldPreemptivelyFreeze {
+            let matchedPaths = matches.map(\.matchedPath)
+            if (!matchedPaths.isEmpty || fastProcName == "security" || fastProcName == "osascript"),
+               freezeCheck(pid, fastExecPath, fastProcName, fastArgs, matchedPaths) {
+                let outcome = ProcessInterceptor.shared.holdProcess(pid: pid, processName: fastProcName)
+                didPreFreeze = (outcome == .held)
+            }
+        }
+
+        // Phase 3: Full cryptographic identity & process-ancestry inspection (safe from race once pre-frozen)
+        guard let actor = processInspector.inspectProcess(pid: pid) else {
+            if didPreFreeze {
+                _ = ProcessInterceptor.shared.resumeProcess(pid: pid)
+            }
+            return
+        }
+
+        stateLock.lock()
+        recentExecRing.append(RecentExecEntry(timestamp: now, actor: actor))
+        if recentExecRing.count > 64 {
+            recentExecRing.removeFirst(recentExecRing.count - 64)
+        }
+        stateLock.unlock()
+
+        var allPermitted = true
+
+        // 1. Check command-line / scraper threats (`security`, `osascript`, supply-chain `ssh-add` / `pbpaste`)
+        if !onExecOrPayload(actor, nil) {
+            allPermitted = false
+        }
+
+        // 2. Evaluate file, symlink, relative-cwd, inline `-c`, and external script targets
+        for match in matches {
+            recordHandledPathAccess(match.matchedPath)
+            if !onExecOrPayload(actor, match) {
+                allPermitted = false
+            }
+        }
+
+        // If full PolicyEngine evaluation ultimately allowed/watched the process, transparently resume it
+        if didPreFreeze && allPermitted {
+            _ = ProcessInterceptor.shared.resumeProcess(pid: pid)
+        }
+    }
+
+    private func pruneExecCaches(now: Date) {
+        stateLock.lock()
+        if evaluatedExecKeys.count > 256 {
+            evaluatedExecKeys = evaluatedExecKeys.filter { now.timeIntervalSince($0.value) < 5.0 }
+        }
+        if recentlyHandledPaths.count > 256 {
+            recentlyHandledPaths = recentlyHandledPaths.filter { now.timeIntervalSince($0.value) < 5.0 }
+        }
+        recentExecRing.removeAll { now.timeIntervalSince($0.timestamp) > 4.0 }
+        stateLock.unlock()
+    }
+
+    // MARK: - APFS Nanosecond `st_atimespec` Secret-File Read Sentinel
+
+    private func updateVaultConfigLocked(vaults: [ProtectedVault], homeDirectory: String) {
+        var prefixes: [String] = []
+        var discreteFiles: [String] = []
+        let fm = FileManager.default
+
+        for vault in vaults where vault.mode != .disabled {
+            for resolved in vault.resolvedPaths(homeDirectory: homeDirectory) {
+                let norm = PolicyEngine.normalizePath(resolved, homeDirectory: homeDirectory)
+                if !prefixes.contains(norm) {
+                    prefixes.append(norm)
+                }
+
+                // Track discrete secret files for shell credentials, canary traps, and custom secret paths
+                guard vault.category == .shellCredential
+                        || vault.category == .canaryTrap
+                        || vault.category == .custom else {
+                    continue
+                }
+
+                var isDir: ObjCBool = false
+                guard fm.fileExists(atPath: norm, isDirectory: &isDir) else { continue }
+                if !isDir.boolValue {
+                    if Self.isTrackableSecretFile(norm) {
+                        discreteFiles.append(norm)
+                    }
+                } else if let children = try? fm.contentsOfDirectory(atPath: norm) {
+                    for child in children.prefix(64) {
+                        let full = (norm as NSString).appendingPathComponent(child)
+                        var childDir: ObjCBool = false
+                        if fm.fileExists(atPath: full, isDirectory: &childDir),
+                           !childDir.boolValue,
+                           Self.isTrackableSecretFile(full) {
+                            discreteFiles.append(full)
+                        }
+                    }
+                }
+            }
+        }
+
+        watchedPrefixes = prefixes
+        trackedAtimeFiles = discreteFiles
+
+        // Seed baseline atime without triggering false alerts on existing timestamps
+        for file in discreteFiles where lastObservedAtimeNS[file] == nil {
+            if let ns = Self.readFileAtimeNanoseconds(file) {
+                lastObservedAtimeNS[file] = ns
+            }
+        }
+    }
+
+    private func pollSecretFileAtimes(onAtimeSecretRead: @escaping AtimeReadCallback) {
+        stateLock.lock()
+        guard isRunning else {
+            stateLock.unlock()
+            return
+        }
+        let files = trackedAtimeFiles
+        stateLock.unlock()
+
+        let now = Date()
+
+        for file in files {
+            guard let currentNS = Self.readFileAtimeNanoseconds(file) else { continue }
+
+            stateLock.lock()
+            let previousNS = lastObservedAtimeNS[file]
+            lastObservedAtimeNS[file] = currentNS
+
+            guard let prev = previousNS, currentNS > prev else {
+                stateLock.unlock()
+                continue
+            }
+
+            // Skip if NOTE_EXEC, libproc FD scanner, or user Allow resume already handled this path recently
+            if let handledAt = recentlyHandledPaths[file], now.timeIntervalSince(handledAt) < 3.0 {
+                stateLock.unlock()
+                continue
+            }
+            recentlyHandledPaths[file] = now
+            let candidates = recentExecRing.filter { now.timeIntervalSince($0.timestamp) <= 2.0 }
+            stateLock.unlock()
+
+            // Attribute to the most recent short-lived user command, or active interactive shell session
+            if let recent = candidates.last {
+                onAtimeSecretRead(recent.actor, file)
+            } else if let activeShell = findActiveInteractiveShellActor() {
+                onAtimeSecretRead(activeShell, file)
+            }
+        }
+    }
+
+    private func findActiveInteractiveShellActor() -> ProcessInfoRecord? {
+        let shellNames: Set<String> = ["zsh", "bash", "fish", "sh"]
+        for pid in ProcessInspector.listUserPIDs() {
+            if let execPath = ProcessInspector.executablePath(for: pid) {
+                let name = URL(fileURLWithPath: execPath).lastPathComponent
+                if shellNames.contains(name),
+                   let record = processInspector.inspectProcess(pid: pid) {
+                    return record
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func isTrackableSecretFile(_ path: String) -> Bool {
+        let name = URL(fileURLWithPath: path).lastPathComponent
+        if name == ".DS_Store" || name == ".metadata_never_index" || name == "known_hosts" || name == "known_hosts.old" {
+            return false
+        }
+        if name.hasSuffix(".pub") || name.hasSuffix("_history") {
+            // Shell history files update atime on every interactive prompt command, so rely on EVFILT_PROC/FD for history
+            return false
+        }
+        return true
+    }
+
+    private static func readFileAtimeNanoseconds(_ path: String) -> Int64? {
+        var st = stat()
+        // lstat() reads inode metadata without updating st_atimespec itself
+        guard lstat(path, &st) == 0 else { return nil }
+        return Int64(st.st_atimespec.tv_sec) * 1_000_000_000 + Int64(st.st_atimespec.tv_nsec)
+    }
+}

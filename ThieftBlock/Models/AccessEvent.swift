@@ -1,0 +1,369 @@
+import Foundation
+
+public enum AccessVerdict: String, Codable, CaseIterable, Identifiable, Sendable {
+    case allowed = "allowed"
+    case held = "held"
+    case stopped = "stopped"
+    case watched = "watched"
+
+    public var id: String { rawValue }
+
+    public var isThreat: Bool {
+        switch self {
+        case .held, .stopped: return true
+        case .allowed, .watched: return false
+        }
+    }
+
+    public var badgeText: String {
+        rawValue
+    }
+}
+
+public enum ThreatKind: String, Codable, CaseIterable, Sendable {
+    case ownerAccess = "Authorized owner"
+    case trustedRule = "Allowed by user rule"
+    case unauthorizedVaultAccess = "Storage access"
+    case shellOrScriptSecretAccess = "Shell / script secret access"
+    case symlinkOrAliasBypass = "Symlink / link bypass attempt"
+    case hijackedOrTamperedApp = "Hijacked app"
+    case codeInjectionOrFlagAbuse = "Injection / debug flag abuse"
+    case keychainCLIDump = "Keychain CLI extraction"
+    case sshAgentAbuse = "SSH agent socket query"
+    case clipboardOrHistoryScraping = "Clipboard / history scrape"
+    case fakePasswordPrompt = "Fake password prompt"
+    case supplyChainScript = "Supply-chain package script"
+    case canaryTripwire = "Canary tripwire triggered"
+    case persistenceModification = "Autostart persistence change"
+
+    public var symbolName: String {
+        switch self {
+        case .ownerAccess, .trustedRule: return "checkmark.shield.fill"
+        case .unauthorizedVaultAccess: return "key.fill"
+        case .shellOrScriptSecretAccess: return "terminal.fill"
+        case .symlinkOrAliasBypass: return "link.badge.plus"
+        case .hijackedOrTamperedApp: return "exclamationmark.triangle.fill"
+        case .codeInjectionOrFlagAbuse: return "ladybug.fill"
+        case .keychainCLIDump: return "lock.open.trianglebadge.exclamationmark.fill"
+        case .sshAgentAbuse: return "key.radiowaves.forward.fill"
+        case .clipboardOrHistoryScraping: return "doc.on.clipboard.fill"
+        case .fakePasswordPrompt: return "rectangle.and.hand.point.up.left.filled"
+        case .supplyChainScript: return "shippingbox.and.arrow.backward.fill"
+        case .canaryTripwire: return "sensor.tag.radiowaves.forward.fill"
+        case .persistenceModification: return "clock.badge.exclamationmark.fill"
+        }
+    }
+}
+
+public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
+    public var id: UUID
+    public var timestamp: Date
+    public var actor: ProcessInfoRecord
+    public var vaultID: String
+    public var vaultName: String
+    public var vaultCategory: VaultCategory
+    public var touchedPath: String
+    public var targetSummary: String
+    public var operation: String
+    public var verdict: AccessVerdict
+    public var threatKind: ThreatKind
+    public var reason: String
+    public var detectionLayer: String
+    public var isProcessCurrentlyHeld: Bool
+    public var resolutionNote: String?
+
+    public init(
+        id: UUID = UUID(),
+        timestamp: Date = Date(),
+        actor: ProcessInfoRecord,
+        vaultID: String,
+        vaultName: String,
+        vaultCategory: VaultCategory,
+        touchedPath: String,
+        targetSummary: String? = nil,
+        operation: String = "reads",
+        verdict: AccessVerdict,
+        threatKind: ThreatKind,
+        reason: String,
+        detectionLayer: String = "macOS Guard",
+        isProcessCurrentlyHeld: Bool = false,
+        resolutionNote: String? = nil
+    ) {
+        self.id = id
+        self.timestamp = timestamp
+        self.actor = actor
+        self.vaultID = vaultID
+        self.vaultName = vaultName
+        self.vaultCategory = vaultCategory
+        self.touchedPath = touchedPath
+        self.targetSummary = targetSummary ?? Self.summarizeTarget(vaultName: vaultName, path: touchedPath)
+        self.operation = operation
+        self.verdict = verdict
+        self.threatKind = threatKind
+        self.reason = reason
+        self.detectionLayer = detectionLayer
+        self.isProcessCurrentlyHeld = isProcessCurrentlyHeld
+        self.resolutionNote = resolutionNote
+    }
+
+    public var alertHeadline: String {
+        let suffix: String
+        switch verdict {
+        case .held: suffix = "held"
+        case .stopped: suffix = "stopped"
+        case .watched: suffix = "spotted"
+        case .allowed: suffix = "allowed"
+        }
+        return "\(actor.effectiveDisplayName) tried to access \(targetSummary) — \(suffix)"
+    }
+
+    /// Formats a clean, structured multi-line forensic report ready for pasting into notes, terminals, tickets, or chat.
+    public func formattedForensicReport() -> String {
+        let iso = ISO8601DateFormatter()
+        var lines: [String] = [
+            "ThieftBlock Event Forensics",
+            "────────────────────────────────────────",
+            "Timestamp       : \(iso.string(from: timestamp))",
+            "Verdict         : \(verdict.rawValue.uppercased())\(isProcessCurrentlyHeld ? " (Frozen via SIGSTOP)" : "")",
+            "Headline        : \(alertHeadline)",
+            "Reason          : \(reason)"
+        ]
+        if let note = resolutionNote, !note.isEmpty {
+            lines.append("Resolution      : \(note)")
+        }
+        lines.append(contentsOf: [
+            "Vault           : \(vaultName) [\(vaultID) · \(vaultCategory.rawValue)]",
+            "Touched Path    : \(touchedPath)",
+            "Operation       : \(operation)",
+            "Detection Layer : \(detectionLayer)",
+            "Threat Class    : \(threatKind.rawValue)",
+            "Process         : \(actor.processName) (PID \(actor.pid), PPID \(actor.ppid), UID \(actor.uid))",
+            "Executable      : \(actor.executablePath)",
+            "Process Tree    : \(actor.displayChain)"
+        ])
+        if !actor.arguments.isEmpty {
+            lines.append("Command Line    : \(actor.commandLineDisplay)")
+        }
+        lines.append("Code Signature  : \(actor.codeSignature.statusBadge)")
+        if let authority = actor.codeSignature.signingAuthority {
+            lines.append("Authority       : \(authority)")
+        }
+        if let bundle = actor.codeSignature.bundleID {
+            lines.append("Bundle ID       : \(bundle)")
+        }
+        if let team = actor.codeSignature.teamID {
+            lines.append("Team ID         : \(team)")
+        }
+        if !actor.suspiciousFlags.isEmpty {
+            lines.append("Injection Flags : \(actor.suspiciousFlags.joined(separator: ", "))")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    public func singleEventJSONString() -> String? {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        guard let data = try? encoder.encode(self) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    public static func summarizeTarget(vaultName: String, path: String) -> String {
+        let last = URL(fileURLWithPath: path).lastPathComponent
+        if last.isEmpty || last == vaultName {
+            return vaultName
+        }
+        if last == "Login Data" {
+            return "\(vaultName) saved passwords"
+        }
+        if last == "Cookies" || last == "cookies.sqlite" || last == "Cookies.binarycookies" {
+            return "\(vaultName) cookies"
+        }
+        if last == "logins.json" || last == "key4.db" {
+            return "\(vaultName) logins (\(last))"
+        }
+        if last.hasSuffix(".keychain-db") || last.hasSuffix(".keychain") {
+            return "macOS Keychain (\(last))"
+        }
+        return "\(vaultName) (\(last))"
+    }
+}
+
+// MARK: - Collapsible Folder Grouping for Repetitive Allowed Application Accesses
+
+public struct AllowedAccessGroup: Identifiable, Equatable, Sendable {
+    public var id: String
+    public var primaryProcessName: String
+    public var distinctProcessNames: [String]
+    public var vaultID: String
+    public var vaultName: String
+    public var vaultCategory: VaultCategory
+    public var latestTimestamp: Date
+    public var earliestTimestamp: Date
+    public var events: [AccessEvent]
+
+    public var latestEvent: AccessEvent {
+        events[0]
+    }
+
+    public var actorTitle: String {
+        if distinctProcessNames.count <= 1 {
+            return primaryProcessName
+        }
+        let extra = distinctProcessNames.count - 1
+        return "\(primaryProcessName) +\(extra) helper\(extra == 1 ? "" : "s")"
+    }
+
+    public var actorSubtitle: String {
+        let sig = latestEvent.actor.codeSignature.statusBadge
+        return "\(events.count) allowed accesses · \(sig)"
+    }
+
+    public var distinctFileNames: [String] {
+        var seen = Set<String>()
+        var names: [String] = []
+        for ev in events {
+            let name = URL(fileURLWithPath: ev.touchedPath).lastPathComponent
+            let label = name.isEmpty ? ev.vaultName : name
+            if seen.insert(label).inserted {
+                names.append(label)
+            }
+        }
+        return names
+    }
+
+    public var filesPreviewText: String {
+        let files = distinctFileNames
+        let head = files.prefix(3).joined(separator: ", ")
+        if files.count > 3 {
+            return "\(head) +\(files.count - 3) more"
+        }
+        return head
+    }
+}
+
+public enum AccessLogDisplayItem: Identifiable, Equatable, Sendable {
+    case single(AccessEvent)
+    case allowedFolder(AllowedAccessGroup)
+
+    public var id: String {
+        switch self {
+        case .single(let event):
+            return "event-\(event.id.uuidString)"
+        case .allowedFolder(let group):
+            return "folder-\(group.id)"
+        }
+    }
+
+    public var representativeEvent: AccessEvent {
+        switch self {
+        case .single(let event):
+            return event
+        case .allowedFolder(let group):
+            return group.latestEvent
+        }
+    }
+}
+
+public enum AccessLogGrouping {
+    /// Groups repetitive routine `allowed` accesses into collapsible folder rows per application/vault
+    /// within each non-threat span, while NEVER hiding or reordering `.held`, `.stopped`, `.watched`,
+    /// or user-resolved (`resolutionNote != nil`) security events.
+    public static func group(events: [AccessEvent]) -> [AccessLogDisplayItem] {
+        guard !events.isEmpty else { return [] }
+
+        var output: [AccessLogDisplayItem] = []
+        var currentAllowedSpan: [AccessEvent] = []
+
+        func flushAllowedSpan() {
+            guard !currentAllowedSpan.isEmpty else { return }
+
+            // Coalesce routine allowed events inside this span by group key (preserving first-seen newest order)
+            var orderedKeys: [String] = []
+            var buckets: [String: [AccessEvent]] = [:]
+
+            for ev in currentAllowedSpan {
+                let key = folderKey(for: ev)
+                if buckets[key] == nil {
+                    orderedKeys.append(key)
+                    buckets[key] = [ev]
+                } else {
+                    buckets[key]?.append(ev)
+                }
+            }
+
+            for key in orderedKeys {
+                guard let groupEvents = buckets[key], !groupEvents.isEmpty else { continue }
+                if groupEvents.count == 1 {
+                    output.append(.single(groupEvents[0]))
+                } else {
+                    let anchorEvent = groupEvents.last ?? groupEvents[0]
+                    // Prefer main application name (e.g. "Safari", "Proton Pass") over XPC helper name when present
+                    let orderedProcNames = orderedDistinctProcessNames(in: groupEvents, vaultName: groupEvents[0].vaultName)
+                    let primaryName = orderedProcNames.first ?? groupEvents[0].actor.processName
+                    let group = AllowedAccessGroup(
+                        id: "\(key)-\(anchorEvent.id.uuidString)",
+                        primaryProcessName: primaryName,
+                        distinctProcessNames: orderedProcNames,
+                        vaultID: groupEvents[0].vaultID,
+                        vaultName: groupEvents[0].vaultName,
+                        vaultCategory: groupEvents[0].vaultCategory,
+                        latestTimestamp: groupEvents[0].timestamp,
+                        earliestTimestamp: anchorEvent.timestamp,
+                        events: groupEvents
+                    )
+                    output.append(.allowedFolder(group))
+                }
+            }
+
+            currentAllowedSpan.removeAll(keepingCapacity: true)
+        }
+
+        for event in events {
+            if isGroupableRoutineAllowedEvent(event) {
+                currentAllowedSpan.append(event)
+            } else {
+                flushAllowedSpan()
+                output.append(.single(event))
+            }
+        }
+        flushAllowedSpan()
+
+        return output
+    }
+
+    public static func isGroupableRoutineAllowedEvent(_ event: AccessEvent) -> Bool {
+        guard event.verdict == .allowed,
+              !event.isProcessCurrentlyHeld,
+              event.resolutionNote == nil else {
+            return false
+        }
+        return true
+    }
+
+    private static func folderKey(for event: AccessEvent) -> String {
+        // For verified owner accesses (e.g. Safari + SafariBookmarksSyncAgent, or Proton Pass + Proton Pass Helper),
+        // group under the application vault so an app + its own signed helpers collapse into one clean folder row.
+        // For user trust-rule allowed CLI tools, group by (processName + vaultID).
+        if event.threatKind == .ownerAccess && (event.vaultCategory == .browser || event.vaultCategory == .passwordManager) {
+            return "owner:\(event.vaultID)"
+        }
+        return "proc:\(event.actor.processName)|\(event.vaultID)"
+    }
+
+    private static func orderedDistinctProcessNames(in events: [AccessEvent], vaultName: String) -> [String] {
+        var seen = Set<String>()
+        var names: [String] = []
+        for ev in events {
+            if seen.insert(ev.actor.processName).inserted {
+                names.append(ev.actor.processName)
+            }
+        }
+        // Put the exact vault main app name first if present (e.g. "Safari" before "com.apple.SafariPlatformSupport.Helper")
+        if let mainIdx = names.firstIndex(where: { $0.caseInsensitiveCompare(vaultName) == .orderedSame }), mainIdx > 0 {
+            let main = names.remove(at: mainIdx)
+            names.insert(main, at: 0)
+        }
+        return names
+    }
+}

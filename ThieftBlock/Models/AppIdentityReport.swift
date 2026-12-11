@@ -1,0 +1,100 @@
+import Foundation
+
+public enum IdentityHealth: String, Codable, Sendable {
+    case verified = "Verified"
+    case notInstalled = "Not Installed"
+    case tamperedOrHijacked = "Hijacked / Tampered"
+}
+
+public struct AppIdentityReport: Codable, Identifiable, Equatable, Sendable {
+    public var id: String
+    public var vaultName: String
+    public var vendor: String
+    public var iconSymbol: String
+    public var appPath: String
+    public var health: IdentityHealth
+    public var signature: CodeSignatureSummary
+    public var expectedTeamIDs: Set<String>
+    public var issues: [String]
+    public var checkedAt: Date
+
+    public init(
+        id: String,
+        vaultName: String,
+        vendor: String,
+        iconSymbol: String,
+        appPath: String,
+        health: IdentityHealth,
+        signature: CodeSignatureSummary,
+        expectedTeamIDs: Set<String>,
+        issues: [String] = [],
+        checkedAt: Date = Date()
+    ) {
+        self.id = id
+        self.vaultName = vaultName
+        self.vendor = vendor
+        self.iconSymbol = iconSymbol
+        self.appPath = appPath
+        self.health = health
+        self.signature = signature
+        self.expectedTeamIDs = expectedTeamIDs
+        self.issues = issues
+        self.checkedAt = checkedAt
+    }
+}
+
+public struct CredentialAuditItem: Codable, Identifiable, Equatable, Sendable {
+    public var id: String
+    public var label: String
+    public var path: String
+    public var exists: Bool
+    public var posixPermissionsOctal: String
+    public var isImmutableLocked: Bool
+    public var isSecure: Bool
+    public var recommendation: String
+
+    public init(
+        id: String,
+        label: String,
+        path: String,
+        exists: Bool,
+        posixPermissionsOctal: String,
+        isImmutableLocked: Bool,
+        isSecure: Bool,
+        recommendation: String
+    ) {
+        self.id = id
+        self.label = label
+        self.path = path
+        self.exists = exists
+        self.posixPermissionsOctal = posixPermissionsOctal
+        self.isImmutableLocked = isImmutableLocked
+        self.isSecure = isSecure
+        self.recommendation = recommendation
+    }
+}
+
+public struct PersistenceWatchEntry: Codable, Identifiable, Equatable, Sendable {
+    public var id: String
+    public var locationType: String
+    public var path: String
+    public var sha256: String
+    public var modifiedAt: Date
+    public var isNewlyAddedOrChanged: Bool
+
+    public init(
+        id: String,
+        locationType: String,
+        path: String,
+        sha256: String,
+        modifiedAt: Date,
+        isNewlyAddedOrChanged: Bool = false
+    ) {
+        self.id = id
+        self.locationType = locationType
+        self.path = path
+        self.sha256 = sha256
+        self.modifiedAt = modifiedAt
+        self.isNewlyAddedOrChanged = isNewlyAddedOrChanged
+    }
+}

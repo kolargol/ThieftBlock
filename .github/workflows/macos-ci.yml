@@ -1,0 +1,40 @@
+name: macOS Build & Test
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    name: Build Universal App & Run XCTest Suite
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Run Unit & Live Interception Tests
+        run: |
+          xcodebuild \
+            -project ThieftBlock.xcodeproj \
+            -scheme ThieftBlock \
+            -destination 'platform=macOS' \
+            test
+
+      - name: Package Universal Release Bundle (Ad-Hoc CI Verification)
+        run: ./scripts/sign-and-package.sh --adhoc
+
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ThieftBlock-macOS-CI
+          path: |
+            dist/*.zip
+            dist/*.dmg
+            dist/SHA256SUMS.txt

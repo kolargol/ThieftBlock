@@ -1,0 +1,141 @@
+import Foundation
+
+public struct AncestorProcess: Codable, Equatable, Sendable, Identifiable {
+    public var pid: Int32
+    public var name: String
+    public var executablePath: String
+
+    public var id: String { "\(pid):\(name)" }
+
+    public init(pid: Int32, name: String, executablePath: String) {
+        self.pid = pid
+        self.name = name
+        self.executablePath = executablePath
+    }
+}
+
+public struct CodeSignatureSummary: Codable, Equatable, Sendable {
+    public var isSigned: Bool
+    public var isValid: Bool
+    public var isApplePlatformBinary: Bool
+    public var isAdHoc: Bool
+    public var bundleID: String?
+    public var teamID: String?
+    public var signingAuthority: String?
+    public var sha256: String?
+
+    public init(
+        isSigned: Bool = false,
+        isValid: Bool = false,
+        isApplePlatformBinary: Bool = false,
+        isAdHoc: Bool = false,
+        bundleID: String? = nil,
+        teamID: String? = nil,
+        signingAuthority: String? = nil,
+        sha256: String? = nil
+    ) {
+        self.isSigned = isSigned
+        self.isValid = isValid
+        self.isApplePlatformBinary = isApplePlatformBinary
+        self.isAdHoc = isAdHoc
+        self.bundleID = bundleID
+        self.teamID = teamID
+        self.signingAuthority = signingAuthority
+        self.sha256 = sha256
+    }
+
+    public var statusBadge: String {
+        if !isSigned { return "Unsigned" }
+        if !isValid { return "Invalid Signature" }
+        if isApplePlatformBinary { return "Apple Platform" }
+        if isAdHoc { return "Ad-Hoc Signed" }
+        if let team = teamID { return "Verified (\(team))" }
+        return "Signed"
+    }
+}
+
+public struct ProcessInfoRecord: Codable, Equatable, Sendable {
+    public var pid: Int32
+    public var ppid: Int32
+    public var uid: UInt32
+    public var executablePath: String
+    public var processName: String
+    public var arguments: [String]
+    public var suspiciousFlags: [String]
+    public var ancestry: [AncestorProcess]
+    public var codeSignature: CodeSignatureSummary
+    public var supplyChainManager: String?
+
+    public init(
+        pid: Int32,
+        ppid: Int32 = 1,
+        uid: UInt32 = getuid(),
+        executablePath: String,
+        processName: String? = nil,
+        arguments: [String] = [],
+        suspiciousFlags: [String] = [],
+        ancestry: [AncestorProcess] = [],
+        codeSignature: CodeSignatureSummary = CodeSignatureSummary(),
+        supplyChainManager: String? = nil
+    ) {
+        self.pid = pid
+        self.ppid = ppid
+        self.uid = uid
+        self.executablePath = executablePath
+        self.processName = processName ?? URL(fileURLWithPath: executablePath).lastPathComponent
+        self.arguments = arguments
+        self.suspiciousFlags = suspiciousFlags
+        self.ancestry = ancestry
+        self.codeSignature = codeSignature
+        self.supplyChainManager = supplyChainManager
+    }
+
+    private static let scriptRunnerNames: Set<String> = [
+        "python", "python3", "python3.11", "python3.12", "python3.13", "python3.14",
+        "node", "bun", "deno", "ruby", "perl", "php", "sh", "bash", "zsh", "dash"
+    ]
+
+    /// Displays `Python (s3cmd)` or `bash (steal.sh)` when an interpreter is executing a script file in `argv`.
+    public var effectiveDisplayName: String {
+        if Self.scriptRunnerNames.contains(processName.lowercased()), arguments.count >= 2 {
+            for arg in arguments.dropFirst() where !arg.hasPrefix("-") && !arg.isEmpty {
+                let scriptBase = URL(fileURLWithPath: arg).lastPathComponent
+                if !scriptBase.isEmpty && scriptBase.lowercased() != processName.lowercased() && !arg.contains(" ") {
+                    return "\(processName) (\(scriptBase))"
+                }
+                break
+            }
+        }
+        return processName
+    }
+
+    /// Formatted chain like `Terminal › zsh › python3` as shown in antitheft.pro.
+    public var displayChain: String {
+        let leaf = effectiveDisplayName
+        let chainNames = ancestry.map(\.name).filter { !$0.isEmpty && $0 != "launchd" }
+        if chainNames.isEmpty {
+            return leaf
+        }
+        var combined = chainNames
+        if combined.last != processName {
+            combined.append(leaf)
+        } else {
+            combined[combined.count - 1] = leaf
+        }
+        if combined.count > 3 {
+            combined = Array(combined.suffix(3))
+        }
+        return combined.joined(separator: " › ")
+    }
+
+    public var commandLineDisplay: String {
+        if arguments.isEmpty {
+            return executablePath
+        }
+        return arguments.joined(separator: " ")
+    }
+
+    public var hasInjectionOrDebugAbuse: Bool {
+        !suspiciousFlags.isEmpty
+    }
+}

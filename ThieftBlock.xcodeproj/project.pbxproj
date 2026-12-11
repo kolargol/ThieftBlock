@@ -1,0 +1,518 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		52AD1D86960DF28E7BE3E396 /* ThieftBlockApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2AAE4A9E4A5CB741357DD258 /* ThieftBlockApp.swift */; };
+		30FE4CB7202D38BF9EA61E35 /* MenuBarController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51343A8B3C508AE63224AD6C /* MenuBarController.swift */; };
+		C74E45374D77954C523E84A2 /* FloatingAlertPanelController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6D42EF18F7BCC8FAB70FCF79 /* FloatingAlertPanelController.swift */; };
+		868EB87405032C1895485C9A /* ProtectedVault.swift in Sources */ = {isa = PBXBuildFile; fileRef = E77B3F9323B874ADFC1862B9 /* ProtectedVault.swift */; };
+		A0250069A4181337D0C22120 /* ProcessInfoRecord.swift in Sources */ = {isa = PBXBuildFile; fileRef = F95DB9B81D813C6631907ABA /* ProcessInfoRecord.swift */; };
+		778719C5E4DE58C64AF00A4F /* AccessEvent.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7804F7E4D0A88E40432AB4CA /* AccessEvent.swift */; };
+		0EF985FDF61F29BBC5438A69 /* TrustRule.swift in Sources */ = {isa = PBXBuildFile; fileRef = D948C78D551F0FB7A65F7393 /* TrustRule.swift */; };
+		81DDA21082CAC275F706E094 /* AppIdentityReport.swift in Sources */ = {isa = PBXBuildFile; fileRef = C8AD17B69D62C45CAF1F46E9 /* AppIdentityReport.swift */; };
+		BDFA13B847FF700BDD55B477 /* VaultCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9850B832D1C0B0BDF3AA9C1E /* VaultCatalog.swift */; };
+		6C5C081C6FCFEB9522AA47F3 /* CodeSignatureInspector.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0EA39CB383C8D04DC911877D /* CodeSignatureInspector.swift */; };
+		33C03F6FD4D383AB6D800AF4 /* ProcessInspector.swift in Sources */ = {isa = PBXBuildFile; fileRef = ADE9DB5CC1A60D62CF023118 /* ProcessInspector.swift */; };
+		C36486E1FBF230020B776659 /* ProcessInterceptor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3C88B489EF87CA21E4ECD067 /* ProcessInterceptor.swift */; };
+		64F9F82D0894F3E26D581D9C /* CommandPayloadAnalyzer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0DF1AF91324EBB5C21F416BB /* CommandPayloadAnalyzer.swift */; };
+		3A5122D1BF73EDEEB65AC505 /* ProcessLifecycleMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1AF3F45A411B18BF84D762D /* ProcessLifecycleMonitor.swift */; };
+		7C66EA4E8F33286A35B7C357 /* PolicyEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A85009DA2E00A7151060BCA /* PolicyEngine.swift */; };
+		6FF44A06DC03EF15CDA79B3A /* EndpointSecurityBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = FBFD447F1C3634F1BA7FF5B4 /* EndpointSecurityBridge.swift */; };
+		57968E8E74B4446D4A9497EE /* CredentialHardener.swift in Sources */ = {isa = PBXBuildFile; fileRef = EDD4464228B071319A50C008 /* CredentialHardener.swift */; };
+		7B03D927249C8D2F857834BF /* AutoStartManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 47313CA74E1040AE50E27B2A /* AutoStartManager.swift */; };
+		55FEA3B34F496173F4A2D698 /* FileAccessMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6F58628E3779B1C64CC59E25 /* FileAccessMonitor.swift */; };
+		335C4C1150FBF44A8F81F1F7 /* ProtectionCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = A8E6EBFEC9767628E2F424F3 /* ProtectionCoordinator.swift */; };
+		3440B5F329C36B00AEC12474 /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 76F2FA898F305D1CE11F1324 /* Theme.swift */; };
+		E400B019B0E30AA1F00F9EBE /* CriticalAlertCardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49C7172A5CD647673F16748E /* CriticalAlertCardView.swift */; };
+		AC97D004DA1AD0FD60AC95A0 /* TrayPopoverView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 35543103B64A8A52BC626B2A /* TrayPopoverView.swift */; };
+		E7378CD868796344E94B07F7 /* ControlCenterView.swift in Sources */ = {isa = PBXBuildFile; fileRef = CC6C3D8B3110A0D7C24F3102 /* ControlCenterView.swift */; };
+		2FED241A1101A761D838C32B /* LiveAccessLogView.swift in Sources */ = {isa = PBXBuildFile; fileRef = CCE8A6E6DB686D5AF7A06E48 /* LiveAccessLogView.swift */; };
+		98D09EC5CBFF6A8E5154C059 /* VaultsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 812FDCF7D0DCA768D80E3052 /* VaultsView.swift */; };
+		E7954852C7C97B90CEB2E79F /* HardeningAndIdentityView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C696E354C893E486A57ACC83 /* HardeningAndIdentityView.swift */; };
+		88A68212575B8E85B2180B6E /* RulesAndSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 69DA2821DEFCE8A677C275C2 /* RulesAndSettingsView.swift */; };
+		A44A3BA87C829397EFA0935E /* VaultCatalogTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CDDAD846B869BE4DD2D0D59E /* VaultCatalogTests.swift */; };
+		F660BFB4952D818EE6C7C5A0 /* PolicyEngineTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2092BB5C6EE045B36E85A819 /* PolicyEngineTests.swift */; };
+		0DC7252408D03C46C52156F5 /* ProcessInterceptorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A74B2C0C74C62D87DB116EF7 /* ProcessInterceptorTests.swift */; };
+		9E997ECF300AA9DA91D8ADE3 /* CredentialHardenerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D92EA9C16014244639ACE621 /* CredentialHardenerTests.swift */; };
+		50CB1CF879DBE67AFD05C65E /* CodeSignatureInspectorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D28E196222D5B3195BBC86B8 /* CodeSignatureInspectorTests.swift */; };
+		8778E44906A35A076DC63309 /* ProtectionCoordinatorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9EBB301207A84CCDFCEE7EB9 /* ProtectionCoordinatorTests.swift */; };
+		6A69E31A292A387352C849CA /* AutoStartAndQuitConfirmationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2F8748782CDA4B44E165FD8C /* AutoStartAndQuitConfirmationTests.swift */; };
+		C103871192A6005740ED8926 /* ShellAndScriptAttackTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E524C6B865AE7C2130C71571 /* ShellAndScriptAttackTests.swift */; };
+		1C74BC850C34132B952A2185 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = E14A4D720F54FCEFB64D25F8 /* Assets.xcassets */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		CD3B21FD2837272301B9318B /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 0C57031FC4366DD4032279B3 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 4368976E39625BFA084914BA;
+			remoteInfo = ThieftBlock;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXFileReference section */
+		2AAE4A9E4A5CB741357DD258 /* ThieftBlockApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ThieftBlockApp.swift"; path = "ThieftBlock/App/ThieftBlockApp.swift"; sourceTree = "<group>"; };
+		51343A8B3C508AE63224AD6C /* MenuBarController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "MenuBarController.swift"; path = "ThieftBlock/App/MenuBarController.swift"; sourceTree = "<group>"; };
+		6D42EF18F7BCC8FAB70FCF79 /* FloatingAlertPanelController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "FloatingAlertPanelController.swift"; path = "ThieftBlock/App/FloatingAlertPanelController.swift"; sourceTree = "<group>"; };
+		E77B3F9323B874ADFC1862B9 /* ProtectedVault.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ProtectedVault.swift"; path = "ThieftBlock/Models/ProtectedVault.swift"; sourceTree = "<group>"; };
+		F95DB9B81D813C6631907ABA /* ProcessInfoRecord.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ProcessInfoRecord.swift"; path = "ThieftBlock/Models/ProcessInfoRecord.swift"; sourceTree = "<group>"; };
+		7804F7E4D0A88E40432AB4CA /* AccessEvent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "AccessEvent.swift"; path = "ThieftBlock/Models/AccessEvent.swift"; sourceTree = "<group>"; };
+		D948C78D551F0FB7A65F7393 /* TrustRule.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "TrustRule.swift"; path = "ThieftBlock/Models/TrustRule.swift"; sourceTree = "<group>"; };
+		C8AD17B69D62C45CAF1F46E9 /* AppIdentityReport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "AppIdentityReport.swift"; path = "ThieftBlock/Models/AppIdentityReport.swift"; sourceTree = "<group>"; };
+		9850B832D1C0B0BDF3AA9C1E /* VaultCatalog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "VaultCatalog.swift"; path = "ThieftBlock/Security/VaultCatalog.swift"; sourceTree = "<group>"; };
+		0EA39CB383C8D04DC911877D /* CodeSignatureInspector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CodeSignatureInspector.swift"; path = "ThieftBlock/Security/CodeSignatureInspector.swift"; sourceTree = "<group>"; };
+		ADE9DB5CC1A60D62CF023118 /* ProcessInspector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ProcessInspector.swift"; path = "ThieftBlock/Security/ProcessInspector.swift"; sourceTree = "<group>"; };
+		3C88B489EF87CA21E4ECD067 /* ProcessInterceptor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ProcessInterceptor.swift"; path = "ThieftBlock/Security/ProcessInterceptor.swift"; sourceTree = "<group>"; };
+		0DF1AF91324EBB5C21F416BB /* CommandPayloadAnalyzer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CommandPayloadAnalyzer.swift"; path = "ThieftBlock/Security/CommandPayloadAnalyzer.swift"; sourceTree = "<group>"; };
+		D1AF3F45A411B18BF84D762D /* ProcessLifecycleMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ProcessLifecycleMonitor.swift"; path = "ThieftBlock/Security/ProcessLifecycleMonitor.swift"; sourceTree = "<group>"; };
+		1A85009DA2E00A7151060BCA /* PolicyEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "PolicyEngine.swift"; path = "ThieftBlock/Security/PolicyEngine.swift"; sourceTree = "<group>"; };
+		FBFD447F1C3634F1BA7FF5B4 /* EndpointSecurityBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "EndpointSecurityBridge.swift"; path = "ThieftBlock/Security/EndpointSecurityBridge.swift"; sourceTree = "<group>"; };
+		EDD4464228B071319A50C008 /* CredentialHardener.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CredentialHardener.swift"; path = "ThieftBlock/Security/CredentialHardener.swift"; sourceTree = "<group>"; };
+		47313CA74E1040AE50E27B2A /* AutoStartManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "AutoStartManager.swift"; path = "ThieftBlock/Security/AutoStartManager.swift"; sourceTree = "<group>"; };
+		6F58628E3779B1C64CC59E25 /* FileAccessMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "FileAccessMonitor.swift"; path = "ThieftBlock/Security/FileAccessMonitor.swift"; sourceTree = "<group>"; };
+		A8E6EBFEC9767628E2F424F3 /* ProtectionCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ProtectionCoordinator.swift"; path = "ThieftBlock/Security/ProtectionCoordinator.swift"; sourceTree = "<group>"; };
+		76F2FA898F305D1CE11F1324 /* Theme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "Theme.swift"; path = "ThieftBlock/Views/Theme.swift"; sourceTree = "<group>"; };
+		49C7172A5CD647673F16748E /* CriticalAlertCardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CriticalAlertCardView.swift"; path = "ThieftBlock/Views/CriticalAlertCardView.swift"; sourceTree = "<group>"; };
+		35543103B64A8A52BC626B2A /* TrayPopoverView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "TrayPopoverView.swift"; path = "ThieftBlock/Views/TrayPopoverView.swift"; sourceTree = "<group>"; };
+		CC6C3D8B3110A0D7C24F3102 /* ControlCenterView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ControlCenterView.swift"; path = "ThieftBlock/Views/ControlCenterView.swift"; sourceTree = "<group>"; };
+		CCE8A6E6DB686D5AF7A06E48 /* LiveAccessLogView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "LiveAccessLogView.swift"; path = "ThieftBlock/Views/LiveAccessLogView.swift"; sourceTree = "<group>"; };
+		812FDCF7D0DCA768D80E3052 /* VaultsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "VaultsView.swift"; path = "ThieftBlock/Views/VaultsView.swift"; sourceTree = "<group>"; };
+		C696E354C893E486A57ACC83 /* HardeningAndIdentityView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "HardeningAndIdentityView.swift"; path = "ThieftBlock/Views/HardeningAndIdentityView.swift"; sourceTree = "<group>"; };
+		69DA2821DEFCE8A677C275C2 /* RulesAndSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "RulesAndSettingsView.swift"; path = "ThieftBlock/Views/RulesAndSettingsView.swift"; sourceTree = "<group>"; };
+		CDDAD846B869BE4DD2D0D59E /* VaultCatalogTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "VaultCatalogTests.swift"; path = "ThieftBlockTests/VaultCatalogTests.swift"; sourceTree = "<group>"; };
+		2092BB5C6EE045B36E85A819 /* PolicyEngineTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "PolicyEngineTests.swift"; path = "ThieftBlockTests/PolicyEngineTests.swift"; sourceTree = "<group>"; };
+		A74B2C0C74C62D87DB116EF7 /* ProcessInterceptorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ProcessInterceptorTests.swift"; path = "ThieftBlockTests/ProcessInterceptorTests.swift"; sourceTree = "<group>"; };
+		D92EA9C16014244639ACE621 /* CredentialHardenerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CredentialHardenerTests.swift"; path = "ThieftBlockTests/CredentialHardenerTests.swift"; sourceTree = "<group>"; };
+		D28E196222D5B3195BBC86B8 /* CodeSignatureInspectorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CodeSignatureInspectorTests.swift"; path = "ThieftBlockTests/CodeSignatureInspectorTests.swift"; sourceTree = "<group>"; };
+		9EBB301207A84CCDFCEE7EB9 /* ProtectionCoordinatorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ProtectionCoordinatorTests.swift"; path = "ThieftBlockTests/ProtectionCoordinatorTests.swift"; sourceTree = "<group>"; };
+		2F8748782CDA4B44E165FD8C /* AutoStartAndQuitConfirmationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "AutoStartAndQuitConfirmationTests.swift"; path = "ThieftBlockTests/AutoStartAndQuitConfirmationTests.swift"; sourceTree = "<group>"; };
+		E524C6B865AE7C2130C71571 /* ShellAndScriptAttackTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ShellAndScriptAttackTests.swift"; path = "ThieftBlockTests/ShellAndScriptAttackTests.swift"; sourceTree = "<group>"; };
+		2551A99615A5A3FC8F5A7AF0 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; name = "Info.plist"; path = "ThieftBlock/Info.plist"; sourceTree = "<group>"; };
+		1786AE143CDC2C9522BC88DE /* ThieftBlock.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; name = "ThieftBlock.entitlements"; path = "ThieftBlock/ThieftBlock.entitlements"; sourceTree = "<group>"; };
+		E14A4D720F54FCEFB64D25F8 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; name = "Assets.xcassets"; path = "ThieftBlock/Assets.xcassets"; sourceTree = "<group>"; };
+		BD8E56B062C17F680CCB9288 /* ThieftBlock.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ThieftBlock.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		6C67110C9F17FE338FA68B1C /* ThieftBlockTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = ThieftBlockTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		68B3F04EC88505CC96D0FA1A /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		B1188C82BAED38AC6F26A6B9 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		ADCF10F76EBF2A74473E9DC4 = {
+			isa = PBXGroup;
+			children = (
+				D4BFB9C8C97D54BC405DEE02 /* ThieftBlock */,
+				1124CC491AC5EBEC45D12F44 /* ThieftBlockTests */,
+				5151B46607EBC8890D8DFCC2 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		D4BFB9C8C97D54BC405DEE02 /* ThieftBlock */ = {
+			isa = PBXGroup;
+			children = (
+				2AAE4A9E4A5CB741357DD258 /* ThieftBlockApp.swift */,
+				51343A8B3C508AE63224AD6C /* MenuBarController.swift */,
+				6D42EF18F7BCC8FAB70FCF79 /* FloatingAlertPanelController.swift */,
+				E77B3F9323B874ADFC1862B9 /* ProtectedVault.swift */,
+				F95DB9B81D813C6631907ABA /* ProcessInfoRecord.swift */,
+				7804F7E4D0A88E40432AB4CA /* AccessEvent.swift */,
+				D948C78D551F0FB7A65F7393 /* TrustRule.swift */,
+				C8AD17B69D62C45CAF1F46E9 /* AppIdentityReport.swift */,
+				9850B832D1C0B0BDF3AA9C1E /* VaultCatalog.swift */,
+				0EA39CB383C8D04DC911877D /* CodeSignatureInspector.swift */,
+				ADE9DB5CC1A60D62CF023118 /* ProcessInspector.swift */,
+				3C88B489EF87CA21E4ECD067 /* ProcessInterceptor.swift */,
+				0DF1AF91324EBB5C21F416BB /* CommandPayloadAnalyzer.swift */,
+				D1AF3F45A411B18BF84D762D /* ProcessLifecycleMonitor.swift */,
+				1A85009DA2E00A7151060BCA /* PolicyEngine.swift */,
+				FBFD447F1C3634F1BA7FF5B4 /* EndpointSecurityBridge.swift */,
+				EDD4464228B071319A50C008 /* CredentialHardener.swift */,
+				47313CA74E1040AE50E27B2A /* AutoStartManager.swift */,
+				6F58628E3779B1C64CC59E25 /* FileAccessMonitor.swift */,
+				A8E6EBFEC9767628E2F424F3 /* ProtectionCoordinator.swift */,
+				76F2FA898F305D1CE11F1324 /* Theme.swift */,
+				49C7172A5CD647673F16748E /* CriticalAlertCardView.swift */,
+				35543103B64A8A52BC626B2A /* TrayPopoverView.swift */,
+				CC6C3D8B3110A0D7C24F3102 /* ControlCenterView.swift */,
+				CCE8A6E6DB686D5AF7A06E48 /* LiveAccessLogView.swift */,
+				812FDCF7D0DCA768D80E3052 /* VaultsView.swift */,
+				C696E354C893E486A57ACC83 /* HardeningAndIdentityView.swift */,
+				69DA2821DEFCE8A677C275C2 /* RulesAndSettingsView.swift */,
+				2551A99615A5A3FC8F5A7AF0 /* Info.plist */,
+				1786AE143CDC2C9522BC88DE /* ThieftBlock.entitlements */,
+				E14A4D720F54FCEFB64D25F8 /* Assets.xcassets */,
+			);
+			name = ThieftBlock;
+			sourceTree = "<group>";
+		};
+		1124CC491AC5EBEC45D12F44 /* ThieftBlockTests */ = {
+			isa = PBXGroup;
+			children = (
+				CDDAD846B869BE4DD2D0D59E /* VaultCatalogTests.swift */,
+				2092BB5C6EE045B36E85A819 /* PolicyEngineTests.swift */,
+				A74B2C0C74C62D87DB116EF7 /* ProcessInterceptorTests.swift */,
+				D92EA9C16014244639ACE621 /* CredentialHardenerTests.swift */,
+				D28E196222D5B3195BBC86B8 /* CodeSignatureInspectorTests.swift */,
+				9EBB301207A84CCDFCEE7EB9 /* ProtectionCoordinatorTests.swift */,
+				2F8748782CDA4B44E165FD8C /* AutoStartAndQuitConfirmationTests.swift */,
+				E524C6B865AE7C2130C71571 /* ShellAndScriptAttackTests.swift */,
+			);
+			name = ThieftBlockTests;
+			sourceTree = "<group>";
+		};
+		5151B46607EBC8890D8DFCC2 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				BD8E56B062C17F680CCB9288 /* ThieftBlock.app */,
+				6C67110C9F17FE338FA68B1C /* ThieftBlockTests.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		4368976E39625BFA084914BA /* ThieftBlock */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 23746EFE221170E24101FE05 /* Build configuration list for PBXNativeTarget "ThieftBlock" */;
+			buildPhases = (
+				3BE21AA1A7F68E6B16CFBBAF /* Sources */,
+				68B3F04EC88505CC96D0FA1A /* Frameworks */,
+				D8BB450E2BB40DA2C9762689 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = ThieftBlock;
+			productName = ThieftBlock;
+			productReference = BD8E56B062C17F680CCB9288 /* ThieftBlock.app */;
+			productType = "com.apple.product-type.application";
+		};
+		7C01AB6E7C19974775B04F19 /* ThieftBlockTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 48751F087EE6031B0313610C /* Build configuration list for PBXNativeTarget "ThieftBlockTests" */;
+			buildPhases = (
+				E710C2A266E40CACBE861AD5 /* Sources */,
+				B1188C82BAED38AC6F26A6B9 /* Frameworks */,
+				662577F583CEAAC9EFED4990 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				1F80EBE7F13229A065B51DF0 /* PBXTargetDependency */,
+			);
+			name = ThieftBlockTests;
+			productName = ThieftBlockTests;
+			productReference = 6C67110C9F17FE338FA68B1C /* ThieftBlockTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		0C57031FC4366DD4032279B3 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 1600;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+					4368976E39625BFA084914BA = {
+						CreatedOnToolsVersion = 16.0;
+					};
+					7C01AB6E7C19974775B04F19 = {
+						CreatedOnToolsVersion = 16.0;
+						TestTargetID = 4368976E39625BFA084914BA;
+					};
+				};
+			};
+			buildConfigurationList = B0D3B7D22269663DD77FCD84 /* Build configuration list for PBXProject "ThieftBlock" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = ADCF10F76EBF2A74473E9DC4;
+			productRefGroup = 5151B46607EBC8890D8DFCC2 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				4368976E39625BFA084914BA /* ThieftBlock */,
+				7C01AB6E7C19974775B04F19 /* ThieftBlockTests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		D8BB450E2BB40DA2C9762689 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				1C74BC850C34132B952A2185 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		662577F583CEAAC9EFED4990 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		3BE21AA1A7F68E6B16CFBBAF /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				52AD1D86960DF28E7BE3E396 /* ThieftBlockApp.swift in Sources */,
+				30FE4CB7202D38BF9EA61E35 /* MenuBarController.swift in Sources */,
+				C74E45374D77954C523E84A2 /* FloatingAlertPanelController.swift in Sources */,
+				868EB87405032C1895485C9A /* ProtectedVault.swift in Sources */,
+				A0250069A4181337D0C22120 /* ProcessInfoRecord.swift in Sources */,
+				778719C5E4DE58C64AF00A4F /* AccessEvent.swift in Sources */,
+				0EF985FDF61F29BBC5438A69 /* TrustRule.swift in Sources */,
+				81DDA21082CAC275F706E094 /* AppIdentityReport.swift in Sources */,
+				BDFA13B847FF700BDD55B477 /* VaultCatalog.swift in Sources */,
+				6C5C081C6FCFEB9522AA47F3 /* CodeSignatureInspector.swift in Sources */,
+				33C03F6FD4D383AB6D800AF4 /* ProcessInspector.swift in Sources */,
+				C36486E1FBF230020B776659 /* ProcessInterceptor.swift in Sources */,
+				64F9F82D0894F3E26D581D9C /* CommandPayloadAnalyzer.swift in Sources */,
+				3A5122D1BF73EDEEB65AC505 /* ProcessLifecycleMonitor.swift in Sources */,
+				7C66EA4E8F33286A35B7C357 /* PolicyEngine.swift in Sources */,
+				6FF44A06DC03EF15CDA79B3A /* EndpointSecurityBridge.swift in Sources */,
+				57968E8E74B4446D4A9497EE /* CredentialHardener.swift in Sources */,
+				7B03D927249C8D2F857834BF /* AutoStartManager.swift in Sources */,
+				55FEA3B34F496173F4A2D698 /* FileAccessMonitor.swift in Sources */,
+				335C4C1150FBF44A8F81F1F7 /* ProtectionCoordinator.swift in Sources */,
+				3440B5F329C36B00AEC12474 /* Theme.swift in Sources */,
+				E400B019B0E30AA1F00F9EBE /* CriticalAlertCardView.swift in Sources */,
+				AC97D004DA1AD0FD60AC95A0 /* TrayPopoverView.swift in Sources */,
+				E7378CD868796344E94B07F7 /* ControlCenterView.swift in Sources */,
+				2FED241A1101A761D838C32B /* LiveAccessLogView.swift in Sources */,
+				98D09EC5CBFF6A8E5154C059 /* VaultsView.swift in Sources */,
+				E7954852C7C97B90CEB2E79F /* HardeningAndIdentityView.swift in Sources */,
+				88A68212575B8E85B2180B6E /* RulesAndSettingsView.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		E710C2A266E40CACBE861AD5 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A44A3BA87C829397EFA0935E /* VaultCatalogTests.swift in Sources */,
+				F660BFB4952D818EE6C7C5A0 /* PolicyEngineTests.swift in Sources */,
+				0DC7252408D03C46C52156F5 /* ProcessInterceptorTests.swift in Sources */,
+				9E997ECF300AA9DA91D8ADE3 /* CredentialHardenerTests.swift in Sources */,
+				50CB1CF879DBE67AFD05C65E /* CodeSignatureInspectorTests.swift in Sources */,
+				8778E44906A35A076DC63309 /* ProtectionCoordinatorTests.swift in Sources */,
+				6A69E31A292A387352C849CA /* AutoStartAndQuitConfirmationTests.swift in Sources */,
+				C103871192A6005740ED8926 /* ShellAndScriptAttackTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		1F80EBE7F13229A065B51DF0 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 4368976E39625BFA084914BA /* ThieftBlock */;
+			targetProxy = CD3B21FD2837272301B9318B /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		875E1E520F4BBF1B5697217F /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"DEBUG=1",
+					"$(inherited)",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = macosx;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		936AF585781FAF523363F076 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				SDKROOT = macosx;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		7381720C526BC35D192FEB07 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = ThieftBlock/ThieftBlock.entitlements;
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				COMBINE_HIDPI_IMAGES = YES;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = "";
+				ENABLE_HARDENED_RUNTIME = NO;
+				INFOPLIST_FILE = ThieftBlock/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				MARKETING_VERSION = 1.0.0;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-lEndpointSecurity",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = pro.thieftblock.macos;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				PROVISIONING_PROFILE_SPECIFIER = "";
+			};
+			name = Debug;
+		};
+		1E9E62CDCB693D3859D283A8 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = ThieftBlock/ThieftBlock.entitlements;
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				COMBINE_HIDPI_IMAGES = YES;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = 74K56878JF;
+				ENABLE_HARDENED_RUNTIME = YES;
+				INFOPLIST_FILE = ThieftBlock/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				MARKETING_VERSION = 1.0.0;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-lEndpointSecurity",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = pro.thieftblock.macos;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				PROVISIONING_PROFILE_SPECIFIER = "";
+			};
+			name = Release;
+		};
+		6C53241BCD78F3466473C2A8 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = "";
+				GENERATE_INFOPLIST_FILE = YES;
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				MARKETING_VERSION = 1.0.0;
+				PRODUCT_BUNDLE_IDENTIFIER = pro.thieftblock.macos.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				PROVISIONING_PROFILE_SPECIFIER = "";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/ThieftBlock.app/Contents/MacOS/ThieftBlock";
+			};
+			name = Debug;
+		};
+		B60BFB2DBD26BA9E09146772 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = "";
+				GENERATE_INFOPLIST_FILE = YES;
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				MARKETING_VERSION = 1.0.0;
+				PRODUCT_BUNDLE_IDENTIFIER = pro.thieftblock.macos.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				PROVISIONING_PROFILE_SPECIFIER = "";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/ThieftBlock.app/Contents/MacOS/ThieftBlock";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		B0D3B7D22269663DD77FCD84 /* Build configuration list for PBXProject "ThieftBlock" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				875E1E520F4BBF1B5697217F /* Debug */,
+				936AF585781FAF523363F076 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		23746EFE221170E24101FE05 /* Build configuration list for PBXNativeTarget "ThieftBlock" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				7381720C526BC35D192FEB07 /* Debug */,
+				1E9E62CDCB693D3859D283A8 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		48751F087EE6031B0313610C /* Build configuration list for PBXNativeTarget "ThieftBlockTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				6C53241BCD78F3466473C2A8 /* Debug */,
+				B60BFB2DBD26BA9E09146772 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 0C57031FC4366DD4032279B3 /* Project object */;
+}
