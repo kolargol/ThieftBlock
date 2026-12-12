@@ -1,0 +1,892 @@
+import AppKit
+import CryptoKit
+import Darwin
+import Foundation
+import Security
+
+// MARK: - Semantic Version & Signed Update Manifest
+
+public struct SemanticVersion: Comparable, Equatable, Sendable, CustomStringConvertible {
+    public let major: Int
+    public let minor: Int
+    public let patch: Int
+
+    public var description: String { "\(major).\(minor).\(patch)" }
+
+    public init(major: Int, minor: Int, patch: Int) {
+        self.major = major
+        self.minor = minor
+        self.patch = patch
+    }
+
+    public init?(parsing raw: String) {
+        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.hasPrefix("v") || cleaned.hasPrefix("V") {
+            cleaned.removeFirst()
+        }
+        // Strip optional pre-release/metadata suffix if present (`1.1.2-rc1` -> `1.1.2`)
+        if let dash = cleaned.firstIndex(of: "-") {
+            cleaned = String(cleaned[..<dash])
+        }
+        let parts = cleaned.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count >= 2 && parts.count <= 3 else { return nil }
+        guard let maj = Int(parts[0]), maj >= 0,
+              let min = Int(parts[1]), min >= 0 else {
+            return nil
+        }
+        let pat: Int
+        if parts.count == 3 {
+            guard let p = Int(parts[2]), p >= 0 else { return nil }
+            pat = p
+        } else {
+            pat = 0
+        }
+        self.major = maj
+        self.minor = min
+        self.patch = pat
+    }
+
+    public static func < (lhs: SemanticVersion, rhs: SemanticVersion) -> Bool {
+        if lhs.major != rhs.major { return lhs.major < rhs.major }
+        if lhs.minor != rhs.minor { return lhs.minor < rhs.minor }
+        return lhs.patch < rhs.patch
+    }
+}
+
+/// Published JSON manifest hosted at `https://saturn.onefellow.com/d/thieftblock-latest.json`.
+public struct UpdateManifest: Codable, Equatable, Sendable {
+    public var schemaVersion: Int
+    public var version: String
+    public var buildNumber: Int?
+    public var minimumSystemVersion: String?
+    public var publishedAt: String?
+    public var downloadURL: String
+    public var sha256: String
+    public var sizeBytes: Int64?
+    public var bundleIdentifier: String?
+    public var teamIdentifier: String?
+    public var releaseNotes: String?
+
+    public init(
+        schemaVersion: Int = 1,
+        version: String,
+        buildNumber: Int? = nil,
+        minimumSystemVersion: String? = "14.0",
+        publishedAt: String? = nil,
+        downloadURL: String,
+        sha256: String,
+        sizeBytes: Int64? = nil,
+        bundleIdentifier: String? = AutoUpdateSecurityPolicy.expectedBundleID,
+        teamIdentifier: String? = AutoUpdateSecurityPolicy.expectedTeamID,
+        releaseNotes: String? = nil
+    ) {
+        self.schemaVersion = schemaVersion
+        self.version = version
+        self.buildNumber = buildNumber
+        self.minimumSystemVersion = minimumSystemVersion
+        self.publishedAt = publishedAt
+        self.downloadURL = downloadURL
+        self.sha256 = sha256
+        self.sizeBytes = sizeBytes
+        self.bundleIdentifier = bundleIdentifier
+        self.teamIdentifier = teamIdentifier
+        self.releaseNotes = releaseNotes
+    }
+}
+
+public enum AutoUpdateError: LocalizedError, Equatable, Sendable {
+    case insecureTransport(String)
+    case untrustedDownloadHost(String)
+    case invalidManifest(String)
+    case incompatibleSystemVersion(required: String, current: String)
+    case downgradeOrSameVersionRejected(remote: String, current: String)
+    case downloadSizeExceeded(Int64)
+    case sha256Mismatch(expected: String, actual: String)
+    case stagingDirectoryInsecure(String)
+    case dmgMountFailed(String)
+    case appBundleNotFoundInDMG
+    case codeSignatureVerificationFailed(String)
+    case bundleMetadataReplayMismatch(expectedVersion: String, actualVersion: String)
+    case readOnlyOrTranslocatedInstallLocation(String)
+    case installationWritePermissionDenied(String)
+    case networkFailure(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .insecureTransport(let detail):
+            return "Blocked insecure update URL (HTTPS required): \(detail)"
+        case .untrustedDownloadHost(let host):
+            return "Blocked update redirect/download from unpinned host '\(host)'."
+        case .invalidManifest(let detail):
+            return "Invalid update manifest: \(detail)"
+        case .incompatibleSystemVersion(let required, let current):
+            return "Update requires macOS \(required) or newer (current: \(current))."
+        case .downgradeOrSameVersionRejected(let remote, let current):
+            return "Remote version \(remote) is not newer than installed \(current)."
+        case .downloadSizeExceeded(let bytes):
+            return "Update archive size (\(bytes) bytes) exceeds safety limit."
+        case .sha256Mismatch(let expected, let actual):
+            return "SHA-256 integrity check failed (expected \(expected.prefix(12))…, got \(actual.prefix(12))…)."
+        case .stagingDirectoryInsecure(let detail):
+            return "Insecure update staging directory rejected: \(detail)"
+        case .dmgMountFailed(let detail):
+            return "Failed to mount update disk image safely: \(detail)"
+        case .appBundleNotFoundInDMG:
+            return "ThieftBlock.app was not found inside mounted update image."
+        case .codeSignatureVerificationFailed(let detail):
+            return "Cryptographic Developer ID signature verification failed: \(detail)"
+        case .bundleMetadataReplayMismatch(let expected, let actual):
+            return "Signed bundle version (\(actual)) does not match manifest version (\(expected))."
+        case .readOnlyOrTranslocatedInstallLocation(let path):
+            return "Move ThieftBlock.app to /Applications to enable in-place auto-updates (currently at \(path))."
+        case .installationWritePermissionDenied(let dir):
+            return "Insufficient write permission on '\(dir)' for automatic swap."
+        case .networkFailure(let detail):
+            return "Update network check failed: \(detail)"
+        }
+    }
+}
+
+public enum AutoUpdateStatus: Equatable, Sendable {
+    case idle
+    case checking
+    case upToDate(checkedAt: Date)
+    case updateAvailable(version: String)
+    case downloading(version: String)
+    case verifyingSignature(version: String)
+    case deferredPendingHeldAlerts(version: String, stagedAppPath: String)
+    case readyToInstall(version: String, stagedAppPath: String)
+    case installing(version: String)
+    case error(message: String)
+
+    public var summaryText: String {
+        switch self {
+        case .idle:
+            return "Automatic updates armed (saturn.onefellow.com)."
+        case .checking:
+            return "Checking saturn.onefellow.com for signed updates…"
+        case .upToDate(let date):
+            return "Up to date (checked \(date.formatted(date: .omitted, time: .shortened)))."
+        case .updateAvailable(let ver):
+            return "New version v\(ver) available."
+        case .downloading(let ver):
+            return "Downloading ThieftBlock v\(ver)…"
+        case .verifyingSignature(let ver):
+            return "Verifying SHA-256 & Apple Developer ID signature for v\(ver)…"
+        case .deferredPendingHeldAlerts(let ver, _):
+            return "v\(ver) verified & staged — waiting for held security alerts to resolve before relaunch."
+        case .readyToInstall(let ver, _):
+            return "v\(ver) verified & ready to install."
+        case .installing(let ver):
+            return "Installing v\(ver) and restarting ThieftBlock…"
+        case .error(let msg):
+            return msg
+        }
+    }
+
+    public var pendingVersionBadge: String? {
+        switch self {
+        case .downloading(let v): return "Downloading v\(v)…"
+        case .verifyingSignature(let v): return "Verifying v\(v)…"
+        case .deferredPendingHeldAlerts(let v, _), .readyToInstall(let v, _): return "Update v\(v) Ready"
+        case .installing(let v): return "Updating to v\(v)…"
+        default: return nil
+        }
+    }
+}
+
+// MARK: - Hardened Security Policy & Pinning Constants
+
+public enum AutoUpdateSecurityPolicy {
+    public static let defaultManifestURL = URL(string: "https://saturn.onefellow.com/d/thieftblock-latest.json")!
+    public static let pinnedAllowedHosts: Set<String> = ["saturn.onefellow.com"]
+    public static let expectedBundleID = "pro.thieftblock.macos"
+    public static let expectedTeamID = "74K56878JF"
+    public static let maxManifestBytes: Int = 64 * 1024
+    public static let maxDMGBytes: Int64 = 200 * 1024 * 1024
+    public static let periodicCheckIntervalSeconds: TimeInterval = 6 * 3600 // 6 hours
+
+    /// Apple Security.framework Designated Requirement pinning:
+    /// - Anchored to Apple Root CA (`anchor apple generic`)
+    /// - Exact bundle identifier (`pro.thieftblock.app`)
+    /// - Apple Developer ID Certification Authority intermediate (`1.2.840.113635.100.6.2.6`)
+    /// - Apple Developer ID Application leaf certificate (`1.2.840.113635.100.6.1.13`)
+    /// - Exact Developer Team ID (`subject.OU = "74K56878JF"`, Zbigniew Zolkiewski)
+    public static var pinnedDeveloperIDRequirementString: String {
+        """
+        anchor apple generic \
+        and identifier "\(expectedBundleID)" \
+        and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ \
+        and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ \
+        and certificate leaf[subject.OU] = "\(expectedTeamID)"
+        """
+    }
+}
+
+// MARK: - Pinned HTTPS Redirect Guard
+
+private final class PinnedHTTPSRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    let allowedHosts: Set<String>
+
+    init(allowedHosts: Set<String>) {
+        self.allowedHosts = Set(allowedHosts.map { $0.lowercased() })
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard let targetURL = request.url,
+              targetURL.scheme?.lowercased() == "https",
+              let host = targetURL.host?.lowercased(),
+              allowedHosts.contains(host) else {
+            // Immediately abort redirect to plaintext HTTP or unpinned domain
+            task.cancel()
+            completionHandler(nil)
+            return
+        }
+        completionHandler(request)
+    }
+}
+
+// MARK: - Hardened macOS Auto-Update Engine
+
+public final class AutoUpdateManager: @unchecked Sendable {
+    public let manifestURL: URL
+    public let allowedHosts: Set<String>
+    private let stagingRootDirectory: URL
+    private let urlSession: URLSession
+    private let redirectDelegate: PinnedHTTPSRedirectDelegate
+
+    public init(
+        manifestURL: URL? = nil,
+        allowedHosts: Set<String>? = nil,
+        stagingRootDirectory: URL? = nil,
+        urlSessionConfiguration: URLSessionConfiguration? = nil
+    ) {
+        let resolvedURL: URL = {
+            if let explicit = manifestURL { return explicit }
+            if let plistStr = Bundle.main.infoDictionary?["TBUpdateManifestURL"] as? String,
+               let parsed = URL(string: plistStr) {
+                return parsed
+            }
+            return AutoUpdateSecurityPolicy.defaultManifestURL
+        }()
+        self.manifestURL = resolvedURL
+
+        var hosts = allowedHosts ?? AutoUpdateSecurityPolicy.pinnedAllowedHosts
+        if resolvedURL.scheme?.lowercased() == "https", let h = resolvedURL.host?.lowercased() {
+            hosts.insert(h)
+        }
+        self.allowedHosts = Set(hosts.map { $0.lowercased() })
+
+        let defaultStaging = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+            .appendingPathComponent("ThieftBlock/Updates", isDirectory: true)
+        self.stagingRootDirectory = stagingRootDirectory ?? defaultStaging
+
+        let delegate = PinnedHTTPSRedirectDelegate(allowedHosts: self.allowedHosts)
+        self.redirectDelegate = delegate
+
+        let config = urlSessionConfiguration ?? {
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+            cfg.urlCache = nil
+            cfg.httpCookieStorage = nil
+            cfg.httpShouldSetCookies = false
+            cfg.tlsMinimumSupportedProtocolVersion = .TLSv12
+            cfg.timeoutIntervalForRequest = 30
+            cfg.timeoutIntervalForResource = 300
+            return cfg
+        }()
+        self.urlSession = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+    }
+
+    // MARK: - 1. Manifest Validation & Version Comparison
+
+    public func validateEndpointURL(_ url: URL) throws {
+        guard url.scheme?.lowercased() == "https" else {
+            throw AutoUpdateError.insecureTransport(url.absoluteString)
+        }
+        guard let host = url.host?.lowercased(), !host.isEmpty, allowedHosts.contains(host) else {
+            throw AutoUpdateError.untrustedDownloadHost(url.host ?? "unknown")
+        }
+    }
+
+    public func parseAndValidateManifest(
+        data: Data,
+        currentVersion: String,
+        currentBuild: Int,
+        currentOSVersion: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion
+    ) throws -> (manifest: UpdateManifest, isNewer: Bool) {
+        guard !data.isEmpty, data.count <= AutoUpdateSecurityPolicy.maxManifestBytes else {
+            throw AutoUpdateError.invalidManifest("Manifest payload size (\(data.count) bytes) is invalid.")
+        }
+
+        let manifest: UpdateManifest
+        do {
+            manifest = try JSONDecoder().decode(UpdateManifest.self, from: data)
+        } catch {
+            throw AutoUpdateError.invalidManifest(error.localizedDescription)
+        }
+
+        guard let remoteSemver = SemanticVersion(parsing: manifest.version) else {
+            throw AutoUpdateError.invalidManifest("Malformed semantic version '\(manifest.version)'.")
+        }
+        guard let installedSemver = SemanticVersion(parsing: currentVersion) else {
+            throw AutoUpdateError.invalidManifest("Malformed installed version '\(currentVersion)'.")
+        }
+
+        // Validate pinned bundle ID & Team ID in manifest if specified
+        if let bundleID = manifest.bundleIdentifier, bundleID != AutoUpdateSecurityPolicy.expectedBundleID {
+            throw AutoUpdateError.invalidManifest("Unexpected bundleIdentifier '\(bundleID)'.")
+        }
+        if let teamID = manifest.teamIdentifier, teamID != AutoUpdateSecurityPolicy.expectedTeamID {
+            throw AutoUpdateError.invalidManifest("Unexpected teamIdentifier '\(teamID)'.")
+        }
+
+        // Validate 64-character hex SHA-256 digest
+        let normalizedSHA = manifest.sha256.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard normalizedSHA.count == 64,
+              normalizedSHA.unicodeScalars.allSatisfy({
+                  ($0.value >= 48 && $0.value <= 57) || ($0.value >= 97 && $0.value <= 102)
+              }) else {
+            throw AutoUpdateError.invalidManifest("Manifest sha256 must be a 64-character hex digest.")
+        }
+
+        // Validate download URL transport, host pinning & .dmg suffix
+        guard let dlURL = URL(string: manifest.downloadURL) else {
+            throw AutoUpdateError.invalidManifest("Malformed downloadURL.")
+        }
+        try validateEndpointURL(dlURL)
+        guard dlURL.path.lowercased().hasSuffix(".dmg") else {
+            throw AutoUpdateError.invalidManifest("Update downloadURL must point to a signed .dmg disk image.")
+        }
+
+        if let size = manifest.sizeBytes {
+            guard size > 0, size <= AutoUpdateSecurityPolicy.maxDMGBytes else {
+                throw AutoUpdateError.downloadSizeExceeded(size)
+            }
+        }
+
+        // Validate minimum macOS version if specified
+        if let minOSStr = manifest.minimumSystemVersion, !minOSStr.isEmpty,
+           let minOS = SemanticVersion(parsing: minOSStr) {
+            let curOS = SemanticVersion(
+                major: currentOSVersion.majorVersion,
+                minor: currentOSVersion.minorVersion,
+                patch: currentOSVersion.patchVersion
+            )
+            if curOS < minOS {
+                throw AutoUpdateError.incompatibleSystemVersion(
+                    required: minOS.description,
+                    current: curOS.description
+                )
+            }
+        }
+
+        // Strict monotonic version comparison (blocks downgrades & same-build replays)
+        let isNewer: Bool
+        if remoteSemver > installedSemver {
+            isNewer = true
+        } else if remoteSemver == installedSemver,
+                  let remoteBuild = manifest.buildNumber,
+                  remoteBuild > currentBuild {
+            isNewer = true
+        } else {
+            isNewer = false
+        }
+
+        var normalizedManifest = manifest
+        normalizedManifest.sha256 = normalizedSHA
+        return (normalizedManifest, isNewer)
+    }
+
+    public func fetchLatestManifest(
+        currentVersion: String,
+        currentBuild: Int
+    ) async throws -> (manifest: UpdateManifest, isNewer: Bool) {
+        try validateEndpointURL(manifestURL)
+
+        var request = URLRequest(url: manifestURL)
+        request.httpMethod = "GET"
+        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("ThieftBlock/\(currentVersion) (macOS)", forHTTPHeaderField: "User-Agent")
+
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await urlSession.data(for: request)
+        } catch {
+            throw AutoUpdateError.networkFailure(error.localizedDescription)
+        }
+
+        if let http = response as? HTTPURLResponse {
+            if let finalURL = http.url {
+                try validateEndpointURL(finalURL)
+            }
+            guard (200...299).contains(http.statusCode) else {
+                throw AutoUpdateError.networkFailure("HTTP \(http.statusCode) fetching update manifest.")
+            }
+        }
+
+        return try parseAndValidateManifest(
+            data: data,
+            currentVersion: currentVersion,
+            currentBuild: currentBuild
+        )
+    }
+
+    // MARK: - 2. Secure `0700` Staging, SHA-256 Verification & Cryptographic `SecRequirement` Check
+
+    /// Creates and verifies an owner-only (`0700`, non-symlink) staging session directory under `Application Support/ThieftBlock/Updates/`.
+    public func createSecureStagingSessionDirectory() throws -> URL {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: stagingRootDirectory.path) {
+            try fm.createDirectory(
+                at: stagingRootDirectory,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+        }
+        _ = chmod(stagingRootDirectory.path, 0o700)
+
+        let sessionDir = stagingRootDirectory.appendingPathComponent("session-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(
+            at: sessionDir,
+            withIntermediateDirectories: false,
+            attributes: [.posixPermissions: 0o700]
+        )
+        try Self.verifySecureOwnedDirectory(atPath: sessionDir.path)
+        return sessionDir
+    }
+
+    public static func verifySecureOwnedDirectory(atPath path: String) throws {
+        var st = stat()
+        guard lstat(path, &st) == 0 else {
+            throw AutoUpdateError.stagingDirectoryInsecure("Cannot lstat '\(path)'.")
+        }
+        guard (st.st_mode & S_IFMT) == S_IFDIR else {
+            throw AutoUpdateError.stagingDirectoryInsecure("'\(path)' is a symlink or non-directory.")
+        }
+        guard st.st_uid == getuid() else {
+            throw AutoUpdateError.stagingDirectoryInsecure("'\(path)' is not owned by current UID.")
+        }
+        guard (st.st_mode & 0o077) == 0 else {
+            throw AutoUpdateError.stagingDirectoryInsecure("'\(path)' has group/world permissions (\(String(st.st_mode & 0o777, radix: 8))).")
+        }
+    }
+
+    public static func verifyFileSHA256(atPath path: String, expectedHex: String, expectedSizeBytes: Int64? = nil) throws {
+        var st = stat()
+        guard lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            throw AutoUpdateError.stagingDirectoryInsecure("Staged archive '\(path)' is not a regular file.")
+        }
+        if st.st_size > AutoUpdateSecurityPolicy.maxDMGBytes {
+            throw AutoUpdateError.downloadSizeExceeded(st.st_size)
+        }
+        if let expectedSize = expectedSizeBytes, expectedSize > 0, st.st_size != expectedSize {
+            throw AutoUpdateError.invalidManifest("Downloaded DMG size (\(st.st_size) B) != manifest sizeBytes (\(expectedSize) B).")
+        }
+        guard let actualHex = CodeSignatureInspector.sha256Hex(forFileAt: path)?.lowercased() else {
+            throw AutoUpdateError.stagingDirectoryInsecure("Unable to compute SHA-256 of '\(path)'.")
+        }
+        let cleanExpected = expectedHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard actualHex == cleanExpected else {
+            throw AutoUpdateError.sha256Mismatch(expected: cleanExpected, actual: actualHex)
+        }
+    }
+
+    /// Performs deep, strict `Security.framework` cryptographic validation of a staged `.app` bundle against
+    /// `requirementString` (defaulting to Apple Root CA + Developer ID Application + Team ID `74K56878JF` + Bundle ID `pro.thieftblock.app`),
+    /// and verifies `Info.plist` version metadata matches `manifest` to defeat old-version replay attacks.
+    public static func verifyStagedAppBundle(
+        at appBundleURL: URL,
+        expectedVersion: String,
+        expectedBuildNumber: Int?,
+        requirementString: String = AutoUpdateSecurityPolicy.pinnedDeveloperIDRequirementString
+    ) throws {
+        var st = stat()
+        guard lstat(appBundleURL.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else {
+            throw AutoUpdateError.codeSignatureVerificationFailed("Bundle at '\(appBundleURL.path)' is missing or is a symlink.")
+        }
+
+        var staticCode: SecStaticCode?
+        let createStatus = SecStaticCodeCreateWithPath(appBundleURL as CFURL, [], &staticCode)
+        guard createStatus == errSecSuccess, let code = staticCode else {
+            throw AutoUpdateError.codeSignatureVerificationFailed("SecStaticCodeCreateWithPath failed (\(createStatus)).")
+        }
+
+        var requirement: SecRequirement?
+        let reqStatus = SecRequirementCreateWithString(requirementString as CFString, [], &requirement)
+        guard reqStatus == errSecSuccess, let compiledReq = requirement else {
+            throw AutoUpdateError.codeSignatureVerificationFailed("Failed to compile SecRequirement (\(reqStatus)).")
+        }
+
+        let strictFlags = SecCSFlags(rawValue:
+            kSecCSCheckAllArchitectures
+            | kSecCSCheckNestedCode
+            | kSecCSStrictValidate
+        )
+        var cfError: Unmanaged<CFError>?
+        let validStatus = SecStaticCodeCheckValidityWithErrors(code, strictFlags, compiledReq, &cfError)
+        if validStatus != errSecSuccess {
+            let errDetail: String
+            if let err = cfError?.takeRetainedValue() {
+                errDetail = (CFErrorCopyDescription(err) as String?) ?? "OSStatus \(validStatus)"
+            } else {
+                errDetail = "OSStatus \(validStatus)"
+            }
+            throw AutoUpdateError.codeSignatureVerificationFailed(errDetail)
+        }
+
+        // Anti-replay check: Info.plist is cryptographically sealed by CodeResources under kSecCSStrictValidate.
+        // Verify its version & build actually match the manifest so an older signed DMG cannot be replayed as a newer release!
+        let infoPlistURL = appBundleURL.appendingPathComponent("Contents/Info.plist")
+        guard let plistData = try? Data(contentsOf: infoPlistURL),
+              let plist = try? PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any],
+              let bundleShortVer = plist["CFBundleShortVersionString"] as? String,
+              let bundleSemver = SemanticVersion(parsing: bundleShortVer),
+              let manifestSemver = SemanticVersion(parsing: expectedVersion) else {
+            throw AutoUpdateError.codeSignatureVerificationFailed("Missing or unreadable Contents/Info.plist in staged bundle.")
+        }
+
+        guard bundleSemver == manifestSemver else {
+            throw AutoUpdateError.bundleMetadataReplayMismatch(
+                expectedVersion: expectedVersion,
+                actualVersion: bundleShortVer
+            )
+        }
+
+        if let expectedBuild = expectedBuildNumber,
+           let rawBuildStr = plist["CFBundleVersion"] as? String,
+           let actualBuild = Int(rawBuildStr),
+           actualBuild < expectedBuild {
+            throw AutoUpdateError.bundleMetadataReplayMismatch(
+                expectedVersion: "\(expectedVersion) (\(expectedBuild))",
+                actualVersion: "\(bundleShortVer) (\(actualBuild))"
+            )
+        }
+    }
+
+    // MARK: - 3. Download, Mount Read-Only DMG, Copy & Verify Staged `.app`
+
+    public func downloadAndStageVerifiedUpdate(
+        manifest: UpdateManifest,
+        currentVersion: String,
+        currentBuild: Int,
+        onPhaseChange: (@Sendable (AutoUpdateStatus) -> Void)? = nil
+    ) async throws -> (stagedAppURL: URL, sessionDir: URL) {
+        // Re-verify anti-downgrade & URL pinning before starting download
+        guard let remoteSemver = SemanticVersion(parsing: manifest.version),
+              let currentSemver = SemanticVersion(parsing: currentVersion) else {
+            throw AutoUpdateError.invalidManifest("Invalid semantic version string.")
+        }
+        let isNewer = (remoteSemver > currentSemver)
+            || (remoteSemver == currentSemver && (manifest.buildNumber ?? 0) > currentBuild)
+        guard isNewer else {
+            throw AutoUpdateError.downgradeOrSameVersionRejected(
+                remote: manifest.version,
+                current: currentVersion
+            )
+        }
+
+        guard let downloadURL = URL(string: manifest.downloadURL) else {
+            throw AutoUpdateError.invalidManifest("Malformed downloadURL.")
+        }
+        try validateEndpointURL(downloadURL)
+
+        pruneStaleUpdateSessions()
+        let sessionDir = try createSecureStagingSessionDirectory()
+        let dmgURL = sessionDir.appendingPathComponent("update.dmg")
+        let mountPointURL = sessionDir.appendingPathComponent("mnt", isDirectory: true)
+        let stagedContainerURL = sessionDir.appendingPathComponent("Staged", isDirectory: true)
+        let stagedAppURL = stagedContainerURL.appendingPathComponent("ThieftBlock.app", isDirectory: true)
+
+        do {
+            onPhaseChange?(.downloading(version: manifest.version))
+
+            var request = URLRequest(url: downloadURL)
+            request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+            let (tempDownloadedURL, response) = try await urlSession.download(for: request)
+
+            if let http = response as? HTTPURLResponse {
+                if let finalURL = http.url {
+                    try validateEndpointURL(finalURL)
+                }
+                guard (200...299).contains(http.statusCode) else {
+                    throw AutoUpdateError.networkFailure("HTTP \(http.statusCode) downloading DMG.")
+                }
+            }
+
+            let fm = FileManager.default
+            if fm.fileExists(atPath: dmgURL.path) {
+                try fm.removeItem(at: dmgURL)
+            }
+            try fm.moveItem(at: tempDownloadedURL, to: dmgURL)
+            _ = chmod(dmgURL.path, 0o600)
+
+            // Gate 1: Verify exact SHA-256 & byte size BEFORE touching hdiutil
+            onPhaseChange?(.verifyingSignature(version: manifest.version))
+            try Self.verifyFileSHA256(
+                atPath: dmgURL.path,
+                expectedHex: manifest.sha256,
+                expectedSizeBytes: manifest.sizeBytes
+            )
+
+            // Gate 2: Mount read-only, non-browsable, noautoopen inside our 0700 session directory
+            try fm.createDirectory(at: mountPointURL, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            try fm.createDirectory(at: stagedContainerURL, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+
+            try Self.attachReadOnlyDMG(dmgPath: dmgURL.path, mountPointPath: mountPointURL.path)
+            defer {
+                Self.detachDMG(mountPointPath: mountPointURL.path)
+                try? fm.removeItem(at: dmgURL)
+            }
+
+            let mountedAppURL = mountPointURL.appendingPathComponent("ThieftBlock.app", isDirectory: true)
+            var mountedStat = stat()
+            guard lstat(mountedAppURL.path, &mountedStat) == 0,
+                  (mountedStat.st_mode & S_IFMT) == S_IFDIR else {
+                throw AutoUpdateError.appBundleNotFoundInDMG
+            }
+
+            // Copy bundle out of the mounted volume into our private 0700 APFS directory BEFORE signature verification
+            // so zero TOCTOU modification is possible between verification and installation!
+            try Self.copyAppBundleWithDitto(from: mountedAppURL.path, to: stagedAppURL.path)
+
+            // Gate 3: Strict Apple Developer ID (`74K56878JF`) + Bundle ID (`pro.thieftblock.app`) + Info.plist anti-replay check
+            try Self.verifyStagedAppBundle(
+                at: stagedAppURL,
+                expectedVersion: manifest.version,
+                expectedBuildNumber: manifest.buildNumber
+            )
+
+            // Clear quarantine xattr ONLY after Apple Developer ID signature & SHA-256 verification succeeded
+            removexattr(stagedAppURL.path, "com.apple.quarantine", 0)
+            Self.stripQuarantineRecursively(atPath: stagedAppURL.path)
+
+            return (stagedAppURL, sessionDir)
+        } catch {
+            try? FileManager.default.removeItem(at: sessionDir)
+            throw error
+        }
+    }
+
+    // MARK: - 4. Safe Atomic Bundle Replacement & Detached Relaunch
+
+    public static func validateTargetInstallBundleURL(_ currentAppURL: URL) throws {
+        let path = currentAppURL.standardizedFileURL.path
+        guard path.hasSuffix(".app") else {
+            throw AutoUpdateError.readOnlyOrTranslocatedInstallLocation(path)
+        }
+        // Refuse to overwrite a read-only mounted DMG (`/Volumes/...`), App Translocation mount, or Xcode DerivedData build
+        if path.hasPrefix("/Volumes/")
+            || path.contains("/AppTranslocation/")
+            || path.contains("/DerivedData/")
+            || path.contains("/ThieftBlockDerivedData/") {
+            throw AutoUpdateError.readOnlyOrTranslocatedInstallLocation(path)
+        }
+
+        let parentDir = currentAppURL.deletingLastPathComponent().path
+        guard FileManager.default.isWritableFile(atPath: parentDir) else {
+            throw AutoUpdateError.installationWritePermissionDenied(parentDir)
+        }
+    }
+
+    /// Atomically stages the verified update next to the live `.app` bundle on the target volume, re-verifies its
+    /// cryptographic Developer ID signature in place, spawns a rollback-safe positional-arg swap & relaunch helper,
+    /// and invokes `triggerCleanTermination()` so ThieftBlock restarts seamlessly into the new version.
+    public func installVerifiedStagedAppAndRelaunch(
+        stagedAppURL: URL,
+        manifest: UpdateManifest,
+        targetAppURL: URL = Bundle.main.bundleURL,
+        triggerCleanTermination: @MainActor () -> Void
+    ) async throws {
+        try Self.validateTargetInstallBundleURL(targetAppURL)
+
+        // Re-verify staged bundle immediately prior to swap
+        try Self.verifyStagedAppBundle(
+            at: stagedAppURL,
+            expectedVersion: manifest.version,
+            expectedBuildNumber: manifest.buildNumber
+        )
+
+        let fm = FileManager.default
+        let targetStandardURL = targetAppURL.standardizedFileURL
+        let parentDirURL = targetStandardURL.deletingLastPathComponent()
+        let swapToken = UUID().uuidString.prefix(8)
+        let adjacentTempAppURL = parentDirURL.appendingPathComponent(".ThieftBlock-update-\(swapToken).app", isDirectory: true)
+        let adjacentBackupAppURL = parentDirURL.appendingPathComponent(".ThieftBlock-backup-\(swapToken).app", isDirectory: true)
+
+        if fm.fileExists(atPath: adjacentTempAppURL.path) {
+            try? fm.removeItem(at: adjacentTempAppURL)
+        }
+
+        // Copy onto target filesystem (e.g. `/Applications/.ThieftBlock-update-XXXX.app`) so `mv` swap is atomic on APFS
+        try Self.copyAppBundleWithDitto(from: stagedAppURL.path, to: adjacentTempAppURL.path)
+        Self.stripQuarantineRecursively(atPath: adjacentTempAppURL.path)
+
+        do {
+            try Self.verifyStagedAppBundle(
+                at: adjacentTempAppURL,
+                expectedVersion: manifest.version,
+                expectedBuildNumber: manifest.buildNumber
+            )
+        } catch {
+            try? fm.removeItem(at: adjacentTempAppURL)
+            throw error
+        }
+
+        // Spawn detached POSIX swapper using strictly positional `$1..$5` parameters (zero shell path-interpolation risk).
+        // Waits up to 15s for our PID to exit cleanly, swaps new bundle into place with automatic backup rollback on error,
+        // cleans up staging directory, and relaunches ThieftBlock.
+        let currentPID = String(getpid())
+        let sessionDirPath = stagedAppURL.deletingLastPathComponent().deletingLastPathComponent().path
+        let swapScript = """
+        pid="$1"
+        new_app="$2"
+        target_app="$3"
+        backup_app="$4"
+        stage_dir="$5"
+        ticks=0
+        while /bin/kill -0 "$pid" 2>/dev/null && [ "$ticks" -lt 75 ]; do
+          /bin/sleep 0.2
+          ticks=$((ticks + 1))
+        done
+        /bin/rm -rf "$backup_app" 2>/dev/null || true
+        if [ -d "$target_app" ]; then
+          if ! /bin/mv "$target_app" "$backup_app"; then
+            /bin/rm -rf "$new_app" 2>/dev/null || true
+            exit 1
+          fi
+        fi
+        if /bin/mv "$new_app" "$target_app"; then
+          /bin/rm -rf "$backup_app" "$stage_dir" 2>/dev/null || true
+          /usr/bin/open -a "$target_app"
+        else
+          /bin/mv "$backup_app" "$target_app" 2>/dev/null || true
+          /bin/rm -rf "$new_app" 2>/dev/null || true
+          exit 1
+        fi
+        """
+
+        let helper = Process()
+        helper.executableURL = URL(fileURLWithPath: "/bin/sh")
+        helper.arguments = [
+            "-c",
+            swapScript,
+            "thieftblock-updater",
+            currentPID,
+            adjacentTempAppURL.path,
+            targetStandardURL.path,
+            adjacentBackupAppURL.path,
+            sessionDirPath
+        ]
+        helper.standardInput = FileHandle.nullDevice
+        helper.standardOutput = FileHandle.nullDevice
+        helper.standardError = FileHandle.nullDevice
+
+        do {
+            try helper.run()
+        } catch {
+            try? fm.removeItem(at: adjacentTempAppURL)
+            throw AutoUpdateError.installationWritePermissionDenied(error.localizedDescription)
+        }
+
+        await MainActor.run {
+            triggerCleanTermination()
+        }
+    }
+
+    public func pruneStaleUpdateSessions() {
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(
+            at: stagingRootDirectory,
+            includingPropertiesForKeys: [.creationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return
+        }
+        let cutoff = Date().addingTimeInterval(-3600)
+        for entry in entries where entry.lastPathComponent.hasPrefix("session-") {
+            let created = (try? entry.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
+            if created < cutoff {
+                Self.detachDMG(mountPointPath: entry.appendingPathComponent("mnt").path)
+                try? fm.removeItem(at: entry)
+            }
+        }
+    }
+
+    // MARK: - Subprocess Helpers (`hdiutil`, `ditto`, Quarantine Cleanup)
+
+    private static func attachReadOnlyDMG(dmgPath: String, mountPointPath: String) throws {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
+        proc.arguments = [
+            "attach",
+            dmgPath,
+            "-mountpoint", mountPointPath,
+            "-readonly",
+            "-nobrowse",
+            "-noautoopen",
+            "-quiet"
+        ]
+        let errPipe = Pipe()
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = errPipe
+        try proc.run()
+        proc.waitUntilExit()
+
+        guard proc.terminationStatus == 0 else {
+            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            let errMsg = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "exit \(proc.terminationStatus)"
+            throw AutoUpdateError.dmgMountFailed(errMsg)
+        }
+    }
+
+    private static func detachDMG(mountPointPath: String) {
+        guard FileManager.default.fileExists(atPath: mountPointPath) else { return }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
+        proc.arguments = ["detach", mountPointPath, "-force", "-quiet"]
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        try? proc.run()
+        proc.waitUntilExit()
+    }
+
+    private static func copyAppBundleWithDitto(from srcPath: String, to dstPath: String) throws {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+        proc.arguments = [srcPath, dstPath]
+        let errPipe = Pipe()
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = errPipe
+        try proc.run()
+        proc.waitUntilExit()
+
+        guard proc.terminationStatus == 0 else {
+            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            let errMsg = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "ditto exit \(proc.terminationStatus)"
+            throw AutoUpdateError.stagingDirectoryInsecure(errMsg)
+        }
+    }
+
+    private static func stripQuarantineRecursively(atPath bundlePath: String) {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
+        proc.arguments = ["-dr", "com.apple.quarantine", bundlePath]
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        try? proc.run()
+        proc.waitUntilExit()
+    }
+}
