@@ -224,6 +224,7 @@ final class ProtectionCoordinatorTests: XCTestCase {
                 reason: "Verified signed owner"
             ))
         }
+
         feed.append(AccessEvent(
             timestamp: now,
             actor: protonHelper,
@@ -321,6 +322,24 @@ final class ProtectionCoordinatorTests: XCTestCase {
         } else {
             XCTFail("User-resolved alert event must remain ungrouped")
         }
+    }
+
+    func testRotatingAllowedSegmentsDeduplicateOnlyAfterPolicyAndRuleAccounting() {
+        let coordinator = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: tempRoot, autoStartMonitoring: false)
+        let actor = ProcessInfoRecord(pid: 888_111, executablePath: "/fixture/reader")
+        var event = AccessEvent(actor: actor, vaultID: "browser.chrome", vaultName: "Chrome", vaultCategory: .browser,
+                                touchedPath: "/fixture/leveldb/0001.ldb", verdict: .allowed, threatKind: .trustedRule, reason: "Approved")
+        let rule = TrustRule(executablePath: actor.executablePath, processName: actor.processName, action: .allow, remainingUses: 2)
+        coordinator.trustRules = [rule]
+        coordinator.ingestDetectedEvent(event, matchedRuleID: rule.id)
+        event.touchedPath = "/fixture/leveldb/0002.ldb"
+        coordinator.ingestDetectedEvent(event, matchedRuleID: rule.id)
+        XCTAssertTrue(coordinator.trustRules.isEmpty)
+        XCTAssertEqual(coordinator.accessLog.count, 1)
+        event.verdict = .stopped
+        coordinator.ingestDetectedEvent(event)
+        XCTAssertEqual(coordinator.accessLog.first?.verdict, .stopped)
+        XCTAssertEqual(coordinator.accessLog.count, 2)
     }
 
     func testControlCenterWindowCenteringAndCustomSizePreservation() {

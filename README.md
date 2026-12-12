@@ -41,6 +41,8 @@
 
 ## Installation & Permissions
 
+The descriptor scanner evaluates each newly observed open against current policy. Duplicate allowed entries are grouped only after evaluation; a previous allow is not an authorization cache.
+
 1. Download `ThieftBlock-<VERSION>-macOS.dmg` from **Releases** (or build locally below) and drag **ThieftBlock.app** to `/Applications`.
 2. Launch **ThieftBlock.app**—its shield icon appears in the top-right macOS Menu Bar.
 3. *(Recommended)* Grant **Full Disk Access** in **System Settings → Privacy & Security → Full Disk Access** so ThieftBlock can monitor TCC-protected vaults such as `~/Library/Safari`, `~/Library/Messages`, and `Apple Notes`.

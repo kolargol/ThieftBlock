@@ -53,8 +53,6 @@ public final class FileAccessMonitor: @unchecked Sendable {
     /// Tracks active `(pid|canonicalPath)` file descriptors currently open so an unclosed FD
     /// (including FDs held open by long-running browsers or SIGSTOP-frozen processes) triggers ONLY on rising edge.
     private var activeOpenProcessFiles: Set<String> = []
-    /// Cooldown for allowed owner re-opens so routine background SQLite transactions don't flood the live log.
-    private var allowedReopenCooldown: [String: Date] = [:]
     private var seenCLIEvents: Set<Int32> = []
     private var isRunning = false
 
@@ -95,7 +93,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
 
         monitorQueue.async { [weak self] in
             guard let self else { return }
-            self.stopLocked(preserveCooldowns: true)
+            self.stopLocked()
             self.isRunning = true
             self.hasFullDiskAccess = Self.probeFullDiskAccess(homeDirectory: homeDirectory)
             self.updateWatchedPathsLocked(vaults: vaults, homeDirectory: homeDirectory, onDetection: onDetection)
@@ -172,13 +170,13 @@ public final class FileAccessMonitor: @unchecked Sendable {
 
     public func stop() {
         monitorQueue.sync {
-            stopLocked(preserveCooldowns: false)
+            stopLocked()
         }
     }
 
     // MARK: - Internal Monitoring Mechanics
 
-    private func stopLocked(preserveCooldowns: Bool = false) {
+    private func stopLocked() {
         isRunning = false
         vnodeScanScheduled = false
         scanTimer?.cancel()
@@ -195,10 +193,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
         endpointSecurityStatus = .disabled
         pidStateCache.removeAll()
         knownOtherUIDPIDs.removeAll()
-        if !preserveCooldowns {
-            activeOpenProcessFiles.removeAll()
-            allowedReopenCooldown.removeAll()
-        }
+        activeOpenProcessFiles.removeAll()
         seenCLIEvents.removeAll()
     }
 
@@ -251,6 +246,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
         watchedCPrefixes = ProcessInspector.buildWatchedCPrefixes(from: prefixes)
         // Force a fresh FD pass across all user PIDs whenever the set of watched vault prefixes changes
         pidStateCache.removeAll()
+        activeOpenProcessFiles.removeAll()
     }
 
     private func attachVNodeWatcherLocked(path: String, onDetection: @escaping DetectionCallback) {
@@ -294,11 +290,6 @@ public final class FileAccessMonitor: @unchecked Sendable {
         guard isRunning, !watchedPrefixes.isEmpty else { return }
         lastScanUptimeNS = DispatchTime.now().uptimeNanoseconds
         scanTickCounter &+= 1
-
-        let now = Date()
-        if allowedReopenCooldown.count > 512 {
-            allowedReopenCooldown = allowedReopenCooldown.filter { now.timeIntervalSince($0.value) < 900.0 }
-        }
 
         // Periodically refresh active `SSH_AUTH_SOCK` sockets (~14s) in case `ssh-agent` or `gpg-agent --enable-ssh` started mid-session
         if sshVaultEnabled && (scanTickCounter & 15) == 0 {
@@ -411,25 +402,17 @@ public final class FileAccessMonitor: @unchecked Sendable {
                     }
 
                     // Rising-edge trigger only: skip if this PID already held this canonical file open in previous tick
-                    if activeOpenProcessFiles.contains(openKey) {
+                    if sameProcessInstance && activeOpenProcessFiles.contains(openKey) {
                         continue
                     }
 
-                    // Suppress noisy close+reopen churn for already-verified allowed owner reads within 15m
-                    // Keyed by executablePath (rather than transient XPC PID) so short-lived Apple XPC helpers don't spam the log.
                     if inspectedActor == nil {
                         inspectedActor = processInspector.inspectProcess(pid: pid)
                     }
                     if let actor = inspectedActor {
-                        let cooldownPath = Self.normalizedAllowedCooldownPath(normPath)
-                        let cooldownKey = "\(actor.executablePath)|\(cooldownPath)"
-                        if let lastAllowed = allowedReopenCooldown[cooldownKey], now.timeIntervalSince(lastAllowed) < 900.0 {
-                            self.lifecycleMonitor.recordHandledPathAccess(normPath)
-                            continue
-                        }
                         self.lifecycleMonitor.recordHandledPathAccess(normPath)
                         let isAgentSock = ProcessInspector.isSSHAgentSocketPath(normPath, homeDirectory: self.activeHomeDirectory)
-                        let wasAllowed = onDetection(
+                        _ = onDetection(
                             actor,
                             normPath,
                             isAgentSock ? "connects" : "reads",
@@ -437,9 +420,6 @@ public final class FileAccessMonitor: @unchecked Sendable {
                             false,
                             nil
                         )
-                        if wasAllowed {
-                            allowedReopenCooldown[cooldownKey] = now
-                        }
                     }
                 }
             }
@@ -502,7 +482,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
     }
 
     /// Normalizes high-churn rotating filenames (LevelDB `.ldb`/`.log` compaction segments and Keychain `.flXXXXXXXX` lockfiles)
-    /// strictly for the verified-owner `allowedReopenCooldown` key so routine owner compactions don't flood the 500-event log.
+    /// for presentation only, never for deciding whether to evaluate policy.
     public static func normalizedAllowedCooldownPath(_ normPath: String) -> String {
         let last = ProcessInspector.fastLastPathComponent(normPath)
         guard !last.isEmpty, let slashIdx = normPath.lastIndex(of: "/") else {

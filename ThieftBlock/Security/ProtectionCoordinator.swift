@@ -522,7 +522,7 @@ public final class ProtectionCoordinator: ObservableObject {
                     && existing.actor.pid == event.actor.pid
                     && existing.vaultID == event.vaultID
                     && abs(event.timestamp.timeIntervalSince(existing.timestamp)) < 3.0
-                    && (existing.touchedPath == event.touchedPath
+                    && (FileAccessMonitor.normalizedAllowedCooldownPath(existing.touchedPath) == FileAccessMonitor.normalizedAllowedCooldownPath(event.touchedPath)
                         || existing.detectionLayer == "CLI Guard"
                         || event.detectionLayer == "CLI Guard")
             }
