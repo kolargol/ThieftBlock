@@ -2,11 +2,27 @@ import Darwin
 import Foundation
 
 public enum InterceptOutcome: Equatable, Sendable {
-    case held
+    case held(UUID)
     case stopped
     case resumed
     case processAlreadyExited
     case permissionDenied(Int32)
+    case protectedProcess
+    case identityUnavailable
+    case targetChanged
+    case notHeld
+
+    var failureDescription: String? {
+        switch self {
+        case .held, .stopped, .resumed: return nil
+        case .processAlreadyExited: return "process already exited"
+        case .permissionDenied(let code): return "signal failed (errno \(code))"
+        case .protectedProcess: return "protected process; no signal sent"
+        case .identityUnavailable: return "could not verify live identity; no signal sent"
+        case .targetChanged: return "target changed; no signal sent"
+        case .notHeld: return "no matching hold; no signal sent"
+        }
+    }
 }
 
 /// Real macOS POSIX process interceptor that freezes (`SIGSTOP`), resumes (`SIGCONT`),
@@ -15,7 +31,13 @@ public final class ProcessInterceptor: @unchecked Sendable {
     public static let shared = ProcessInterceptor()
 
     private let lock = NSLock()
-    private var heldPIDs: Set<Int32> = []
+    private let sendSignal: (Int32, Int32) -> Int32?
+    private struct Identity: Equatable {
+        let path: String
+        let startSeconds: UInt64
+        let startMicroseconds: UInt64
+    }
+    private var holds: [Int32: (identity: Identity, id: UUID)] = [:]
 
     /// Critical system processes that must never be signaled even if misconfigured.
     private static let protectedSystemNames: Set<String> = [
@@ -33,26 +55,50 @@ public final class ProcessInterceptor: @unchecked Sendable {
         "backupd", "backupd-helper", "syspolicyd"
     ]
 
-    public init() {}
+    public convenience init() {
+        self.init { pid, number in kill(pid, number) == 0 ? nil : errno }
+    }
 
-    public func isSafeToSignal(pid: Int32, processName: String) -> Bool {
-        guard pid > 1, pid != getpid() else { return false }
-        if Self.protectedSystemNames.contains(processName) {
-            return false
+    init(sendSignal: @escaping (Int32, Int32) -> Int32?) {
+        self.sendSignal = sendSignal
+    }
+
+    static func isProtectedExecutable(_ path: String) -> Bool {
+        let name = ProcessInspector.fastLastPathComponent(path)
+        guard protectedSystemNames.contains(name) else { return false }
+        // Never trust a basename in a writable location (including /System/Volumes/Data).
+        if isSystemExecutable(path) { return true }
+        guard path == "/usr/local/MacGPG2/bin/gpg-agent" else { return false }
+        var component = path
+        while component != "/" {
+            var info = stat()
+            guard lstat(component, &info) == 0, info.st_uid == 0,
+                  info.st_mode & S_IFMT != S_IFLNK, info.st_mode & 0o022 == 0 else { return false }
+            component = (component as NSString).deletingLastPathComponent
         }
         return true
     }
 
-    /// Returns `true` when `actor` is an interactive user login shell prompt (e.g. `-zsh` inside Terminal/iTerm2)
-    /// rather than a subcommand (`cat`), `-c` one-liner, or script execution (`bash steal.sh`).
-    public static func isInteractiveShellSession(_ actor: ProcessInfoRecord) -> Bool {
-        isInteractiveShellSession(processName: actor.processName, arguments: actor.arguments)
+    private static func isSystemExecutable(_ path: String) -> Bool {
+        guard ["/System/Library/", "/System/Applications/", "/System/Cryptexes/",
+               "/usr/bin/", "/usr/sbin/", "/usr/libexec/", "/sbin/"].contains(where: path.hasPrefix)
+        else { return false }
+        var fs = statfs()
+        return statfs(path, &fs) == 0 && fs.f_flags & UInt32(MNT_RDONLY) != 0
     }
 
-    public static func isInteractiveShellSession(processName: String, arguments: [String]) -> Bool {
-        let cleanedName = processName.trimmingCharacters(in: CharacterSet(charactersIn: "-")).lowercased()
-        let shells: Set<String> = ["zsh", "bash", "fish", "sh"]
-        guard shells.contains(cleanedName) else { return false }
+    private func liveIdentity(_ pid: Int32) -> Identity? {
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout.size(ofValue: info))
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size,
+              let path = ProcessInspector.executablePath(for: pid) else { return nil }
+        return Identity(path: path, startSeconds: info.pbi_start_tvsec, startMicroseconds: info.pbi_start_tvusec)
+    }
+
+    /// Returns `true` when `actor` is an interactive user login shell prompt (e.g. `-zsh` inside Terminal/iTerm2)
+    /// rather than a subcommand (`cat`), `-c` one-liner, or script execution (`bash steal.sh`).
+    static func isInteractiveShellSession(executablePath: String, arguments: [String]) -> Bool {
+        guard loginShellPaths.contains(executablePath) else { return false }
         if arguments.contains("-c") {
             return false
         }
@@ -63,66 +109,89 @@ public final class ProcessInterceptor: @unchecked Sendable {
         return true
     }
 
+    private static let loginShellPaths: Set<String> = {
+        var paths: Set<String> = ["/bin/zsh", "/bin/sh", "/bin/bash"]
+        if let configured = try? String(contentsOfFile: "/etc/shells", encoding: .utf8) {
+            for entry in configured.split(whereSeparator: \.isNewline) where entry.hasPrefix("/") {
+                let path = String(entry)
+                guard ["zsh", "bash", "fish", "sh"].contains(ProcessInspector.fastLastPathComponent(path)) else { continue }
+                paths.insert(URL(fileURLWithPath: path).resolvingSymlinksInPath().path)
+            }
+        }
+        return paths
+    }()
+
     /// Freezes the target process using `SIGSTOP` so it cannot continue exfiltrating data while awaiting user verdict.
     @discardableResult
-    public func holdProcess(pid: Int32, processName: String) -> InterceptOutcome {
-        guard isSafeToSignal(pid: pid, processName: processName) else {
-            return .permissionDenied(EPERM)
-        }
-        if kill(pid, SIGSTOP) == 0 {
-            lock.lock()
-            heldPIDs.insert(pid)
-            lock.unlock()
-            return .held
-        }
-        let err = errno
-        if err == ESRCH {
-            return .processAlreadyExited
-        }
-        return .permissionDenied(err)
+    public func holdProcess(pid: Int32, executablePath: String) -> InterceptOutcome {
+        signal(pid: pid, number: SIGSTOP, expectedPath: executablePath)
     }
 
     /// Resumes a previously frozen (`SIGSTOP`) process with `SIGCONT` when the user clicks ALLOW.
     @discardableResult
-    public func resumeProcess(pid: Int32) -> InterceptOutcome {
-        lock.lock()
-        heldPIDs.remove(pid)
-        lock.unlock()
-
-        if kill(pid, SIGCONT) == 0 {
-            return .resumed
-        }
-        let err = errno
-        if err == ESRCH {
-            return .processAlreadyExited
-        }
-        return .permissionDenied(err)
+    public func resumeProcess(pid: Int32, holdID: UUID) -> InterceptOutcome {
+        signal(pid: pid, number: SIGCONT, holdID: holdID)
     }
 
     /// Terminates a malicious or denied process immediately with `SIGKILL`.
     @discardableResult
-    public func terminateProcess(pid: Int32, processName: String) -> InterceptOutcome {
-        lock.lock()
-        heldPIDs.remove(pid)
-        lock.unlock()
+    public func terminateProcess(pid: Int32, executablePath: String, holdID: UUID? = nil) -> InterceptOutcome {
+        signal(pid: pid, number: SIGKILL, expectedPath: executablePath, holdID: holdID)
+    }
 
-        guard isSafeToSignal(pid: pid, processName: processName) else {
-            return .permissionDenied(EPERM)
+    private func signal(pid: Int32, number: Int32, expectedPath: String? = nil, holdID: UUID? = nil) -> InterceptOutcome {
+        lock.lock()
+        defer { lock.unlock() }
+        guard pid > 1, pid != getpid() else { return .protectedProcess }
+        if let holdID, holds[pid]?.id != holdID { return .notHeld }
+        guard let identity = liveIdentity(pid) else {
+            if kill(pid, 0) != 0 && errno == ESRCH {
+                holds.removeValue(forKey: pid)
+                return .processAlreadyExited
+            }
+            return .identityUnavailable
         }
-        if kill(pid, SIGKILL) == 0 {
-            return .stopped
+        if let entry = holds[pid], entry.identity != identity {
+            holds.removeValue(forKey: pid)
+            if holdID != nil { return .targetChanged }
         }
-        let err = errno
-        if err == ESRCH {
-            return .processAlreadyExited
+        guard !Self.isProtectedExecutable(identity.path) else { return .protectedProcess }
+        if let expectedPath, identity.path != expectedPath { return .targetChanged }
+        if let err = sendSignal(pid, number) {
+            if err == ESRCH {
+                holds.removeValue(forKey: pid)
+                return .processAlreadyExited
+            }
+            return .permissionDenied(err)
         }
-        return .permissionDenied(err)
+        if number == SIGSTOP {
+            let id = holds[pid]?.id ?? UUID()
+            holds[pid] = (identity, id)
+            return .held(id)
+        }
+        holds.removeValue(forKey: pid)
+        return number == SIGCONT ? .resumed : .stopped
+    }
+
+    func holdID(for pid: Int32) -> UUID? {
+        lock.lock()
+        defer { lock.unlock() }
+        return holds[pid]?.id
     }
 
     public func currentlyHeldPIDs() -> Set<Int32> {
         lock.lock()
         defer { lock.unlock() }
-        return heldPIDs
+        var current = Set<Int32>()
+        for (pid, hold) in holds {
+            if let identity = liveIdentity(pid) {
+                if identity == hold.identity { current.insert(pid) }
+                else { holds.removeValue(forKey: pid) }
+            } else if kill(pid, 0) != 0 && errno == ESRCH {
+                holds.removeValue(forKey: pid)
+            }
+        }
+        return current
     }
 
     /// Checks BSD process status (`pbi_status == SSTOP`, value 4 on Darwin) to verify if a PID is suspended.
@@ -135,14 +204,14 @@ public final class ProcessInterceptor: @unchecked Sendable {
     }
 
     /// Releases any still-held processes during graceful application shutdown so processes aren't orphaned frozen.
-    public func resumeAllHeldProcesses() {
-        let pids = currentlyHeldPIDs()
-        for pid in pids {
-            _ = kill(pid, SIGCONT)
-        }
+    @discardableResult
+    public func resumeAllHeldProcesses() -> [UUID: InterceptOutcome] {
         lock.lock()
-        heldPIDs.removeAll()
+        let held = holds
         lock.unlock()
+        return Dictionary(uniqueKeysWithValues: held.map { pid, hold in
+            (hold.id, resumeProcess(pid: pid, holdID: hold.id))
+        })
     }
 
     /// Safeguard: unfreezes any protected Apple system daemon (such as `AuthenticationServicesAgent`)
@@ -150,8 +219,7 @@ public final class ProcessInterceptor: @unchecked Sendable {
     public func resumeSuspendedSystemDaemons() {
         for pid in ProcessInspector.listUserPIDs() where isProcessSuspended(pid: pid) {
             if let execPath = ProcessInspector.executablePath(for: pid) {
-                let name = ProcessInspector.fastLastPathComponent(execPath)
-                if Self.protectedSystemNames.contains(name) || execPath.hasPrefix("/System/") {
+                if pid > 1, pid != getpid(), Self.isProtectedExecutable(execPath) || (execPath.hasPrefix("/System/") && Self.isSystemExecutable(execPath)) {
                     _ = kill(pid, SIGCONT)
                 }
             }

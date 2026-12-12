@@ -4,7 +4,7 @@ import UniformTypeIdentifiers
 
 public enum LogFilterKind: String, CaseIterable, Identifiable {
     case all = "All Activity"
-    case threats = "Held & Stopped"
+    case threats = "Threats"
     case allowed = "Allowed"
     case browsers = "Browsers"
     case passwordManagers = "Vaults & Keychain"
@@ -33,7 +33,7 @@ public struct LiveAccessLogView: View {
             case .all:
                 matchesFilter = true
             case .threats:
-                matchesFilter = (entry.verdict == .held || entry.verdict == .stopped)
+                matchesFilter = entry.verdict.isThreat
             case .allowed:
                 matchesFilter = (entry.verdict == .allowed)
             case .browsers:

@@ -54,12 +54,13 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertEqual(alertedEvents.count, 1)
         XCTAssertEqual(coordinator.threatsBlockedTodayCount, 1)
 
-        // Allow for 5 minutes -> clears pendingHeldEvents, creates TrustRule, updates verdict to .allowed
+        // A stale event with no live hold may create a future rule, but cannot claim a resume.
         coordinator.allowEvent(heldEvent, duration: .fiveMinutes, applyToAllVaults: false)
         XCTAssertTrue(coordinator.pendingHeldEvents.isEmpty)
         XCTAssertEqual(coordinator.trustRules.count, 1)
         XCTAssertEqual(coordinator.trustRules.first?.action, .allow)
-        XCTAssertEqual(coordinator.accessLog.first?.verdict, .allowed)
+        XCTAssertEqual(coordinator.accessLog.first?.verdict, .notEnforced)
+        XCTAssertTrue(coordinator.accessLog.first?.resolutionNote?.contains("no matching hold") == true)
 
         // Second held event -> Deny & permanently block
         let secondActor = ProcessInfoRecord(
@@ -82,7 +83,8 @@ final class ProtectionCoordinatorTests: XCTestCase {
         coordinator.denyAndKillEvent(secondEvent, createPermanentBlockRule: true)
 
         XCTAssertTrue(coordinator.pendingHeldEvents.isEmpty)
-        XCTAssertEqual(coordinator.accessLog.first?.verdict, .stopped)
+        XCTAssertEqual(coordinator.accessLog.first?.verdict, .notEnforced)
+        XCTAssertTrue(coordinator.accessLog.first?.resolutionNote?.contains("no matching hold") == true)
         XCTAssertTrue(coordinator.trustRules.contains { $0.processName == "dropper" && $0.action == .deny })
 
         // Custom vault + persistence reload check
@@ -97,6 +99,62 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertEqual(reloaded.trustRules.count, 2)
         XCTAssertTrue(reloaded.vaults.contains { $0.name == "My App .env" })
         XCTAssertEqual(reloaded.vaults.first { $0.id == "shell.ssh" }?.mode, .watchOnly)
+    }
+
+    func testSkippedFailedAndRetriedSignalsReportActualOutcomes() throws {
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        child.arguments = ["30"]
+        try child.run()
+        let pid = child.processIdentifier
+        defer { if child.isRunning { _ = kill(pid, SIGKILL) } }
+
+        var denySignal = true
+        let interceptor = ProcessInterceptor { target, signal in
+            guard target == pid else { XCTFail("Unexpected signal target"); return EPERM }
+            if denySignal { return EPERM }
+            return kill(target, signal) == 0 ? nil : errno
+        }
+        let coordinator = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: tempRoot,
+                                                interceptor: interceptor, autoStartMonitoring: false)
+        var actor = ProcessInfoRecord(pid: pid, executablePath: "/bin/sleep", processName: "Finder")
+        func enforce(_ verdict: AccessVerdict, kernel: Bool = false) -> AccessEvent {
+            let (actual, id, note) = ProtectionCoordinator.enforce(verdict, actor: actor, kernelPreOpen: kernel,
+                                                                   interceptor: interceptor)
+            return AccessEvent(actor: actor, vaultID: "test", vaultName: "Test", vaultCategory: .custom,
+                               touchedPath: "test", verdict: actual, threatKind: .unauthorizedVaultAccess,
+                               reason: "Test decision", isProcessCurrentlyHeld: id != nil, holdID: id, resolutionNote: note)
+        }
+        for requested: AccessVerdict in [.held, .stopped] {
+            let failed = enforce(requested)
+            XCTAssertEqual(failed.verdict, .notEnforced)
+            XCTAssertTrue(failed.resolutionNote?.contains("errno") == true)
+            coordinator.ingestDetectedEvent(failed)
+        }
+        XCTAssertEqual(coordinator.threatsBlockedTodayCount, 0)
+        XCTAssertTrue(coordinator.pendingHeldEvents.isEmpty)
+        actor.processName = "zsh"
+        XCTAssertTrue(enforce(.held).resolutionNote?.contains("errno") == true)
+        XCTAssertEqual(enforce(.held, kernel: true).verdict, .stopped)
+
+        actor.processName = "Finder"
+        denySignal = false
+        let held = enforce(.held)
+        XCTAssertEqual(held.verdict, .held, "A reported display name is not an exemption")
+        coordinator.ingestDetectedEvent(held)
+        denySignal = true
+        coordinator.allowEvent(held, duration: .once)
+        XCTAssertTrue(coordinator.trustRules.isEmpty)
+        XCTAssertTrue(coordinator.pendingHeldEvents.first?.resolutionNote?.contains("Resume: signal failed") == true)
+        coordinator.denyAndKillEvent(held)
+        XCTAssertTrue(coordinator.pendingHeldEvents.first?.resolutionNote?.contains("Terminate: signal failed") == true)
+        denySignal = false
+        coordinator.denyAndKillEvent(held)
+        child.waitUntilExit()
+        XCTAssertTrue(coordinator.pendingHeldEvents.isEmpty)
+        XCTAssertEqual(coordinator.accessLog.first?.verdict, .stopped)
+        XCTAssertEqual(enforce(.stopped).verdict, .notEnforced)
+        XCTAssertTrue(enforce(.stopped).resolutionNote?.contains("exited") == true)
     }
 
     func testLiveEndToEndMonitorDetectsOpenFDAndFreezesRogueProcessWithSIGSTOP() async throws {
@@ -438,9 +496,11 @@ final class ProtectionCoordinatorTests: XCTestCase {
 
     func testAlwaysAllowResolvesAllQueuedMatchingHeldEventsAndPersistsApprovedFlags() throws {
         let storageDir = tempRoot.appendingPathComponent("batch-allow-storage", isDirectory: true)
+        let interceptor = ProcessInterceptor()
         let coordinator = ProtectionCoordinator(
             homeDirectory: tempRoot.path,
             storageDirectory: storageDir,
+            interceptor: interceptor,
             autoStartMonitoring: false
         )
 
@@ -449,7 +509,7 @@ final class ProtectionCoordinatorTests: XCTestCase {
                 actor: ProcessInfoRecord(
                     pid: pid,
                     ppid: 13427,
-                    executablePath: "/Applications/Docker.app/Contents/Resources/bin/docker",
+                    executablePath: "/bin/sleep",
                     processName: "docker",
                     arguments: ["docker", "context", "ls"],
                     suspiciousFlags: ["ELECTRON_RUN_AS_NODE"],
@@ -473,8 +533,23 @@ final class ProtectionCoordinatorTests: XCTestCase {
             )
         }
 
-        let firstHeld = makeFlaggedDockerEvent(61193)
-        let secondHeld = makeFlaggedDockerEvent(62327)
+        var children: [Process] = []
+        defer { for child in children where child.isRunning { _ = kill(child.processIdentifier, SIGKILL) } }
+        func heldChild() throws -> AccessEvent {
+            let child = Process()
+            child.executableURL = URL(fileURLWithPath: "/bin/sleep")
+            child.arguments = ["30"]
+            try child.run()
+            children.append(child)
+            var event = makeFlaggedDockerEvent(child.processIdentifier)
+            guard case .held(let id) = interceptor.holdProcess(pid: child.processIdentifier, executablePath: "/bin/sleep") else {
+                throw NSError(domain: "Could not hold test child", code: 1)
+            }
+            event.holdID = id
+            return event
+        }
+        let firstHeld = try heldChild()
+        let secondHeld = try heldChild()
         coordinator.ingestDetectedEvent(firstHeld)
         coordinator.ingestDetectedEvent(secondHeld)
         XCTAssertEqual(coordinator.pendingHeldEvents.count, 2)
@@ -483,6 +558,7 @@ final class ProtectionCoordinatorTests: XCTestCase {
         coordinator.allowEvent(secondHeld, duration: .forever, applyToAllVaults: false)
         XCTAssertTrue(coordinator.pendingHeldEvents.isEmpty, "Approving Always Trust must clear all queued held events matching the rule.")
         XCTAssertEqual(coordinator.trustRules.count, 1)
+        XCTAssertTrue(coordinator.accessLog.allSatisfy { $0.verdict == .allowed })
         XCTAssertTrue(coordinator.trustRules[0].allowedSuspiciousFlags.contains("ELECTRON_RUN_AS_NODE"))
 
         // Verify a 3rd invocation with the same approved flag is immediately allowed by PolicyEngine without prompting

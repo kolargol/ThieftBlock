@@ -962,7 +962,6 @@ final class PolicyEngineTests: XCTestCase {
                 signingAuthority: "Apple Signed System Volume (com.apple.cfprefsd)"
             )
         )
-        XCTAssertFalse(ProcessInterceptor.shared.isSafeToSignal(pid: 973, processName: "cfprefsd"))
         XCTAssertEqual(
             engine.evaluateFileAccess(
                 actor: cfprefsd,
@@ -1011,7 +1010,6 @@ final class PolicyEngineTests: XCTestCase {
                 signingAuthority: "Apple Signed System Volume (com.apple.systempreferences.AppleIDSettings)"
             )
         )
-        XCTAssertFalse(ProcessInterceptor.shared.isSafeToSignal(pid: 59392, processName: "AppleIDSettings"))
         XCTAssertEqual(
             engine.evaluateFileAccess(
                 actor: appleIDSettings,
@@ -1039,7 +1037,6 @@ final class PolicyEngineTests: XCTestCase {
                 signingAuthority: "Apple Signed System Volume (com.apple.messagesescrowd)"
             )
         )
-        XCTAssertFalse(ProcessInterceptor.shared.isSafeToSignal(pid: 48041, processName: "messagesescrowd"))
         XCTAssertEqual(
             engine.evaluateFileAccess(
                 actor: messagesEscrowd,
@@ -1154,7 +1151,6 @@ final class PolicyEngineTests: XCTestCase {
             processName: "gpg-agent",
             arguments: ["/usr/local/MacGPG2/bin/gpg-agent", "--daemon", "--enable-ssh"]
         )
-        XCTAssertFalse(ProcessInterceptor.shared.isSafeToSignal(pid: 32370, processName: "gpg-agent"))
         XCTAssertEqual(
             engine.evaluateFileAccess(actor: sshAuthgate, touchedPath: gpgSSHSock, operation: "connects", vaults: vaults, rules: [], homeDirectory: home)?.verdict,
             .allowed

@@ -26,7 +26,7 @@ public struct CriticalAlertCardView: View {
     }
 
     private var severityLabel: String {
-        event.verdict == .held ? "CRITICAL · HELD" : "CRITICAL · STOPPED"
+        "CRITICAL · \(event.verdict.badgeText.uppercased())"
     }
 
     public var body: some View {
@@ -69,6 +69,9 @@ public struct CriticalAlertCardView: View {
                     .font(.system(size: 16.5, weight: .bold))
                     .foregroundStyle(TBTheme.textPrimary)
                     .fixedSize(horizontal: false, vertical: true)
+                if let note = event.resolutionNote {
+                    Text(note).font(.caption).foregroundStyle(TBTheme.textSecondary)
+                }
 
                 // Actor Card
                 HStack(spacing: 12) {
@@ -160,10 +163,12 @@ public struct CriticalAlertCardView: View {
                 .tint(TBTheme.accent)
 
                 Menu {
-                    Button("Deny & Kill Process (SIGKILL)") {
-                        onDenyKill(false)
+                    if event.isProcessCurrentlyHeld {
+                        Button("Deny & Kill Process (SIGKILL)") {
+                            onDenyKill(false)
+                        }
                     }
-                    Button("Kill & Permanently Block \(event.actor.processName)") {
+                    Button(event.isProcessCurrentlyHeld ? "Kill & Permanently Block \(event.actor.processName)" : "Block Future Access by \(event.actor.processName)") {
                         onDenyKill(true)
                     }
                 } label: {

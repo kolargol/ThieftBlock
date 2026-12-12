@@ -5,12 +5,13 @@ public enum AccessVerdict: String, Codable, CaseIterable, Identifiable, Sendable
     case held = "held"
     case stopped = "stopped"
     case watched = "watched"
+    case notEnforced = "not enforced"
 
     public var id: String { rawValue }
 
     public var isThreat: Bool {
         switch self {
-        case .held, .stopped: return true
+        case .held, .stopped, .notEnforced: return true
         case .allowed, .watched: return false
         }
     }
@@ -72,6 +73,7 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
     public var reason: String
     public var detectionLayer: String
     public var isProcessCurrentlyHeld: Bool
+    public var holdID: UUID?
     public var resolutionNote: String?
 
     public init(
@@ -89,6 +91,7 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
         reason: String,
         detectionLayer: String = "macOS Guard",
         isProcessCurrentlyHeld: Bool = false,
+        holdID: UUID? = nil,
         resolutionNote: String? = nil
     ) {
         self.id = id
@@ -105,6 +108,7 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
         self.reason = reason
         self.detectionLayer = detectionLayer
         self.isProcessCurrentlyHeld = isProcessCurrentlyHeld
+        self.holdID = holdID
         self.resolutionNote = resolutionNote
     }
 
@@ -113,6 +117,7 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
         switch verdict {
         case .held: suffix = "held"
         case .stopped: suffix = "stopped"
+        case .notEnforced: suffix = "not enforced"
         case .watched: suffix = "spotted"
         case .allowed: suffix = "allowed"
         }

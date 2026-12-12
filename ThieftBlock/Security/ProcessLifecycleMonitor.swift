@@ -394,7 +394,7 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         // thread catches the new executable inside _dyld_start (<15 µs after execve) BEFORE main()/open()/write(stdout)!
         // Skip spin-polling for GUI app bundles / system XPC daemons, which rely on NOTE_EXEC with zero CPU spin.
         let needsShellForkHandoff = isForkEvent && (
-            ProcessInterceptor.isInteractiveShellSession(processName: fastProcName, arguments: fastArgs)
+            ProcessInterceptor.isInteractiveShellSession(executablePath: fastExecPath, arguments: fastArgs)
             || (fastArgs.isEmpty && !Self.isGUIBundleOrSystemDaemonPath(fastExecPath))
         )
         if needsShellForkHandoff {
@@ -407,7 +407,7 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
                 }
                 var updatedName = ProcessInspector.fastLastPathComponent(updatedPath)
                 let updatedArgs = ProcessInspector.argumentsOnly(for: pid)
-                if !updatedArgs.isEmpty && !ProcessInterceptor.isInteractiveShellSession(processName: updatedName, arguments: updatedArgs) {
+                if !updatedArgs.isEmpty && !ProcessInterceptor.isInteractiveShellSession(executablePath: updatedPath, arguments: updatedArgs) {
                     // Guard against split-read race where execve() completed between executablePath() and argumentsAndEnvironment()
                     if updatedPath == initialForkPath,
                        let postArgsPath = ProcessInspector.executablePath(for: pid),
@@ -452,20 +452,21 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
             homeDirectory: home
         )
 
-        var didPreFreeze = false
+        var preFreezeID: UUID?
         if let freezeCheck = shouldPreemptivelyFreeze {
             let matchedPaths = matches.map(\.matchedPath)
             if (!matchedPaths.isEmpty || Self.preFreezeCLICandidateNames.contains(fastProcName.lowercased())),
                freezeCheck(pid, fastExecPath, fastProcName, fastArgs, matchedPaths) {
-                let outcome = ProcessInterceptor.shared.holdProcess(pid: pid, processName: fastProcName)
-                didPreFreeze = (outcome == .held)
+                if case .held(let id) = ProcessInterceptor.shared.holdProcess(pid: pid, executablePath: fastExecPath) {
+                    preFreezeID = id
+                }
             }
         }
 
         // Phase 3: Full cryptographic identity & process-ancestry inspection (safe from race once pre-frozen)
         guard let actor = processInspector.inspectProcess(pid: pid) else {
-            if didPreFreeze {
-                _ = ProcessInterceptor.shared.resumeProcess(pid: pid)
+            if let preFreezeID {
+                _ = ProcessInterceptor.shared.resumeProcess(pid: pid, holdID: preFreezeID)
             }
             return
         }
@@ -508,8 +509,8 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         }
 
         // If full PolicyEngine evaluation ultimately allowed/watched the process, transparently resume it
-        if didPreFreeze && allPermitted {
-            _ = ProcessInterceptor.shared.resumeProcess(pid: pid)
+        if let preFreezeID, allPermitted {
+            _ = ProcessInterceptor.shared.resumeProcess(pid: pid, holdID: preFreezeID)
         }
     }
 

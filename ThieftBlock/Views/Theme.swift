@@ -65,7 +65,7 @@ public struct VerdictChip: View {
         switch verdict {
         case .allowed: return TBTheme.good
         case .held: return TBTheme.warning
-        case .stopped: return TBTheme.critical
+        case .stopped, .notEnforced: return TBTheme.critical
         case .watched: return TBTheme.accent
         }
     }

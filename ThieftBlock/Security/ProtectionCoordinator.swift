@@ -229,14 +229,21 @@ public final class ProtectionCoordinator: ObservableObject {
         autoUpdateTimer?.cancel()
         autoUpdateTimer = nil
         monitor.stop()
-        interceptor.resumeAllHeldProcesses()
+        let outcomes = interceptor.resumeAllHeldProcesses()
+        for event in pendingHeldEvents {
+            let outcome = event.holdID.flatMap { outcomes[$0] } ?? .notHeld
+            if outcome == .resumed {
+                updateEventState(event, newVerdict: .held, note: "Monitoring stopped; process resumed (SIGCONT)")
+            } else if let failure = outcome.failureDescription {
+                recordSignalFailure(event, note: "Monitoring stopped; resume: " + failure)
+            }
+        }
         cleanupSelfTestProcesses()
         endpointSecurityStatus = .disabled
     }
 
     private func makePreExecFreezeCallback() -> ProcessLifecycleMonitor.PreExecFreezeCheck {
         let engine = self.policyEngine
-        let procInterceptor = self.interceptor
         let box = self.snapshotBox
 
         return { pid, executablePath, processName, arguments, matchedVaultPaths in
@@ -244,10 +251,7 @@ public final class ProtectionCoordinator: ObservableObject {
             guard snap.globalMode == .armedHold || snap.globalMode == .strictStop else {
                 return false
             }
-            guard procInterceptor.isSafeToSignal(pid: pid, processName: processName) else {
-                return false
-            }
-            guard !ProcessInterceptor.isInteractiveShellSession(processName: processName, arguments: arguments) else {
+            guard !ProcessInterceptor.isInteractiveShellSession(executablePath: executablePath, arguments: arguments) else {
                 return false
             }
             // Skip installed GUI .app bundles in /Applications and Apple Signed System Volume services
@@ -446,31 +450,9 @@ public final class ProtectionCoordinator: ObservableObject {
                 box.consumeRuleUse(id: matchedRuleID)
             }
 
-            var isCurrentlyHeld = false
-            var finalVerdict = resolvedDecision.verdict
-            let isTopLevelInteractiveShell = ProcessInterceptor.isInteractiveShellSession(actor)
-
-            if !isKernelPreOpen && !isTopLevelInteractiveShell {
-                switch resolvedDecision.verdict {
-                case .held:
-                    if procInterceptor.currentlyHeldPIDs().contains(actor.pid) {
-                        isCurrentlyHeld = true
-                    } else {
-                        let outcome = procInterceptor.holdProcess(pid: actor.pid, processName: actor.processName)
-                        isCurrentlyHeld = (outcome == .held)
-                    }
-                case .stopped:
-                    _ = procInterceptor.terminateProcess(pid: actor.pid, processName: actor.processName)
-                    finalVerdict = .stopped
-                case .allowed, .watched:
-                    break
-                }
-            } else if isKernelPreOpen {
-                // In EndpointSecurity pre-open kernel mode, denying open() stops the access cleanly without killing
-                if resolvedDecision.verdict == .held || resolvedDecision.verdict == .stopped {
-                    finalVerdict = .stopped
-                }
-            }
+            let (finalVerdict, holdID, note) = Self.enforce(
+                resolvedDecision.verdict, actor: actor, kernelPreOpen: isKernelPreOpen, interceptor: procInterceptor
+            )
 
             let event = AccessEvent(
                 actor: actor,
@@ -483,7 +465,7 @@ public final class ProtectionCoordinator: ObservableObject {
                 threatKind: resolvedDecision.threatKind,
                 reason: resolvedDecision.reason,
                 detectionLayer: layer,
-                isProcessCurrentlyHeld: isCurrentlyHeld
+                isProcessCurrentlyHeld: holdID != nil, holdID: holdID, resolutionNote: note
             )
 
             let matchedRuleID = resolvedDecision.matchedRuleID
@@ -495,8 +477,40 @@ public final class ProtectionCoordinator: ObservableObject {
         }
     }
 
+    nonisolated static func enforce(_ requested: AccessVerdict, actor: ProcessInfoRecord, kernelPreOpen: Bool,
+                                    interceptor: ProcessInterceptor) -> (AccessVerdict, UUID?, String?) {
+        guard requested == .held || requested == .stopped else { return (requested, nil, nil) }
+        if kernelPreOpen { return (.stopped, nil, "Open denied at kernel gate; no process signal sent") }
+        if ProcessInterceptor.isInteractiveShellSession(executablePath: actor.executablePath, arguments: actor.arguments),
+           ProcessInspector.executablePath(for: actor.pid) == actor.executablePath {
+            return (.notEnforced, nil, "Interactive shell; no signal sent")
+        }
+        let outcome = requested == .held
+            ? interceptor.holdProcess(pid: actor.pid, executablePath: actor.executablePath)
+            : interceptor.terminateProcess(pid: actor.pid, executablePath: actor.executablePath)
+        switch outcome {
+        case .held(let id): return (.held, id, nil)
+        case .stopped: return (.stopped, nil, "SIGKILL sent")
+        default:
+            if let id = interceptor.holdID(for: actor.pid), outcome != .targetChanged {
+                return (.held, id, outcome.failureDescription)
+            }
+            return (.notEnforced, nil, outcome.failureDescription)
+        }
+    }
+
     /// Direct entry point used by live callbacks and deterministic unit tests.
     public func ingestDetectedEvent(_ event: AccessEvent, matchedRuleID: UUID? = nil) {
+        let currentID = interceptor.holdID(for: event.actor.pid)
+        // A later intervention (e.g. strict stop on another vault) can supersede an earlier hold.
+        for pending in pendingHeldEvents where pending.actor.pid == event.actor.pid && pending.holdID != nil && pending.holdID != currentID {
+            updateEventState(pending, newVerdict: .held, note: "Previous hold is no longer active")
+        }
+        var event = event
+        if let id = event.holdID, id != currentID {
+            event.isProcessCurrentlyHeld = false
+            event.resolutionNote = "Previous hold is no longer active"
+        }
         if let ruleID = matchedRuleID,
            let idx = trustRules.firstIndex(where: { $0.id == ruleID }),
            let remaining = trustRules[idx].remainingUses {
@@ -507,10 +521,10 @@ public final class ProtectionCoordinator: ObservableObject {
             }
         }
 
-        if event.verdict == .held || event.verdict == .stopped {
+        if event.verdict.isThreat {
             // Avoid re-logging or re-alerting if this exact PID + vault is already awaiting user resolution
             if event.verdict == .held,
-               pendingHeldEvents.contains(where: { $0.actor.pid == event.actor.pid && $0.vaultID == event.vaultID }) {
+               pendingHeldEvents.contains(where: { $0.holdID == event.holdID && $0.actor.pid == event.actor.pid && $0.vaultID == event.vaultID && $0.resolutionNote == event.resolutionNote }) {
                 return
             }
         } else if event.verdict == .allowed && event.resolutionNote == nil {
@@ -536,7 +550,7 @@ public final class ProtectionCoordinator: ObservableObject {
             accessLog.removeLast(accessLog.count - 500)
         }
 
-        if event.verdict == .held || event.verdict == .stopped {
+        if event.verdict.isThreat {
             lastHighlightedVaultID = event.vaultID
             if event.isProcessCurrentlyHeld {
                 pendingHeldEvents.removeAll { $0.actor.pid == event.actor.pid && $0.vaultID == event.vaultID }
@@ -554,10 +568,7 @@ public final class ProtectionCoordinator: ObservableObject {
         applyToAllVaults: Bool = false
     ) {
         let now = Date()
-        let isResumingFrozenPID = event.isProcessCurrentlyHeld || interceptor.currentlyHeldPIDs().contains(event.actor.pid)
-
-        // Suppress duplicate APFS atime notification when the resumed process finishes reading the file
-        monitor.recordAllowedPathAccess(event.touchedPath)
+        let isResumingFrozenPID = event.isProcessCurrentlyHeld
 
         let pinnedPID: Int32? = (duration == .once && isResumingFrozenPID) ? event.actor.pid : nil
         let remainingUses: Int? = (duration == .once && !isResumingFrozenPID) ? 1 : nil
@@ -600,10 +611,8 @@ public final class ProtectionCoordinator: ObservableObject {
         )
         trustRules.insert(rule, at: 0)
 
-        _ = interceptor.resumeProcess(pid: event.actor.pid)
-
-        // Automatically reap ephemeral PID-pinned resume tokens once the resumed short-lived CLI process exits
-        if let resumedPID = pinnedPID {
+        let resumed = applyAllow(rule, to: event)
+        if let resumedPID = pinnedPID, resumed {
             let ephemeralRuleID = rule.id
             Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
@@ -612,50 +621,42 @@ public final class ProtectionCoordinator: ObservableObject {
                     self.trustRules.removeAll { $0.id == ephemeralRuleID }
                 }
             }
+        } else if pinnedPID != nil {
+            trustRules.removeAll { $0.id == rule.id }
         }
 
-        // If this PID was our benign self-test probe, terminate it cleanly shortly after resuming
+        // When creating a timed or permanent trust rule, immediately resume and resolve any other already-queued
+        // held processes matching this rule so the user is never re-prompted for already-queued sibling PIDs.
+        if duration != .once {
+            let matchingQueued = pendingHeldEvents.filter { pending in
+                pending.id != event.id && rule.matches(actor: pending.actor, targetVaultID: pending.vaultID, now: now)
+            }
+            for pending in matchingQueued where pendingHeldEvents.contains(where: { $0.id == pending.id }) {
+                _ = applyAllow(rule, to: pending)
+            }
+        }
+    }
+
+    private func applyAllow(_ rule: TrustRule, to event: AccessEvent) -> Bool {
+        guard event.isProcessCurrentlyHeld else {
+            updateEventState(event, newVerdict: event.verdict,
+                             note: [event.resolutionNote, "Allow rule added for future access"].compactMap { $0 }.joined(separator: "; "))
+            return false
+        }
+        let outcome = event.holdID.map { interceptor.resumeProcess(pid: event.actor.pid, holdID: $0) } ?? .notHeld
+        if let failure = outcome.failureDescription {
+            recordSignalFailure(event, note: (rule.allowedPID == nil ? "Allow rule added; " : "") + "Resume: " + failure)
+            return false
+        }
+        monitor.recordAllowedPathAccess(event.touchedPath)
         if let testProc = selfTestProcesses.removeValue(forKey: event.actor.pid) {
             Task {
                 try? await Task.sleep(nanoseconds: 250_000_000)
                 if testProc.isRunning { testProc.terminate() }
             }
         }
-
-        let resolutionMessage = isResumingFrozenPID
-            ? "Allowed (\(duration.rawValue)) — process resumed (SIGCONT)"
-            : "Allowed (\(duration.rawValue)) — rule added"
-
-        updateEventState(
-            eventID: event.id,
-            pid: event.actor.pid,
-            newVerdict: .allowed,
-            note: resolutionMessage
-        )
-
-        // When creating a timed or permanent trust rule, immediately resume and resolve any other already-queued
-        // held processes matching this rule so the user is never re-prompted for already-queued sibling PIDs.
-        if duration != .once {
-            let matchingQueued = pendingHeldEvents.filter { pending in
-                rule.matches(actor: pending.actor, targetVaultID: pending.vaultID, now: now)
-            }
-            for pending in matchingQueued {
-                monitor.recordAllowedPathAccess(pending.touchedPath)
-                _ = interceptor.resumeProcess(pid: pending.actor.pid)
-                if let testProc = selfTestProcesses.removeValue(forKey: pending.actor.pid) {
-                    Task {
-                        try? await Task.sleep(nanoseconds: 250_000_000)
-                        if testProc.isRunning { testProc.terminate() }
-                    }
-                }
-                updateEventState(
-                    eventID: pending.id,
-                    pid: pending.actor.pid,
-                    newVerdict: .allowed,
-                    note: resolutionMessage
-                )
-            }
-        }
+        updateEventState(event, newVerdict: .allowed, note: "Allowed — process resumed (SIGCONT)")
+        return true
     }
 
     public func denyAndKillEvent(
@@ -682,32 +683,40 @@ public final class ProtectionCoordinator: ObservableObject {
             createdDenyRule = rule
         }
 
-        _ = interceptor.terminateProcess(pid: event.actor.pid, processName: event.actor.processName)
-        selfTestProcesses.removeValue(forKey: event.actor.pid)
-
-        updateEventState(
-            eventID: event.id,
-            pid: event.actor.pid,
-            newVerdict: .stopped,
-            note: "Denied & terminated (SIGKILL)"
-        )
+        applyDeny(to: event, ruleAdded: createPermanentBlockRule)
 
         if let denyRule = createdDenyRule {
             let now = Date()
             let matchingQueued = pendingHeldEvents.filter { pending in
-                denyRule.matches(actor: pending.actor, targetVaultID: pending.vaultID, now: now)
+                pending.id != event.id && denyRule.matches(actor: pending.actor, targetVaultID: pending.vaultID, now: now)
             }
-            for pending in matchingQueued {
-                _ = interceptor.terminateProcess(pid: pending.actor.pid, processName: pending.actor.processName)
-                selfTestProcesses.removeValue(forKey: pending.actor.pid)
-                updateEventState(
-                    eventID: pending.id,
-                    pid: pending.actor.pid,
-                    newVerdict: .stopped,
-                    note: "Denied & terminated (SIGKILL)"
-                )
+            for pending in matchingQueued where pendingHeldEvents.contains(where: { $0.id == pending.id }) {
+                applyDeny(to: pending, ruleAdded: true)
             }
         }
+    }
+
+    private func applyDeny(to event: AccessEvent, ruleAdded: Bool) {
+        let prefix = ruleAdded ? "Block rule added; " : ""
+        guard event.isProcessCurrentlyHeld else {
+            updateEventState(event, newVerdict: event.verdict,
+                             note: [event.resolutionNote, prefix + "no process signal sent"].compactMap { $0 }.joined(separator: "; "))
+            return
+        }
+        let outcome = event.holdID.map {
+            interceptor.terminateProcess(pid: event.actor.pid, executablePath: event.actor.executablePath, holdID: $0)
+        } ?? .notHeld
+        if let failure = outcome.failureDescription {
+            recordSignalFailure(event, note: prefix + "Terminate: " + failure)
+        } else {
+            selfTestProcesses.removeValue(forKey: event.actor.pid)
+            updateEventState(event, newVerdict: .stopped, note: prefix + "SIGKILL sent")
+        }
+    }
+
+    private func recordSignalFailure(_ event: AccessEvent, note: String) {
+        let retained = event.holdID != nil && interceptor.holdID(for: event.actor.pid) == event.holdID
+        updateEventState(event, newVerdict: retained ? .held : .notEnforced, note: note, stillHeld: retained)
     }
 
     public func dismissPendingAlert(_ event: AccessEvent) {
@@ -720,15 +729,24 @@ public final class ProtectionCoordinator: ObservableObject {
     }
 
     private func updateEventState(
-        eventID: UUID,
-        pid: Int32,
+        _ event: AccessEvent,
         newVerdict: AccessVerdict,
-        note: String
+        note: String,
+        stillHeld: Bool = false
     ) {
-        pendingHeldEvents.removeAll { $0.id == eventID || $0.actor.pid == pid }
-        for idx in accessLog.indices where accessLog[idx].id == eventID || (accessLog[idx].actor.pid == pid && accessLog[idx].isProcessCurrentlyHeld) {
+        func matches(_ candidate: AccessEvent) -> Bool {
+            candidate.id == event.id || (event.holdID != nil && candidate.holdID == event.holdID && candidate.isProcessCurrentlyHeld)
+        }
+        if stillHeld {
+            for idx in pendingHeldEvents.indices where matches(pendingHeldEvents[idx]) {
+                pendingHeldEvents[idx].resolutionNote = note
+            }
+        } else {
+            pendingHeldEvents.removeAll(where: matches)
+        }
+        for idx in accessLog.indices where matches(accessLog[idx]) {
             accessLog[idx].verdict = newVerdict
-            accessLog[idx].isProcessCurrentlyHeld = false
+            accessLog[idx].isProcessCurrentlyHeld = stillHeld
             accessLog[idx].resolutionNote = note
         }
         if pendingHeldEvents.isEmpty, case .deferredPendingHeldAlerts = autoUpdateStatus {
