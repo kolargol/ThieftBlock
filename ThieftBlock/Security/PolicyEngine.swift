@@ -85,7 +85,15 @@ public final class PolicyEngine: @unchecked Sendable {
         return false
     }
 
-    /// Evaluates whether `actor` is allowed to perform `operation` on `touchedPath`.
+    func allowsUnidentifiedOpen(path: String, vaults: [ProtectedVault], globalMode: VaultProtectionMode, homeDirectory: String) -> Bool {
+        guard let vault = matchingVault(forPath: path, in: vaults, homeDirectory: homeDirectory) else { return true }
+        switch Self.resolveEffectiveMode(globalMode: globalMode, vaultMode: vault.mode) {
+        case .armedHold, .strictStop: return false
+        case .watchOnly, .disabled: return true
+        }
+    }
+
+    /// Evaluates a file operation after identifying its actor.
     public func evaluateFileAccess(
         actor: ProcessInfoRecord,
         touchedPath: String,

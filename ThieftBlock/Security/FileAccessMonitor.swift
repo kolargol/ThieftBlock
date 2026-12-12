@@ -1,6 +1,7 @@
 import CoreServices
 import Darwin
 import Foundation
+import OSLog
 
 /// Multi-layered macOS real-time secrets & vault access monitor:
 /// 1. Apple `EndpointSecurity` kernel pre-open authorization (`ES_EVENT_TYPE_AUTH_OPEN`) when entitled.
@@ -17,6 +18,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
         _ payloadMatch: PayloadTargetMatch?
     ) -> Bool
 
+    private static let logger = Logger(subsystem: "pro.thieftblock.macos", category: "kernel-authorization")
     private let processInspector: ProcessInspector
     private let esBridge: EndpointSecurityBridge
     private let lifecycleMonitor: ProcessLifecycleMonitor
@@ -86,6 +88,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
         vaults: [ProtectedVault],
         homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path,
         shouldPreemptivelyFreeze: ProcessLifecycleMonitor.PreExecFreezeCheck? = nil,
+        allowUnidentifiedProtectedOpen: @escaping @Sendable (String) -> Bool,
         onDetection: @escaping DetectionCallback
     ) {
         // Pre-warm Security.framework signature cache for common CLI binaries off the main thread
@@ -104,7 +107,11 @@ public final class FileAccessMonitor: @unchecked Sendable {
             self.endpointSecurityStatus = self.esBridge.start { [weak self] pid, path in
                 guard let self else { return true }
                 guard self.matchesWatchedPrefix(path) else { return true }
-                guard let actor = self.processInspector.inspectProcess(pid: pid) else { return true }
+                guard let actor = self.processInspector.inspectProcess(pid: pid) else {
+                    let allow = allowUnidentifiedProtectedOpen(path)
+                    Self.logger.error("Protected open from unidentified PID \(pid): allowed=\(allow)")
+                    return allow
+                }
                 return onDetection(actor, path, "opens", "EndpointSecurity", true, nil)
             }
 

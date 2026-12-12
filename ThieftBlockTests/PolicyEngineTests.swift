@@ -78,6 +78,18 @@ final class PolicyEngineTests: XCTestCase {
         XCTAssertEqual(protonDecision?.verdict, .allowed)
     }
 
+    func testUnidentifiedOpenHonorsVaultAndGlobalModes() {
+        let protected = "\(home)/.ssh/id_ed25519"
+        for mode: VaultProtectionMode in [.armedHold, .strictStop, .watchOnly, .disabled] {
+            XCTAssertEqual(engine.allowsUnidentifiedOpen(path: protected, vaults: vaults, globalMode: mode, homeDirectory: home),
+                           mode == .watchOnly || mode == .disabled)
+        }
+        var ssh = vaults.first { $0.id == "shell.ssh" }!
+        ssh.mode = .watchOnly
+        XCTAssertTrue(engine.allowsUnidentifiedOpen(path: protected, vaults: [ssh], globalMode: .strictStop, homeDirectory: home))
+        XCTAssertTrue(engine.allowsUnidentifiedOpen(path: "\(home)/unprotected", vaults: vaults, globalMode: .strictStop, homeDirectory: home))
+    }
+
     func testUnauthorizedProcessReadingBrowserOrPasswordManagerIsHeld() {
         let pythonStealer = ProcessInfoRecord(
             pid: 4412,

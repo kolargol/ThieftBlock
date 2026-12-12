@@ -41,6 +41,8 @@
 
 ## Installation & Permissions
 
+With kernel authorization active, a protected open from a process that cannot be inspected is denied in Armed Hold and Strict Stop. Watch Only does not deny opens. Unidentified protected-open decisions are recorded in the macOS unified log under `kernel-authorization`, without logging secret paths.
+
 1. Download `ThieftBlock-<VERSION>-macOS.dmg` from **Releases** (or build locally below) and drag **ThieftBlock.app** to `/Applications`.
 2. Launch **ThieftBlock.app**—its shield icon appears in the top-right macOS Menu Bar.
 3. *(Recommended)* Grant **Full Disk Access** in **System Settings → Privacy & Security → Full Disk Access** so ThieftBlock can monitor TCC-protected vaults such as `~/Library/Safari`, `~/Library/Messages`, and `Apple Notes`.

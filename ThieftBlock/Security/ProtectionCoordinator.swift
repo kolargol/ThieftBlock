@@ -214,6 +214,10 @@ public final class ProtectionCoordinator: ObservableObject {
             vaults: vaults,
             homeDirectory: homeDirectory,
             shouldPreemptivelyFreeze: preFreeze,
+            allowUnidentifiedProtectedOpen: { [box = snapshotBox, engine = policyEngine] path in
+                let snap = box.read()
+                return engine.allowsUnidentifiedOpen(path: path, vaults: snap.vaults, globalMode: snap.globalMode, homeDirectory: snap.homeDirectory)
+            },
             onDetection: handler
         )
 
