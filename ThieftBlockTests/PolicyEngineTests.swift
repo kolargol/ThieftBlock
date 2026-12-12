@@ -252,6 +252,15 @@ final class PolicyEngineTests: XCTestCase {
         XCTAssertEqual(promptDecision?.threatKind, .fakePasswordPrompt)
     }
 
+    func testBundlePinnedAllowDoesNotDowngradeToPathOnMissingLiveSigner() {
+        let actor = ProcessInfoRecord(pid: 100, executablePath: "/Applications/Example.app/Contents/MacOS/Example")
+        var rule = TrustRule(executablePath: actor.executablePath, processName: actor.processName,
+                             bundleID: "com.example.app", action: .allow)
+        XCTAssertFalse(rule.matches(actor: actor, targetVaultID: "shell.ssh"))
+        rule.action = .deny
+        XCTAssertTrue(rule.matches(actor: actor, targetVaultID: "shell.ssh"))
+    }
+
     func testCanaryTripwireAndTrustRulesAndExpiration() {
         let curlActor = ProcessInfoRecord(
             pid: 9100,

@@ -384,10 +384,7 @@ final class ShellAndScriptAttackTests: XCTestCase {
         let secretPayload = "-----BEGIN OPENSSH PRIVATE KEY-----\nSUPER_SECRET_ED25519_KEY_MATERIAL_DO_NOT_LEAK\n-----END OPENSSH PRIVATE KEY-----\n"
         try secretPayload.write(to: sshKey, atomically: true, encoding: .utf8)
 
-        // Use a brand-new cold CodeSignatureInspector instance so neither /bin/zsh nor /bin/cat is cached!
-        let coldSignatureInspector = CodeSignatureInspector()
-        let coldProcessInspector = ProcessInspector(signatureInspector: coldSignatureInspector)
-        let coldMonitor = FileAccessMonitor(processInspector: coldProcessInspector)
+        let coldMonitor = FileAccessMonitor()
 
         let storageDir = tempHome.appendingPathComponent("cold-race-storage", isDirectory: true)
         let coordinator = ProtectionCoordinator(
@@ -421,7 +418,7 @@ final class ShellAndScriptAttackTests: XCTestCase {
         // Wait 750ms so EVFILT_PROC attaches to the interactive zsh process (resync ticks at 250ms, 650ms)
         try await Task.sleep(nanoseconds: 750_000_000)
 
-        // Execute relative `cat .ssh/id_ed25519` on a completely cold signature cache
+        // Execute the first relative read on the newly started monitor.
         stdinPipe.fileHandleForWriting.write(Data("/bin/cat .ssh/id_ed25519\n".utf8))
 
         var firstHeld: AccessEvent?
@@ -433,7 +430,7 @@ final class ShellAndScriptAttackTests: XCTestCase {
             try await Task.sleep(nanoseconds: 50_000_000)
         }
 
-        let caughtFirst = try XCTUnwrap(firstHeld, "First cold-cache `cat .ssh/id_ed25519` must be frozen via SIGSTOP before exiting.")
+        let caughtFirst = try XCTUnwrap(firstHeld, "First `cat .ssh/id_ed25519` must be frozen via SIGSTOP before exiting.")
         XCTAssertTrue(caughtFirst.isProcessCurrentlyHeld)
         XCTAssertTrue(ProcessInterceptor.shared.isProcessSuspended(pid: caughtFirst.actor.pid))
 

@@ -22,5 +22,5 @@ Thank you for contributing to **ThieftBlock**!
 ## Architecture Guidelines
 
 - **Tray-Only Policy**: ThieftBlock runs strictly as a macOS menu bar tray agent (`LSUIElement = true`, `.accessory` activation policy). Never switch activation policy to `.regular` or add a Dock icon.
-- **Zero Main-Thread Blocking**: Cryptographic signature checks (`SecStaticCodeCheckValidity`) and `libproc` FD table scans must run off `@MainActor`.
+- **Zero Main-Thread Blocking**: Live process signature checks (`SecCodeCheckValidity`), offline file signature checks (`SecStaticCodeCheckValidity`), and `libproc` FD table scans must run off `@MainActor`.
 - **Safe Process Signaling**: Never send `SIGSTOP` or `SIGKILL` to protected macOS system daemons (`launchd`, `WindowServer`, `secd`, `AuthenticationServicesAgent`, `mdworker_shared`, `backupd`). Keep `ProcessInterceptor.protectedSystemNames` updated when adding system integrations.

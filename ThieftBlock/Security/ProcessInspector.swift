@@ -316,21 +316,18 @@ public final class ProcessInspector: @unchecked Sendable {
     }
 
     public func inspectProcess(pid: Int32) -> ProcessInfoRecord? {
-        guard pid > 0 else { return nil }
+        inspectProcess(.pid(pid))
+    }
 
-        var bsd = proc_bsdinfo()
-        let bsdSize = proc_pidinfo(
-            pid,
-            PROC_PIDTBSDINFO,
-            0,
-            &bsd,
-            Int32(MemoryLayout<proc_bsdinfo>.size)
-        )
-        guard bsdSize == Int32(MemoryLayout<proc_bsdinfo>.size) else {
-            return nil
-        }
+    func inspectProcess(auditToken: audit_token_t) -> ProcessInfoRecord? {
+        inspectProcess(.auditToken(auditToken))
+    }
 
-        let execPath = Self.executablePath(for: pid) ?? Self.commName(from: bsd)
+    private func inspectProcess(_ subject: ProcessSubject) -> ProcessInfoRecord? {
+        let pid = subject.pid
+        guard pid > 0, let bsd = Self.bsdInfo(for: pid) else { return nil }
+        let path = Self.executablePath(for: pid)
+        let execPath = path ?? Self.commName(from: bsd)
         let lastComp = Self.fastLastPathComponent(execPath)
         let procName = (lastComp.isEmpty || lastComp == "/")
             ? Self.commName(from: bsd)
@@ -369,7 +366,20 @@ public final class ProcessInspector: @unchecked Sendable {
             actorArgs: args,
             ancestry: ancestry
         )
-        let sig = signatureInspector.inspect(executableOrBundlePath: execPath)
+        let sig = signatureInspector.inspectRunning(subject)
+
+        // libproc metadata was read by PID. Recheck the event generation, or birth time and path without ES.
+        switch subject {
+        case .auditToken(var token):
+            var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+            guard proc_pidpath_audittoken(&token, &buffer, UInt32(buffer.count)) > 0,
+                  String(cString: buffer) == path else { return nil }
+        case .pid:
+            guard let current = Self.bsdInfo(for: pid),
+                  current.pbi_start_tvsec == bsd.pbi_start_tvsec,
+                  current.pbi_start_tvusec == bsd.pbi_start_tvusec,
+                  Self.executablePath(for: pid) == path else { return nil }
+        }
 
         return ProcessInfoRecord(
             pid: pid,
@@ -384,6 +394,12 @@ public final class ProcessInspector: @unchecked Sendable {
             supplyChainManager: supplyChain,
             sshAuthSockPath: resolvedSSHAuthSock
         )
+    }
+
+    private static func bsdInfo(for pid: pid_t) -> proc_bsdinfo? {
+        var bsd = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        return proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, size) == size ? bsd : nil
     }
 
     public static func executablePath(for pid: Int32) -> String? {

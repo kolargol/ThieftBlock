@@ -8,7 +8,7 @@ import Foundation
 /// (`./steal.sh`, `python3 -c ...`), symlink aliases (`cat /tmp/link_to_key`), and zero-fork shell redirections
 /// (`read < ~/.ssh/key`) or string-obfuscated binaries.
 public final class ProcessLifecycleMonitor: @unchecked Sendable {
-    /// Ultra-fast (<30 µs) synchronous pre-check invoked BEFORE `SecStaticCodeCheckValidity` or ancestry walking.
+    /// Ultra-fast (<30 µs) synchronous pre-check invoked BEFORE `SecCodeCheckValidity` or ancestry walking.
     /// Returning `true` immediately freezes `pid` with `SIGSTOP` so fast CLI readers (`cat`) cannot output a single byte.
     public typealias PreExecFreezeCheck = @Sendable (
         _ pid: Int32,
@@ -379,7 +379,7 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
             return
         }
 
-        // Phase 1: Ultra-fast kernel-memory read (<15 µs, ZERO disk I/O, ZERO lstat(), ZERO SecStaticCode latency)
+        // Phase 1: Ultra-fast kernel-memory read (<15 µs, ZERO disk I/O, ZERO lstat(), ZERO signature checks)
         guard var fastExecPath = ProcessInspector.executablePath(for: pid), !fastExecPath.isEmpty else {
             return
         }

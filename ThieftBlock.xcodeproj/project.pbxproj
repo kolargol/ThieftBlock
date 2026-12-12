@@ -424,6 +424,7 @@
 				OTHER_LDFLAGS = (
 					"$(inherited)",
 					"-lEndpointSecurity",
+					"-lbsm",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = pro.thieftblock.macos;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -451,6 +452,7 @@
 				OTHER_LDFLAGS = (
 					"$(inherited)",
 					"-lEndpointSecurity",
+					"-lbsm",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = pro.thieftblock.macos;
 				PRODUCT_NAME = "$(TARGET_NAME)";

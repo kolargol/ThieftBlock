@@ -38,7 +38,7 @@ public enum EndpointSecurityStatus: Equatable, Sendable {
 /// When running as a standard user tray app without Apple's restricted kernel entitlement, it cleanly reports
 /// status so `FileAccessMonitor` runs its user-space VNode/FSEvents + `libproc` + `SIGSTOP` engine.
 public final class EndpointSecurityBridge: @unchecked Sendable {
-    public typealias AuthOpenHandler = @Sendable (_ pid: Int32, _ path: String) -> Bool
+    public typealias AuthOpenHandler = @Sendable (_ auditToken: audit_token_t, _ path: String) -> Bool
 
     private var client: OpaquePointer?
     private let lock = NSLock()
@@ -62,10 +62,6 @@ public final class EndpointSecurityBridge: @unchecked Sendable {
         var rawClient: OpaquePointer?
         let createResult = es_new_client(&rawClient) { clientPtr, messagePtr in
             let msg = messagePtr.pointee
-            let auditToken = msg.process.pointee.audit_token
-            // pid sits at index 5 of audit_token_t.val on Darwin arm64/x86_64
-            let pid = Int32(bitPattern: auditToken.val.5)
-
             switch msg.event_type {
             case ES_EVENT_TYPE_AUTH_OPEN:
                 let fileToken = msg.event.open.file.pointee.path
@@ -75,7 +71,7 @@ public final class EndpointSecurityBridge: @unchecked Sendable {
                 } else {
                     path = ""
                 }
-                let allow = path.isEmpty ? true : authOpenHandler(pid, path)
+                let allow = path.isEmpty ? true : authOpenHandler(msg.process.pointee.audit_token, path)
                 let authorizedFlags: UInt32 = allow ? 0x7fff_ffff : 0
                 _ = es_respond_flags_result(clientPtr, messagePtr, authorizedFlags, false)
 

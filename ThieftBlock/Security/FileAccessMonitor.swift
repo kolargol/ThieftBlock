@@ -88,11 +88,6 @@ public final class FileAccessMonitor: @unchecked Sendable {
         shouldPreemptivelyFreeze: ProcessLifecycleMonitor.PreExecFreezeCheck? = nil,
         onDetection: @escaping DetectionCallback
     ) {
-        // Pre-warm Security.framework signature cache for common CLI binaries off the main thread
-        Task.detached(priority: .utility) {
-            CodeSignatureInspector.shared.prewarmCommonBinaries()
-        }
-
         monitorQueue.async { [weak self] in
             guard let self else { return }
             self.stopLocked(preserveCooldowns: true)
@@ -101,10 +96,10 @@ public final class FileAccessMonitor: @unchecked Sendable {
             self.updateWatchedPathsLocked(vaults: vaults, homeDirectory: homeDirectory, onDetection: onDetection)
 
             // 1. Attempt EndpointSecurity kernel pre-open hook
-            self.endpointSecurityStatus = self.esBridge.start { [weak self] pid, path in
+            self.endpointSecurityStatus = self.esBridge.start { [weak self] token, path in
                 guard let self else { return true }
                 guard self.matchesWatchedPrefix(path) else { return true }
-                guard let actor = self.processInspector.inspectProcess(pid: pid) else { return true }
+                guard let actor = self.processInspector.inspectProcess(auditToken: token) else { return false }
                 return onDetection(actor, path, "opens", "EndpointSecurity", true, nil)
             }
 
