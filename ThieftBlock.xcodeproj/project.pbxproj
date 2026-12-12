@@ -20,6 +20,7 @@
 		33C03F6FD4D383AB6D800AF4 /* ProcessInspector.swift in Sources */ = {isa = PBXBuildFile; fileRef = ADE9DB5CC1A60D62CF023118 /* ProcessInspector.swift */; };
 		C36486E1FBF230020B776659 /* ProcessInterceptor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3C88B489EF87CA21E4ECD067 /* ProcessInterceptor.swift */; };
 		64F9F82D0894F3E26D581D9C /* CommandPayloadAnalyzer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0DF1AF91324EBB5C21F416BB /* CommandPayloadAnalyzer.swift */; };
+		E8A19D42C70341BE882F510A /* ExfiltrationHeuristicEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = B94F2A18D3E147C091AB620F /* ExfiltrationHeuristicEngine.swift */; };
 		3A5122D1BF73EDEEB65AC505 /* ProcessLifecycleMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1AF3F45A411B18BF84D762D /* ProcessLifecycleMonitor.swift */; };
 		7C66EA4E8F33286A35B7C357 /* PolicyEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A85009DA2E00A7151060BCA /* PolicyEngine.swift */; };
 		6FF44A06DC03EF15CDA79B3A /* EndpointSecurityBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = FBFD447F1C3634F1BA7FF5B4 /* EndpointSecurityBridge.swift */; };
@@ -70,6 +71,7 @@
 		ADE9DB5CC1A60D62CF023118 /* ProcessInspector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ProcessInspector.swift"; path = "ThieftBlock/Security/ProcessInspector.swift"; sourceTree = "<group>"; };
 		3C88B489EF87CA21E4ECD067 /* ProcessInterceptor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ProcessInterceptor.swift"; path = "ThieftBlock/Security/ProcessInterceptor.swift"; sourceTree = "<group>"; };
 		0DF1AF91324EBB5C21F416BB /* CommandPayloadAnalyzer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CommandPayloadAnalyzer.swift"; path = "ThieftBlock/Security/CommandPayloadAnalyzer.swift"; sourceTree = "<group>"; };
+		B94F2A18D3E147C091AB620F /* ExfiltrationHeuristicEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ExfiltrationHeuristicEngine.swift"; path = "ThieftBlock/Security/ExfiltrationHeuristicEngine.swift"; sourceTree = "<group>"; };
 		D1AF3F45A411B18BF84D762D /* ProcessLifecycleMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ProcessLifecycleMonitor.swift"; path = "ThieftBlock/Security/ProcessLifecycleMonitor.swift"; sourceTree = "<group>"; };
 		1A85009DA2E00A7151060BCA /* PolicyEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "PolicyEngine.swift"; path = "ThieftBlock/Security/PolicyEngine.swift"; sourceTree = "<group>"; };
 		FBFD447F1C3634F1BA7FF5B4 /* EndpointSecurityBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "EndpointSecurityBridge.swift"; path = "ThieftBlock/Security/EndpointSecurityBridge.swift"; sourceTree = "<group>"; };
@@ -143,6 +145,7 @@
 				ADE9DB5CC1A60D62CF023118 /* ProcessInspector.swift */,
 				3C88B489EF87CA21E4ECD067 /* ProcessInterceptor.swift */,
 				0DF1AF91324EBB5C21F416BB /* CommandPayloadAnalyzer.swift */,
+				B94F2A18D3E147C091AB620F /* ExfiltrationHeuristicEngine.swift */,
 				D1AF3F45A411B18BF84D762D /* ProcessLifecycleMonitor.swift */,
 				1A85009DA2E00A7151060BCA /* PolicyEngine.swift */,
 				FBFD447F1C3634F1BA7FF5B4 /* EndpointSecurityBridge.swift */,
@@ -301,6 +304,7 @@
 				33C03F6FD4D383AB6D800AF4 /* ProcessInspector.swift in Sources */,
 				C36486E1FBF230020B776659 /* ProcessInterceptor.swift in Sources */,
 				64F9F82D0894F3E26D581D9C /* CommandPayloadAnalyzer.swift in Sources */,
+				E8A19D42C70341BE882F510A /* ExfiltrationHeuristicEngine.swift in Sources */,
 				3A5122D1BF73EDEEB65AC505 /* ProcessLifecycleMonitor.swift in Sources */,
 				7C66EA4E8F33286A35B7C357 /* PolicyEngine.swift in Sources */,
 				6FF44A06DC03EF15CDA79B3A /* EndpointSecurityBridge.swift in Sources */,

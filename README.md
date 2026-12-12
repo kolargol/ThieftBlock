@@ -24,25 +24,26 @@
 - **Tray-Only macOS Experience (`LSUIElement`)**: Lives strictly in the macOS menu bar with zero Dock clutter—includes a fast Tray Popover, a 4-tab **Control Center** (`Access Log`, `Protected Vaults`, `Identity & Hardening`, `Rules & Engine`) that opens centered in your active macOS Space, an always-on-top **Critical Alert Card**, quit confirmation, and one-click **Autostart at macOS Login**.
 - **Focused Vault Coverage**:
   - **Browsers**: Safari (including Safari Cryptex & AutoFill services), Firefox, and Google Chrome (plus Keychain `"Chrome Safe Storage"` extraction protection).
-  - **Password Managers & Keychain**: 1Password, Proton Pass, and macOS Keychain (`~/Library/Keychains`, `/Library/Keychains`).
-  - **Shell & Cloud Credentials**: `~/.ssh`, `~/.aws`, `~/.s3cfg` (S3cmd), `~/.azure`, `~/.kube`, `~/.config/gcloud`, `~/.gnupg`, `~/.npmrc`, `~/.pypirc`, `~/.netrc`, `~/.git-credentials`, `~/.docker/config.json`, `~/.config/gh/hosts.yml`, shell command histories (`~/.zsh_history`, `~/.bash_history`), and custom `.env` / secret paths.
-- **Multi-Layer macOS Defense Engine**:
+  - **Password Managers, Notes, 2FA & Keychain**: 1Password, Proton Pass, macOS Keychain (`~/Library/Keychains`, `/Library/Keychains`), Apple Notes (`NoteStore.sqlite`), and macOS Messages & 2FA OTP Codes (`~/Library/Messages/chat.db`).
+  - **Shell, Cloud, Registry & DB Credentials**: `~/.ssh`, `~/.aws`, `~/.s3cfg` (S3cmd), `~/.terraform.d/credentials.tfrc.json`, `~/.azure`, `~/.kube`, `~/.config/gcloud`, `~/.gnupg` (including `private-keys-v1.d`), `~/.npmrc`, `~/.pypirc`, `~/.netrc`, `~/.git-credentials`, `~/.docker/config.json`, `~/.config/gh/hosts.yml`, `~/.cargo/credentials.toml`, `~/.gem/credentials`, `~/.composer/auth.json`, `~/.pgpass`, `~/.my.cnf`, shell command histories (`~/.zsh_history`, `~/.bash_history`), and custom `.env` / secret paths.
+- **Multi-Layer Low-CPU macOS Defense Engine (`~0.1%` Idle CPU)**:
   - **Apple `EndpointSecurity.framework` (`ES_EVENT_TYPE_AUTH_OPEN`)**: Kernel pre-open hook ready when signed with Apple's managed ES entitlement.
-  - **XNU `kevent64(EVFILT_PROC, NOTE_FORK | NOTE_EXEC)` Shell & Script Interceptor**: Catches sub-millisecond CLI readers (`cat ~/.ssh/id_ed25519`, `cd ~/.ssh && cat key`, `base64`, `curl -F @~/.aws/credentials`), inline `-c`/`-e` interpreter payloads (`bash -c`, `python3 -c`, `node -e`), user script bodies (`./steal.sh`, `python3 exfil.py`), and symlink alias bypasses (`ln -s ~/.ssh/key /tmp/foo && cat /tmp/foo`) at `exec` time.
-  - **APFS Nanosecond `st_atimespec` Sentinel**: Detects zero-fork in-shell builtin redirections (`read < ~/.ssh/id_rsa`) and string-obfuscated `<1ms` binaries reading discrete secret files.
-  - **Rising-Edge Darwin `kqueue` (`EVFILT_VNODE`) + `libproc` (`PROC_PIDFDVNODEPATHINFO`)**: Real-time open file-descriptor attribution, SQLite sidecar deduplication, and full `KERN_PROCARGS2` parent process-tree inspection (`Terminal › zsh › npm › node`).
-  - **POSIX `SIGSTOP` Hold Gate**: Freezes unauthorized user processes immediately until you click **ALLOW** (Once / 5m / 1h / Always → `SIGCONT`) or **DENY & KILL** (`SIGKILL`).
-- **Anti-Hijack, Injection & Infostealer Hardening**:
-  - **Cryptographic Identity Checks**: Validates Apple `Security.framework` signatures, Bundle IDs, and vendor Team IDs (`EQHXZ8M8AV`, `43AQ936H96`, `2BUA8C4S2C`, `2SB5Z68H26`) and blocks runtime injection flags (`DYLD_INSERT_LIBRARIES`, `ELECTRON_RUN_AS_NODE`, `--remote-debugging-port`).
-  - **CLI, SSH-Agent & Clipboard Interception**: Catches `security find-generic-password` / `dump-keychain` harvesting (direct or wrapped in `sh -c`), `osascript` `with hidden answer` fake password dialogs, supply-chain `ssh-add` `$SSH_AUTH_SOCK` queries, and supply-chain `pbpaste` clipboard scraping.
+  - **XNU `kevent64(EVFILT_PROC, NOTE_FORK | NOTE_EXEC)` Shell & Script Interceptor**: Pre-emptively freezes (`<20 µs` `SIGSTOP`) unauthorized CLI readers (`cat ~/.ssh/id_ed25519`, `s3cmd ls`, `curl -F @~/.aws/credentials`), inline `-c`/`-e` interpreter payloads (`bash -c`, `python3 -c`, `node -e`), user script bodies (`./steal.sh`, `python3 exfil.py`), and symlink alias bypasses before a single byte is leaked.
+  - **APFS Nanosecond `st_atimespec` Sentinel**: Detects zero-fork in-shell builtin redirections (`read < ~/.ssh/id_rsa`) and string-obfuscated `<1ms` binaries reading discrete secret files (including nested subdirectories like `~/.gnupg/private-keys-v1.d`).
+  - **Syscall-Delta `libproc` (`PROC_PIDTASKALLINFO` + `PROC_PIDFDVNODEPATHINFO`) & `EVFILT_VNODE`**: Real-time open file-descriptor attribution with C-memory prefix filtering, SQLite/LevelDB deduplication, and full `KERN_PROCARGS2` ancestry inspection (`Terminal › zsh › npm › node`).
+  - **POSIX `SIGSTOP` Hold Gate**: Freezes unauthorized user processes immediately until you click **ALLOW** (Once / 5m / 1h / Always → `SIGCONT`) or **DENY & KILL** (`SIGKILL`), with one-click pasteable forensic reports.
+- **Heuristic Data-Leak, Obfuscation & Anti-Hijack Hardening**:
+  - **Obfuscation & Exfiltration Heuristics (`ExfiltrationHeuristicEngine`)**: De-obfuscates embedded Base64 payloads in memory before execution, blocks ClickFix/AMOS decode-to-shell loaders (`base64 -d | sh`, `exec(b64decode(...))`), intercepts automated credential-discovery crawls via macOS Spotlight (`mdfind`), `find`, and recursive `grep`/`rg`, and flags active network exfiltration sinks (`curl`, `nc`, Discord/Telegram/webhook drop endpoints).
+  - **Living-off-the-Land CLI Exporters & Vault Memory Protection**: Intercepts `security find-generic-password` / `dump-keychain` / `find-key` / `export`, GnuPG `gpg --export-secret*` private key exports, 1Password CLI (`op read` / `--reveal`), direct `git credential fill` / unparented `git-credential-osxkeychain get` token dumps, `osascript` `with hidden answer` fake password dialogs, supply-chain `ssh-add` / `pbpaste` scraping, and `lldb`/`gcore`/`frida` debugger attaches against running vault apps.
+  - **Cryptographic Identity & Runtime Env-Hijack Checks**: Validates Apple `Security.framework` signatures, Bundle IDs, and vendor Team IDs (`EQHXZ8M8AV`, `43AQ936H96`, `2BUA8C4S2C`, `2SB5Z68H26`) and detects weaponized environment hooks (`DYLD_INSERT_LIBRARIES`, `ELECTRON_RUN_AS_NODE` on Electron bundles, `SSLKEYLOGFILE`, and untrusted `/tmp` or `~/Downloads` hooks in `PYTHONPATH`, `NODE_OPTIONS --require`, `GIT_ASKPASS`, `SSH_ASKPASS`).
   - **Canary Honeypot Tripwires**: Deploys decoy credentials (`~/.thieftblock-canary/aws_recovery_keys.ini`) with zero legitimate owners so directory-sweeping stealers trigger an instant `SIGSTOP` freeze.
-  - **SSH & Cloud Permission Hardening**: Enforces `0700`/`0600` POSIX permissions, optional BSD **`UF_IMMUTABLE` (`chflags uchg`)** file locks, hardlink alias (`st_nlink > 1`) & `~/.ssh/config` `ProxyCommand`/`ForwardAgent` audits, and **`LaunchAgents` / shell profile persistence monitoring**.
+  - **Credential, SSH & Git Hook Hardening**: Enforces `0700`/`0600` POSIX permissions, optional BSD **`UF_IMMUTABLE` (`chflags uchg`)** file locks, hardlink alias (`st_nlink > 1`) checks, `~/.ssh/config` (`ProxyCommand`/`ForwardAgent`), `~/.ssh/authorized_keys` (`command=`), and `~/.gitconfig` (`credential.helper`/`hooksPath`/`fsmonitor`) audits, plus **`LaunchAgents` & shell/Git persistence monitoring**.
 
 ## Installation & Permissions
 
-1. Download `ThieftBlock-1.0.0-macOS.dmg` from **Releases** (or build locally below) and drag **ThieftBlock.app** to `/Applications`.
+1. Download `ThieftBlock-<VERSION>-macOS.dmg` from **Releases** (or build locally below) and drag **ThieftBlock.app** to `/Applications`.
 2. Launch **ThieftBlock.app**—its shield icon appears in the top-right macOS Menu Bar.
-3. *(Recommended)* Grant **Full Disk Access** in **System Settings → Privacy & Security → Full Disk Access** so ThieftBlock can monitor TCC-protected vaults such as `~/Library/Safari`.
+3. *(Recommended)* Grant **Full Disk Access** in **System Settings → Privacy & Security → Full Disk Access** so ThieftBlock can monitor TCC-protected vaults such as `~/Library/Safari`, `~/Library/Messages`, and `Apple Notes`.
 
 ## Building & Testing from Source
 
@@ -50,7 +51,7 @@
 # Open in Xcode
 open ThieftBlock.xcodeproj
 
-# Run the full unit & live SIGSTOP interception test suite (36 tests)
+# Run the full unit & live SIGSTOP interception test suite (41 tests)
 xcodebuild -project ThieftBlock.xcodeproj -scheme ThieftBlock -destination 'platform=macOS' test
 ```
 
@@ -131,11 +132,11 @@ ThieftBlock/
 ├── App/               # LSUIElement tray lifecycle, MenuBarController, FloatingAlertPanelController
 ├── Assets.xcassets/   # macOS squircle AppIcon.appiconset (16pt–512pt @1x/@2x)
 ├── Models/            # ProtectedVault, ProcessInfoRecord, AccessEvent, TrustRule, AppIdentityReport
-├── Security/          # PolicyEngine, FileAccessMonitor, EndpointSecurityBridge, ProcessInterceptor,
-│                      # CodeSignatureInspector, CredentialHardener, AutoStartManager, VaultCatalog
+├── Security/          # PolicyEngine, ExfiltrationHeuristicEngine, CommandPayloadAnalyzer, FileAccessMonitor,
+│                      # ProcessLifecycleMonitor, EndpointSecurityBridge, ProcessInterceptor, CredentialHardener
 └── Views/             # SwiftUI dark-glass TrayPopoverView, ControlCenterView, LiveAccessLogView, etc.
-ThieftBlockTests/      # XCTest suite covering policy rules, SIGSTOP/SIGCONT lifecycle, hardening & autostart
-scripts/               # Developer ID code-signing, DMG/ZIP packaging, and notarization scripts
+ThieftBlockTests/      # XCTest suite (41 tests) covering policy, heuristics, SIGSTOP preemption & hardening
+scripts/               # Developer ID code-signing, DMG/ZIP packaging, notarization, and bump-version.sh
 ```
 
 ## License

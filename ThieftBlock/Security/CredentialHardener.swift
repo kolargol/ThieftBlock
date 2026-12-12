@@ -80,6 +80,7 @@ public final class CredentialHardener: @unchecked Sendable {
             ("ssh.dir", "SSH Directory (~/.ssh)", ".ssh", true),
             ("ssh.id_ed25519", "SSH Ed25519 Private Key", ".ssh/id_ed25519", false),
             ("ssh.id_rsa", "SSH RSA Private Key", ".ssh/id_rsa", false),
+            ("ssh.authorized_keys", "SSH Authorized Keys (~/.ssh/authorized_keys)", ".ssh/authorized_keys", false),
             ("ssh.config", "SSH Client Config", ".ssh/config", false),
             ("aws.dir", "AWS Directory (~/.aws)", ".aws", true),
             ("aws.credentials", "AWS Credentials File", ".aws/credentials", false),
@@ -89,7 +90,10 @@ public final class CredentialHardener: @unchecked Sendable {
             ("kube.config", "Kubernetes Config (~/.kube/config)", ".kube/config", false),
             ("npmrc", "npm Registry Tokens (~/.npmrc)", ".npmrc", false),
             ("netrc", "Netrc Credentials (~/.netrc)", ".netrc", false),
-            ("gitcred", "Git Plaintext Credentials (~/.git-credentials)", ".git-credentials", false)
+            ("gitcred", "Git Plaintext Credentials (~/.git-credentials)", ".git-credentials", false),
+            ("gitconfig", "Global Git Config (~/.gitconfig)", ".gitconfig", false),
+            ("pgpass", "PostgreSQL Passwords (~/.pgpass)", ".pgpass", false),
+            ("mycnf", "MySQL Client Config (~/.my.cnf)", ".my.cnf", false)
         ]
 
         return targets.map { target in
@@ -115,7 +119,8 @@ public final class CredentialHardener: @unchecked Sendable {
             let expectedOctal = target.isDirectory ? "0700" : "0600"
 
             var securityWarnings: [String] = []
-            if groupOrOtherAccessible {
+            // `.gitconfig` is normally 0644 when it contains only user.name/email, so only enforce 0600 on actual secret files
+            if groupOrOtherAccessible && target.id != "gitconfig" {
                 securityWarnings.append("Group/world readable (\(octal)) — harden to \(expectedOctal)")
             }
             if !target.isDirectory && st.st_nlink > 1 {
@@ -134,6 +139,25 @@ public final class CredentialHardener: @unchecked Sendable {
                         securityWarnings.append("SSH config enables ForwardAgent yes (risk of remote agent socket hijacking)")
                         break
                     }
+                }
+            }
+            if target.id == "ssh.authorized_keys", let authKeys = try? String(contentsOfFile: fullPath, encoding: .utf8) {
+                for rawLine in authKeys.components(separatedBy: .newlines) {
+                    let line = rawLine.trimmingCharacters(in: .whitespaces)
+                    if line.isEmpty || line.hasPrefix("#") { continue }
+                    let lower = line.lowercased()
+                    if lower.contains("command=") || lower.contains("environment=") {
+                        securityWarnings.append("authorized_keys contains forced command=/environment= execution option")
+                        break
+                    }
+                }
+            }
+            if target.id == "gitconfig", let gitCfg = try? String(contentsOfFile: fullPath, encoding: .utf8) {
+                let lowerCfg = gitCfg.lowercased()
+                let suspiciousStaging = ["/tmp/", "/private/tmp/", "/var/tmp/", "/downloads/", "!sh", "!bash", "!curl", "!python"]
+                if (lowerCfg.contains("helper") || lowerCfg.contains("hookspath") || lowerCfg.contains("fsmonitor"))
+                    && suspiciousStaging.contains(where: { lowerCfg.contains($0) }) {
+                    securityWarnings.append("Git config defines suspicious credential.helper / hooksPath / fsmonitor execution hook")
                 }
             }
 
@@ -183,7 +207,7 @@ public final class CredentialHardener: @unchecked Sendable {
             }
         }
 
-        let standaloneFiles = [".s3cfg", ".npmrc", ".pypirc", ".netrc", ".git-credentials"]
+        let standaloneFiles = [".s3cfg", ".npmrc", ".pypirc", ".netrc", ".git-credentials", ".pgpass", ".my.cnf"]
         for file in standaloneFiles {
             let path = (homeDirectory as NSString).appendingPathComponent(file)
             if fm.fileExists(atPath: path) {
@@ -300,11 +324,23 @@ public final class CredentialHardener: @unchecked Sendable {
             }
         }
 
-        let shellProfiles = [".zshrc", ".zprofile", ".zshenv", ".bashrc", ".bash_profile"]
-        for profile in shellProfiles {
-            let full = (homeDirectory as NSString).appendingPathComponent(profile)
+        let shellProfiles: [(type: String, relPath: String)] = [
+            ("Shell Profile", ".zshrc"),
+            ("Shell Profile", ".zprofile"),
+            ("Shell Profile", ".zshenv"),
+            ("Shell Profile", ".zlogin"),
+            ("Shell Profile", ".zlogout"),
+            ("Shell Profile", ".bashrc"),
+            ("Shell Profile", ".bash_profile"),
+            ("Shell Profile", ".bash_logout"),
+            ("Shell Profile", ".config/fish/config.fish"),
+            ("Git Config Hook", ".gitconfig"),
+            ("SSH Authorized Keys", ".ssh/authorized_keys")
+        ]
+        for item in shellProfiles {
+            let full = (homeDirectory as NSString).appendingPathComponent(item.relPath)
             if fm.fileExists(atPath: full),
-               let entry = buildPersistenceEntry(type: "Shell Profile", path: full, baseline: baselineHashes) {
+               let entry = buildPersistenceEntry(type: item.type, path: full, baseline: baselineHashes) {
                 entries.append(entry)
             }
         }

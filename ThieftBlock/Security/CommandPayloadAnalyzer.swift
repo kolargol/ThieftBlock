@@ -66,12 +66,18 @@ public enum CommandPayloadAnalyzer {
         (".gnupg/", ".gnupg"),
         ("/.gnupg", ".gnupg"),
         ("--export-secret", ".gnupg"),
+        ("credentials.tfrc.json", ".terraform.d/credentials.tfrc.json"),
         (".npmrc", ".npmrc"),
         (".pypirc", ".pypirc"),
         (".netrc", ".netrc"),
         (".git-credentials", ".git-credentials"),
         (".docker/config.json", ".docker/config.json"),
         (".config/gh/hosts.yml", ".config/gh/hosts.yml"),
+        (".cargo/credentials", ".cargo/credentials.toml"),
+        (".gem/credentials", ".gem/credentials"),
+        (".composer/auth.json", ".composer/auth.json"),
+        (".pgpass", ".pgpass"),
+        (".my.cnf", ".my.cnf"),
         (".zsh_history", ".zsh_history"),
         (".bash_history", ".bash_history"),
         (".psql_history", ".psql_history"),
@@ -84,7 +90,11 @@ public enum CommandPayloadAnalyzer {
         ("Application Support/1Password", "Library/Application Support/1Password"),
         ("Application Support/Proton Pass", "Library/Application Support/Proton Pass"),
         ("me.proton.pass", "Library/Containers/me.proton.pass.catalyst"),
-        ("Library/Keychains", "Library/Keychains")
+        ("Library/Keychains", "Library/Keychains"),
+        ("group.com.apple.notes", "Library/Group Containers/group.com.apple.notes"),
+        ("NoteStore.sqlite", "Library/Group Containers/group.com.apple.notes"),
+        ("Library/Messages", "Library/Messages"),
+        ("Messages/chat.db", "Library/Messages")
     ]
 
     public static func extractTargetedVaultPaths(
@@ -321,8 +331,16 @@ public enum CommandPayloadAnalyzer {
             let t = line.trimmingCharacters(in: .whitespaces)
             return !t.isEmpty && !t.hasPrefix("#") && !t.hasPrefix("//")
         }
-        let activeBody = activeLines.joined(separator: "\n")
+        var activeBody = activeLines.joined(separator: "\n")
         guard !activeBody.isEmpty else { return [] }
+
+        // De-obfuscate any embedded Base64 literals (`b64decode('...')`, `echo ... | base64 -d`, `Buffer.from(..., 'base64')`)
+        // so Base64-encoded vault paths like `L1VzZXJzL2FsaWNlLy5zc2gvaWRfZWQyNTUxOQ==` are caught before execution!
+        let decodedPayloads = ExfiltrationHeuristicEngine.decodeEmbeddedBase64Payloads(in: activeBody)
+        if !decodedPayloads.isEmpty {
+            activeBody.append("\n")
+            activeBody.append(decodedPayloads.joined(separator: "\n"))
+        }
 
         // 1. Direct watched prefix substring match (e.g. `/Users/alice/.ssh/id_ed25519` or custom vault path)
         for prefix in watchedPrefixes {

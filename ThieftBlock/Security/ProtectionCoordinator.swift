@@ -247,68 +247,9 @@ public final class ProtectionCoordinator: ObservableObject {
             }
 
             let now = Date()
-            let lowerName = processName.lowercased()
 
-            // A. Fast CLI credential-harvester check (`security find-generic-password`, `osascript ... hidden answer`, `gpg --export-secret*`)
-            if lowerName == "security" || lowerName == "osascript" || lowerName == "gpg" || lowerName == "gpg2" {
-                let joinedLower = arguments.joined(separator: " ").lowercased()
-                let isSecDump = lowerName == "security" && (
-                    joinedLower.contains("dump-keychain")
-                    || joinedLower.contains("find-generic-password")
-                    || joinedLower.contains("find-internet-password")
-                    || joinedLower.contains(" export")
-                )
-                let isFakeDialog = lowerName == "osascript"
-                    && joinedLower.contains("display dialog")
-                    && joinedLower.contains("hidden answer")
-                let isGPGSecretExport = (lowerName == "gpg" || lowerName == "gpg2")
-                    && joinedLower.contains("--export-secret")
-
-                if isSecDump || isFakeDialog || isGPGSecretExport {
-                    let targetVaultID: String = {
-                        if isGPGSecretExport {
-                            return "shell.gnupg"
-                        }
-                        if isSecDump,
-                           let matched = snap.vaults.first(where: { v in
-                               v.mode != .disabled && v.keychainServiceLabels.contains { joinedLower.contains($0.lowercased()) }
-                           }) {
-                            return matched.id
-                        }
-                        return "pm.keychain"
-                    }()
-                    if let targetVault = snap.vaults.first(where: { $0.id == targetVaultID }) {
-                        let effectiveMode = PolicyEngine.resolveEffectiveMode(
-                            globalMode: snap.globalMode,
-                            vaultMode: targetVault.mode
-                        )
-                        guard effectiveMode == .armedHold || effectiveMode == .strictStop else {
-                            return false
-                        }
-                    } else {
-                        return false
-                    }
-                    let hasDenyRule = snap.rules.contains { rule in
-                        rule.action == .deny
-                            && !rule.isExpired(at: now)
-                            && (rule.vaultID == nil || rule.vaultID == targetVaultID)
-                            && rule.executablePath == executablePath
-                    }
-                    if hasDenyRule {
-                        return true
-                    }
-                    let hasAllowRule = snap.rules.contains { rule in
-                        rule.action == .allow
-                            && !rule.isExpired(at: now)
-                            && (rule.allowedPID == nil || rule.allowedPID == pid)
-                            && (rule.vaultID == nil || rule.vaultID == targetVaultID)
-                            && rule.executablePath == executablePath
-                    }
-                    return !hasAllowRule
-                }
-            }
-
-            // B. Fast vault-path target check (<5 µs) so CLI commands like `cat ~/.ssh/id_ed25519` freeze before reading/printing 1 byte
+            // A. Hot-path (<5 µs) vault-path target check FIRST so fast CLI readers (`cat ~/.ssh/id_ed25519`) freeze
+            //    with SIGSTOP before executing a single read()/write(stdout) syscall!
             for path in matchedVaultPaths {
                 guard let vault = engine.matchingVault(
                     forPath: path,
@@ -356,6 +297,82 @@ public final class ProtectionCoordinator: ObservableObject {
                 }
 
                 return true
+            }
+
+            // B. CLI credential-harvester & heuristic check (`security`, `osascript`, `gpg --export-secret*`, `op`, `git credential fill`, heuristics)
+            let lowerName = processName.lowercased()
+            let joinedLower = arguments.joined(separator: " ").lowercased()
+            let isSecDump = lowerName == "security" && (
+                joinedLower.contains("dump-keychain")
+                || joinedLower.contains("find-generic-password")
+                || joinedLower.contains("find-internet-password")
+                || joinedLower.contains("find-key")
+                || joinedLower.contains("dump-trust-settings")
+                || joinedLower.contains(" export")
+                || (joinedLower.contains("unlock-keychain") && joinedLower.contains(" -p"))
+            )
+            let isFakeDialog = lowerName == "osascript"
+                && joinedLower.contains("display dialog")
+                && joinedLower.contains("hidden answer")
+            let isGPGSecretExport = (lowerName == "gpg" || lowerName == "gpg2")
+                && joinedLower.contains("--export-secret")
+            let is1PasswordDump = lowerName == "op" && (
+                joinedLower.contains("op://")
+                || joinedLower.contains(" read ")
+                || (joinedLower.contains("item get") && joinedLower.contains("--reveal"))
+                || joinedLower.contains("document get")
+            )
+            let isGitCredentialDump = (lowerName == "git" && joinedLower.contains("credential") && joinedLower.contains("fill"))
+            let heuristicHit = (isSecDump || isFakeDialog || isGPGSecretExport || is1PasswordDump || isGitCredentialDump)
+                ? nil
+                : ExfiltrationHeuristicEngine.evaluateCommandHeuristics(
+                    processName: processName,
+                    arguments: arguments,
+                    displayChain: processName
+                )
+
+            if isSecDump || isFakeDialog || isGPGSecretExport || is1PasswordDump || isGitCredentialDump || heuristicHit != nil {
+                let targetVaultID: String = {
+                    if let h = heuristicHit { return h.preferredVaultID }
+                    if isGPGSecretExport { return "shell.gnupg" }
+                    if is1PasswordDump { return "pm.1password" }
+                    if isGitCredentialDump { return "shell.tokens" }
+                    if isSecDump,
+                       let matched = snap.vaults.first(where: { v in
+                           v.mode != .disabled && v.keychainServiceLabels.contains { joinedLower.contains($0.lowercased()) }
+                       }) {
+                        return matched.id
+                    }
+                    return "pm.keychain"
+                }()
+                if let targetVault = snap.vaults.first(where: { $0.id == targetVaultID }) ?? snap.vaults.first(where: { $0.id == "pm.keychain" }) {
+                    let effectiveMode = PolicyEngine.resolveEffectiveMode(
+                        globalMode: snap.globalMode,
+                        vaultMode: targetVault.mode
+                    )
+                    guard effectiveMode == .armedHold || effectiveMode == .strictStop else {
+                        return false
+                    }
+                } else {
+                    return false
+                }
+                let hasDenyRule = snap.rules.contains { rule in
+                    rule.action == .deny
+                        && !rule.isExpired(at: now)
+                        && (rule.vaultID == nil || rule.vaultID == targetVaultID)
+                        && rule.executablePath == executablePath
+                }
+                if hasDenyRule {
+                    return true
+                }
+                let hasAllowRule = snap.rules.contains { rule in
+                    rule.action == .allow
+                        && !rule.isExpired(at: now)
+                        && (rule.allowedPID == nil || rule.allowedPID == pid)
+                        && (rule.vaultID == nil || rule.vaultID == targetVaultID)
+                        && rule.executablePath == executablePath
+                }
+                return !hasAllowRule
             }
 
             return false

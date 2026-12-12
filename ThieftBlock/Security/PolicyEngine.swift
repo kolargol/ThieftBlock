@@ -224,7 +224,14 @@ public final class PolicyEngine: @unchecked Sendable {
         }
 
         if decision.verdict != .allowed {
-            if match.isSymlinkAlias && decision.threatKind == .unauthorizedVaultAccess {
+            if let exfilSink = ExfiltrationHeuristicEngine.detectActiveNetworkExfiltrationSink(
+                processName: actor.processName,
+                arguments: actor.arguments
+            ) {
+                decision.threatKind = .heuristicDataLeak
+                decision.operation = "exfiltrates"
+                decision.reason = "Active data-leak block: \(actor.displayChain) attempted to transmit \(decision.vault.name) (\(match.matchedPath)) via \(exfilSink)."
+            } else if match.isSymlinkAlias && decision.threatKind == .unauthorizedVaultAccess {
                 decision.threatKind = .symlinkOrAliasBypass
                 decision.reason = "\(actor.displayChain) accessed \(decision.vault.name) through symlink alias '\(match.rawArgument)'."
             } else if match.isScriptBodyMatch && decision.threatKind == .unauthorizedVaultAccess {
@@ -251,15 +258,18 @@ public final class PolicyEngine: @unchecked Sendable {
         let lowerArgs = fullArgs.lowercased()
         let isInlineShell = ["sh", "bash", "zsh", "dash", "ksh", "fish"].contains(name) && lowerArgs.contains(" -c ")
 
-        // A. `/usr/bin/security` Keychain password extraction (direct or wrapped in `sh -c`)
+        // A. `/usr/bin/security` Keychain password & private-key extraction (direct or wrapped in `sh -c`)
         if name == "security" || (isInlineShell && lowerArgs.contains("security ")) {
             let dangerousSubcommands = [
                 "dump-keychain",
                 "find-generic-password",
                 "find-internet-password",
+                "find-key",
+                "dump-trust-settings",
                 "export"
             ]
-            let matchedSub = dangerousSubcommands.first { lowerArgs.contains($0) }
+            let isPasswordUnlock = lowerArgs.contains("unlock-keychain") && (lowerArgs.contains(" -p ") || lowerArgs.contains(" -p\""))
+            let matchedSub = dangerousSubcommands.first { lowerArgs.contains($0) } ?? (isPasswordUnlock ? "unlock-keychain" : nil)
             if let sub = matchedSub {
                 let targetedVault = vaults.first { v in
                     v.mode != .disabled && v.keychainServiceLabels.contains { label in
@@ -420,6 +430,122 @@ public final class PolicyEngine: @unchecked Sendable {
                 verdict: Self.unauthorizedVerdict(for: effectiveMode),
                 threatKind: .shellOrScriptSecretAccess,
                 reason: "\(actor.displayChain) invoked `gpg \(exportFlag)` to export raw private PGP key material from \(gnupgVault.name)."
+            )
+        }
+
+        // F. 1Password CLI (`op`) plaintext secret extraction (`op read op://...`, `op item get ... --reveal`, `op document get`)
+        let is1PasswordCLI = (name == "op") || (isInlineShell && (lowerArgs.contains("op read ") || lowerArgs.contains("op item get ") || lowerArgs.contains("op document get ")))
+        if is1PasswordCLI {
+            let isSecretRead = lowerArgs.contains("op://")
+                || lowerArgs.contains(" read ")
+                || (lowerArgs.contains("item get") && lowerArgs.contains("--reveal"))
+                || lowerArgs.contains("document get")
+            if isSecretRead {
+                guard let opVault = vaults.first(where: { $0.id == "pm.1password" && $0.mode != .disabled }) else {
+                    return nil
+                }
+                let effectiveMode = Self.resolveEffectiveMode(globalMode: globalMode, vaultMode: opVault.mode)
+                guard effectiveMode != .disabled else { return nil }
+
+                if let ruleDecision = Self.evaluateCLITrustRules(
+                    actor: actor,
+                    vault: opVault,
+                    effectiveMode: effectiveMode,
+                    touchedPath: "1Password CLI secret query (op)",
+                    operation: "extracts",
+                    rules: rules,
+                    now: now
+                ) {
+                    return ruleDecision
+                }
+
+                return PolicyDecision(
+                    vault: opVault,
+                    touchedPath: "1Password CLI secret query (op)",
+                    operation: "extracts",
+                    verdict: Self.unauthorizedVerdict(for: effectiveMode),
+                    threatKind: .shellOrScriptSecretAccess,
+                    reason: "\(actor.displayChain) invoked 1Password CLI (`op`) to extract plaintext vault secrets."
+                )
+            }
+        }
+
+        // G. Git Credential Helper Token Extraction (`git credential fill` or direct `git-credential-osxkeychain get` outside `git`)
+        let isGitCredentialFill = (name == "git" && lowerArgs.contains("credential") && lowerArgs.contains("fill"))
+            || (isInlineShell && (lowerArgs.contains("git credential fill") || lowerArgs.contains("git-credential-osxkeychain get")))
+        let isUnparentedKeychainHelper: Bool = {
+            guard name == "git-credential-osxkeychain" && actor.arguments.contains("get") else {
+                return false
+            }
+            let hasGitAncestor = actor.ancestry.contains { anc in
+                let lowerAnc = anc.name.lowercased()
+                return lowerAnc == "git" || lowerAnc.hasPrefix("git-remote-")
+            }
+            return !hasGitAncestor
+        }()
+        if isGitCredentialFill || isUnparentedKeychainHelper {
+            guard let tokensVault = vaults.first(where: { $0.id == "shell.tokens" && $0.mode != .disabled }) else {
+                return nil
+            }
+            let effectiveMode = Self.resolveEffectiveMode(globalMode: globalMode, vaultMode: tokensVault.mode)
+            guard effectiveMode != .disabled else { return nil }
+
+            let targetDesc = isUnparentedKeychainHelper ? "git-credential-osxkeychain get" : "git credential fill"
+            if let ruleDecision = Self.evaluateCLITrustRules(
+                actor: actor,
+                vault: tokensVault,
+                effectiveMode: effectiveMode,
+                touchedPath: "Git credential helper (\(targetDesc))",
+                operation: "extracts",
+                rules: rules,
+                now: now
+            ) {
+                return ruleDecision
+            }
+
+            return PolicyDecision(
+                vault: tokensVault,
+                touchedPath: "Git credential helper (\(targetDesc))",
+                operation: "extracts",
+                verdict: Self.unauthorizedVerdict(for: effectiveMode),
+                threatKind: .keychainCLIDump,
+                reason: "\(actor.displayChain) invoked `\(targetDesc)` directly to extract stored Git OAuth/PAT credentials."
+            )
+        }
+
+        // H. Behavioral & Obfuscation Heuristics (Base64 decode-to-exec, Spotlight/find/grep secret crawls, lldb/gcore vault memory attach)
+        if let heuristic = ExfiltrationHeuristicEngine.evaluateCommandHeuristics(
+            processName: actor.processName,
+            arguments: actor.arguments,
+            displayChain: actor.displayChain
+        ) {
+            let targetVault = vaults.first { $0.id == heuristic.preferredVaultID && $0.mode != .disabled }
+                ?? vaults.first { $0.id == "pm.keychain" && $0.mode != .disabled }
+                ?? vaults.first { $0.mode != .disabled }
+            guard let vault = targetVault else { return nil }
+
+            let effectiveMode = Self.resolveEffectiveMode(globalMode: globalMode, vaultMode: vault.mode)
+            guard effectiveMode != .disabled else { return nil }
+
+            if let ruleDecision = Self.evaluateCLITrustRules(
+                actor: actor,
+                vault: vault,
+                effectiveMode: effectiveMode,
+                touchedPath: heuristic.touchedTarget,
+                operation: heuristic.operation,
+                rules: rules,
+                now: now
+            ) {
+                return ruleDecision
+            }
+
+            return PolicyDecision(
+                vault: vault,
+                touchedPath: heuristic.touchedTarget,
+                operation: heuristic.operation,
+                verdict: Self.unauthorizedVerdict(for: effectiveMode),
+                threatKind: heuristic.threatKind,
+                reason: heuristic.summary
             )
         }
 
@@ -794,6 +920,10 @@ public final class PolicyEngine: @unchecked Sendable {
             "/bin/mkdir", "/usr/bin/find", "/usr/bin/shlock", "/bin/cat"
         ]
         guard allowedSystemArchiverBinaries.contains(executablePath) else {
+            return false
+        }
+        // Ultra-fast zero-allocation reject (<20 ns) so `/bin/cat .ssh/id_ed25519` never allocates strings on the hot pre-freeze path
+        guard arguments.dropFirst().contains(where: { $0.contains(".zsh_") || $0.contains(".bash_") }) else {
             return false
         }
 

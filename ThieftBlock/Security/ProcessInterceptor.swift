@@ -27,6 +27,7 @@ public final class ProcessInterceptor: @unchecked Sendable {
         "accountsd", "akd", "LocalAuthenticationRemoteService",
         "networkserviceproxy", "identityservicesd", "apsd", "rapportd", "sharingd",
         "bird", "passd", "CommCenter", "airportd", "symptomsd",
+        "imagent", "IMDPersistenceAgent", "IMTransferAgent", "suggestd", "sociallayerd", "Notes",
         "mdworker_shared", "mdworker", "mds", "mds_stores", "corespotlightd",
         "backupd", "backupd-helper", "syspolicyd"
     ]

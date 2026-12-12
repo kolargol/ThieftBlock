@@ -35,6 +35,7 @@ public enum ThreatKind: String, Codable, CaseIterable, Sendable {
     case supplyChainScript = "Supply-chain package script"
     case canaryTripwire = "Canary tripwire triggered"
     case persistenceModification = "Autostart persistence change"
+    case heuristicDataLeak = "Heuristic exfiltration / evasion"
 
     public var symbolName: String {
         switch self {
@@ -51,6 +52,7 @@ public enum ThreatKind: String, Codable, CaseIterable, Sendable {
         case .supplyChainScript: return "shippingbox.and.arrow.backward.fill"
         case .canaryTripwire: return "sensor.tag.radiowaves.forward.fill"
         case .persistenceModification: return "clock.badge.exclamationmark.fill"
+        case .heuristicDataLeak: return "antenna.radiowaves.left.and.right.slash"
         }
     }
 }

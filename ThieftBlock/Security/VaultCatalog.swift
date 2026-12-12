@@ -228,6 +228,78 @@ public enum VaultCatalog {
                 mode: .armedHold,
                 keychainServiceLabels: ["login.keychain-db", "Chrome Safe Storage"]
             ),
+            ProtectedVault(
+                id: "pm.applenotes",
+                name: "Apple Notes",
+                vendor: "Apple Inc.",
+                category: .passwordManager,
+                iconSymbol: "note.text",
+                accentHex: "#FFCC00",
+                monitoredPaths: [
+                    "~/Library/Group Containers/group.com.apple.notes",
+                    "~/Library/Containers/com.apple.Notes/Data/Library/Notes"
+                ],
+                appBundlePaths: [
+                    "/System/Applications/Notes.app"
+                ],
+                ownerMatcher: OwnerMatcher(
+                    allowedBundleIDPrefixes: [
+                        "com.apple.Notes",
+                        "com.apple.notes",
+                        "com.apple.accountsd",
+                        "com.apple.cloudd"
+                    ],
+                    allowedAppleProcessNames: [
+                        "Notes",
+                        "NotesWidgetExtension",
+                        "com.apple.Notes.datastore",
+                        "accountsd",
+                        "cloudd",
+                        "bird",
+                        "suggestd"
+                    ],
+                    requireValidCodeSignatureForApps: true
+                ),
+                mode: .armedHold
+            ),
+            ProtectedVault(
+                id: "system.messages",
+                name: "macOS Messages & 2FA Codes",
+                vendor: "Apple Inc.",
+                category: .passwordManager,
+                iconSymbol: "message.badge.filled.fill",
+                accentHex: "#32D74B",
+                monitoredPaths: [
+                    "~/Library/Messages"
+                ],
+                appBundlePaths: [
+                    "/System/Applications/Messages.app"
+                ],
+                ownerMatcher: OwnerMatcher(
+                    allowedBundleIDPrefixes: [
+                        "com.apple.MobileSMS",
+                        "com.apple.iChat",
+                        "com.apple.imagent",
+                        "com.apple.IMDPersistenceAgent",
+                        "com.apple.IMTransferAgent",
+                        "com.apple.suggestd",
+                        "com.apple.sociallayerd"
+                    ],
+                    allowedAppleProcessNames: [
+                        "Messages",
+                        "imagent",
+                        "IMDPersistenceAgent",
+                        "IMTransferAgent",
+                        "IMAutomaticHistoryDeletionAgent",
+                        "suggestd",
+                        "sociallayerd",
+                        "cloudd",
+                        "identityservicesd"
+                    ],
+                    requireValidCodeSignatureForApps: true
+                ),
+                mode: .armedHold
+            ),
 
             // MARK: - Shell & Cloud Credentials
             ProtectedVault(
@@ -256,7 +328,8 @@ public enum VaultCatalog {
                 accentHex: "#FF9F0A",
                 monitoredPaths: [
                     "~/.aws",
-                    "~/.s3cfg"
+                    "~/.s3cfg",
+                    "~/.terraform.d/credentials.tfrc.json"
                 ],
                 ownerMatcher: OwnerMatcher(
                     allowedExecutableNames: ["aws", "terraform", "tofu", "sam"],
@@ -326,10 +399,19 @@ public enum VaultCatalog {
                     "~/.netrc",
                     "~/.git-credentials",
                     "~/.docker/config.json",
-                    "~/.config/gh/hosts.yml"
+                    "~/.config/gh/hosts.yml",
+                    "~/.cargo/credentials.toml",
+                    "~/.gem/credentials",
+                    "~/.composer/auth.json",
+                    "~/.pgpass",
+                    "~/.my.cnf"
                 ],
                 ownerMatcher: OwnerMatcher(
-                    allowedExecutableNames: ["npm", "pnpm", "yarn", "twine", "git", "git-credential-osxkeychain", "docker", "gh"],
+                    allowedExecutableNames: [
+                        "npm", "pnpm", "yarn", "twine", "git", "git-credential-osxkeychain",
+                        "docker", "gh", "cargo", "gem", "bundle", "composer",
+                        "psql", "pg_dump", "pg_restore", "mysql", "mysqldump"
+                    ],
                     requireValidCodeSignatureForApps: false
                 ),
                 mode: .armedHold

@@ -34,7 +34,10 @@ final class VaultCatalogTests: XCTestCase {
         XCTAssertEqual(sshVault?.resolvedPaths(homeDirectory: fakeHome), ["/Users/alice/.ssh"])
 
         let awsS3Vault = vaults.first { $0.id == "shell.aws" }
-        XCTAssertEqual(awsS3Vault?.resolvedPaths(homeDirectory: fakeHome), ["/Users/alice/.aws", "/Users/alice/.s3cfg"])
+        XCTAssertEqual(
+            awsS3Vault?.resolvedPaths(homeDirectory: fakeHome),
+            ["/Users/alice/.aws", "/Users/alice/.s3cfg", "/Users/alice/.terraform.d/credentials.tfrc.json"]
+        )
         XCTAssertEqual(awsS3Vault?.ownerMatcher.allowedExecutableNames.contains("s3cmd"), false)
 
         let chromeVault = vaults.first { $0.id == "browser.chrome" }

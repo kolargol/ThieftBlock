@@ -407,14 +407,15 @@ public final class FileAccessMonitor: @unchecked Sendable {
                 }
             }
 
-            // B. Zero-overhead command-line infostealer check (`security find-generic-password`, `osascript`, `gpg --export-secret*`)
+            // B. Zero-overhead command-line infostealer check (`security`, `osascript`, `gpg`, `op`, `lldb`, `gcore`, `mdfind`)
             //    Uses `stamp.isSuspiciousCLIComm` from `pbi_comm` so non-matching processes incur 0 `proc_pidpath` syscalls!
             if stamp.isSuspiciousCLIComm,
                !seenCLIEvents.contains(pid),
                !currentlyHeldPIDs.contains(pid),
                let execPath = ProcessInspector.executablePath(for: pid) {
                 let last = ProcessInspector.fastLastPathComponent(execPath)
-                if last == "security" || last == "osascript" || last == "gpg" || last == "gpg2" {
+                let cliGuardBinaries: Set<String> = ["security", "osascript", "gpg", "gpg2", "op", "lldb", "gcore", "mdfind"]
+                if cliGuardBinaries.contains(last) {
                     seenCLIEvents.insert(pid)
                     if inspectedActor == nil {
                         inspectedActor = processInspector.inspectProcess(pid: pid)

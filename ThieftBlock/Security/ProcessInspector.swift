@@ -43,12 +43,32 @@ public final class ProcessInspector: @unchecked Sendable {
     private static let dyldInjectionEnvPrefixes: [String] = [
         "DYLD_INSERT_LIBRARIES=",
         "DYLD_FRAMEWORK_PATH=",
-        "DYLD_LIBRARY_PATH="
+        "DYLD_LIBRARY_PATH=",
+        "SSLKEYLOGFILE="
     ]
 
     private static let electronNodeEnvPrefixes: [String] = [
         "ELECTRON_RUN_AS_NODE=1",
         "ELECTRON_RUN_AS_NODE=true"
+    ]
+
+    private static let untrustedStagingHookEnvKeys: [String] = [
+        "PYTHONPATH=",
+        "PYTHONSTARTUP=",
+        "RUBYOPT=",
+        "PERL5OPT=",
+        "GIT_ASKPASS=",
+        "SSH_ASKPASS=",
+        "SUDO_ASKPASS=",
+        "GIT_SSH_COMMAND="
+    ]
+
+    private static let untrustedStagingPathNeedles: [String] = [
+        "/tmp/",
+        "/private/tmp/",
+        "/var/tmp/",
+        "/private/var/tmp/",
+        "/Downloads/"
     ]
 
     private static let dangerousArgSubstrings: [String] = [
@@ -145,23 +165,7 @@ public final class ProcessInspector: @unchecked Sendable {
         let (args, envVars) = Self.argumentsAndEnvironment(for: pid)
 
         let isElectronExec = Self.isElectronBundleExecutable(execPath)
-        var suspicious: [String] = []
-        for env in envVars {
-            for prefix in Self.dyldInjectionEnvPrefixes where env.hasPrefix(prefix) {
-                let key = env.components(separatedBy: "=").first ?? env
-                if !suspicious.contains(key) {
-                    suspicious.append(key)
-                }
-            }
-            if isElectronExec {
-                for prefix in Self.electronNodeEnvPrefixes where env.hasPrefix(prefix) {
-                    let key = env.components(separatedBy: "=").first ?? env
-                    if !suspicious.contains(key) {
-                        suspicious.append(key)
-                    }
-                }
-            }
-        }
+        var suspicious = Self.detectSuspiciousEnvironmentFlags(in: envVars, isElectronExec: isElectronExec)
         for arg in args {
             for needle in Self.dangerousArgSubstrings where arg.contains(needle) {
                 if !suspicious.contains(needle) {
@@ -310,21 +314,71 @@ public final class ProcessInspector: @unchecked Sendable {
         )
     }
 
+    /// Evaluates runtime environment variables for dynamic-linker injection (`DYLD_*`), TLS key logging (`SSLKEYLOGFILE`),
+    /// Electron-as-Node bundle hijacking (`ELECTRON_RUN_AS_NODE` on Electron `.app` binaries), and interpreter/askpass hooks
+    /// (`PYTHONPATH`, `NODE_OPTIONS --require`, `GIT_ASKPASS`, `SSH_ASKPASS`) pointing into untrusted `/tmp` or `~/Downloads` directories.
+    public static func detectSuspiciousEnvironmentFlags(
+        in envVars: [String],
+        isElectronExec: Bool
+    ) -> [String] {
+        var suspicious: [String] = []
+        func appendUnique(_ flag: String) {
+            if !suspicious.contains(flag) {
+                suspicious.append(flag)
+            }
+        }
+
+        for env in envVars {
+            for prefix in dyldInjectionEnvPrefixes where env.hasPrefix(prefix) {
+                let val = String(env.dropFirst(prefix.count))
+                if !val.isEmpty {
+                    appendUnique(String(prefix.dropLast()))
+                }
+            }
+            if isElectronExec {
+                for prefix in electronNodeEnvPrefixes where env.hasPrefix(prefix) {
+                    appendUnique("ELECTRON_RUN_AS_NODE")
+                }
+            }
+            if env.hasPrefix("NODE_OPTIONS=") {
+                let val = String(env.dropFirst("NODE_OPTIONS=".count))
+                let lowerVal = val.lowercased()
+                let hasPreloadHook = lowerVal.contains("--require") || lowerVal.contains("--import") || lowerVal.contains("-r ")
+                if hasPreloadHook && untrustedStagingPathNeedles.contains(where: { val.contains($0) }) {
+                    appendUnique("NODE_OPTIONS")
+                }
+            }
+            for hookPrefix in untrustedStagingHookEnvKeys where env.hasPrefix(hookPrefix) {
+                let val = String(env.dropFirst(hookPrefix.count))
+                if untrustedStagingPathNeedles.contains(where: { val.contains($0) }) {
+                    appendUnique(String(hookPrefix.dropLast()))
+                }
+            }
+        }
+        return suspicious
+    }
+
     @inline(__always)
     private static func isSecurityOrOsascriptComm(_ bsd: proc_bsdinfo) -> Bool {
         var copy = bsd.pbi_comm
         return withUnsafePointer(to: &copy) { ptr in
             ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXCOMLEN)) { cStr in
                 let first = cStr[0]
-                // 's' == 115 ("security"), 'o' == 111 ("osascript"), 'g' == 103 ("gpg" / "gpg2")
-                if first == 115 {
+                // 's'=115 ("security"), 'o'=111 ("osascript"/"op"), 'g'=103 ("gpg"/"gpg2"), 'l'=108 ("lldb"), 'm'=109 ("mdfind")
+                switch first {
+                case 115:
                     return strcmp(cStr, "security") == 0
-                } else if first == 111 {
-                    return strcmp(cStr, "osascript") == 0
-                } else if first == 103 {
-                    return strcmp(cStr, "gpg") == 0 || strcmp(cStr, "gpg2") == 0
+                case 111:
+                    return strcmp(cStr, "osascript") == 0 || strcmp(cStr, "op") == 0
+                case 103:
+                    return strcmp(cStr, "gpg") == 0 || strcmp(cStr, "gpg2") == 0 || strcmp(cStr, "gcore") == 0
+                case 108:
+                    return strcmp(cStr, "lldb") == 0
+                case 109:
+                    return strcmp(cStr, "mdfind") == 0
+                default:
+                    return false
                 }
-                return false
             }
         }
     }

@@ -197,6 +197,13 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
     private static let procFilterFlags: UInt32 =
         UInt32(bitPattern: NOTE_FORK) | UInt32(bitPattern: NOTE_EXEC) | NOTE_EXIT
 
+    private static let preFreezeCLICandidateNames: Set<String> = [
+        "security", "osascript", "gpg", "gpg2", "op", "git", "git-credential-osxkeychain",
+        "lldb", "gdb", "gcore", "frida", "frida-trace", "dtrace", "vmmap", "heap",
+        "mdfind", "find", "grep", "egrep", "fgrep", "rg",
+        "sh", "bash", "zsh", "dash", "ksh", "fish", "python", "python3", "node", "bun", "ruby", "perl"
+    ]
+
     /// Incremental PID delta watcher: performs ONE `proc_listpids` syscall and only calls `proc_pidinfo` on
     /// genuinely new unseen PIDs (`0` `proc_pidinfo` syscalls when the system is idle).
     private func attachWatchersToExistingUserProcesses(kq: Int32, tick: UInt64 = 1) {
@@ -430,8 +437,7 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         var didPreFreeze = false
         if let freezeCheck = shouldPreemptivelyFreeze {
             let matchedPaths = matches.map(\.matchedPath)
-            let isDirectCLIScraper = (fastProcName == "security" || fastProcName == "osascript" || fastProcName == "gpg" || fastProcName == "gpg2")
-            if (!matchedPaths.isEmpty || isDirectCLIScraper),
+            if (!matchedPaths.isEmpty || Self.preFreezeCLICandidateNames.contains(fastProcName.lowercased())),
                freezeCheck(pid, fastExecPath, fastProcName, fastArgs, matchedPaths) {
                 let outcome = ProcessInterceptor.shared.holdProcess(pid: pid, processName: fastProcName)
                 didPreFreeze = (outcome == .held)
