@@ -31,6 +31,8 @@ NOTARY_PROFILE=""
 APPLE_ID=""
 APPLE_PASSWORD=""
 TEAM_ID="${DEFAULT_TEAM_ID}"
+OVERRIDE_VERSION="${APP_VERSION:-}"
+OVERRIDE_BUILD="${BUILD_NUMBER:-}"
 
 usage() {
   cat <<EOF
@@ -42,6 +44,8 @@ Options:
   --adhoc                        Ad-hoc sign ("-") for CI or machines without certificates
   --identity <SHA1|Name>         Explicit signing identity SHA-1 fingerprint or Common Name
   --team-id <TEAM_ID>            Apple Developer Team ID (default: ${DEFAULT_TEAM_ID})
+  --version <X.Y.Z>              Override MARKETING_VERSION for this build (or set APP_VERSION env)
+  --build-number <N>             Override CURRENT_PROJECT_VERSION for this build (or set BUILD_NUMBER env)
   --no-timestamp                 Disable RFC-3161 secure timestamping (for offline builds)
   --notarize                     Submit signed DMG to Apple Notary Service and staple ticket
   --keychain-profile <PROFILE>   notarytool stored credential profile name
@@ -58,6 +62,8 @@ while [[ $# -gt 0 ]]; do
     --adhoc)        SIGN_MODE="adhoc"; USE_TIMESTAMP=0; shift ;;
     --identity)     SIGN_MODE="custom"; CUSTOM_IDENTITY="$2"; shift 2 ;;
     --team-id)      TEAM_ID="$2"; shift 2 ;;
+    --version)      OVERRIDE_VERSION="${2#v}"; shift 2 ;;
+    --build-number) OVERRIDE_BUILD="$2"; shift 2 ;;
     --no-timestamp) USE_TIMESTAMP=0; shift ;;
     --notarize)     DO_NOTARIZE=1; shift ;;
     --keychain-profile) NOTARY_PROFILE="$2"; shift 2 ;;
@@ -168,6 +174,14 @@ echo "    Team ID      : ${TEAM_ID}"
 
 # 1. Clean & Build Universal (arm64 + x86_64) Release Binary
 rm -rf "${DERIVED_DATA}"
+EXTRA_XCODE_ARGS=()
+if [[ -n "${OVERRIDE_VERSION}" ]]; then
+  EXTRA_XCODE_ARGS+=("MARKETING_VERSION=${OVERRIDE_VERSION}")
+fi
+if [[ -n "${OVERRIDE_BUILD}" ]]; then
+  EXTRA_XCODE_ARGS+=("CURRENT_PROJECT_VERSION=${OVERRIDE_BUILD}")
+fi
+
 echo "==> Building Universal (arm64 + x86_64) Release ThieftBlock.app..."
 xcodebuild \
   -project "${PROJECT_PATH}" \
@@ -182,6 +196,7 @@ xcodebuild \
   CODE_SIGN_STYLE=Manual \
   DEVELOPMENT_TEAM="${TEAM_ID}" \
   ENABLE_HARDENED_RUNTIME=YES \
+  ${EXTRA_XCODE_ARGS[@]+"${EXTRA_XCODE_ARGS[@]}"} \
   clean build >/dev/null
 
 BUILT_APP="${DERIVED_DATA}/Build/Products/Release/ThieftBlock.app"

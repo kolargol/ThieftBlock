@@ -101,7 +101,28 @@ Before running `--notarize --keychain-profile "THIEFTBLOCK_NOTARY"` for the firs
    ```bash
    ./scripts/sign-and-package.sh --notarize --keychain-profile "THIEFTBLOCK_NOTARY"
    ```
-   This signs the Universal `.app` and `.dmg`, submits the `.dmg` to Apple's Notary Service, waits for approval, and staples the ticket onto both `dist/ThieftBlock-1.0.0-macOS.dmg` and `dist/ThieftBlock.app`.
+   This signs the Universal `.app` and `.dmg`, submits the `.dmg` to Apple's Notary Service, waits for approval, and staples the ticket onto both `dist/ThieftBlock-<VERSION>-macOS.dmg` and `dist/ThieftBlock.app`.
+
+### Versioning & CI/CD Integration
+
+`Info.plist` expands `$(MARKETING_VERSION)` and `$(CURRENT_PROJECT_VERSION)` directly from Xcode build settings, managed via `./scripts/bump-version.sh`:
+
+```bash
+./scripts/bump-version.sh --show                 # Show current version & build (e.g. 1.0.0 (build 1))
+./scripts/bump-version.sh patch                  # 1.0.0 -> 1.0.1 (and increments build number)
+./scripts/bump-version.sh minor                  # 1.0.0 -> 1.1.0 (and increments build number)
+./scripts/bump-version.sh major                  # 1.0.0 -> 2.0.0 (and increments build number)
+./scripts/bump-version.sh 1.2.0 --build 42       # Set explicit version and build number
+./scripts/bump-version.sh patch --commit --tag   # Bump, commit, and create annotated vX.Y.Z git tag
+```
+
+For ephemeral CI/CD builds (without modifying tracked files), pass `--version` / `--build-number` (or `APP_VERSION` / `BUILD_NUMBER` env vars) to `sign-and-package.sh`:
+
+```bash
+./scripts/sign-and-package.sh --version 1.1.0 --build-number 104 --notarize --keychain-profile "THIEFTBLOCK_NOTARY"
+```
+
+In GitHub Actions (`.github/workflows/macos-ci.yml`), every push automatically injects `github.run_number` as the build number, and pushing a `v*` tag (`git push origin main --tags`) automatically stamps the tag's version and publishes a GitHub Release with `.dmg`, `.zip`, and `SHA256SUMS.txt`.
 
 ## Project Layout
 

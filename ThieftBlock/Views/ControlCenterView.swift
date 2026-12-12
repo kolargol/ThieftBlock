@@ -73,13 +73,25 @@ public struct ControlCenterView: View {
         .preferredColorScheme(.dark)
     }
 
+    private var appVersionBadge: String {
+        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
+        return "v\(short) (\(build))"
+    }
+
     private var topBar: some View {
         HStack(spacing: 14) {
             VStack(alignment: .leading, spacing: 1) {
-                Text("thieftblock")
-                    .font(.system(size: 15.5, weight: .bold, design: .rounded))
-                    .foregroundStyle(TBTheme.textPrimary)
-                    .lineLimit(1)
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text("thieftblock")
+                        .font(.system(size: 15.5, weight: .bold, design: .rounded))
+                        .foregroundStyle(TBTheme.textPrimary)
+                        .lineLimit(1)
+                    Text(appVersionBadge)
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(TBTheme.textMuted)
+                        .lineLimit(1)
+                }
                 Text("macOS secrets guard")
                     .font(.system(size: 10.5, design: .monospaced))
                     .foregroundStyle(TBTheme.textMuted)

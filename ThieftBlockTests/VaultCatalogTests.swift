@@ -57,5 +57,11 @@ final class VaultCatalogTests: XCTestCase {
         XCTAssertEqual(lsui, true, "ThieftBlock.app must set LSUIElement = true to run strictly from the macOS tray.")
         XCTAssertEqual(info?["CFBundleIconName"] as? String, "AppIcon")
         XCTAssertNotNil(Bundle.main.url(forResource: "AppIcon", withExtension: "icns"), "Compiled AppIcon.icns must be bundled in Resources.")
+
+        // Verify MARKETING_VERSION and CURRENT_PROJECT_VERSION expanded cleanly in Info.plist (not literal "$(...)")
+        let shortVersion = info?["CFBundleShortVersionString"] as? String ?? ""
+        let buildVersion = info?["CFBundleVersion"] as? String ?? ""
+        XCTAssertFalse(shortVersion.isEmpty || shortVersion.contains("$("), "CFBundleShortVersionString must expand $(MARKETING_VERSION).")
+        XCTAssertFalse(buildVersion.isEmpty || buildVersion.contains("$("), "CFBundleVersion must expand $(CURRENT_PROJECT_VERSION).")
     }
 }
