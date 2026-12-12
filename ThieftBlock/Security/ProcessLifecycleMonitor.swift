@@ -430,7 +430,8 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         var didPreFreeze = false
         if let freezeCheck = shouldPreemptivelyFreeze {
             let matchedPaths = matches.map(\.matchedPath)
-            if (!matchedPaths.isEmpty || fastProcName == "security" || fastProcName == "osascript"),
+            let isDirectCLIScraper = (fastProcName == "security" || fastProcName == "osascript" || fastProcName == "gpg" || fastProcName == "gpg2")
+            if (!matchedPaths.isEmpty || isDirectCLIScraper),
                freezeCheck(pid, fastExecPath, fastProcName, fastArgs, matchedPaths) {
                 let outcome = ProcessInterceptor.shared.holdProcess(pid: pid, processName: fastProcName)
                 didPreFreeze = (outcome == .held)
@@ -516,10 +517,23 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
                     for child in children.prefix(64) {
                         let full = (norm as NSString).appendingPathComponent(child)
                         var childDir: ObjCBool = false
-                        if fm.fileExists(atPath: full, isDirectory: &childDir),
-                           !childDir.boolValue,
-                           Self.isTrackableSecretFile(full) {
-                            discreteFiles.append(full)
+                        guard fm.fileExists(atPath: full, isDirectory: &childDir) else { continue }
+                        if !childDir.boolValue {
+                            if Self.isTrackableSecretFile(full) {
+                                discreteFiles.append(full)
+                            }
+                        } else if !child.hasSuffix("_sessions"),
+                                  let grandchildren = try? fm.contentsOfDirectory(atPath: full) {
+                            // Also track 1-level nested secret directories such as `~/.gnupg/private-keys-v1.d/*.key`
+                            for grand in grandchildren.prefix(64) {
+                                let grandFull = (full as NSString).appendingPathComponent(grand)
+                                var grandDir: ObjCBool = false
+                                if fm.fileExists(atPath: grandFull, isDirectory: &grandDir),
+                                   !grandDir.boolValue,
+                                   Self.isTrackableSecretFile(grandFull) {
+                                    discreteFiles.append(grandFull)
+                                }
+                            }
                         }
                     }
                 }

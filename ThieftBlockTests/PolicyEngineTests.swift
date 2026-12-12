@@ -730,4 +730,66 @@ final class PolicyEngineTests: XCTestCase {
             .held
         )
     }
+
+    func testGnuPGExportSecretKeyCommandIsInterceptedWhileNormalSigningRemainsAllowed() {
+        // 1. Exact command: `gpg -a --export-secret-key 90D161B209804B2F35DFD982CF162483282CF14F`
+        let gpgSecretExport = ProcessInfoRecord(
+            pid: 51200,
+            ppid: 11338,
+            executablePath: "/opt/homebrew/bin/gpg",
+            processName: "gpg",
+            arguments: ["gpg", "-a", "--export-secret-key", "90D161B209804B2F35DFD982CF162483282CF14F"],
+            ancestry: [AncestorProcess(pid: 11338, name: "zsh", executablePath: "/bin/zsh")]
+        )
+        let exportDecision = engine.evaluateCommandLineThreat(
+            actor: gpgSecretExport,
+            vaults: vaults,
+            rules: [],
+            globalMode: .armedHold
+        )
+        XCTAssertEqual(exportDecision?.verdict, .held)
+        XCTAssertEqual(exportDecision?.vault.id, "shell.gnupg")
+        XCTAssertEqual(exportDecision?.threatKind, .shellOrScriptSecretAccess)
+
+        // Wrapped shell invocation `sh -c "gpg -a --export-secret-subkeys ..."` is also caught
+        let wrappedGPG = ProcessInfoRecord(
+            pid: 51201,
+            executablePath: "/bin/sh",
+            processName: "sh",
+            arguments: ["sh", "-c", "gpg -a --export-secret-subkeys 90D161B209804B2F35DFD982CF162483282CF14F"]
+        )
+        XCTAssertEqual(
+            engine.evaluateCommandLineThreat(actor: wrappedGPG, vaults: vaults, rules: [], globalMode: .strictStop)?.verdict,
+            .stopped
+        )
+
+        // Explicit user Allow rule permits `gpg --export-secret-key` when approved
+        let allowGPG = TrustRule(
+            executablePath: "/opt/homebrew/bin/gpg",
+            processName: "gpg",
+            vaultID: "shell.gnupg",
+            action: .allow
+        )
+        XCTAssertEqual(
+            engine.evaluateCommandLineThreat(actor: gpgSecretExport, vaults: vaults, rules: [allowGPG], globalMode: .armedHold)?.verdict,
+            .allowed
+        )
+
+        // 2. Normal everyday GnuPG operations (`git commit -S`, `--list-keys`, `-K`, `--verify`, `--export` public key) do NOT trigger alerts
+        let gitCommitSign = ProcessInfoRecord(
+            pid: 51202,
+            executablePath: "/opt/homebrew/bin/gpg",
+            processName: "gpg",
+            arguments: ["gpg", "--status-fd=2", "-bsau", "90D161B209804B2F35DFD982CF162483282CF14F"]
+        )
+        XCTAssertNil(engine.evaluateCommandLineThreat(actor: gitCommitSign, vaults: vaults, rules: []))
+
+        let publicExport = ProcessInfoRecord(
+            pid: 51203,
+            executablePath: "/opt/homebrew/bin/gpg",
+            processName: "gpg",
+            arguments: ["gpg", "-a", "--export", "90D161B209804B2F35DFD982CF162483282CF14F"]
+        )
+        XCTAssertNil(engine.evaluateCommandLineThreat(actor: publicExport, vaults: vaults, rules: []))
+    }
 }

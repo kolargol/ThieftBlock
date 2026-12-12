@@ -249,8 +249,8 @@ public final class ProtectionCoordinator: ObservableObject {
             let now = Date()
             let lowerName = processName.lowercased()
 
-            // A. Fast CLI credential-harvester check (`security find-generic-password`, `osascript ... hidden answer`)
-            if lowerName == "security" || lowerName == "osascript" {
+            // A. Fast CLI credential-harvester check (`security find-generic-password`, `osascript ... hidden answer`, `gpg --export-secret*`)
+            if lowerName == "security" || lowerName == "osascript" || lowerName == "gpg" || lowerName == "gpg2" {
                 let joinedLower = arguments.joined(separator: " ").lowercased()
                 let isSecDump = lowerName == "security" && (
                     joinedLower.contains("dump-keychain")
@@ -261,8 +261,14 @@ public final class ProtectionCoordinator: ObservableObject {
                 let isFakeDialog = lowerName == "osascript"
                     && joinedLower.contains("display dialog")
                     && joinedLower.contains("hidden answer")
-                if isSecDump || isFakeDialog {
+                let isGPGSecretExport = (lowerName == "gpg" || lowerName == "gpg2")
+                    && joinedLower.contains("--export-secret")
+
+                if isSecDump || isFakeDialog || isGPGSecretExport {
                     let targetVaultID: String = {
+                        if isGPGSecretExport {
+                            return "shell.gnupg"
+                        }
                         if isSecDump,
                            let matched = snap.vaults.first(where: { v in
                                v.mode != .disabled && v.keychainServiceLabels.contains { joinedLower.contains($0.lowercased()) }
@@ -271,6 +277,17 @@ public final class ProtectionCoordinator: ObservableObject {
                         }
                         return "pm.keychain"
                     }()
+                    if let targetVault = snap.vaults.first(where: { $0.id == targetVaultID }) {
+                        let effectiveMode = PolicyEngine.resolveEffectiveMode(
+                            globalMode: snap.globalMode,
+                            vaultMode: targetVault.mode
+                        )
+                        guard effectiveMode == .armedHold || effectiveMode == .strictStop else {
+                            return false
+                        }
+                    } else {
+                        return false
+                    }
                     let hasDenyRule = snap.rules.contains { rule in
                         rule.action == .deny
                             && !rule.isExpired(at: now)

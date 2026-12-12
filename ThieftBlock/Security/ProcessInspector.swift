@@ -316,11 +316,13 @@ public final class ProcessInspector: @unchecked Sendable {
         return withUnsafePointer(to: &copy) { ptr in
             ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXCOMLEN)) { cStr in
                 let first = cStr[0]
-                // 's' == 115 ("security"), 'o' == 111 ("osascript")
+                // 's' == 115 ("security"), 'o' == 111 ("osascript"), 'g' == 103 ("gpg" / "gpg2")
                 if first == 115 {
                     return strcmp(cStr, "security") == 0
                 } else if first == 111 {
                     return strcmp(cStr, "osascript") == 0
+                } else if first == 103 {
+                    return strcmp(cStr, "gpg") == 0 || strcmp(cStr, "gpg2") == 0
                 }
                 return false
             }

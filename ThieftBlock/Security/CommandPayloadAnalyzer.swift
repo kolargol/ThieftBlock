@@ -65,6 +65,7 @@ public enum CommandPayloadAnalyzer {
         (".config/gcloud", ".config/gcloud"),
         (".gnupg/", ".gnupg"),
         ("/.gnupg", ".gnupg"),
+        ("--export-secret", ".gnupg"),
         (".npmrc", ".npmrc"),
         (".pypirc", ".pypirc"),
         (".netrc", ".netrc"),

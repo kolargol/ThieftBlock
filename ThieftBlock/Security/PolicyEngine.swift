@@ -389,6 +389,40 @@ public final class PolicyEngine: @unchecked Sendable {
             )
         }
 
+        // E. GnuPG raw private key export (`gpg` / `gpg2` with `--export-secret-key`, `--export-secret-keys`, or `--export-secret-subkeys`)
+        let isGPGCommand = (name == "gpg" || name == "gpg2")
+            || (isInlineShell && (lowerArgs.contains("gpg ") || lowerArgs.contains("gpg2 ") || lowerArgs.contains("/gpg")))
+        if isGPGCommand && lowerArgs.contains("--export-secret") {
+            guard let gnupgVault = vaults.first(where: { $0.id == "shell.gnupg" && $0.mode != .disabled }) else {
+                return nil
+            }
+            let effectiveMode = Self.resolveEffectiveMode(globalMode: globalMode, vaultMode: gnupgVault.mode)
+            guard effectiveMode != .disabled else { return nil }
+
+            let exportFlag = actor.arguments.first { $0.lowercased().contains("--export-secret") } ?? "--export-secret-keys"
+
+            if let ruleDecision = Self.evaluateCLITrustRules(
+                actor: actor,
+                vault: gnupgVault,
+                effectiveMode: effectiveMode,
+                touchedPath: "GnuPG secret key export (\(exportFlag))",
+                operation: "exports",
+                rules: rules,
+                now: now
+            ) {
+                return ruleDecision
+            }
+
+            return PolicyDecision(
+                vault: gnupgVault,
+                touchedPath: "GnuPG secret key export (\(exportFlag))",
+                operation: "exports",
+                verdict: Self.unauthorizedVerdict(for: effectiveMode),
+                threatKind: .shellOrScriptSecretAccess,
+                reason: "\(actor.displayChain) invoked `gpg \(exportFlag)` to export raw private PGP key material from \(gnupgVault.name)."
+            )
+        }
+
         return nil
     }
 

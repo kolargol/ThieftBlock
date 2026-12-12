@@ -222,6 +222,13 @@ public final class FileAccessMonitor: @unchecked Sendable {
                 }
                 if fm.fileExists(atPath: resolved) {
                     attachVNodeWatcherLocked(path: resolved, onDetection: onDetection)
+                    // GnuPG 2.x stores secret keys inside `~/.gnupg/private-keys-v1.d/`
+                    if resolved.hasSuffix("/.gnupg") {
+                        let privKeysDir = (resolved as NSString).appendingPathComponent("private-keys-v1.d")
+                        if fm.fileExists(atPath: privKeysDir) {
+                            attachVNodeWatcherLocked(path: privKeysDir, onDetection: onDetection)
+                        }
+                    }
                 }
             }
         }
@@ -400,14 +407,14 @@ public final class FileAccessMonitor: @unchecked Sendable {
                 }
             }
 
-            // B. Zero-overhead command-line infostealer check (`security find-generic-password`, `osascript`)
+            // B. Zero-overhead command-line infostealer check (`security find-generic-password`, `osascript`, `gpg --export-secret*`)
             //    Uses `stamp.isSuspiciousCLIComm` from `pbi_comm` so non-matching processes incur 0 `proc_pidpath` syscalls!
             if stamp.isSuspiciousCLIComm,
                !seenCLIEvents.contains(pid),
                !currentlyHeldPIDs.contains(pid),
                let execPath = ProcessInspector.executablePath(for: pid) {
                 let last = ProcessInspector.fastLastPathComponent(execPath)
-                if last == "security" || last == "osascript" {
+                if last == "security" || last == "osascript" || last == "gpg" || last == "gpg2" {
                     seenCLIEvents.insert(pid)
                     if inspectedActor == nil {
                         inspectedActor = processInspector.inspectProcess(pid: pid)
