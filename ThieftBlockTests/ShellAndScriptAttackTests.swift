@@ -469,4 +469,82 @@ final class ShellAndScriptAttackTests: XCTestCase {
         try await Task.sleep(nanoseconds: 100_000_000)
         XCTAssertEqual(Self.readNonBlockingPipeData(stdoutPipe.fileHandleForReading).count, 0, "Denied cat must never output private key content.")
     }
+
+    func testLessAndPythonReadingJsonAccessLogDoNotFalsePositiveWhileDisguisedJsonScriptIsCaught() throws {
+        let home = PolicyEngine.normalizePath(tempHome.path, homeDirectory: tempHome.path)
+
+        // Write a realistic `thieftblock-access-log.json` containing historical vault path strings
+        let logFileURL = tempHome.appendingPathComponent("thieftblock-access-log.json")
+        let sampleLogJSON = """
+        [
+          {
+            "vaultID": "pm.applenotes",
+            "resource": "\(home)/Library/Group Containers/group.com.apple.notes/NoteStore.sqlite",
+            "verdict": "allowed"
+          },
+          {
+            "vaultID": "pm.protonpass",
+            "resource": "\(home)/Library/Containers/me.proton.pass.catalyst/Data/Library/Preferences",
+            "verdict": "allowed"
+          }
+        ]
+        """
+        try sampleLogJSON.write(to: logFileURL, atomically: true, encoding: .utf8)
+
+        // 1. Exact events [0] & [1] from thieftblock-access-log.json: `less thieftblock-access-log.json`
+        let lessMatches = CommandPayloadAnalyzer.extractTargetedVaultPaths(
+            processName: "less",
+            arguments: ["less", "thieftblock-access-log.json"],
+            cwd: home,
+            watchedPrefixes: watchedPrefixes,
+            homeDirectory: home
+        )
+        XCTAssertTrue(lessMatches.isEmpty, "`less thieftblock-access-log.json` must never trigger script-body vault matches.")
+
+        // 2. Even if evaluated against `zsh` during a transient pre-exec fork window, valid JSON data files must produce 0 script matches
+        let transientShellMatches = CommandPayloadAnalyzer.extractTargetedVaultPaths(
+            processName: "zsh",
+            arguments: ["less", "thieftblock-access-log.json"],
+            cwd: home,
+            watchedPrefixes: watchedPrefixes,
+            homeDirectory: home
+        )
+        XCTAssertTrue(transientShellMatches.isEmpty, "Valid JSON log files must never be scanned as executable shell scripts.")
+
+        // 3. `python3 parser.py thieftblock-access-log.json` & `awk '{print}' thieftblock-access-log.json` must NOT scan trailing data operands
+        let benignParserURL = tempHome.appendingPathComponent("parser.py")
+        try "import json, sys\nprint(len(json.load(open(sys.argv[1]))))\n".write(to: benignParserURL, atomically: true, encoding: .utf8)
+
+        let pythonLogParserMatches = CommandPayloadAnalyzer.extractTargetedVaultPaths(
+            processName: "python3",
+            arguments: ["python3", benignParserURL.path, logFileURL.path],
+            cwd: home,
+            watchedPrefixes: watchedPrefixes,
+            homeDirectory: home
+        )
+        XCTAssertTrue(pythonLogParserMatches.isEmpty, "`python3 parser.py thieftblock-access-log.json` must not scan positional data arguments as scripts.")
+
+        let awkMatches = CommandPayloadAnalyzer.extractTargetedVaultPaths(
+            processName: "awk",
+            arguments: ["awk", "{print $0}", logFileURL.path],
+            cwd: home,
+            watchedPrefixes: watchedPrefixes,
+            homeDirectory: home
+        )
+        XCTAssertTrue(awkMatches.isEmpty, "`awk '{print}' thieftblock-access-log.json` must treat trailing files as input data, not awk -f scripts.")
+
+        // 4. Security check: a disguised malicious script named `fake.json` containing shell/Python exfiltration code IS STILL CAUGHT!
+        let disguisedScriptURL = tempHome.appendingPathComponent("fake.json")
+        try "cat ~/.ssh/id_ed25519\n".write(to: disguisedScriptURL, atomically: true, encoding: .utf8)
+
+        let disguisedMatches = CommandPayloadAnalyzer.extractTargetedVaultPaths(
+            processName: "bash",
+            arguments: ["bash", disguisedScriptURL.path],
+            cwd: home,
+            watchedPrefixes: watchedPrefixes,
+            homeDirectory: home
+        )
+        XCTAssertEqual(disguisedMatches.first?.matchedPath, "\(home)/.ssh/id_ed25519")
+        XCTAssertEqual(disguisedMatches.first?.isScriptBodyMatch, true)
+    }
 }

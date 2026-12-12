@@ -944,4 +944,149 @@ final class PolicyEngineTests: XCTestCase {
             "pm.applenotes"
         )
     }
+
+    func testAppleSystemVaultLaunchdDaemonsAndCfprefsdDoNotFalsePositiveWhileRogueToolsRemainHeld() {
+        // 1. Exact event [5] from thieftblock-access-log.json: launchd-spawned `cfprefsd` on Apple Notes & Proton Pass Preferences
+        let cfprefsd = ProcessInfoRecord(
+            pid: 973,
+            ppid: 1,
+            executablePath: "/usr/sbin/cfprefsd",
+            processName: "cfprefsd",
+            arguments: ["/usr/sbin/cfprefsd", "agent"],
+            codeSignature: CodeSignatureSummary(
+                isSigned: true,
+                isValid: true,
+                isApplePlatformBinary: true,
+                isAdHoc: false,
+                bundleID: "com.apple.cfprefsd",
+                signingAuthority: "Apple Signed System Volume (com.apple.cfprefsd)"
+            )
+        )
+        XCTAssertFalse(ProcessInterceptor.shared.isSafeToSignal(pid: 973, processName: "cfprefsd"))
+        XCTAssertEqual(
+            engine.evaluateFileAccess(
+                actor: cfprefsd,
+                touchedPath: "\(home)/Library/Group Containers/group.com.apple.notes/Library/Preferences",
+                vaults: vaults,
+                rules: [],
+                homeDirectory: home
+            )?.verdict,
+            .allowed
+        )
+        XCTAssertEqual(
+            engine.evaluateFileAccess(
+                actor: cfprefsd,
+                touchedPath: "\(home)/Library/Containers/me.proton.pass.catalyst/Data/Library/Preferences/me.proton.pass.catalyst.plist",
+                vaults: vaults,
+                rules: [],
+                homeDirectory: home
+            )?.verdict,
+            .allowed
+        )
+        // `cfprefsd` must NEVER be blanket-authorized for non-preference database files inside 3rd-party password managers
+        XCTAssertEqual(
+            engine.evaluateFileAccess(
+                actor: cfprefsd,
+                touchedPath: "\(home)/Library/Application Support/Proton Pass/IndexedDB/vault.sqlite",
+                vaults: vaults,
+                rules: [],
+                homeDirectory: home
+            )?.verdict,
+            .held
+        )
+
+        // 2. Exact event [10] from thieftblock-access-log.json: `AppleIDSettings.appex` checking iCloud Notes `NoteStore.sqlite`
+        let appleIDSettings = ProcessInfoRecord(
+            pid: 59392,
+            ppid: 1,
+            executablePath: "/System/Library/ExtensionKit/Extensions/AppleIDSettings.appex/Contents/MacOS/AppleIDSettings",
+            processName: "AppleIDSettings",
+            arguments: ["/System/Library/ExtensionKit/Extensions/AppleIDSettings.appex/Contents/MacOS/AppleIDSettings"],
+            codeSignature: CodeSignatureSummary(
+                isSigned: true,
+                isValid: true,
+                isApplePlatformBinary: true,
+                isAdHoc: false,
+                bundleID: "com.apple.systempreferences.AppleIDSettings",
+                signingAuthority: "Apple Signed System Volume (com.apple.systempreferences.AppleIDSettings)"
+            )
+        )
+        XCTAssertFalse(ProcessInterceptor.shared.isSafeToSignal(pid: 59392, processName: "AppleIDSettings"))
+        XCTAssertEqual(
+            engine.evaluateFileAccess(
+                actor: appleIDSettings,
+                touchedPath: "\(home)/Library/Group Containers/group.com.apple.notes/NoteStore.sqlite",
+                vaults: vaults,
+                rules: [],
+                homeDirectory: home
+            )?.verdict,
+            .allowed
+        )
+
+        // 3. Exact event [75] from thieftblock-access-log.json: `messagesescrowd` accessing `~/Library/Messages/Escrow/messages-escrow.db`
+        let messagesEscrowd = ProcessInfoRecord(
+            pid: 48041,
+            ppid: 1,
+            executablePath: "/System/Library/PrivateFrameworks/MessagesEscrow.framework/Daemon/messagesescrowd.xpc/Contents/MacOS/messagesescrowd",
+            processName: "messagesescrowd",
+            arguments: ["/System/Library/PrivateFrameworks/MessagesEscrow.framework/Daemon/messagesescrowd.xpc/Contents/MacOS/messagesescrowd"],
+            codeSignature: CodeSignatureSummary(
+                isSigned: true,
+                isValid: true,
+                isApplePlatformBinary: true,
+                isAdHoc: false,
+                bundleID: "com.apple.messagesescrowd",
+                signingAuthority: "Apple Signed System Volume (com.apple.messagesescrowd)"
+            )
+        )
+        XCTAssertFalse(ProcessInterceptor.shared.isSafeToSignal(pid: 48041, processName: "messagesescrowd"))
+        XCTAssertEqual(
+            engine.evaluateFileAccess(
+                actor: messagesEscrowd,
+                touchedPath: "\(home)/Library/Messages/Escrow/messages-escrow.db",
+                vaults: vaults,
+                rules: [],
+                homeDirectory: home
+            )?.verdict,
+            .allowed
+        )
+
+        // 4. Security invariant: `/usr/bin/sqlite3`, `/bin/cat`, or `/usr/bin/plutil` — EVEN if launched via a LaunchAgent (`ppid == 1`)
+        //    with a valid Apple SSV signature — must STILL BE HELD on `NoteStore.sqlite` and `messages-escrow.db`!
+        let launchAgentSqlite = ProcessInfoRecord(
+            pid: 70001,
+            ppid: 1,
+            executablePath: "/usr/bin/sqlite3",
+            processName: "sqlite3",
+            arguments: ["/usr/bin/sqlite3", "\(home)/Library/Messages/Escrow/messages-escrow.db", ".dump"],
+            codeSignature: CodeSignatureSummary(
+                isSigned: true,
+                isValid: true,
+                isApplePlatformBinary: true,
+                isAdHoc: false,
+                bundleID: "com.apple.sqlite3",
+                signingAuthority: "Apple Signed System Volume"
+            )
+        )
+        XCTAssertEqual(
+            engine.evaluateFileAccess(
+                actor: launchAgentSqlite,
+                touchedPath: "\(home)/Library/Messages/Escrow/messages-escrow.db",
+                vaults: vaults,
+                rules: [],
+                homeDirectory: home
+            )?.verdict,
+            .held
+        )
+        XCTAssertEqual(
+            engine.evaluateFileAccess(
+                actor: launchAgentSqlite,
+                touchedPath: "\(home)/Library/Group Containers/group.com.apple.notes/NoteStore.sqlite",
+                vaults: vaults,
+                rules: [],
+                homeDirectory: home
+            )?.verdict,
+            .held
+        )
+    }
 }

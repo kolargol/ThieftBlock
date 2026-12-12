@@ -389,15 +389,24 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
             || (fastArgs.isEmpty && !Self.isGUIBundleOrSystemDaemonPath(fastExecPath))
         )
         if needsShellForkHandoff {
+            let initialForkPath = fastExecPath
             var transitionedToCommand = false
             for _ in 0..<32 {
                 usleep(12)
-                guard let updatedPath = ProcessInspector.executablePath(for: pid), !updatedPath.isEmpty else {
+                guard var updatedPath = ProcessInspector.executablePath(for: pid), !updatedPath.isEmpty else {
                     return
                 }
-                let updatedName = ProcessInspector.fastLastPathComponent(updatedPath)
+                var updatedName = ProcessInspector.fastLastPathComponent(updatedPath)
                 let (updatedArgs, _) = ProcessInspector.argumentsAndEnvironment(for: pid)
                 if !updatedArgs.isEmpty && !ProcessInterceptor.isInteractiveShellSession(processName: updatedName, arguments: updatedArgs) {
+                    // Guard against split-read race where execve() completed between executablePath() and argumentsAndEnvironment()
+                    if updatedPath == initialForkPath,
+                       let postArgsPath = ProcessInspector.executablePath(for: pid),
+                       !postArgsPath.isEmpty,
+                       postArgsPath != updatedPath {
+                        updatedPath = postArgsPath
+                        updatedName = ProcessInspector.fastLastPathComponent(postArgsPath)
+                    }
                     fastExecPath = updatedPath
                     fastProcName = updatedName
                     fastArgs = updatedArgs
@@ -452,6 +461,21 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
             return
         }
 
+        // If execve() replaced the process image between Phase 1 and Phase 3 (e.g. forked `zsh` -> `/usr/bin/less`),
+        // re-evaluate command payload targets against the actual executed binary so non-interpreter commands
+        // like `less log.json` never inherit transient shell-interpreter script-body matches.
+        let effectiveMatches: [PayloadTargetMatch]
+        if actor.executablePath != fastExecPath || actor.processName != fastProcName {
+            effectiveMatches = CommandPayloadAnalyzer.extractTargetedVaultPaths(
+                actor: actor,
+                cwd: ProcessInspector.currentWorkingDirectory(for: pid) ?? cwd,
+                watchedPrefixes: prefixes,
+                homeDirectory: home
+            )
+        } else {
+            effectiveMatches = matches
+        }
+
         stateLock.lock()
         recentExecRing.append(RecentExecEntry(timestamp: now, actor: actor))
         if recentExecRing.count > 64 {
@@ -467,7 +491,7 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         }
 
         // 2. Evaluate file, symlink, relative-cwd, inline `-c`, and external script targets
-        for match in matches {
+        for match in effectiveMatches {
             recordHandledPathAccess(match.matchedPath)
             if !onExecOrPayload(actor, match) {
                 allPermitted = false

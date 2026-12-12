@@ -140,10 +140,30 @@ public enum CommandPayloadAnalyzer {
         }
 
         let tailArgs = Array(arguments.dropFirst())
+        let lowerProc = processName.lowercased()
+        let isAwk = (lowerProc == "awk" || lowerProc == "gawk" || lowerProc == "nawk")
+        let inlineEvalFlags: Set<String> = ["-c", "-e"]
+        let preloadScriptFlags: Set<String> = ["-f", "--file", "-r", "--require", "--import"]
+
+        var inspectedPrimaryScriptOperand = false
+        var sawInlineCodeFlag = false
+        var previousFlagAllowsScriptFile = false
 
         for rawArg in tailArgs {
             let trimmed = rawArg.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { continue }
+
+            let currentIsPreloadShortAttached = (trimmed.hasPrefix("-f") || trimmed.hasPrefix("-r")) && trimmed.count > 2
+            let canInspectAsInterpreterScriptFile: Bool = {
+                guard isInterpreter else { return false }
+                if previousFlagAllowsScriptFile || currentIsPreloadShortAttached || trimmed.hasPrefix("--file=") || trimmed.hasPrefix("--require=") {
+                    return true
+                }
+                if isAwk || sawInlineCodeFlag || inspectedPrimaryScriptOperand {
+                    return false
+                }
+                return true
+            }()
 
             // 1. Check direct, flag-attached, cwd-relative, and symlinked path arguments
             for candidateToken in candidatePathTokens(from: trimmed) {
@@ -166,25 +186,37 @@ public enum CommandPayloadAnalyzer {
 
                     // 2. If this argument is a user script file being run by an interpreter (`bash steal.sh`, `python3 steal.py`),
                     //    inspect the script body for embedded references to protected vaults!
-                    if isInterpreter,
+                    //    Only inspect the primary script operand (or explicit `-f`/`-r`/`--require` module), never trailing data files (`python3 tool.py log.json`).
+                    if canInspectAsInterpreterScriptFile,
                        isInspectableUserScriptFile(atPath: resolved.canonicalPath) {
-                        for scriptHit in scanCodeTextForVaultTargets(
-                            loadScriptFileHead(atPath: resolved.canonicalPath),
-                            watchedPrefixes: watchedPrefixes,
-                            homeDirectory: normHome
-                        ) {
-                            record(
-                                PayloadTargetMatch(
-                                    matchedPath: scriptHit,
-                                    rawArgument: resolved.canonicalPath,
-                                    isSymlinkAlias: false,
-                                    isScriptBodyMatch: true
+                        if !previousFlagAllowsScriptFile && !currentIsPreloadShortAttached {
+                            inspectedPrimaryScriptOperand = true
+                        }
+                        let scriptText = loadScriptFileHead(atPath: resolved.canonicalPath)
+                        if !scriptText.isEmpty {
+                            for scriptHit in scanCodeTextForVaultTargets(
+                                scriptText,
+                                watchedPrefixes: watchedPrefixes,
+                                homeDirectory: normHome
+                            ) {
+                                record(
+                                    PayloadTargetMatch(
+                                        matchedPath: scriptHit,
+                                        rawArgument: resolved.canonicalPath,
+                                        isSymlinkAlias: false,
+                                        isScriptBodyMatch: true
+                                    )
                                 )
-                            )
+                            }
                         }
                     }
                 }
             }
+
+            if inlineEvalFlags.contains(trimmed) {
+                sawInlineCodeFlag = true
+            }
+            previousFlagAllowsScriptFile = preloadScriptFlags.contains(trimmed)
 
             // 3. Check inline script payloads (`bash -c "cat ~/.ssh/id_rsa"`, `python3 -c "open('~/.ssh/key')"`, `node -e ...`)
             if isInterpreter || trimmed.contains("/") || trimmed.contains("~") || trimmed.contains("$HOME") {
@@ -387,12 +419,23 @@ public enum CommandPayloadAnalyzer {
         return String(text[start..<idx])
     }
 
+    private static let nonExecutableDataExtensions: Set<String> = [
+        "sqlite", "sqlite3", "db", "wal", "shm", "plist",
+        "pdf", "png", "jpg", "jpeg", "gif", "webp", "icns",
+        "zip", "gz", "bz2", "xz", "tar", "tgz", "dmg", "pkg",
+        "log", "csv", "tsv"
+    ]
+
     private static func isInspectableUserScriptFile(atPath path: String) -> Bool {
         if path.hasPrefix("/System/")
             || (path.hasPrefix("/usr/") && !path.hasPrefix("/usr/local/"))
             || path.hasPrefix("/bin/")
             || path.hasPrefix("/sbin/")
             || path.hasPrefix("/Applications/") {
+            return false
+        }
+        let ext = (path as NSString).pathExtension.lowercased()
+        if !ext.isEmpty && nonExecutableDataExtensions.contains(ext) {
             return false
         }
         var st = stat()
@@ -405,8 +448,44 @@ public enum CommandPayloadAnalyzer {
     private static func loadScriptFileHead(atPath path: String) -> String {
         guard let handle = FileHandle(forReadingAtPath: path) else { return "" }
         defer { try? handle.close() }
-        guard let data = try? handle.read(upToCount: 524_288) else { return "" }
-        return String(data: data, encoding: .utf8) ?? ""
+        guard let data = try? handle.read(upToCount: 524_288), !data.isEmpty else { return "" }
+        guard let text = String(data: data, encoding: .utf8) else { return "" }
+
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+
+        // Always inspect files starting with an executable shebang (`#!/bin/sh`, `#!/usr/bin/env python3`, etc.)
+        if trimmed.hasPrefix("#!") {
+            return text
+        }
+
+        // Skip structured XML / Property List documents
+        if trimmed.hasPrefix("<?xml") || trimmed.hasPrefix("<!DOCTYPE plist") {
+            return ""
+        }
+
+        // Skip genuine JSON / JSONL data documents (e.g. `thieftblock-access-log.json` containing historical vault path strings),
+        // while STILL inspecting disguised scripts (`bash fake.json` containing shell/Python commands fails JSON parsing!).
+        if trimmed.hasPrefix("{") || trimmed.hasPrefix("[") {
+            if let rawData = trimmed.data(using: .utf8),
+               (try? JSONSerialization.jsonObject(with: rawData, options: [])) != nil {
+                return ""
+            }
+            // Also handle multi-line JSONL / NDJSON logs (each line is a valid JSON object)
+            let sampleLines = trimmed.components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+                .prefix(5)
+            if !sampleLines.isEmpty,
+               sampleLines.allSatisfy({ line in
+                   guard line.hasPrefix("{"), let lineData = line.data(using: .utf8) else { return false }
+                   return (try? JSONSerialization.jsonObject(with: lineData, options: [])) != nil
+               }) {
+                return ""
+            }
+        }
+
+        return text
     }
 
     private static func matchesAnyPrefix(_ path: String, prefixes: [String]) -> Bool {

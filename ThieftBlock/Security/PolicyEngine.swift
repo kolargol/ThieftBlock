@@ -666,10 +666,11 @@ public final class PolicyEngine: @unchecked Sendable {
             return .authorizedOwner("Verified signed macOS app (\(bundleLabel)) accessing macOS Keychain via Security.framework.")
         }
 
-        // 3d. Apple launchd-spawned (`ppid == 1`) Signed System Volume daemons accessing macOS Keychain (`networkserviceproxy`, `identityservicesd`, `rapportd`, `apsd`, etc.)
-        if vault.id == "pm.keychain",
-           Self.isVerifiedAppleLaunchdKeychainDaemon(actor) {
-            return .authorizedOwner("Verified macOS system daemon (\(actor.processName)) accessing Keychain.")
+        // 3d. Apple launchd-spawned (`ppid == 1`) Signed System Volume daemons & System Settings extensions
+        //     accessing built-in macOS system vaults (`networkserviceproxy`, `AppleIDSettings`, `messagesescrowd`, `cfprefsd`, etc.)
+        if Self.appleSystemVaultIDs.contains(vault.id),
+           Self.isVerifiedAppleLaunchdSystemDaemon(actor) {
+            return .authorizedOwner("Verified macOS system daemon (\(actor.processName)) accessing \(vault.name).")
         }
 
         // 3e. Apple Terminal.app `/etc/zshrc_Apple_Terminal` & `/etc/bashrc_Apple_Terminal` session lifecycle & history archiver
@@ -679,8 +680,8 @@ public final class PolicyEngine: @unchecked Sendable {
             return .authorizedOwner("Verified macOS Terminal shell session history manager (\(actor.processName)).")
         }
 
-        // 3f. Core macOS launchd-managed OS indexers & system file daemons (Spotlight mdworker_shared, Time Machine backupd, XProtect syspolicyd)
-        if Self.isVerifiedMacOSSystemFileDaemon(actor) {
+        // 3f. Core macOS launchd-managed OS indexers, preference daemons (`cfprefsd` on `Library/Preferences`) & system file daemons
+        if Self.isVerifiedMacOSSystemFileDaemon(actor, touchedPath: touchedPath) {
             return .authorizedOwner("Verified macOS system service (\(actor.processName)) indexing/scanning metadata.")
         }
 
@@ -831,16 +832,34 @@ public final class PolicyEngine: @unchecked Sendable {
         }
     }
 
+    private static let appleSystemVaultIDs: Set<String> = [
+        "pm.keychain",
+        "pm.applenotes",
+        "system.messages",
+        "browser.safari"
+    ]
+
     /// Verifies launchd-spawned (`ppid == 1`) Apple Signed System Volume background indexers/scanners
-    /// (`mdworker_shared`, `mdworker`, `mds`, `mds_stores`, `corespotlightd`, `backupd`, `syspolicyd`).
-    private static func isVerifiedMacOSSystemFileDaemon(_ actor: ProcessInfoRecord) -> Bool {
+    /// (`mdworker_shared`, `mdworker`, `mds`, `mds_stores`, `corespotlightd`, `backupd`, `syspolicyd`)
+    /// and `cfprefsd` managing `Library/Preferences` / `.plist` files inside sandboxed app & group containers.
+    private static func isVerifiedMacOSSystemFileDaemon(_ actor: ProcessInfoRecord, touchedPath: String) -> Bool {
         guard actor.ppid == 1,
               actor.codeSignature.isSigned,
               actor.codeSignature.isValid,
               actor.codeSignature.isApplePlatformBinary,
+              !actor.codeSignature.isAdHoc,
               !actor.hasInjectionOrDebugAbuse,
               actor.supplyChainManager == nil else {
             return false
+        }
+
+        let bundleID = actor.codeSignature.bundleID ?? ""
+
+        // macOS `NSUserDefaults` preference daemon (`/usr/sbin/cfprefsd`) managing container preference domains
+        if actor.executablePath == "/usr/sbin/cfprefsd",
+           bundleID.hasPrefix("com.apple.cfprefsd"),
+           (touchedPath.contains("/Library/Preferences") || touchedPath.hasSuffix(".plist")) {
+            return true
         }
 
         let allowedSystemDaemons: [(execPrefix: String, bundlePrefix: String)] = [
@@ -851,16 +870,16 @@ public final class PolicyEngine: @unchecked Sendable {
             ("/usr/libexec/syspolicyd", "com.apple.syspolicyd")
         ]
 
-        let bundleID = actor.codeSignature.bundleID ?? ""
         return allowedSystemDaemons.contains { rule in
             actor.executablePath.hasPrefix(rule.execPrefix) && bundleID.hasPrefix(rule.bundlePrefix)
         }
     }
 
-    /// Authorizes genuine launchd-spawned (`ppid == 1`) Apple Signed System Volume daemons (`networkserviceproxy`, `rapportd`,
-    /// `identityservicesd`, `apsd`, `sharingd`, `bird`, etc.) opening Keychain locks/databases via `Security.framework`,
-    /// while NEVER authorizing user-invocable extractors (`/usr/bin/security`, `/usr/bin/osascript`, `/bin/*`, `/usr/bin/sqlite3`).
-    private static func isVerifiedAppleLaunchdKeychainDaemon(_ actor: ProcessInfoRecord) -> Bool {
+    /// Authorizes genuine launchd-spawned (`ppid == 1`) Apple Signed System Volume daemons & `.appex`/XPC services
+    /// (`networkserviceproxy`, `AppleIDSettings`, `messagesescrowd`, `cfprefsd`, `rapportd`, `identityservicesd`, `apsd`, `sharingd`, `bird`, etc.)
+    /// accessing built-in Apple system vaults (`Keychain`, `Apple Notes`, `Messages`, `Safari`),
+    /// while NEVER authorizing user-invocable CLI binaries (`/usr/bin/security`, `/usr/bin/osascript`, `/bin/*`, `/usr/bin/sqlite3`, `/usr/bin/python3`).
+    private static func isVerifiedAppleLaunchdSystemDaemon(_ actor: ProcessInfoRecord) -> Bool {
         guard actor.ppid == 1,
               actor.codeSignature.isSigned,
               actor.codeSignature.isValid,
