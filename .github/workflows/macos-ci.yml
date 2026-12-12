@@ -59,6 +59,7 @@ jobs:
           path: |
             dist/*.zip
             dist/*.dmg
+            dist/thieftblock-latest.json
             dist/SHA256SUMS.txt
 
       - name: Publish GitHub Release on Version Tag
@@ -69,6 +70,7 @@ jobs:
           gh release create "${GITHUB_REF_NAME}" \
             dist/*.dmg \
             dist/*.zip \
+            dist/thieftblock-latest.json \
             dist/SHA256SUMS.txt \
             --title "ThieftBlock ${GITHUB_REF_NAME}" \
             --generate-notes \

@@ -418,8 +418,8 @@ final class ShellAndScriptAttackTests: XCTestCase {
             }
         }
 
-        // Wait 500ms so EVFILT_PROC attaches to the interactive zsh process (resync interval is 350ms)
-        try await Task.sleep(nanoseconds: 550_000_000)
+        // Wait 750ms so EVFILT_PROC attaches to the interactive zsh process (resync ticks at 250ms, 650ms)
+        try await Task.sleep(nanoseconds: 750_000_000)
 
         // Execute relative `cat .ssh/id_ed25519` on a completely cold signature cache
         stdinPipe.fileHandleForWriting.write(Data("/bin/cat .ssh/id_ed25519\n".utf8))

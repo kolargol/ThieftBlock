@@ -123,7 +123,26 @@ For ephemeral CI/CD builds (without modifying tracked files), pass `--version` /
 ./scripts/sign-and-package.sh --version 1.1.0 --build-number 104 --notarize --keychain-profile "THIEFTBLOCK_NOTARY"
 ```
 
-In GitHub Actions (`.github/workflows/macos-ci.yml`), builds run exclusively when pushing a semantic version tag (`vX.Y.Z`, e.g. `git push origin v1.1.0`), automatically stamping the tag's version + `github.run_number` and publishing a GitHub Release with `.dmg`, `.zip`, and `SHA256SUMS.txt`.
+In GitHub Actions (`.github/workflows/macos-ci.yml`), builds run exclusively when pushing a semantic version tag (`vX.Y.Z`, e.g. `git push origin v1.1.0`), automatically stamping the tag's version + `github.run_number` and publishing a GitHub Release with `.dmg`, `.zip`, `thieftblock-latest.json`, and `SHA256SUMS.txt`.
+
+### Automatic Updates (`https://saturn.onefellow.com/d/thieftblock-latest.json`)
+
+`./scripts/sign-and-package.sh` automatically generates `dist/thieftblock-latest.json` alongside `dist/ThieftBlock-<VERSION>-macOS.dmg` (computed **after** notarization & stapling so the SHA-256 and byte size match the final stapled `.dmg`):
+
+```bash
+# Publish a new release:
+./scripts/bump-version.sh patch
+./scripts/sign-and-package.sh --notarize --keychain-profile "THIEFTBLOCK_NOTARY" --release-notes "Security & monitoring improvements."
+# Upload both dist/ThieftBlock-<VERSION>-macOS.dmg and dist/thieftblock-latest.json to https://saturn.onefellow.com/d/
+```
+
+ThieftBlock checks `https://saturn.onefellow.com/d/thieftblock-latest.json` periodically (every 6 hours, or on demand via **Rules & Engine → Check Now** / menu bar **Check for Updates…**) and enforces 6 security gates before applying an update:
+1. **Pinned HTTPS Origin & Redirect Blocking**: Rejects plaintext HTTP and blocks HTTP redirects outside `saturn.onefellow.com`.
+2. **Strict Anti-Downgrade Gate**: Only installs versions strictly newer than the running semantic version / build number and compatible with the host macOS version.
+3. **Owner-Only `0700` Staging**: Stages inside `~/Library/Application Support/ThieftBlock/Updates/` (`0700`, verified via `lstat` against symlinks/group/world writes — never `/tmp`).
+4. **Pre-Mount SHA-256 & Size Verification**: Verifies exact `CryptoKit.SHA256` and `sizeBytes` on the downloaded `.dmg` before mounting read-only (`-readonly -nobrowse -noautoopen`) and copying `ThieftBlock.app` into private `0700` storage.
+5. **Cryptographic Apple Developer ID Pinning (`SecRequirement`)**: Enforces `anchor apple generic`, bundle ID `pro.thieftblock.macos`, Apple Developer ID Application OIDs, and Team ID **`74K56878JF`** (`kSecCSCheckAllArchitectures | kSecCSCheckNestedCode | kSecCSStrictValidate`), plus `Info.plist` anti-replay version matching.
+6. **Pending-Alert Safety & Atomic Rollback Swap**: Defers automatic restart while any suspicious process is held awaiting user review, then swaps atomically with automatic backup rollback.
 
 ## Project Layout
 
@@ -133,9 +152,9 @@ ThieftBlock/
 ├── Assets.xcassets/   # macOS squircle AppIcon.appiconset (16pt–512pt @1x/@2x)
 ├── Models/            # ProtectedVault, ProcessInfoRecord, AccessEvent, TrustRule, AppIdentityReport
 ├── Security/          # PolicyEngine, ExfiltrationHeuristicEngine, CommandPayloadAnalyzer, FileAccessMonitor,
-│                      # ProcessLifecycleMonitor, EndpointSecurityBridge, ProcessInterceptor, CredentialHardener
+│                      # ProcessLifecycleMonitor, EndpointSecurityBridge, ProcessInterceptor, AutoUpdateManager
 └── Views/             # SwiftUI dark-glass TrayPopoverView, ControlCenterView, LiveAccessLogView, etc.
-ThieftBlockTests/      # XCTest suite (43 tests) covering policy, heuristics, SIGSTOP preemption & hardening
+ThieftBlockTests/      # XCTest suite covering policy, heuristics, SSH_AUTH_SOCK, SIGSTOP preemption & auto-update
 scripts/               # Developer ID code-signing, DMG/ZIP packaging, notarization, and bump-version.sh
 ```
 

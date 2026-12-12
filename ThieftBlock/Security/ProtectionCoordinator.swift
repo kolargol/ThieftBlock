@@ -71,6 +71,16 @@ public final class ProtectionCoordinator: ObservableObject {
             persistConfiguration()
         }
     }
+    @Published public var autoUpdateEnabled: Bool {
+        didSet {
+            persistConfiguration()
+            configurePeriodicAutoUpdateTimer()
+        }
+    }
+    @Published public private(set) var autoUpdateStatus: AutoUpdateStatus = .idle
+    @Published public private(set) var stagedUpdateManifest: UpdateManifest?
+    @Published public private(set) var stagedUpdateAppURL: URL?
+    @Published public private(set) var isRestartingForVerifiedUpdate: Bool = false
     @Published public private(set) var launchAtLoginEnabled: Bool = false
     @Published public private(set) var launchAtLoginStatusNote: String = ""
     @Published public private(set) var accessLog: [AccessEvent] = []
@@ -91,10 +101,14 @@ public final class ProtectionCoordinator: ObservableObject {
     private let interceptor: ProcessInterceptor
     private let hardener: CredentialHardener
     private let autoStartManager: AutoStartManager
+    private let autoUpdateManager: AutoUpdateManager
     private let monitor: FileAccessMonitor
     private let snapshotBox: SynchronizedSnapshotBox
     private var persistenceBaselineHashes: [String: String] = [:]
     private var selfTestProcesses: [Int32: Process] = [:]
+    private var autoUpdateTimer: DispatchSourceTimer?
+    private var isUpdateCheckInFlight: Bool = false
+    private let allowBackgroundUpdateSchedule: Bool
 
     private struct PersistedConfig: Codable {
         var globalMode: VaultProtectionMode
@@ -102,6 +116,7 @@ public final class ProtectionCoordinator: ObservableObject {
         var trustRules: [TrustRule]
         var persistenceBaselineHashes: [String: String]
         var confirmBeforeQuit: Bool?
+        var autoUpdateEnabled: Bool?
     }
 
     public init(
@@ -111,6 +126,7 @@ public final class ProtectionCoordinator: ObservableObject {
         interceptor: ProcessInterceptor = .shared,
         hardener: CredentialHardener = CredentialHardener(),
         autoStartManager: AutoStartManager = AutoStartManager(),
+        autoUpdateManager: AutoUpdateManager = AutoUpdateManager(),
         monitor: FileAccessMonitor = FileAccessMonitor(),
         autoStartMonitoring: Bool = true
     ) {
@@ -122,13 +138,17 @@ public final class ProtectionCoordinator: ObservableObject {
         self.interceptor = interceptor
         self.hardener = hardener
         self.autoStartManager = autoStartManager
+        self.autoUpdateManager = autoUpdateManager
         self.monitor = monitor
+        self.allowBackgroundUpdateSchedule = autoStartMonitoring
+            && ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil
 
         let initialVaults = VaultCatalog.defaultVaults()
         self.globalMode = .armedHold
         self.vaults = initialVaults
         self.trustRules = []
         self.confirmBeforeQuit = true
+        self.autoUpdateEnabled = true
         self.snapshotBox = SynchronizedSnapshotBox(
             PolicySnapshot(
                 vaults: initialVaults,
@@ -148,6 +168,7 @@ public final class ProtectionCoordinator: ObservableObject {
         if autoStartMonitoring {
             startMonitoring()
         }
+        configurePeriodicAutoUpdateTimer()
     }
 
     // MARK: - Computed Dashboard Metrics
@@ -205,6 +226,8 @@ public final class ProtectionCoordinator: ObservableObject {
     }
 
     public func stopMonitoring() {
+        autoUpdateTimer?.cancel()
+        autoUpdateTimer = nil
         monitor.stop()
         interceptor.resumeAllHeldProcesses()
         cleanupSelfTestProcesses()
@@ -708,6 +731,9 @@ public final class ProtectionCoordinator: ObservableObject {
             accessLog[idx].isProcessCurrentlyHeld = false
             accessLog[idx].resolutionNote = note
         }
+        if pendingHeldEvents.isEmpty, case .deferredPendingHeldAlerts = autoUpdateStatus {
+            installStagedUpdateNow()
+        }
     }
 
     // MARK: - Vault & Rule Management
@@ -930,6 +956,158 @@ public final class ProtectionCoordinator: ObservableObject {
         return (title, message)
     }
 
+    // MARK: - Secure Periodic Auto-Update (`https://saturn.onefellow.com/d/thieftblock-latest.json`)
+
+    public var updateManifestFeedURLString: String {
+        autoUpdateManager.manifestURL.absoluteString
+    }
+
+    private func currentInstalledVersionAndBuild() -> (version: String, build: Int) {
+        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
+        let buildStr = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
+        return (ver, Int(buildStr) ?? 1)
+    }
+
+    private func configurePeriodicAutoUpdateTimer() {
+        autoUpdateTimer?.cancel()
+        autoUpdateTimer = nil
+
+        guard allowBackgroundUpdateSchedule, autoUpdateEnabled else {
+            if !autoUpdateEnabled {
+                autoUpdateStatus = .idle
+            }
+            return
+        }
+
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        let interval = Int(AutoUpdateSecurityPolicy.periodicCheckIntervalSeconds)
+        // Initial non-blocking check 15s after startup, then every 6 hours with 5-minute macOS power-coalescing leeway
+        timer.schedule(
+            deadline: .now() + .seconds(15),
+            repeating: .seconds(interval),
+            leeway: .seconds(300)
+        )
+        timer.setEventHandler { [weak self] in
+            guard let self, self.autoUpdateEnabled else { return }
+            self.checkForUpdates(userInitiated: false)
+        }
+        autoUpdateTimer = timer
+        timer.resume()
+    }
+
+    public func checkForUpdates(
+        userInitiated: Bool = false,
+        currentVersionOverride: String? = nil,
+        currentBuildOverride: Int? = nil,
+        targetAppURLOverride: URL? = nil
+    ) {
+        guard !isUpdateCheckInFlight else { return }
+        isUpdateCheckInFlight = true
+        autoUpdateStatus = .checking
+
+        let installed = currentInstalledVersionAndBuild()
+        let curVer = currentVersionOverride ?? installed.version
+        let curBuild = currentBuildOverride ?? installed.build
+        let updater = autoUpdateManager
+
+        Task { @MainActor [weak self] in
+            defer { self?.isUpdateCheckInFlight = false }
+            guard let self else { return }
+
+            do {
+                let (manifest, isNewer) = try await updater.fetchLatestManifest(
+                    currentVersion: curVer,
+                    currentBuild: curBuild
+                )
+                guard isNewer else {
+                    self.autoUpdateStatus = .upToDate(checkedAt: Date())
+                    return
+                }
+
+                self.autoUpdateStatus = .updateAvailable(version: manifest.version)
+
+                let (stagedAppURL, _) = try await updater.downloadAndStageVerifiedUpdate(
+                    manifest: manifest,
+                    currentVersion: curVer,
+                    currentBuild: curBuild,
+                    onPhaseChange: { [weak self] phase in
+                        Task { @MainActor [weak self] in
+                            self?.autoUpdateStatus = phase
+                        }
+                    }
+                )
+
+                self.stagedUpdateManifest = manifest
+                self.stagedUpdateAppURL = stagedAppURL
+
+                // Never interrupt an active held-process prompt automatically; defer swap until user resolves pending alerts
+                if !self.pendingHeldEvents.isEmpty && !userInitiated {
+                    self.autoUpdateStatus = .deferredPendingHeldAlerts(
+                        version: manifest.version,
+                        stagedAppPath: stagedAppURL.path
+                    )
+                    return
+                }
+
+                await self.performVerifiedInstallOrStageReady(
+                    stagedAppURL: stagedAppURL,
+                    manifest: manifest,
+                    targetAppURL: targetAppURLOverride ?? Bundle.main.bundleURL
+                )
+            } catch {
+                self.autoUpdateStatus = .error(message: error.localizedDescription)
+            }
+        }
+    }
+
+    public func installStagedUpdateNow(targetAppURLOverride: URL? = nil) {
+        guard let stagedAppURL = stagedUpdateAppURL,
+              let manifest = stagedUpdateManifest else {
+            checkForUpdates(userInitiated: true)
+            return
+        }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.performVerifiedInstallOrStageReady(
+                stagedAppURL: stagedAppURL,
+                manifest: manifest,
+                targetAppURL: targetAppURLOverride ?? Bundle.main.bundleURL
+            )
+        }
+    }
+
+    private func performVerifiedInstallOrStageReady(
+        stagedAppURL: URL,
+        manifest: UpdateManifest,
+        targetAppURL: URL
+    ) async {
+        do {
+            try AutoUpdateManager.validateTargetInstallBundleURL(targetAppURL)
+        } catch {
+            // Running from a read-only DMG or Xcode DerivedData: keep verified update staged and report clear guidance
+            self.autoUpdateStatus = .readyToInstall(version: manifest.version, stagedAppPath: stagedAppURL.path)
+            return
+        }
+
+        self.autoUpdateStatus = .installing(version: manifest.version)
+        do {
+            try await autoUpdateManager.installVerifiedStagedAppAndRelaunch(
+                stagedAppURL: stagedAppURL,
+                manifest: manifest,
+                targetAppURL: targetAppURL,
+                triggerCleanTermination: { [weak self] in
+                    guard let self else { return }
+                    self.isRestartingForVerifiedUpdate = true
+                    self.stopMonitoring()
+                    NSApplication.shared.terminate(nil)
+                }
+            )
+        } catch {
+            self.isRestartingForVerifiedUpdate = false
+            self.autoUpdateStatus = .error(message: error.localizedDescription)
+        }
+    }
+
     // MARK: - Persistence Helpers
 
     private func syncCanaryState() {
@@ -965,7 +1143,8 @@ public final class ProtectionCoordinator: ObservableObject {
             vaults: vaults,
             trustRules: trustRules.filter { !$0.isExpired() && $0.allowedPID == nil },
             persistenceBaselineHashes: persistenceBaselineHashes,
-            confirmBeforeQuit: confirmBeforeQuit
+            confirmBeforeQuit: confirmBeforeQuit,
+            autoUpdateEnabled: autoUpdateEnabled
         )
         if let data = try? JSONEncoder().encode(payload) {
             try? data.write(to: configFileURL, options: .atomic)
@@ -994,5 +1173,6 @@ public final class ProtectionCoordinator: ObservableObject {
         self.trustRules = decoded.trustRules.filter { !$0.isExpired() }
         self.persistenceBaselineHashes = decoded.persistenceBaselineHashes
         self.confirmBeforeQuit = decoded.confirmBeforeQuit ?? true
+        self.autoUpdateEnabled = decoded.autoUpdateEnabled ?? true
     }
 }

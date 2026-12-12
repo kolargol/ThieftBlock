@@ -33,6 +33,8 @@ APPLE_PASSWORD=""
 TEAM_ID="${DEFAULT_TEAM_ID}"
 OVERRIDE_VERSION="${APP_VERSION:-}"
 OVERRIDE_BUILD="${BUILD_NUMBER:-}"
+UPDATE_BASE_URL="${UPDATE_BASE_URL:-https://saturn.onefellow.com/d}"
+RELEASE_NOTES="${RELEASE_NOTES:-}"
 
 usage() {
   cat <<EOF
@@ -46,6 +48,8 @@ Options:
   --team-id <TEAM_ID>            Apple Developer Team ID (default: ${DEFAULT_TEAM_ID})
   --version <X.Y.Z>              Override MARKETING_VERSION for this build (or set APP_VERSION env)
   --build-number <N>             Override CURRENT_PROJECT_VERSION for this build (or set BUILD_NUMBER env)
+  --update-base-url <HTTPS_URL>  Base URL hosting DMG & thieftblock-latest.json (default: ${UPDATE_BASE_URL})
+  --release-notes <TEXT>         Release notes embedded in dist/thieftblock-latest.json
   --no-timestamp                 Disable RFC-3161 secure timestamping (for offline builds)
   --notarize                     Submit signed DMG to Apple Notary Service and staple ticket
   --keychain-profile <PROFILE>   notarytool stored credential profile name
@@ -64,6 +68,8 @@ while [[ $# -gt 0 ]]; do
     --team-id)      TEAM_ID="$2"; shift 2 ;;
     --version)      OVERRIDE_VERSION="${2#v}"; shift 2 ;;
     --build-number) OVERRIDE_BUILD="$2"; shift 2 ;;
+    --update-base-url) UPDATE_BASE_URL="${2%/}"; shift 2 ;;
+    --release-notes) RELEASE_NOTES="$2"; shift 2 ;;
     --no-timestamp) USE_TIMESTAMP=0; shift ;;
     --notarize)     DO_NOTARIZE=1; shift ;;
     --keychain-profile) NOTARY_PROFILE="$2"; shift 2 ;;
@@ -301,12 +307,61 @@ if [[ "${DO_NOTARIZE}" -eq 1 ]]; then
   xcrun stapler staple "${STAGE_APP}" || true
 fi
 
-# 7. Generate Cryptographic SHA-256 Release Checksums
+# 7. Generate Auto-Update Manifest (`dist/thieftblock-latest.json`) & Cryptographic SHA-256 Checksums
+MANIFEST_PATH="${DIST_DIR}/thieftblock-latest.json"
+rm -f "${MANIFEST_PATH}"
+if [[ -f "${DMG_PATH}" ]]; then
+  DMG_SHA256="$(shasum -a 256 "${DMG_PATH}" | awk '{print $1}')"
+  DMG_SIZE_BYTES="$(stat -f%z "${DMG_PATH}")"
+  PUBLISHED_AT="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+  BUNDLE_ID="$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "${STAGE_APP}/Contents/Info.plist")"
+  MIN_MACOS="$(/usr/libexec/PlistBuddy -c "Print :LSMinimumSystemVersion" "${STAGE_APP}/Contents/Info.plist" 2>/dev/null || echo "14.0")"
+  EFFECTIVE_NOTES="${RELEASE_NOTES:-ThieftBlock ${VERSION} signed macOS security update.}"
+  DOWNLOAD_URL="${UPDATE_BASE_URL%/}/${DMG_NAME}"
+
+  /usr/bin/python3 - "${MANIFEST_PATH}" "${VERSION}" "${BUILD_NUM}" "${MIN_MACOS}" "${PUBLISHED_AT}" "${DOWNLOAD_URL}" "${DMG_SHA256}" "${DMG_SIZE_BYTES}" "${BUNDLE_ID}" "${TEAM_ID}" "${EFFECTIVE_NOTES}" <<'PYEOF'
+import json, sys
+
+(
+    out_path,
+    version,
+    build_str,
+    min_os,
+    published_at,
+    download_url,
+    sha256,
+    size_str,
+    bundle_id,
+    team_id,
+    notes,
+) = sys.argv[1:12]
+
+manifest = {
+    "schemaVersion": 1,
+    "version": version,
+    "buildNumber": int(build_str) if build_str.isdigit() else 1,
+    "minimumSystemVersion": min_os,
+    "publishedAt": published_at,
+    "downloadURL": download_url,
+    "sha256": sha256.lower(),
+    "sizeBytes": int(size_str),
+    "bundleIdentifier": bundle_id,
+    "teamIdentifier": team_id,
+    "releaseNotes": notes,
+}
+
+with open(out_path, "w", encoding="utf-8") as fh:
+    json.dump(manifest, fh, indent=2)
+    fh.write("\n")
+PYEOF
+  echo "==> Generated auto-update manifest: ${MANIFEST_PATH} (${DOWNLOAD_URL})"
+fi
+
 CHECKSUM_FILE="${DIST_DIR}/SHA256SUMS.txt"
 (
   cd "${DIST_DIR}"
   rm -f SHA256SUMS.txt
-  for artifact in "${DMG_NAME}" "${ZIP_NAME}"; do
+  for artifact in "${DMG_NAME}" "${ZIP_NAME}" "thieftblock-latest.json"; do
     if [[ -f "${artifact}" ]]; then
       shasum -a 256 "${artifact}" >> SHA256SUMS.txt
     fi

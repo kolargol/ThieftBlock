@@ -206,9 +206,64 @@ public struct RulesAndSettingsView: View {
                     .toggleStyle(.switch)
                     .labelsHidden()
             }
+
+            Divider().overlay(TBTheme.hairline)
+
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Automatically Download & Install Signed Updates")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(TBTheme.textPrimary)
+                    Text(coordinator.autoUpdateStatus.summaryText)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(updateStatusTint)
+                    Text("Feed: \(coordinator.updateManifestFeedURLString) · Pinned Developer ID Team 74K56878JF + SHA-256")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(TBTheme.textMuted)
+                }
+                Spacer()
+
+                if case .deferredPendingHeldAlerts = coordinator.autoUpdateStatus {
+                    Button("Install & Restart") {
+                        coordinator.installStagedUpdateNow()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                } else if case .readyToInstall = coordinator.autoUpdateStatus {
+                    Button("Install & Restart") {
+                        coordinator.installStagedUpdateNow()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                } else {
+                    Button("Check Now") {
+                        coordinator.checkForUpdates(userInitiated: true)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(coordinator.autoUpdateStatus == .checking)
+                }
+
+                Toggle("", isOn: $coordinator.autoUpdateEnabled)
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+            }
         }
         .padding(18)
         .tbGlassCard(cornerRadius: 14)
+    }
+
+    private var updateStatusTint: Color {
+        switch coordinator.autoUpdateStatus {
+        case .error:
+            return TBTheme.critical
+        case .upToDate, .readyToInstall, .installing:
+            return TBTheme.good
+        case .downloading, .verifyingSignature, .updateAvailable, .deferredPendingHeldAlerts:
+            return TBTheme.warning
+        case .idle, .checking:
+            return TBTheme.textSecondary
+        }
     }
 
     private var trustRulesCard: some View {

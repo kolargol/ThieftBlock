@@ -26,6 +26,7 @@
 		6FF44A06DC03EF15CDA79B3A /* EndpointSecurityBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = FBFD447F1C3634F1BA7FF5B4 /* EndpointSecurityBridge.swift */; };
 		57968E8E74B4446D4A9497EE /* CredentialHardener.swift in Sources */ = {isa = PBXBuildFile; fileRef = EDD4464228B071319A50C008 /* CredentialHardener.swift */; };
 		7B03D927249C8D2F857834BF /* AutoStartManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 47313CA74E1040AE50E27B2A /* AutoStartManager.swift */; };
+		B82C5D83E9F45021A7BC43D5 /* AutoUpdateManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = A91B4C72D8E34F1096AB32C4 /* AutoUpdateManager.swift */; };
 		55FEA3B34F496173F4A2D698 /* FileAccessMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6F58628E3779B1C64CC59E25 /* FileAccessMonitor.swift */; };
 		335C4C1150FBF44A8F81F1F7 /* ProtectionCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = A8E6EBFEC9767628E2F424F3 /* ProtectionCoordinator.swift */; };
 		3440B5F329C36B00AEC12474 /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 76F2FA898F305D1CE11F1324 /* Theme.swift */; };
@@ -44,6 +45,7 @@
 		8778E44906A35A076DC63309 /* ProtectionCoordinatorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9EBB301207A84CCDFCEE7EB9 /* ProtectionCoordinatorTests.swift */; };
 		6A69E31A292A387352C849CA /* AutoStartAndQuitConfirmationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2F8748782CDA4B44E165FD8C /* AutoStartAndQuitConfirmationTests.swift */; };
 		C103871192A6005740ED8926 /* ShellAndScriptAttackTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E524C6B865AE7C2130C71571 /* ShellAndScriptAttackTests.swift */; };
+		D64E7FA50B167243C9DE65F7 /* AutoUpdateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C73D6E94FA056132B8CD54E6 /* AutoUpdateTests.swift */; };
 		1C74BC850C34132B952A2185 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = E14A4D720F54FCEFB64D25F8 /* Assets.xcassets */; };
 /* End PBXBuildFile section */
 
@@ -77,6 +79,7 @@
 		FBFD447F1C3634F1BA7FF5B4 /* EndpointSecurityBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "EndpointSecurityBridge.swift"; path = "ThieftBlock/Security/EndpointSecurityBridge.swift"; sourceTree = "<group>"; };
 		EDD4464228B071319A50C008 /* CredentialHardener.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CredentialHardener.swift"; path = "ThieftBlock/Security/CredentialHardener.swift"; sourceTree = "<group>"; };
 		47313CA74E1040AE50E27B2A /* AutoStartManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "AutoStartManager.swift"; path = "ThieftBlock/Security/AutoStartManager.swift"; sourceTree = "<group>"; };
+		A91B4C72D8E34F1096AB32C4 /* AutoUpdateManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "AutoUpdateManager.swift"; path = "ThieftBlock/Security/AutoUpdateManager.swift"; sourceTree = "<group>"; };
 		6F58628E3779B1C64CC59E25 /* FileAccessMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "FileAccessMonitor.swift"; path = "ThieftBlock/Security/FileAccessMonitor.swift"; sourceTree = "<group>"; };
 		A8E6EBFEC9767628E2F424F3 /* ProtectionCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ProtectionCoordinator.swift"; path = "ThieftBlock/Security/ProtectionCoordinator.swift"; sourceTree = "<group>"; };
 		76F2FA898F305D1CE11F1324 /* Theme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "Theme.swift"; path = "ThieftBlock/Views/Theme.swift"; sourceTree = "<group>"; };
@@ -95,6 +98,7 @@
 		9EBB301207A84CCDFCEE7EB9 /* ProtectionCoordinatorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ProtectionCoordinatorTests.swift"; path = "ThieftBlockTests/ProtectionCoordinatorTests.swift"; sourceTree = "<group>"; };
 		2F8748782CDA4B44E165FD8C /* AutoStartAndQuitConfirmationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "AutoStartAndQuitConfirmationTests.swift"; path = "ThieftBlockTests/AutoStartAndQuitConfirmationTests.swift"; sourceTree = "<group>"; };
 		E524C6B865AE7C2130C71571 /* ShellAndScriptAttackTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ShellAndScriptAttackTests.swift"; path = "ThieftBlockTests/ShellAndScriptAttackTests.swift"; sourceTree = "<group>"; };
+		C73D6E94FA056132B8CD54E6 /* AutoUpdateTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "AutoUpdateTests.swift"; path = "ThieftBlockTests/AutoUpdateTests.swift"; sourceTree = "<group>"; };
 		2551A99615A5A3FC8F5A7AF0 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; name = "Info.plist"; path = "ThieftBlock/Info.plist"; sourceTree = "<group>"; };
 		1786AE143CDC2C9522BC88DE /* ThieftBlock.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; name = "ThieftBlock.entitlements"; path = "ThieftBlock/ThieftBlock.entitlements"; sourceTree = "<group>"; };
 		E14A4D720F54FCEFB64D25F8 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; name = "Assets.xcassets"; path = "ThieftBlock/Assets.xcassets"; sourceTree = "<group>"; };
@@ -151,6 +155,7 @@
 				FBFD447F1C3634F1BA7FF5B4 /* EndpointSecurityBridge.swift */,
 				EDD4464228B071319A50C008 /* CredentialHardener.swift */,
 				47313CA74E1040AE50E27B2A /* AutoStartManager.swift */,
+				A91B4C72D8E34F1096AB32C4 /* AutoUpdateManager.swift */,
 				6F58628E3779B1C64CC59E25 /* FileAccessMonitor.swift */,
 				A8E6EBFEC9767628E2F424F3 /* ProtectionCoordinator.swift */,
 				76F2FA898F305D1CE11F1324 /* Theme.swift */,
@@ -179,6 +184,7 @@
 				9EBB301207A84CCDFCEE7EB9 /* ProtectionCoordinatorTests.swift */,
 				2F8748782CDA4B44E165FD8C /* AutoStartAndQuitConfirmationTests.swift */,
 				E524C6B865AE7C2130C71571 /* ShellAndScriptAttackTests.swift */,
+				C73D6E94FA056132B8CD54E6 /* AutoUpdateTests.swift */,
 			);
 			name = ThieftBlockTests;
 			sourceTree = "<group>";
@@ -310,6 +316,7 @@
 				6FF44A06DC03EF15CDA79B3A /* EndpointSecurityBridge.swift in Sources */,
 				57968E8E74B4446D4A9497EE /* CredentialHardener.swift in Sources */,
 				7B03D927249C8D2F857834BF /* AutoStartManager.swift in Sources */,
+				B82C5D83E9F45021A7BC43D5 /* AutoUpdateManager.swift in Sources */,
 				55FEA3B34F496173F4A2D698 /* FileAccessMonitor.swift in Sources */,
 				335C4C1150FBF44A8F81F1F7 /* ProtectionCoordinator.swift in Sources */,
 				3440B5F329C36B00AEC12474 /* Theme.swift in Sources */,
@@ -335,6 +342,7 @@
 				8778E44906A35A076DC63309 /* ProtectionCoordinatorTests.swift in Sources */,
 				6A69E31A292A387352C849CA /* AutoStartAndQuitConfirmationTests.swift in Sources */,
 				C103871192A6005740ED8926 /* ShellAndScriptAttackTests.swift in Sources */,
+				D64E7FA50B167243C9DE65F7 /* AutoUpdateTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -404,7 +412,7 @@
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Manual;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 5;
+				CURRENT_PROJECT_VERSION = 6;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_HARDENED_RUNTIME = NO;
 				INFOPLIST_FILE = ThieftBlock/Info.plist;
@@ -412,7 +420,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 1.1.2;
+				MARKETING_VERSION = 1.1.3;
 				OTHER_LDFLAGS = (
 					"$(inherited)",
 					"-lEndpointSecurity",
@@ -431,7 +439,7 @@
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Manual;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 5;
+				CURRENT_PROJECT_VERSION = 6;
 				DEVELOPMENT_TEAM = 74K56878JF;
 				ENABLE_HARDENED_RUNTIME = YES;
 				INFOPLIST_FILE = ThieftBlock/Info.plist;
@@ -439,7 +447,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 1.1.2;
+				MARKETING_VERSION = 1.1.3;
 				OTHER_LDFLAGS = (
 					"$(inherited)",
 					"-lEndpointSecurity",
@@ -456,11 +464,11 @@
 				BUNDLE_LOADER = "$(TEST_HOST)";
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 5;
+				CURRENT_PROJECT_VERSION = 6;
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = YES;
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
-				MARKETING_VERSION = 1.1.2;
+				MARKETING_VERSION = 1.1.3;
 				PRODUCT_BUNDLE_IDENTIFIER = pro.thieftblock.macos.tests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				PROVISIONING_PROFILE_SPECIFIER = "";
@@ -474,11 +482,11 @@
 				BUNDLE_LOADER = "$(TEST_HOST)";
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 5;
+				CURRENT_PROJECT_VERSION = 6;
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = YES;
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
-				MARKETING_VERSION = 1.1.2;
+				MARKETING_VERSION = 1.1.3;
 				PRODUCT_BUNDLE_IDENTIFIER = pro.thieftblock.macos.tests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				PROVISIONING_PROFILE_SPECIFIER = "";

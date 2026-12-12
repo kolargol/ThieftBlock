@@ -91,6 +91,21 @@ public struct ControlCenterView: View {
                         .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                         .foregroundStyle(TBTheme.textMuted)
                         .lineLimit(1)
+
+                    if let updateBadge = coordinator.autoUpdateStatus.pendingVersionBadge {
+                        Button {
+                            coordinator.selectedTab = .settings
+                        } label: {
+                            Text(updateBadge)
+                                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                .foregroundStyle(TBTheme.good)
+                                .lineLimit(1)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(TBTheme.good.opacity(0.16), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
                 Text("macOS secrets guard")
                     .font(.system(size: 10.5, design: .monospaced))

@@ -23,6 +23,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
             return .terminateNow
         }
+        if coordinator?.isRestartingForVerifiedUpdate == true {
+            coordinator?.stopMonitoring()
+            return .terminateNow
+        }
         guard let coordinator, coordinator.confirmBeforeQuit else {
             coordinator?.stopMonitoring()
             return .terminateNow

@@ -172,6 +172,11 @@ public final class MenuBarController: NSObject {
         testItem.target = self
         menu.addItem(testItem)
 
+        let updateTitle = coordinator.autoUpdateStatus.pendingVersionBadge ?? "Check for Updates…"
+        let checkUpdatesItem = NSMenuItem(title: updateTitle, action: #selector(checkForUpdatesAction), keyEquivalent: "u")
+        checkUpdatesItem.target = self
+        menu.addItem(checkUpdatesItem)
+
         menu.addItem(.separator())
 
         let autoStartItem = NSMenuItem(title: "Start Automatically When macOS Starts", action: #selector(toggleAutoStartAction), keyEquivalent: "")
@@ -206,6 +211,17 @@ public final class MenuBarController: NSObject {
 
     @objc private func runSelfTestAction() {
         coordinator.runLiveProtectionSelfTest()
+    }
+
+    @objc private func checkForUpdatesAction() {
+        switch coordinator.autoUpdateStatus {
+        case .deferredPendingHeldAlerts, .readyToInstall:
+            openControlCenter(tab: .settings)
+            coordinator.installStagedUpdateNow()
+        default:
+            openControlCenter(tab: .settings)
+            coordinator.checkForUpdates(userInitiated: true)
+        }
     }
 
     @objc private func toggleAutoStartAction() {
