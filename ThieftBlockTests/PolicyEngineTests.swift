@@ -543,4 +543,191 @@ final class PolicyEngineTests: XCTestCase {
             .held
         )
     }
+
+    func testVSCodeDockerInheritedElectronFlagOneDriveKeychainAndTerminalSessionLifecycle() {
+        // 1. Exact `docker` CLI binary from thieftblock-access-log-akam.json:
+        //    `/Applications/Docker.app/Contents/Resources/bin/docker` is a Go CLI under Contents/Resources/bin, NOT an Electron binary!
+        XCTAssertFalse(ProcessInspector.isElectronBundleExecutable("/Applications/Docker.app/Contents/Resources/bin/docker"))
+        XCTAssertFalse(ProcessInspector.isElectronBundleExecutable("/usr/bin/security"))
+        XCTAssertFalse(ProcessInspector.isElectronBundleExecutable("/opt/homebrew/bin/git"))
+
+        let cleanDockerFromVSCode = ProcessInfoRecord(
+            pid: 639,
+            ppid: 13427,
+            executablePath: "/Applications/Docker.app/Contents/Resources/bin/docker",
+            processName: "docker",
+            arguments: ["docker", "context", "ls", "--format", "{{json .}}"],
+            suspiciousFlags: [],
+            ancestry: [
+                AncestorProcess(pid: 32012, name: "Code", executablePath: "/Applications/Visual Studio Code.app/Contents/MacOS/Code"),
+                AncestorProcess(pid: 13427, name: "Code Helper (Plugin)", executablePath: "/Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper (Plugin).app/Contents/MacOS/Code Helper (Plugin)")
+            ],
+            codeSignature: CodeSignatureSummary(
+                isSigned: true,
+                isValid: true,
+                bundleID: "docker",
+                teamID: "9BNSXJN65R",
+                signingAuthority: "Developer ID Application: Docker Inc (9BNSXJN65R)"
+            )
+        )
+        let dockerDecision = engine.evaluateFileAccess(
+            actor: cleanDockerFromVSCode,
+            touchedPath: "\(home)/.docker/config.json",
+            vaults: vaults,
+            rules: [],
+            homeDirectory: home
+        )
+        XCTAssertEqual(dockerDecision?.verdict, .allowed)
+        XCTAssertEqual(dockerDecision?.threatKind, .ownerAccess)
+
+        // 2. If a user explicitly clicks "Always Trust" on an Electron/headless process carrying a flag,
+        //    TrustRule.allowedSuspiciousFlags honors the user's explicit rule while STILL catching new unapproved DYLD_ injection!
+        let flaggedElectronActor = ProcessInfoRecord(
+            pid: 97674,
+            executablePath: "/Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper (Plugin).app/Contents/MacOS/Code Helper (Plugin)",
+            processName: "Code Helper (Plugin)",
+            suspiciousFlags: ["ELECTRON_RUN_AS_NODE"],
+            codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, bundleID: "com.github.Electron.helper", teamID: "UBF8T346G9")
+        )
+        let explicitAllowRule = TrustRule(
+            executablePath: flaggedElectronActor.executablePath,
+            processName: flaggedElectronActor.processName,
+            bundleID: flaggedElectronActor.codeSignature.bundleID,
+            teamID: flaggedElectronActor.codeSignature.teamID,
+            requireValidSignature: true,
+            vaultID: "shell.tokens",
+            action: .allow,
+            allowedSuspiciousFlags: ["ELECTRON_RUN_AS_NODE"]
+        )
+        let trustedFlaggedDecision = engine.evaluateFileAccess(
+            actor: flaggedElectronActor,
+            touchedPath: "\(home)/.docker/config.json",
+            vaults: vaults,
+            rules: [explicitAllowRule],
+            homeDirectory: home
+        )
+        XCTAssertEqual(trustedFlaggedDecision?.verdict, .allowed, "Explicit Always Trust rule must honor approved runtime flags without re-prompting.")
+        XCTAssertEqual(trustedFlaggedDecision?.threatKind, .trustedRule)
+
+        var dyldInjectedElectron = flaggedElectronActor
+        dyldInjectedElectron.suspiciousFlags = ["ELECTRON_RUN_AS_NODE", "DYLD_INSERT_LIBRARIES"]
+        let injectedDecision = engine.evaluateFileAccess(
+            actor: dyldInjectedElectron,
+            touchedPath: "\(home)/.docker/config.json",
+            vaults: vaults,
+            rules: [explicitAllowRule],
+            homeDirectory: home
+        )
+        XCTAssertEqual(injectedDecision?.verdict, .held, "Unapproved DYLD_INSERT_LIBRARIES must still be caught even when ELECTRON_RUN_AS_NODE was approved.")
+        XCTAssertEqual(injectedDecision?.threatKind, .codeInjectionOrFlagAbuse)
+
+        // 3. Exact `OneDrive Sync Service` event from thieftblock-access-log-akam.json ([166])
+        let oneDriveSync = ProcessInfoRecord(
+            pid: 29065,
+            ppid: 1,
+            executablePath: "/Applications/OneDrive.app/Contents/OneDrive Sync Service.app/Contents/MacOS/OneDrive Sync Service",
+            processName: "OneDrive Sync Service",
+            arguments: ["/Applications/OneDrive.app/Contents/OneDrive Sync Service.app/Contents/MacOS/OneDrive Sync Service", "/silentConfig"],
+            codeSignature: CodeSignatureSummary(
+                isSigned: true,
+                isValid: true,
+                isApplePlatformBinary: false,
+                isAdHoc: false,
+                bundleID: "com.microsoft.SharePoint-mac",
+                teamID: "UBF8T346G9",
+                signingAuthority: "Developer ID Application: Microsoft Corporation (UBF8T346G9)"
+            )
+        )
+        XCTAssertEqual(
+            engine.evaluateFileAccess(actor: oneDriveSync, touchedPath: "\(home)/Library/Keychains/.fl34AC2A0A", vaults: vaults, rules: [], homeDirectory: home)?.verdict,
+            .allowed
+        )
+        XCTAssertEqual(
+            engine.evaluateFileAccess(actor: oneDriveSync, touchedPath: "\(home)/Library/Keychains/login.keychain-db", vaults: vaults, rules: [], homeDirectory: home)?.verdict,
+            .allowed
+        )
+        // OneDrive MUST STILL BE HELD if it ever touches SSH keys, Chrome passwords, or Proton Pass!
+        XCTAssertEqual(
+            engine.evaluateFileAccess(actor: oneDriveSync, touchedPath: "\(home)/.ssh/id_ed25519", vaults: vaults, rules: [], homeDirectory: home)?.verdict,
+            .held
+        )
+        XCTAssertEqual(
+            engine.evaluateFileAccess(actor: oneDriveSync, touchedPath: "\(home)/Library/Application Support/Proton Pass/IndexedDB/vault.db", vaults: vaults, rules: [], homeDirectory: home)?.verdict,
+            .held
+        )
+
+        // 4. Exact `/etc/zshrc_Apple_Terminal` commands from thieftblock-access-log.json ([4], [5], [6])
+        let appleSig = CodeSignatureSummary(isSigned: true, isValid: true, isApplePlatformBinary: true, signingAuthority: "macOS Software Signing")
+
+        let terminalMkdir = ProcessInfoRecord(
+            pid: 48251,
+            ppid: 48237,
+            executablePath: "/bin/mkdir",
+            processName: "mkdir",
+            arguments: ["mkdir", "-m", "700", "-p", "\(home)/.zsh_sessions"],
+            codeSignature: appleSig
+        )
+        XCTAssertEqual(
+            engine.evaluateFileAccess(actor: terminalMkdir, touchedPath: "\(home)/.zsh_sessions", vaults: vaults, rules: [], homeDirectory: home)?.verdict,
+            .allowed
+        )
+
+        let terminalFindTimestamp = ProcessInfoRecord(
+            pid: 48233,
+            ppid: 48231,
+            executablePath: "/usr/bin/find",
+            processName: "find",
+            arguments: ["/usr/bin/find", "\(home)/.zsh_sessions/_expiration_check_timestamp", "-mtime", "-1d"],
+            codeSignature: appleSig
+        )
+        XCTAssertEqual(
+            engine.evaluateFileAccess(
+                actor: terminalFindTimestamp,
+                touchedPath: "\(home)/.zsh_sessions/_expiration_check_timestamp",
+                vaults: vaults,
+                rules: [],
+                homeDirectory: home
+            )?.verdict,
+            .allowed
+        )
+
+        // `find -exec` inside `~/.zsh_sessions` MUST STILL BE BLOCKED!
+        let maliciousFindExec = ProcessInfoRecord(
+            pid: 48234,
+            ppid: 48231,
+            executablePath: "/usr/bin/find",
+            processName: "find",
+            arguments: ["/usr/bin/find", "\(home)/.zsh_sessions", "-exec", "cat", "{}", ";"],
+            codeSignature: appleSig
+        )
+        XCTAssertEqual(
+            engine.evaluateFileAccess(actor: maliciousFindExec, touchedPath: "\(home)/.zsh_sessions", vaults: vaults, rules: [], homeDirectory: home)?.verdict,
+            .held
+        )
+
+        // `/bin/cat ~/.zsh_sessions/<UUID>.historynew >> ~/.zsh_history` (VNode touchedPath = ~/.zsh_history) is ALLOWED,
+        // while `cat ~/.zsh_sessions/<UUID>.historynew` without stdout redirected to history is HELD!
+        let terminalCatMerge = ProcessInfoRecord(
+            pid: 999991, // non-existent synthetic PID exercises post-exit VNode destination check
+            ppid: 11338,
+            executablePath: "/bin/cat",
+            processName: "cat",
+            arguments: ["/bin/cat", "\(home)/.zsh_sessions/4ACA2184-8DA7-40ED-BBB8-41CFB06021FD.historynew"],
+            codeSignature: appleSig
+        )
+        XCTAssertEqual(
+            engine.evaluateFileAccess(actor: terminalCatMerge, touchedPath: "\(home)/.zsh_history", vaults: vaults, rules: [], homeDirectory: home)?.verdict,
+            .allowed
+        )
+        XCTAssertEqual(
+            engine.evaluateFileAccess(
+                actor: terminalCatMerge,
+                touchedPath: "\(home)/.zsh_sessions/4ACA2184-8DA7-40ED-BBB8-41CFB06021FD.historynew",
+                vaults: vaults,
+                rules: [],
+                homeDirectory: home
+            )?.verdict,
+            .held
+        )
+    }
 }

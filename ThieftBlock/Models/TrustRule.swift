@@ -38,7 +38,27 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
     public var remainingUses: Int?
     /// Optional PID pin used when resuming a single frozen process ("Allow Once") so subsequent invocations by new PIDs remain protected.
     public var allowedPID: Int32?
+    /// Runtime flags (e.g. `ELECTRON_RUN_AS_NODE`, `--headless`) explicitly approved by the user when creating this rule,
+    /// while still blocking any newly introduced unapproved injection flags (such as `DYLD_INSERT_LIBRARIES`).
+    public var allowedSuspiciousFlags: Set<String>
     public var note: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case executablePath
+        case processName
+        case bundleID
+        case teamID
+        case requireValidSignature
+        case vaultID
+        case action
+        case createdAt
+        case expiresAt
+        case remainingUses
+        case allowedPID
+        case allowedSuspiciousFlags
+        case note
+    }
 
     public init(
         id: UUID = UUID(),
@@ -53,6 +73,7 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
         expiresAt: Date? = nil,
         remainingUses: Int? = nil,
         allowedPID: Int32? = nil,
+        allowedSuspiciousFlags: Set<String> = [],
         note: String? = nil
     ) {
         self.id = id
@@ -67,7 +88,26 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
         self.expiresAt = expiresAt
         self.remainingUses = remainingUses
         self.allowedPID = allowedPID
+        self.allowedSuspiciousFlags = allowedSuspiciousFlags
         self.note = note
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(UUID.self, forKey: .id)
+        self.executablePath = try c.decode(String.self, forKey: .executablePath)
+        self.processName = try c.decode(String.self, forKey: .processName)
+        self.bundleID = try c.decodeIfPresent(String.self, forKey: .bundleID)
+        self.teamID = try c.decodeIfPresent(String.self, forKey: .teamID)
+        self.requireValidSignature = try c.decode(Bool.self, forKey: .requireValidSignature)
+        self.vaultID = try c.decodeIfPresent(String.self, forKey: .vaultID)
+        self.action = try c.decode(RuleAction.self, forKey: .action)
+        self.createdAt = try c.decode(Date.self, forKey: .createdAt)
+        self.expiresAt = try c.decodeIfPresent(Date.self, forKey: .expiresAt)
+        self.remainingUses = try c.decodeIfPresent(Int.self, forKey: .remainingUses)
+        self.allowedPID = try c.decodeIfPresent(Int32.self, forKey: .allowedPID)
+        self.allowedSuspiciousFlags = try c.decodeIfPresent(Set<String>.self, forKey: .allowedSuspiciousFlags) ?? []
+        self.note = try c.decodeIfPresent(String.self, forKey: .note)
     }
 
     public func isExpired(at now: Date = Date()) -> Bool {
@@ -80,6 +120,11 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
         return false
     }
 
+    public func permitsSuspiciousFlags(_ flags: [String]) -> Bool {
+        guard !flags.isEmpty else { return true }
+        return flags.allSatisfy { allowedSuspiciousFlags.contains($0) }
+    }
+
     public func matches(actor: ProcessInfoRecord, targetVaultID: String, now: Date = Date()) -> Bool {
         guard !isExpired(at: now) else { return false }
         if let pinnedPID = allowedPID, actor.pid != pinnedPID {
@@ -88,7 +133,10 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
         if let scopedVault = vaultID, scopedVault != targetVaultID {
             return false
         }
-        if requireValidSignature && !actor.codeSignature.isValid {
+        if action == .allow && !permitsSuspiciousFlags(actor.suspiciousFlags) {
+            return false
+        }
+        if requireValidSignature && (!actor.codeSignature.isValid || actor.codeSignature.isAdHoc) {
             return false
         }
         if let expectedTeam = teamID, !expectedTeam.isEmpty {
@@ -98,7 +146,10 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
         }
         if let expectedBundle = bundleID, !expectedBundle.isEmpty,
            let actualBundle = actor.codeSignature.bundleID {
-            return expectedBundle == actualBundle
+            if let expectedTeam = teamID, !expectedTeam.isEmpty {
+                return expectedBundle == actualBundle
+            }
+            return expectedBundle == actualBundle && executablePath == actor.executablePath
         }
         return executablePath == actor.executablePath
     }

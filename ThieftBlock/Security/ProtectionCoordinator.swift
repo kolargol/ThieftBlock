@@ -236,8 +236,9 @@ public final class ProtectionCoordinator: ObservableObject {
                 return false
             }
 
-            // Allow macOS Terminal's built-in tab-close session history archiver (`/bin/cp ~/.zsh_history ~/.zsh_sessions/...`)
+            // Allow macOS Terminal's built-in session history manager (`/etc/zshrc_Apple_Terminal` & `/etc/bashrc_Apple_Terminal`)
             if PolicyEngine.isAppleTerminalShellSessionArchiverFast(
+                pid: pid,
                 executablePath: executablePath,
                 arguments: arguments,
                 homeDirectory: snap.homeDirectory
@@ -261,10 +262,29 @@ public final class ProtectionCoordinator: ObservableObject {
                     && joinedLower.contains("display dialog")
                     && joinedLower.contains("hidden answer")
                 if isSecDump || isFakeDialog {
+                    let targetVaultID: String = {
+                        if isSecDump,
+                           let matched = snap.vaults.first(where: { v in
+                               v.mode != .disabled && v.keychainServiceLabels.contains { joinedLower.contains($0.lowercased()) }
+                           }) {
+                            return matched.id
+                        }
+                        return "pm.keychain"
+                    }()
+                    let hasDenyRule = snap.rules.contains { rule in
+                        rule.action == .deny
+                            && !rule.isExpired(at: now)
+                            && (rule.vaultID == nil || rule.vaultID == targetVaultID)
+                            && rule.executablePath == executablePath
+                    }
+                    if hasDenyRule {
+                        return true
+                    }
                     let hasAllowRule = snap.rules.contains { rule in
                         rule.action == .allow
                             && !rule.isExpired(at: now)
                             && (rule.allowedPID == nil || rule.allowedPID == pid)
+                            && (rule.vaultID == nil || rule.vaultID == targetVaultID)
                             && rule.executablePath == executablePath
                     }
                     return !hasAllowRule
@@ -286,6 +306,16 @@ public final class ProtectionCoordinator: ObservableObject {
                 )
                 guard effectiveMode == .armedHold || effectiveMode == .strictStop else {
                     continue
+                }
+
+                let hasActiveDenyRule = snap.rules.contains { rule in
+                    rule.action == .deny
+                        && !rule.isExpired(at: now)
+                        && (rule.vaultID == nil || rule.vaultID == vault.id)
+                        && rule.executablePath == executablePath
+                }
+                if hasActiveDenyRule {
+                    return true
                 }
 
                 let hasActiveAllowRule = snap.rules.contains { rule in
@@ -462,18 +492,37 @@ public final class ProtectionCoordinator: ObservableObject {
             ? now.addingTimeInterval(isResumingFrozenPID ? 15 : 30)
             : duration.expirationDate(from: now)
 
+        let targetVaultScope: String? = applyToAllVaults ? nil : event.vaultID
+        var approvedFlags = Set(event.actor.suspiciousFlags)
+
+        if duration != .once {
+            for existing in trustRules where existing.action == .allow
+                && existing.allowedPID == nil
+                && existing.executablePath == event.actor.executablePath
+                && (applyToAllVaults || existing.vaultID == targetVaultScope) {
+                approvedFlags.formUnion(existing.allowedSuspiciousFlags)
+            }
+            trustRules.removeAll { existing in
+                existing.action == .allow
+                    && existing.allowedPID == nil
+                    && existing.executablePath == event.actor.executablePath
+                    && (applyToAllVaults || existing.vaultID == targetVaultScope)
+            }
+        }
+
         let rule = TrustRule(
             executablePath: event.actor.executablePath,
             processName: event.actor.processName,
             bundleID: event.actor.codeSignature.bundleID,
             teamID: event.actor.codeSignature.teamID,
             requireValidSignature: event.actor.codeSignature.isValid && !event.actor.codeSignature.isAdHoc,
-            vaultID: applyToAllVaults ? nil : event.vaultID,
+            vaultID: targetVaultScope,
             action: .allow,
             createdAt: now,
             expiresAt: expiresAt,
             remainingUses: remainingUses,
             allowedPID: pinnedPID,
+            allowedSuspiciousFlags: approvedFlags,
             note: "Approved from alert (\(duration.rawValue))"
         )
         trustRules.insert(rule, at: 0)
@@ -510,22 +559,54 @@ public final class ProtectionCoordinator: ObservableObject {
             newVerdict: .allowed,
             note: resolutionMessage
         )
+
+        // When creating a timed or permanent trust rule, immediately resume and resolve any other already-queued
+        // held processes matching this rule so the user is never re-prompted for already-queued sibling PIDs.
+        if duration != .once {
+            let matchingQueued = pendingHeldEvents.filter { pending in
+                rule.matches(actor: pending.actor, targetVaultID: pending.vaultID, now: now)
+            }
+            for pending in matchingQueued {
+                monitor.recordAllowedPathAccess(pending.touchedPath)
+                _ = interceptor.resumeProcess(pid: pending.actor.pid)
+                if let testProc = selfTestProcesses.removeValue(forKey: pending.actor.pid) {
+                    Task {
+                        try? await Task.sleep(nanoseconds: 250_000_000)
+                        if testProc.isRunning { testProc.terminate() }
+                    }
+                }
+                updateEventState(
+                    eventID: pending.id,
+                    pid: pending.actor.pid,
+                    newVerdict: .allowed,
+                    note: resolutionMessage
+                )
+            }
+        }
     }
 
     public func denyAndKillEvent(
         _ event: AccessEvent,
         createPermanentBlockRule: Bool = false
     ) {
+        var createdDenyRule: TrustRule?
         if createPermanentBlockRule {
+            trustRules.removeAll { existing in
+                existing.action == .deny
+                    && existing.executablePath == event.actor.executablePath
+                    && existing.vaultID == event.vaultID
+            }
             let rule = TrustRule(
                 executablePath: event.actor.executablePath,
                 processName: event.actor.processName,
                 bundleID: event.actor.codeSignature.bundleID,
+                teamID: event.actor.codeSignature.teamID,
                 vaultID: event.vaultID,
                 action: .deny,
                 note: "Blocked permanently by user"
             )
             trustRules.insert(rule, at: 0)
+            createdDenyRule = rule
         }
 
         _ = interceptor.terminateProcess(pid: event.actor.pid, processName: event.actor.processName)
@@ -537,6 +618,23 @@ public final class ProtectionCoordinator: ObservableObject {
             newVerdict: .stopped,
             note: "Denied & terminated (SIGKILL)"
         )
+
+        if let denyRule = createdDenyRule {
+            let now = Date()
+            let matchingQueued = pendingHeldEvents.filter { pending in
+                denyRule.matches(actor: pending.actor, targetVaultID: pending.vaultID, now: now)
+            }
+            for pending in matchingQueued {
+                _ = interceptor.terminateProcess(pid: pending.actor.pid, processName: pending.actor.processName)
+                selfTestProcesses.removeValue(forKey: pending.actor.pid)
+                updateEventState(
+                    eventID: pending.id,
+                    pid: pending.actor.pid,
+                    newVerdict: .stopped,
+                    note: "Denied & terminated (SIGKILL)"
+                )
+            }
+        }
     }
 
     public func dismissPendingAlert(_ event: AccessEvent) {

@@ -112,7 +112,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
                     vaults: vaults,
                     homeDirectory: homeDirectory,
                     shouldPreemptivelyFreeze: shouldPreemptivelyFreeze,
-                    onExecOrPayload: { actor, payloadMatch in
+                    onExecOrPayload: { [weak self] actor, payloadMatch in
                         if let match = payloadMatch {
                             return onDetection(
                                 actor,
@@ -123,6 +123,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
                                 match
                             )
                         } else {
+                            self?.markCLIEvaluated(actor.pid)
                             return onDetection(actor, actor.executablePath, "executes", "CLI Guard", false, nil)
                         }
                     },
@@ -158,6 +159,13 @@ public final class FileAccessMonitor: @unchecked Sendable {
 
     public func recordAllowedPathAccess(_ path: String) {
         lifecycleMonitor.recordHandledPathAccess(path)
+    }
+
+    private func markCLIEvaluated(_ pid: Int32) {
+        guard pid > 1 else { return }
+        monitorQueue.async { [weak self] in
+            self?.seenCLIEvents.insert(pid)
+        }
     }
 
     public func stop() {
@@ -302,6 +310,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
             // If this PID is already frozen via SIGSTOP awaiting user input, keep its open entries latched
             // with zero syscalls and never re-emit duplicate notifications while suspended.
             if !kernelBlocking && currentlyHeldPIDs.contains(pid) {
+                seenCLIEvents.insert(pid)
                 if let cached = pidStateCache[pid], !cached.openVaultKeys.isEmpty {
                     currentScanOpenFiles.formUnion(cached.openVaultKeys)
                 } else {
@@ -376,7 +385,8 @@ public final class FileAccessMonitor: @unchecked Sendable {
                         inspectedActor = processInspector.inspectProcess(pid: pid)
                     }
                     if let actor = inspectedActor {
-                        let cooldownKey = "\(actor.executablePath)|\(normPath)"
+                        let cooldownPath = Self.normalizedAllowedCooldownPath(normPath)
+                        let cooldownKey = "\(actor.executablePath)|\(cooldownPath)"
                         if let lastAllowed = allowedReopenCooldown[cooldownKey], now.timeIntervalSince(lastAllowed) < 900.0 {
                             self.lifecycleMonitor.recordHandledPathAccess(normPath)
                             continue
@@ -441,6 +451,24 @@ public final class FileAccessMonitor: @unchecked Sendable {
             }
         }
         return path
+    }
+
+    /// Normalizes high-churn rotating filenames (LevelDB `.ldb`/`.log` compaction segments and Keychain `.flXXXXXXXX` lockfiles)
+    /// strictly for the verified-owner `allowedReopenCooldown` key so routine owner compactions don't flood the 500-event log.
+    public static func normalizedAllowedCooldownPath(_ normPath: String) -> String {
+        let last = ProcessInspector.fastLastPathComponent(normPath)
+        guard !last.isEmpty, let slashIdx = normPath.lastIndex(of: "/") else {
+            return normPath
+        }
+        let dir = normPath[..<slashIdx]
+        if (last.hasSuffix(".ldb") || last.hasSuffix(".log")),
+           (dir.hasSuffix("/leveldb") || dir.hasSuffix(".leveldb") || dir.hasSuffix("/Session Storage")) {
+            return "\(dir)/*.leveldb-segment"
+        }
+        if last.hasPrefix(".fl"), last.count == 11, dir.contains("/Keychains") {
+            return "\(dir)/.fl*"
+        }
+        return normPath
     }
 
     private func matchesWatchedPrefix(_ path: String) -> Bool {

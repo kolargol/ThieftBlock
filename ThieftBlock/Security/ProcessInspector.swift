@@ -40,10 +40,13 @@ public final class ProcessInspector: @unchecked Sendable {
         "cargo", "gem", "bundle", "composer", "go"
     ]
 
-    private static let dangerousEnvPrefixes: [String] = [
+    private static let dyldInjectionEnvPrefixes: [String] = [
         "DYLD_INSERT_LIBRARIES=",
         "DYLD_FRAMEWORK_PATH=",
-        "DYLD_LIBRARY_PATH=",
+        "DYLD_LIBRARY_PATH="
+    ]
+
+    private static let electronNodeEnvPrefixes: [String] = [
         "ELECTRON_RUN_AS_NODE=1",
         "ELECTRON_RUN_AS_NODE=true"
     ]
@@ -54,8 +57,44 @@ public final class ProcessInspector: @unchecked Sendable {
         "--headless"
     ]
 
+    private static let electronBundleCacheLock = NSLock()
+    private static var electronBundleCache: [String: Bool] = [:]
+
     public init(signatureInspector: CodeSignatureInspector = .shared) {
         self.signatureInspector = signatureInspector
+    }
+
+    /// Returns `true` ONLY when `execPath` is an actual Electron `.app/Contents/MacOS/...` bundle executable
+    /// whose enclosing `.app` embeds `Electron Framework.framework`.
+    /// Standalone CLI binaries (such as `/Applications/Docker.app/Contents/Resources/bin/docker`, `/usr/bin/git`,
+    /// `/usr/bin/ssh`, or `/opt/homebrew/bin/aws`) simply inherit `ELECTRON_RUN_AS_NODE=1` when spawned by VS Code / Cursor
+    /// extension hosts and completely ignore that variable.
+    public static func isElectronBundleExecutable(_ execPath: String) -> Bool {
+        guard !execPath.isEmpty,
+              !execPath.contains("/Contents/Resources/"),
+              execPath.contains(".app/Contents/MacOS/"),
+              let firstAppRange = execPath.range(of: ".app/") else {
+            return false
+        }
+        let outerAppBundle = String(execPath[..<firstAppRange.lowerBound]) + ".app"
+
+        electronBundleCacheLock.lock()
+        if let cached = electronBundleCache[outerAppBundle] {
+            electronBundleCacheLock.unlock()
+            return cached
+        }
+        electronBundleCacheLock.unlock()
+
+        let frameworkPath = outerAppBundle + "/Contents/Frameworks/Electron Framework.framework"
+        let isElectron = FileManager.default.fileExists(atPath: frameworkPath)
+
+        electronBundleCacheLock.lock()
+        if electronBundleCache.count > 256 {
+            electronBundleCache.removeAll(keepingCapacity: true)
+        }
+        electronBundleCache[outerAppBundle] = isElectron
+        electronBundleCacheLock.unlock()
+        return isElectron
     }
 
     /// Pure string path-basename extractor with ZERO filesystem `lstat()` syscalls or `NSURL` allocations
@@ -105,12 +144,21 @@ public final class ProcessInspector: @unchecked Sendable {
 
         let (args, envVars) = Self.argumentsAndEnvironment(for: pid)
 
+        let isElectronExec = Self.isElectronBundleExecutable(execPath)
         var suspicious: [String] = []
         for env in envVars {
-            for prefix in Self.dangerousEnvPrefixes where env.hasPrefix(prefix) {
+            for prefix in Self.dyldInjectionEnvPrefixes where env.hasPrefix(prefix) {
                 let key = env.components(separatedBy: "=").first ?? env
                 if !suspicious.contains(key) {
                     suspicious.append(key)
+                }
+            }
+            if isElectronExec {
+                for prefix in Self.electronNodeEnvPrefixes where env.hasPrefix(prefix) {
+                    let key = env.components(separatedBy: "=").first ?? env
+                    if !suspicious.contains(key) {
+                        suspicious.append(key)
+                    }
                 }
             }
         }
@@ -149,6 +197,27 @@ public final class ProcessInspector: @unchecked Sendable {
         let ret = proc_pidpath(pid, &buffer, UInt32(buffer.count))
         guard ret > 0 else { return nil }
         return String(cString: buffer)
+    }
+
+    /// Resolves the vnode path of a specific file descriptor (`fd`, e.g. `STDOUT_FILENO == 1`) on `pid`,
+    /// returning `nil` if `fd` is closed or is a non-vnode descriptor (pipe, socket, kqueue).
+    public static func fileDescriptorPath(pid: Int32, fd: Int32) -> String? {
+        guard pid > 1, fd >= 0 else { return nil }
+        var vnodeInfo = vnode_fdinfowithpath()
+        let sz = proc_pidfdinfo(
+            pid,
+            fd,
+            PROC_PIDFDVNODEPATHINFO,
+            &vnodeInfo,
+            Int32(MemoryLayout<vnode_fdinfowithpath>.size)
+        )
+        guard sz == Int32(MemoryLayout<vnode_fdinfowithpath>.size) else { return nil }
+        let path = withUnsafePointer(to: &vnodeInfo.pvip.vip_path) { ptr in
+            ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { cStr in
+                String(cString: cStr)
+            }
+        }
+        return path.isEmpty ? nil : path
     }
 
     /// Resolves the live Current Working Directory (`cwd`) of `pid` via `PROC_PIDVNODEPATHINFO`,

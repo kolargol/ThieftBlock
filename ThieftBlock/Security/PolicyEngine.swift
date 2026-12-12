@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public struct PolicyDecision: Equatable, Sendable {
@@ -108,7 +109,7 @@ public final class PolicyEngine: @unchecked Sendable {
                 matchedRuleID: denyRule.id
             )
         }
-        if let allowRule = matchingRules.first(where: { $0.action == .allow }), !actor.hasInjectionOrDebugAbuse {
+        if let allowRule = matchingRules.first(where: { $0.action == .allow }) {
             return PolicyDecision(
                 vault: vault,
                 touchedPath: touchedPath,
@@ -146,7 +147,7 @@ public final class PolicyEngine: @unchecked Sendable {
         }
 
         // 4. Verify Genuine Vault Owner Identity
-        switch verifyOwner(actor: actor, vault: vault, homeDirectory: homeDirectory) {
+        switch verifyOwner(actor: actor, vault: vault, touchedPath: touchedPath, homeDirectory: homeDirectory) {
         case .authorizedOwner(let note):
             return PolicyDecision(
                 vault: vault,
@@ -270,15 +271,16 @@ public final class PolicyEngine: @unchecked Sendable {
                 let effectiveMode = Self.resolveEffectiveMode(globalMode: globalMode, vaultMode: vault.mode)
                 guard effectiveMode != .disabled else { return nil }
 
-                if rules.contains(where: { $0.action == .allow && $0.matches(actor: actor, targetVaultID: vault.id, now: now) }) {
-                    return PolicyDecision(
-                        vault: vault,
-                        touchedPath: "/usr/bin/security \(sub)",
-                        operation: "queries",
-                        verdict: .allowed,
-                        threatKind: .trustedRule,
-                        reason: "Allowed by user rule for security CLI."
-                    )
+                if let ruleDecision = Self.evaluateCLITrustRules(
+                    actor: actor,
+                    vault: vault,
+                    effectiveMode: effectiveMode,
+                    touchedPath: "/usr/bin/security \(sub)",
+                    operation: "queries",
+                    rules: rules,
+                    now: now
+                ) {
+                    return ruleDecision
                 }
 
                 return PolicyDecision(
@@ -300,6 +302,20 @@ public final class PolicyEngine: @unchecked Sendable {
                 return nil
             }
             let effectiveMode = Self.resolveEffectiveMode(globalMode: globalMode, vaultMode: keychainVault.mode)
+            guard effectiveMode != .disabled else { return nil }
+
+            if let ruleDecision = Self.evaluateCLITrustRules(
+                actor: actor,
+                vault: keychainVault,
+                effectiveMode: effectiveMode,
+                touchedPath: "AppleScript hidden-answer dialog",
+                operation: "prompts",
+                rules: rules,
+                now: now
+            ) {
+                return ruleDecision
+            }
+
             return PolicyDecision(
                 vault: keychainVault,
                 touchedPath: "AppleScript hidden-answer dialog",
@@ -318,6 +334,20 @@ public final class PolicyEngine: @unchecked Sendable {
                 return nil
             }
             let effectiveMode = Self.resolveEffectiveMode(globalMode: globalMode, vaultMode: sshVault.mode)
+            guard effectiveMode != .disabled else { return nil }
+
+            if let ruleDecision = Self.evaluateCLITrustRules(
+                actor: actor,
+                vault: sshVault,
+                effectiveMode: effectiveMode,
+                touchedPath: "$SSH_AUTH_SOCK (ssh-add)",
+                operation: "queries",
+                rules: rules,
+                now: now
+            ) {
+                return ruleDecision
+            }
+
             return PolicyDecision(
                 vault: sshVault,
                 touchedPath: "$SSH_AUTH_SOCK (ssh-add)",
@@ -335,6 +365,20 @@ public final class PolicyEngine: @unchecked Sendable {
                 return nil
             }
             let effectiveMode = Self.resolveEffectiveMode(globalMode: globalMode, vaultMode: keychainVault.mode)
+            guard effectiveMode != .disabled else { return nil }
+
+            if let ruleDecision = Self.evaluateCLITrustRules(
+                actor: actor,
+                vault: keychainVault,
+                effectiveMode: effectiveMode,
+                touchedPath: "macOS Pasteboard (pbpaste)",
+                operation: "scrapes",
+                rules: rules,
+                now: now
+            ) {
+                return ruleDecision
+            }
+
             return PolicyDecision(
                 vault: keychainVault,
                 touchedPath: "macOS Pasteboard (pbpaste)",
@@ -348,6 +392,42 @@ public final class PolicyEngine: @unchecked Sendable {
         return nil
     }
 
+    private static func evaluateCLITrustRules(
+        actor: ProcessInfoRecord,
+        vault: ProtectedVault,
+        effectiveMode: VaultProtectionMode,
+        touchedPath: String,
+        operation: String,
+        rules: [TrustRule],
+        now: Date
+    ) -> PolicyDecision? {
+        let matchingRules = rules.filter { $0.matches(actor: actor, targetVaultID: vault.id, now: now) }
+        if let denyRule = matchingRules.first(where: { $0.action == .deny }) {
+            let verdict: AccessVerdict = (effectiveMode == .watchOnly) ? .watched : .stopped
+            return PolicyDecision(
+                vault: vault,
+                touchedPath: touchedPath,
+                operation: operation,
+                verdict: verdict,
+                threatKind: .unauthorizedVaultAccess,
+                reason: "Explicitly blocked by user deny rule for \(actor.processName).",
+                matchedRuleID: denyRule.id
+            )
+        }
+        if let allowRule = matchingRules.first(where: { $0.action == .allow }) {
+            return PolicyDecision(
+                vault: vault,
+                touchedPath: touchedPath,
+                operation: operation,
+                verdict: .allowed,
+                threatKind: .trustedRule,
+                reason: "Permitted by active trust rule for \(actor.processName).",
+                matchedRuleID: allowRule.id
+            )
+        }
+        return nil
+    }
+
     // MARK: - Internal Owner Verification
 
     private enum OwnerCheckResult {
@@ -357,7 +437,12 @@ public final class PolicyEngine: @unchecked Sendable {
         case notOwner
     }
 
-    private func verifyOwner(actor: ProcessInfoRecord, vault: ProtectedVault, homeDirectory: String) -> OwnerCheckResult {
+    private func verifyOwner(
+        actor: ProcessInfoRecord,
+        vault: ProtectedVault,
+        touchedPath: String,
+        homeDirectory: String
+    ) -> OwnerCheckResult {
         let matcher = vault.ownerMatcher
 
         // 1. Check Bundle ID prefix match
@@ -414,15 +499,11 @@ public final class PolicyEngine: @unchecked Sendable {
             return .authorizedOwner("Verified Apple Safari Cryptex service (\(actor.processName)) for Safari.")
         }
 
-        // 3c. Verified vendor-signed browsers & password managers reading macOS Keychain via Security.framework
+        // 3c. Verified vendor-signed browsers, password managers & installed /Applications/*.app clients reading macOS Keychain via Security.framework
         if vault.id == "pm.keychain",
-           actor.codeSignature.isSigned,
-           actor.codeSignature.isValid,
-           !actor.codeSignature.isAdHoc,
-           let bundleID = actor.codeSignature.bundleID,
-           let teamID = actor.codeSignature.teamID,
-           Self.isVerifiedKeychainClientApp(bundleID: bundleID, teamID: teamID) {
-            return .authorizedOwner("Verified signed vault client (\(bundleID)) accessing macOS Keychain.")
+           Self.isVerifiedInstalledMacAppKeychainClient(actor) {
+            let bundleLabel = actor.codeSignature.bundleID ?? actor.processName
+            return .authorizedOwner("Verified signed macOS app (\(bundleLabel)) accessing macOS Keychain via Security.framework.")
         }
 
         // 3d. Apple launchd-spawned (`ppid == 1`) Signed System Volume daemons accessing macOS Keychain (`networkserviceproxy`, `identityservicesd`, `rapportd`, `apsd`, etc.)
@@ -431,11 +512,11 @@ public final class PolicyEngine: @unchecked Sendable {
             return .authorizedOwner("Verified macOS system daemon (\(actor.processName)) accessing Keychain.")
         }
 
-        // 3e. Apple Terminal.app `/etc/zshrc_Apple_Terminal` & `/etc/bashrc_Apple_Terminal` tab-close session history archiver
-        //     (`/bin/cp ~/.zsh_history ~/.zsh_sessions/<UUID>.history`)
+        // 3e. Apple Terminal.app `/etc/zshrc_Apple_Terminal` & `/etc/bashrc_Apple_Terminal` session lifecycle & history archiver
+        //     (`mkdir -p ~/.zsh_sessions`, `cp/cat/mv/touch/rm/find/shlock` strictly inside shell session history management)
         if vault.id == "shell.history",
-           Self.isAppleTerminalShellSessionArchiver(actor: actor, homeDirectory: homeDirectory) {
-            return .authorizedOwner("Verified macOS Terminal shell session history archiver (\(actor.processName)).")
+           Self.isAppleTerminalShellSessionArchiver(actor: actor, touchedPath: touchedPath, homeDirectory: homeDirectory) {
+            return .authorizedOwner("Verified macOS Terminal shell session history manager (\(actor.processName)).")
         }
 
         // 3f. Core macOS launchd-managed OS indexers & system file daemons (Spotlight mdworker_shared, Time Machine backupd, XProtect syspolicyd)
@@ -518,20 +599,56 @@ public final class PolicyEngine: @unchecked Sendable {
         return trustedPrefixes.contains { execPath.hasPrefix($0) }
     }
 
-    private static func isVerifiedKeychainClientApp(bundleID: String, teamID: String) -> Bool {
-        let trustedClients: [(prefix: String, teams: Set<String>)] = [
-            ("com.google.Chrome", ["EQHXZ8M8AV"]),
-            ("org.mozilla.firefox", ["43AQ936H96"]),
-            ("com.1password.", ["2BUA8C4S2C"]),
-            ("com.agilebits.onepassword", ["2BUA8C4S2C"]),
-            ("me.proton.pass", ["2SB5Z68H26", "6UN54H93QT"])
-        ]
-        return trustedClients.contains { client in
-            (bundleID == client.prefix || bundleID.hasPrefix(client.prefix)) && client.teams.contains(teamID)
+    /// Authorizes genuine vendor-signed macOS `.app` bundles installed in `/Applications/` or `/System/Applications/`
+    /// (e.g. Microsoft OneDrive, Chrome, Firefox, 1Password, Proton Pass, Slack, VS Code) accessing their own Keychain items
+    /// via Apple's `Security.framework` (`~/Library/Keychains/.fl*` & `login.keychain-db`), while NEVER authorizing CLI extractors
+    /// (`/usr/bin/security`), script interpreters (`Python.app`, `Ruby.app`), ad-hoc/unsigned binaries, `/tmp` or `~/Downloads` binaries,
+    /// or processes carrying runtime injection/debug flags.
+    private static func isVerifiedInstalledMacAppKeychainClient(_ actor: ProcessInfoRecord) -> Bool {
+        guard actor.codeSignature.isSigned,
+              actor.codeSignature.isValid,
+              !actor.codeSignature.isAdHoc,
+              !actor.hasInjectionOrDebugAbuse,
+              actor.supplyChainManager == nil,
+              let bundleID = actor.codeSignature.bundleID,
+              !bundleID.isEmpty else {
+            return false
         }
+
+        let hasDeveloperTeam = (actor.codeSignature.teamID != nil && !actor.codeSignature.teamID!.isEmpty)
+        guard hasDeveloperTeam || actor.codeSignature.isApplePlatformBinary else {
+            return false
+        }
+
+        let path = actor.executablePath
+        let isSystemInstalledApp = path.hasPrefix("/Applications/")
+            || path.hasPrefix("/System/Applications/")
+            || path.hasPrefix("/Library/Application Support/")
+        guard isSystemInstalledApp,
+              path.contains(".app/Contents/"),
+              !path.contains("/Contents/Resources/") else {
+            return false
+        }
+
+        let lowerPath = path.lowercased()
+        let interpreterAppMarkers = ["/python.app/", "/ruby.app/", "/perl.app/", "/node.app/"]
+        if interpreterAppMarkers.contains(where: { lowerPath.contains($0) }) {
+            return false
+        }
+
+        let lowerName = actor.processName.lowercased()
+        let forbiddenCLIExtractors: Set<String> = [
+            "security", "osascript", "python", "python3", "node", "ruby", "perl",
+            "curl", "sh", "bash", "zsh", "cat", "cp", "sqlite3", "tar", "zip", "ditto"
+        ]
+        if forbiddenCLIExtractors.contains(lowerName) {
+            return false
+        }
+
+        return true
     }
 
-    /// Excludes non-secret WebGL/Metal shader, bytecode, and crashpad cache directories inside Chromium/Electron/Browser folders.
+    /// Excludes non-secret WebGL/Metal shader, bytecode, web-worker asset cache, and crashpad directories inside Chromium/Electron/Browser folders.
     public static func isNonSecretRuntimeCachePath(_ normalizedPath: String) -> Bool {
         let cacheSegments = [
             "/GPUCache/",
@@ -542,6 +659,8 @@ public final class PolicyEngine: @unchecked Sendable {
             "/ShaderCache/",
             "/GrShaderCache/",
             "/Code Cache/",
+            "/Service Worker/CacheStorage/",
+            "/Cache/Cache_Data/",
             "/Crashpad/"
         ]
         if cacheSegments.contains(where: { normalizedPath.contains($0) }) {
@@ -605,10 +724,12 @@ public final class PolicyEngine: @unchecked Sendable {
         return ssvDaemonPrefixes.contains { actor.executablePath.hasPrefix($0) }
     }
 
-    /// Fast pre-check + full signature verification for macOS `/etc/zshrc_Apple_Terminal` & `/etc/bashrc_Apple_Terminal`,
-    /// which run `/bin/cp ~/.zsh_history ~/.zsh_sessions/<UUID>.history` whenever a Terminal tab or window closes.
+    /// Fast pre-check + full signature verification for macOS `/etc/zshrc_Apple_Terminal` & `/etc/bashrc_Apple_Terminal`
+    /// per-tab session history management (`mkdir -p ~/.zsh_sessions`, `cp`, `mv`, `touch`, `rm`, `find`, `shlock`,
+    /// and `/bin/cat ~/.zsh_sessions/<ID>.historynew >> ~/.zsh_history`).
     public static func isAppleTerminalShellSessionArchiver(
         actor: ProcessInfoRecord,
+        touchedPath: String? = nil,
         homeDirectory: String
     ) -> Bool {
         guard actor.codeSignature.isSigned,
@@ -619,63 +740,200 @@ public final class PolicyEngine: @unchecked Sendable {
             return false
         }
         return isAppleTerminalShellSessionArchiverFast(
+            pid: actor.pid,
             executablePath: actor.executablePath,
             arguments: actor.arguments,
+            touchedPath: touchedPath,
             homeDirectory: homeDirectory
         )
     }
 
     public static func isAppleTerminalShellSessionArchiverFast(
+        pid: Int32 = 0,
         executablePath: String,
         arguments: [String],
+        touchedPath: String? = nil,
         homeDirectory: String
     ) -> Bool {
-        let allowedSystemArchiverBinaries: Set<String> = ["/bin/cp", "/bin/mv", "/usr/bin/touch", "/bin/rm"]
+        let allowedSystemArchiverBinaries: Set<String> = [
+            "/bin/cp", "/bin/mv", "/usr/bin/touch", "/bin/rm",
+            "/bin/mkdir", "/usr/bin/find", "/usr/bin/shlock", "/bin/cat"
+        ]
         guard allowedSystemArchiverBinaries.contains(executablePath) else {
             return false
         }
 
         let normHome = normalizePath(homeDirectory, homeDirectory: homeDirectory)
-        let allowedHistoryLocations = [
-            "\(normHome)/.zsh_history",
+        let sessionDirs: Set<String> = [
             "\(normHome)/.zsh_sessions",
-            "\(normHome)/.bash_history",
             "\(normHome)/.bash_sessions"
         ]
         let sessionDirPrefixes = [
             "\(normHome)/.zsh_sessions/",
             "\(normHome)/.bash_sessions/"
         ]
+        let sharedHistoryFiles: Set<String> = [
+            "\(normHome)/.zsh_history",
+            "\(normHome)/.bash_history"
+        ]
+        let allowedHistoryLocations = [
+            "\(normHome)/.zsh_history",
+            "\(normHome)/.zsh_sessions",
+            "\(normHome)/.bash_history",
+            "\(normHome)/.bash_sessions"
+        ]
 
-        let pathArgs = arguments.dropFirst().filter { !$0.hasPrefix("-") && !$0.isEmpty }
-        guard !pathArgs.isEmpty else { return false }
-
-        // Every path operand must stay strictly inside the user's shell history / session directories
-        for rawOperand in pathArgs {
-            let normOp = normalizePath(rawOperand, homeDirectory: normHome)
-            let insideHistory = allowedHistoryLocations.contains { loc in
-                normOp == loc || normOp.hasPrefix(loc + "/")
-            }
-            if !insideHistory {
-                return false
-            }
+        let isSessionDirOrChild: (String) -> Bool = { raw in
+            let norm = normalizePath(raw, homeDirectory: normHome)
+            return sessionDirs.contains(norm) || sessionDirPrefixes.contains { norm.hasPrefix($0) }
         }
 
-        // For cp/mv, require at least 2 operands and at least one operand inside ~/.zsh_sessions/ or ~/.bash_sessions/
-        // so copying ~/.zsh_history anywhere outside ~/.zsh_sessions/ remains strictly blocked!
-        if executablePath == "/bin/cp" || executablePath == "/bin/mv" {
-            guard pathArgs.count >= 2 else { return false }
-            let touchesSessionArchive = pathArgs.contains { raw in
+        switch executablePath {
+        case "/bin/mkdir":
+            // `/etc/zshrc_Apple_Terminal`: `mkdir -m 700 -p "$SHELL_SESSION_DIR"`
+            var dirOperands: [String] = []
+            var idx = 1
+            while idx < arguments.count {
+                let arg = arguments[idx]
+                if arg == "-m" {
+                    idx += 2 // skip mode token (e.g. "700")
+                    continue
+                } else if arg.hasPrefix("-") {
+                    idx += 1
+                    continue
+                } else if !arg.isEmpty {
+                    dirOperands.append(arg)
+                }
+                idx += 1
+            }
+            guard !dirOperands.isEmpty else { return false }
+            return dirOperands.allSatisfy(isSessionDirOrChild)
+
+        case "/usr/bin/find":
+            // `/etc/zshrc_Apple_Terminal`:
+            // - `/usr/bin/find "$SHELL_SESSION_TIMESTAMP_FILE" -mtime -1d`
+            // - `/usr/bin/find "$SHELL_SESSION_DIR" -type f -mtime +2w -print -delete`
+            // Never permit `-exec` / `-execdir` / `-ok` / `-okdir` command execution!
+            let forbiddenPrimaries: Set<String> = ["-exec", "-execdir", "-ok", "-okdir"]
+            if arguments.contains(where: { forbiddenPrimaries.contains($0.lowercased()) }) {
+                return false
+            }
+            let leadingFindOptions: Set<String> = ["-H", "-L", "-P", "-E", "-X", "-s", "-x", "-d"]
+            var roots: [String] = []
+            var idx = 1
+            var hitExpression = false
+            while idx < arguments.count {
+                let arg = arguments[idx]
+                if !hitExpression && roots.isEmpty && leadingFindOptions.contains(arg) {
+                    idx += 1
+                    continue
+                }
+                if !hitExpression && arg == "-f" && (idx + 1) < arguments.count {
+                    roots.append(arguments[idx + 1])
+                    idx += 2
+                    continue
+                }
+                if arg.hasPrefix("-") || arg == "(" || arg == "!" {
+                    hitExpression = true
+                    break
+                }
+                if !arg.isEmpty {
+                    roots.append(arg)
+                }
+                idx += 1
+            }
+            guard !roots.isEmpty else { return false }
+            return roots.allSatisfy(isSessionDirOrChild)
+
+        case "/usr/bin/shlock":
+            // `/etc/zshrc_Apple_Terminal`: `/usr/bin/shlock -f "$expiration_lock_file" -p $$`
+            var lockFiles: [String] = []
+            var idx = 1
+            while idx < arguments.count {
+                let arg = arguments[idx]
+                if arg == "-f" && (idx + 1) < arguments.count {
+                    lockFiles.append(arguments[idx + 1])
+                    idx += 2
+                } else if arg == "-p" && (idx + 1) < arguments.count {
+                    idx += 2
+                } else if arg == "-u" {
+                    idx += 1
+                } else {
+                    return false
+                }
+            }
+            guard !lockFiles.isEmpty else { return false }
+            return lockFiles.allSatisfy { raw in
                 let norm = normalizePath(raw, homeDirectory: normHome)
                 return sessionDirPrefixes.contains { norm.hasPrefix($0) }
             }
-            return touchesSessionArchive
-        }
 
-        // For touch/rm, all operands must be inside ~/.zsh_sessions/ or ~/.bash_sessions/
-        return pathArgs.allSatisfy { raw in
-            let norm = normalizePath(raw, homeDirectory: normHome)
-            return sessionDirPrefixes.contains { norm.hasPrefix($0) }
+        case "/bin/cat":
+            // `/etc/zshrc_Apple_Terminal`:
+            // - `/bin/cat "$SHELL_SESSION_HISTFILE_NEW" >> "$SHELL_SESSION_HISTFILE_SHARED"`
+            // - `/bin/cat "$SHELL_SESSION_HISTFILE_NEW" >> "$SHELL_SESSION_HISTFILE"`
+            // Strictly require single input operand `*.historynew` inside `~/.zsh_sessions/` or `~/.bash_sessions/`,
+            // AND verify stdout (`fd 1`) is redirected directly to `~/.zsh_history`, `~/.bash_history`, or `~/.zsh_sessions/*.history`
+            // so `cat ~/.zsh_sessions/*.historynew` to a terminal, pipe, socket, or `/tmp` file remains 100% blocked!
+            let operands = arguments.dropFirst().filter { !$0.hasPrefix("-") && !$0.isEmpty }
+            guard operands.count == 1 else { return false }
+            let normSrc = normalizePath(operands[0], homeDirectory: normHome)
+            guard normSrc.hasSuffix(".historynew"),
+                  sessionDirPrefixes.contains(where: { normSrc.hasPrefix($0) }) else {
+                return false
+            }
+
+            let isValidCatHistoryDestination: (String) -> Bool = { rawDest in
+                let normDest = normalizePath(rawDest, homeDirectory: normHome)
+                if sharedHistoryFiles.contains(normDest) {
+                    return true
+                }
+                return normDest.hasSuffix(".history") && sessionDirPrefixes.contains { normDest.hasPrefix($0) }
+            }
+
+            if pid > 1 {
+                if let stdoutPath = ProcessInspector.fileDescriptorPath(pid: pid, fd: STDOUT_FILENO) {
+                    return isValidCatHistoryDestination(stdoutPath)
+                }
+                // If process is live (`kill(pid, 0) == 0`) and fd 1 is not a history vnode (e.g. pipe/socket), block it!
+                if kill(pid, 0) == 0 || errno != ESRCH {
+                    return false
+                }
+            }
+
+            // Fallback when evaluating a post-exit/synthetic VNode event whose touchedPath IS the destination history file
+            if let touched = touchedPath, !touched.isEmpty {
+                return isValidCatHistoryDestination(touched)
+            }
+            return false
+
+        default:
+            // `/bin/cp`, `/bin/mv`, `/usr/bin/touch`, `/bin/rm`
+            let pathArgs = arguments.dropFirst().filter { !$0.hasPrefix("-") && !$0.isEmpty }
+            guard !pathArgs.isEmpty else { return false }
+
+            for rawOperand in pathArgs {
+                let normOp = normalizePath(rawOperand, homeDirectory: normHome)
+                let insideHistory = allowedHistoryLocations.contains { loc in
+                    normOp == loc || normOp.hasPrefix(loc + "/")
+                }
+                if !insideHistory {
+                    return false
+                }
+            }
+
+            if executablePath == "/bin/cp" || executablePath == "/bin/mv" {
+                guard pathArgs.count >= 2 else { return false }
+                return pathArgs.contains { raw in
+                    let norm = normalizePath(raw, homeDirectory: normHome)
+                    return sessionDirPrefixes.contains { norm.hasPrefix($0) }
+                }
+            }
+
+            return pathArgs.allSatisfy { raw in
+                let norm = normalizePath(raw, homeDirectory: normHome)
+                return sessionDirPrefixes.contains { norm.hasPrefix($0) }
+            }
         }
     }
 }

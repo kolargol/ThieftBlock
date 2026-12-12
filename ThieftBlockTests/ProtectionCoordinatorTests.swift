@@ -435,4 +435,81 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertFalse(normalizedCandidates.contains("/etc/hosts"))
         XCTAssertFalse(normalizedCandidates.contains("/private/etc/hosts"))
     }
+
+    func testAlwaysAllowResolvesAllQueuedMatchingHeldEventsAndPersistsApprovedFlags() throws {
+        let storageDir = tempRoot.appendingPathComponent("batch-allow-storage", isDirectory: true)
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: tempRoot.path,
+            storageDirectory: storageDir,
+            autoStartMonitoring: false
+        )
+
+        let makeFlaggedDockerEvent: (Int32) -> AccessEvent = { pid in
+            AccessEvent(
+                actor: ProcessInfoRecord(
+                    pid: pid,
+                    ppid: 13427,
+                    executablePath: "/Applications/Docker.app/Contents/Resources/bin/docker",
+                    processName: "docker",
+                    arguments: ["docker", "context", "ls"],
+                    suspiciousFlags: ["ELECTRON_RUN_AS_NODE"],
+                    codeSignature: CodeSignatureSummary(
+                        isSigned: true,
+                        isValid: true,
+                        bundleID: "docker",
+                        teamID: "9BNSXJN65R"
+                    )
+                ),
+                vaultID: "shell.tokens",
+                vaultName: "Registry & Git Tokens (.npmrc / .netrc / gh)",
+                vaultCategory: .shellCredential,
+                touchedPath: "\(self.tempRoot.path)/.docker/config.json",
+                operation: "reads",
+                verdict: .held,
+                threatKind: .codeInjectionOrFlagAbuse,
+                reason: "docker carries runtime flag ELECTRON_RUN_AS_NODE",
+                detectionLayer: "VNode/libproc",
+                isProcessCurrentlyHeld: true
+            )
+        }
+
+        let firstHeld = makeFlaggedDockerEvent(61193)
+        let secondHeld = makeFlaggedDockerEvent(62327)
+        coordinator.ingestDetectedEvent(firstHeld)
+        coordinator.ingestDetectedEvent(secondHeld)
+        XCTAssertEqual(coordinator.pendingHeldEvents.count, 2)
+
+        // Approving with `.forever` must resolve BOTH queued held events immediately and persist allowedSuspiciousFlags
+        coordinator.allowEvent(secondHeld, duration: .forever, applyToAllVaults: false)
+        XCTAssertTrue(coordinator.pendingHeldEvents.isEmpty, "Approving Always Trust must clear all queued held events matching the rule.")
+        XCTAssertEqual(coordinator.trustRules.count, 1)
+        XCTAssertTrue(coordinator.trustRules[0].allowedSuspiciousFlags.contains("ELECTRON_RUN_AS_NODE"))
+
+        // Verify a 3rd invocation with the same approved flag is immediately allowed by PolicyEngine without prompting
+        let thirdActor = makeFlaggedDockerEvent(70166).actor
+        let decision = PolicyEngine().evaluateFileAccess(
+            actor: thirdActor,
+            touchedPath: "\(tempRoot.path)/.docker/config.json",
+            vaults: coordinator.vaults,
+            rules: coordinator.trustRules,
+            homeDirectory: tempRoot.path
+        )
+        XCTAssertEqual(decision?.verdict, .allowed)
+        XCTAssertEqual(decision?.threatKind, .trustedRule)
+
+        // Verify legacy TrustRule JSON (without `allowedSuspiciousFlags` field) decodes cleanly with `[]`
+        let legacyJSON = """
+        {
+          "id": "E621E1F8-C36C-495A-93FC-0C247A3E6E5F",
+          "executablePath": "/usr/bin/curl",
+          "processName": "curl",
+          "requireValidSignature": false,
+          "vaultID": "shell.ssh",
+          "action": "Allow",
+          "createdAt": 0
+        }
+        """.data(using: .utf8)!
+        let decodedLegacy = try JSONDecoder().decode(TrustRule.self, from: legacyJSON)
+        XCTAssertTrue(decodedLegacy.allowedSuspiciousFlags.isEmpty)
+    }
 }
