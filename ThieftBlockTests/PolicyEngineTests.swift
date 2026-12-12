@@ -186,7 +186,7 @@ final class PolicyEngineTests: XCTestCase {
         )
         XCTAssertEqual(
             engine.evaluateFileAccess(actor: awsClient, touchedPath: "\(home)/.aws/credentials", vaults: vaults, rules: [], homeDirectory: home)?.verdict,
-            .allowed
+            .held
         )
 
         let azureClient = ProcessInfoRecord(
@@ -196,7 +196,7 @@ final class PolicyEngineTests: XCTestCase {
         )
         XCTAssertEqual(
             engine.evaluateFileAccess(actor: azureClient, touchedPath: "\(home)/.azure/msal_token_cache.json", vaults: vaults, rules: [], homeDirectory: home)?.verdict,
-            .allowed
+            .held
         )
 
         // Supply-chain attack: `npm install` postinstall script spawning `aws` or `node` reading ~/.aws/credentials
@@ -579,6 +579,10 @@ final class PolicyEngineTests: XCTestCase {
         )
         XCTAssertEqual(dockerDecision?.verdict, .allowed)
         XCTAssertEqual(dockerDecision?.threatKind, .ownerAccess)
+        var differentPublisher = cleanDockerFromVSCode
+        differentPublisher.codeSignature.teamID = "OTHERTEAM"
+        XCTAssertEqual(engine.evaluateFileAccess(actor: differentPublisher, touchedPath: "\(home)/.docker/config.json", vaults: vaults, rules: [], homeDirectory: home)?.verdict, .held)
+        XCTAssertEqual(engine.evaluateFileAccess(actor: cleanDockerFromVSCode, touchedPath: "\(home)/.npmrc", vaults: vaults, rules: [], homeDirectory: home)?.verdict, .held)
 
         // 2. If a user explicitly clicks "Always Trust" on an Electron/headless process carrying a flag,
         //    TrustRule.allowedSuspiciousFlags honors the user's explicit rule while STILL catching new unapproved DYLD_ injection!
@@ -1161,7 +1165,7 @@ final class PolicyEngineTests: XCTestCase {
         )
         XCTAssertEqual(
             engine.evaluateFileAccess(actor: macGPGAgent, touchedPath: gpgSSHSock, operation: "connects", vaults: vaults, rules: [], homeDirectory: home)?.verdict,
-            .allowed
+            .held
         )
 
         // 4. Unauthorized process connecting to `SSH_AUTH_SOCK` (via AF_UNIX socket or CLI/script) is HELD as `.sshAgentAbuse`!

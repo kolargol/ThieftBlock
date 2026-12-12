@@ -912,7 +912,8 @@ public final class PolicyEngine: @unchecked Sendable {
         }
 
         // 3. Check Apple Platform system process allowlist (never generic shells!)
-        if matcher.allowedAppleProcessNames.contains(actor.processName) {
+        if matcher.allowedAppleProcessNames.contains(actor.processName),
+           vault.category != .shellCredential || Self.isSystemCLIPath(actor.executablePath, name: actor.processName) {
             if actor.codeSignature.isValid && actor.codeSignature.isApplePlatformBinary {
                 if let pkg = actor.supplyChainManager, vault.category == .shellCredential {
                     return .supplyChainAbuse(pkg)
@@ -979,17 +980,26 @@ public final class PolicyEngine: @unchecked Sendable {
                !matcher.allowedExecutableNames.contains(pkg) {
                 return .supplyChainAbuse(pkg)
             }
-            // Ensure binary isn't running from /tmp or ~/Downloads masquerading as `aws` or `ssh`
-            let suspiciousDirs = ["/tmp/", "/private/tmp/", "/var/tmp/", "/Downloads/"]
-            if suspiciousDirs.contains(where: { actor.executablePath.contains($0) }) {
-                return .hijackedImpersonator(
-                    "Untrusted binary '\(actor.processName)' running from temporary/downloads directory (\(actor.executablePath))."
-                )
+            if vault.id == "shell.tokens",
+               touchedPath == homeDirectory + "/.docker/config.json",
+               actor.executablePath == "/Applications/Docker.app/Contents/Resources/bin/docker",
+               actor.codeSignature.bundleID == "docker", actor.codeSignature.teamID == "9BNSXJN65R",
+               actor.codeSignature.isSigned, actor.codeSignature.isValid, !actor.codeSignature.isAdHoc {
+                return .authorizedOwner("Verified Docker CLI reading its configuration.")
             }
-            return .authorizedOwner("Authorized CLI tool (\(actor.processName)) for \(vault.name).")
+            guard Self.isSystemCLIPath(actor.executablePath, name: actor.processName),
+                  actor.codeSignature.isSigned, actor.codeSignature.isValid,
+                  !actor.codeSignature.isAdHoc, actor.codeSignature.isApplePlatformBinary else {
+                return .notOwner
+            }
+            return .authorizedOwner("Verified system CLI tool (\(actor.processName)) for \(vault.name).")
         }
 
         return .notOwner
+    }
+
+    static func isSystemCLIPath(_ path: String, name: String) -> Bool {
+        !name.isEmpty && !name.contains("/") && (path == "/usr/bin/" + name || path == "/bin/" + name)
     }
 
     public static func resolveEffectiveMode(

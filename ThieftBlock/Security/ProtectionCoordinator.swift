@@ -312,11 +312,8 @@ public final class ProtectionCoordinator: ObservableObject {
 
                 let isCandidateCLI = vault.ownerMatcher.allowedExecutableNames.contains(processName)
                     || vault.ownerMatcher.allowedAppleProcessNames.contains(processName)
-                if isCandidateCLI {
-                    let suspiciousDirs = ["/tmp/", "/private/tmp/", "/var/tmp/", "/Downloads/"]
-                    if !suspiciousDirs.contains(where: { executablePath.contains($0) }) {
-                        continue
-                    }
+                if isCandidateCLI && PolicyEngine.isSystemCLIPath(executablePath, name: processName) {
+                    continue
                 }
 
                 return true

@@ -41,6 +41,8 @@
 
 ## Installation & Permissions
 
+A recognized CLI name is not authorization. Automatic CLI ownership requires a verified Apple system tool in its expected location, or a specific vendor identity and target (the Docker Desktop CLI reading its own configuration). Other third-party tools need an explicit decision; prefer a one-use approval over a persistent path-based rule for unsigned tools.
+
 1. Download `ThieftBlock-<VERSION>-macOS.dmg` from **Releases** (or build locally below) and drag **ThieftBlock.app** to `/Applications`.
 2. Launch **ThieftBlock.app**—its shield icon appears in the top-right macOS Menu Bar.
 3. *(Recommended)* Grant **Full Disk Access** in **System Settings → Privacy & Security → Full Disk Access** so ThieftBlock can monitor TCC-protected vaults such as `~/Library/Safari`, `~/Library/Messages`, and `Apple Notes`.
