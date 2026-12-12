@@ -887,6 +887,9 @@ public final class PolicyEngine: @unchecked Sendable {
                             "\(actor.processName) claims bundle ID \(bundleID) for \(vault.name), but its code signature is invalid or ad-hoc."
                         )
                     }
+                    if bundleID.hasPrefix("com.apple.") && !actor.codeSignature.isApplePlatformBinary {
+                        return .hijackedImpersonator("The claimed Apple owner of \(vault.name) is not signed by Apple.")
+                    }
                     if !matcher.allowedTeamIDs.isEmpty && !actor.codeSignature.isApplePlatformBinary {
                         guard let team = actor.codeSignature.teamID, matcher.allowedTeamIDs.contains(team) else {
                             let actualTeam = actor.codeSignature.teamID ?? "none"

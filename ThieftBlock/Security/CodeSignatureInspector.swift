@@ -83,8 +83,11 @@ public final class CodeSignatureInspector: @unchecked Sendable {
             if let flags = dict[kSecCodeInfoFlags as String] as? UInt32 {
                 isAdHoc = (flags & Self.adhocFlag) != 0
             }
-            if let platform = dict[kSecCodeInfoPlatformIdentifier as String] as? Int, platform > 0 {
-                isApplePlatform = true
+            var apple: SecRequirement?
+            if isValid,
+               SecRequirementCreateWithString("anchor apple" as CFString, [], &apple) == errSecSuccess,
+               let apple {
+                isApplePlatform = SecStaticCodeCheckValidity(code, SecCSFlags(rawValue: kSecCSDoNotValidateResources), apple) == errSecSuccess
             }
             if let certs = dict[kSecCodeInfoCertificates as String] as? [SecCertificate],
                let leaf = certs.first {
@@ -92,9 +95,6 @@ public final class CodeSignatureInspector: @unchecked Sendable {
                 if SecCertificateCopyCommonName(leaf, &commonName) == errSecSuccess,
                    let cn = commonName as String? {
                     authority = cn
-                    if cn.contains("Apple") && (bundleID?.hasPrefix("com.apple.") == true || path.hasPrefix("/System/") || path.hasPrefix("/usr/")) {
-                        isApplePlatform = true
-                    }
                 }
             }
             isSigned = (bundleID != nil) || (authority != nil) || isAdHoc

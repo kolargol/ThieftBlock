@@ -305,6 +305,11 @@ final class PolicyEngineTests: XCTestCase {
     }
 
     func testSafariAuthenticationServicesAgentAndCryptexHelpersAreAllowed() {
+        for (identifier, path) in [("com.apple.Safari", "Library/Safari/Cookies"), ("com.apple.Passwords", "Library/Keychains/login.keychain-db")] {
+            let otherPublisher = ProcessInfoRecord(pid: 3103, executablePath: "/Applications/Example.app/Contents/MacOS/Example",
+                codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, bundleID: identifier, teamID: "OTHERTEAM"))
+            XCTAssertEqual(engine.evaluateFileAccess(actor: otherPublisher, touchedPath: "\(home)/\(path)", vaults: vaults, rules: [], homeDirectory: home)?.verdict, .held)
+        }
         // Exact actor observed in real macOS Safari telemetry (thieftblock-access-log.json)
         let authServicesAgent = ProcessInfoRecord(
             pid: 1310,

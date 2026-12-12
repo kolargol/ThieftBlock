@@ -46,6 +46,10 @@ public final class CredentialHardener: @unchecked Sendable {
             if sig.isAdHoc {
                 issues.append("Signed with ad-hoc local identity instead of vendor certificate.")
             }
+            if vault.ownerMatcher.allowedBundleIDPrefixes.contains(where: { $0.hasPrefix("com.apple.") }),
+               vault.ownerMatcher.allowedTeamIDs.isEmpty, !sig.isApplePlatformBinary {
+                issues.append("Expected an Apple-signed application.")
+            }
             if !vault.ownerMatcher.allowedTeamIDs.isEmpty && !sig.isApplePlatformBinary {
                 if let actualTeam = sig.teamID {
                     if !vault.ownerMatcher.allowedTeamIDs.contains(actualTeam) {
