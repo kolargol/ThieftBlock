@@ -145,6 +145,14 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         stateLock.unlock()
     }
 
+    public func addWatchedSocketPaths(_ socketPaths: [String]) {
+        stateLock.lock()
+        for sock in socketPaths where !watchedPrefixes.contains(sock) {
+            watchedPrefixes.append(sock)
+        }
+        stateLock.unlock()
+    }
+
     /// Marks `path` as already handled by `NOTE_EXEC`, `libproc` FD detection, or user Allow resume so the APFS
     /// `atime` sentinel does not emit a duplicate event for the same read.
     public func recordHandledPathAccess(_ rawPath: String) {
@@ -201,6 +209,7 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         "security", "osascript", "gpg", "gpg2", "op", "git", "git-credential-osxkeychain",
         "lldb", "gdb", "gcore", "frida", "frida-trace", "dtrace", "vmmap", "heap",
         "mdfind", "find", "grep", "egrep", "fgrep", "rg",
+        "nc", "ncat", "netcat", "socat", "curl",
         "sh", "bash", "zsh", "dash", "ksh", "fish", "python", "python3", "node", "bun", "ruby", "perl"
     ]
 
@@ -377,7 +386,7 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         var fastProcName = ProcessInspector.fastLastPathComponent(fastExecPath)
         guard !fastProcName.isEmpty, fastProcName != "/" else { return }
 
-        var (fastArgs, _) = ProcessInspector.argumentsAndEnvironment(for: pid)
+        var fastArgs = ProcessInspector.argumentsOnly(for: pid)
 
         // Hot-core fork->execve micro-handoff:
         // When an interactive shell (zsh/bash/sh) calls fork(), the child executes post-fork setup for ~40-120 µs
@@ -397,7 +406,7 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
                     return
                 }
                 var updatedName = ProcessInspector.fastLastPathComponent(updatedPath)
-                let (updatedArgs, _) = ProcessInspector.argumentsAndEnvironment(for: pid)
+                let updatedArgs = ProcessInspector.argumentsOnly(for: pid)
                 if !updatedArgs.isEmpty && !ProcessInterceptor.isInteractiveShellSession(processName: updatedName, arguments: updatedArgs) {
                     // Guard against split-read race where execve() completed between executablePath() and argumentsAndEnvironment()
                     if updatedPath == initialForkPath,
@@ -567,6 +576,13 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
                         }
                     }
                 }
+            }
+        }
+
+        if vaults.contains(where: { $0.id == "shell.ssh" && $0.mode != .disabled }) {
+            let sockets = ProcessInspector.discoverActiveSSHAgentSockets(homeDirectory: homeDirectory)
+            for sock in sockets where !prefixes.contains(sock) {
+                prefixes.append(sock)
             }
         }
 

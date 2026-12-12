@@ -44,6 +44,15 @@ public final class PolicyEngine: @unchecked Sendable {
             return nil
         }
 
+        // Map active `SSH_AUTH_SOCK` UNIX domain sockets (`launchd` ssh-agent, `/tmp/ssh-*/agent.*`,
+        // `gpg-agent --enable-ssh` `S.gpg-agent.ssh`, 1Password `agent.sock`, Secretive `socket.ssh`) directly to `shell.ssh`
+        // so legitimate SSH clients (`ssh`, `ssh-add`, `scp`, `sftp`, `git`) are audited as authorized owners while
+        // unauthorized processes connecting to `SSH_AUTH_SOCK` are caught as `.sshAgentAbuse`.
+        if ProcessInspector.isSSHAgentSocketPath(normalized, homeDirectory: homeDirectory),
+           let sshVault = vaults.first(where: { $0.id == "shell.ssh" && $0.mode != .disabled }) {
+            return sshVault
+        }
+
         // Prefer most specific path match (longest prefix), with canary traps prioritized.
         var bestMatch: (vault: ProtectedVault, length: Int)?
 
@@ -180,12 +189,21 @@ public final class PolicyEngine: @unchecked Sendable {
         }
 
         // 5. Non-owner process reaching for protected vault
-        let threatKind: ThreatKind = (actor.supplyChainManager != nil)
-            ? .supplyChainScript
-            : .unauthorizedVaultAccess
+        let isAgentSocket = ProcessInspector.isSSHAgentSocketPath(touchedPath, homeDirectory: homeDirectory)
+        let threatKind: ThreatKind
+        if actor.supplyChainManager != nil {
+            threatKind = .supplyChainScript
+        } else if isAgentSocket {
+            threatKind = .sshAgentAbuse
+        } else {
+            threatKind = .unauthorizedVaultAccess
+        }
+
         let reason: String
         if let pkg = actor.supplyChainManager {
             reason = "Supply-chain script (\(pkg) › \(actor.processName)) attempted to access \(vault.name)."
+        } else if isAgentSocket {
+            reason = "\(actor.displayChain) attempted unauthorized connection to SSH agent socket (SSH_AUTH_SOCK: \(touchedPath))."
         } else {
             reason = "\(actor.displayChain) is not an authorized owner of \(vault.name)."
         }
@@ -193,7 +211,7 @@ public final class PolicyEngine: @unchecked Sendable {
         return PolicyDecision(
             vault: vault,
             touchedPath: touchedPath,
-            operation: operation,
+            operation: isAgentSocket ? "connects" : operation,
             verdict: Self.unauthorizedVerdict(for: effectiveMode),
             threatKind: threatKind,
             reason: reason
@@ -336,7 +354,11 @@ public final class PolicyEngine: @unchecked Sendable {
             )
         }
 
-        // C. Supply-chain `ssh-add` agent socket dumping (`ssh-add -L` / `-l` / `-D` inside package install scripts)
+        // C. SSH Client & `SSH_AUTH_SOCK` Agent Auditing and Supply-Chain / Hijack Protection
+        //    1) Blocks supply-chain `ssh-add` / `ssh` / `scp` / `sftp` agent hijacking (`npm`/`pip`/`cargo` hooks)
+        //    2) Audits all `ssh`, `scp`, `sftp`, and `ssh-add` sessions (including `SSH_AUTH_SOCK` public-key challenges
+        //       like `ssh -i /tmp/.../key.pub -o IdentitiesOnly=yes ...` and `-A` agent-forwarded sessions) even when
+        //       no `~/.ssh/*` path appears on `argv` and the `SSH_AUTH_SOCK` FD closes immediately after login (`-a`).
         if (name == "ssh-add" || (isInlineShell && lowerArgs.contains("ssh-add"))),
            let pkg = actor.supplyChainManager,
            (lowerArgs.contains(" -l") || lowerArgs.contains(" -d")) {
@@ -366,6 +388,18 @@ public final class PolicyEngine: @unchecked Sendable {
                 threatKind: .sshAgentAbuse,
                 reason: "Supply-chain package run (\(pkg)) invoked `ssh-add` against SSH agent socket."
             )
+        }
+
+        if ["ssh", "scp", "sftp", "ssh-add"].contains(name) {
+            if let sshAuditDecision = evaluateSSHClientOrAgentCommand(
+                actor: actor,
+                vaults: vaults,
+                rules: rules,
+                globalMode: globalMode,
+                now: now
+            ) {
+                return sshAuditDecision
+            }
         }
 
         // D. Supply-chain `pbpaste` clipboard secret harvesting
@@ -588,6 +622,242 @@ public final class PolicyEngine: @unchecked Sendable {
         return nil
     }
 
+    private func evaluateSSHClientOrAgentCommand(
+        actor: ProcessInfoRecord,
+        vaults: [ProtectedVault],
+        rules: [TrustRule],
+        globalMode: VaultProtectionMode,
+        homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path,
+        now: Date
+    ) -> PolicyDecision? {
+        let lowerName = actor.processName.lowercased()
+        let args = actor.arguments
+
+        // Skip non-network version/capability queries (`ssh -V`, `ssh -Q cipher`)
+        if lowerName != "ssh-add" {
+            if args.count < 2 || args.contains("-V") || args.contains("-Q") {
+                return nil
+            }
+        }
+
+        guard let sshVault = vaults.first(where: { $0.id == "shell.ssh" && $0.mode != .disabled }) else {
+            return nil
+        }
+        let effectiveMode = Self.resolveEffectiveMode(globalMode: globalMode, vaultMode: sshVault.mode)
+        guard effectiveMode != .disabled else { return nil }
+
+        // Parse SSH flags (`-A` / `-a`, `-i <identity>`, `-l <user>`, `-o IdentityAgent=...`, `-o ForwardAgent=...`) & target host
+        let sshOptionsTakingValue: Set<String> = [
+            "-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L",
+            "-l", "-m", "-O", "-o", "-p", "-Q", "-R", "-S", "-W", "-w", "-P"
+        ]
+
+        var identityFiles: [String] = []
+        var customIdentityAgent: String?
+        var identityAgentDisabled = false
+        var forwardsAgent = false
+        var loginUser: String?
+        var positionalOperands: [String] = []
+
+        var idx = 1
+        while idx < args.count {
+            let arg = args[idx]
+            if arg == "--" {
+                if idx + 1 < args.count {
+                    positionalOperands.append(contentsOf: args[(idx + 1)...])
+                }
+                break
+            }
+
+            if arg == "-A" {
+                forwardsAgent = true
+            } else if arg == "-a" {
+                forwardsAgent = false
+            } else if arg.hasPrefix("-") && !arg.hasPrefix("--") && arg.count > 2 {
+                let firstTwo = String(arg.prefix(2))
+                if sshOptionsTakingValue.contains(firstTwo) {
+                    let attachedVal = String(arg.dropFirst(2))
+                    if firstTwo == "-i" {
+                        identityFiles.append(attachedVal)
+                    } else if firstTwo == "-l" {
+                        loginUser = attachedVal
+                    } else if firstTwo == "-o" {
+                        Self.applySSHOptionPair(
+                            attachedVal,
+                            customIdentityAgent: &customIdentityAgent,
+                            identityAgentDisabled: &identityAgentDisabled,
+                            forwardsAgent: &forwardsAgent
+                        )
+                    }
+                } else {
+                    // Combined boolean short flags such as `-At` or `-qtx`
+                    for ch in arg.dropFirst() {
+                        if ch == "A" { forwardsAgent = true }
+                        if ch == "a" { forwardsAgent = false }
+                    }
+                }
+            } else if sshOptionsTakingValue.contains(arg) {
+                let nextVal = (idx + 1 < args.count) ? args[idx + 1] : ""
+                if arg == "-i", !nextVal.isEmpty {
+                    identityFiles.append(nextVal)
+                } else if arg == "-l", !nextVal.isEmpty {
+                    loginUser = nextVal
+                } else if arg == "-o", !nextVal.isEmpty {
+                    Self.applySSHOptionPair(
+                        nextVal,
+                        customIdentityAgent: &customIdentityAgent,
+                        identityAgentDisabled: &identityAgentDisabled,
+                        forwardsAgent: &forwardsAgent
+                    )
+                }
+                idx += 2
+                continue
+            } else if !arg.hasPrefix("-") {
+                positionalOperands.append(arg)
+            }
+            idx += 1
+        }
+
+        let resolvedSock: String? = {
+            if identityAgentDisabled { return nil }
+            if let explicit = customIdentityAgent, !explicit.isEmpty {
+                return Self.normalizePath(explicit, homeDirectory: homeDirectory)
+            }
+            if let envSock = actor.sshAuthSockPath, !envSock.isEmpty {
+                return Self.normalizePath(envSock, homeDirectory: homeDirectory)
+            }
+            return ProcessInspector.activeSSHAgentSocketPaths().first
+        }()
+
+        let touchedTarget: String
+        if let sock = resolvedSock {
+            touchedTarget = forwardsAgent ? "SSH_AUTH_SOCK (\(sock)) [ForwardAgent -A]" : "SSH_AUTH_SOCK (\(sock))"
+        } else if let firstIdentity = identityFiles.first {
+            touchedTarget = Self.normalizePath(firstIdentity, homeDirectory: homeDirectory)
+        } else {
+            touchedTarget = lowerName == "ssh-add" ? "$SSH_AUTH_SOCK" : "~/.ssh"
+        }
+
+        let operation: String
+        if lowerName == "ssh-add" {
+            operation = "queries"
+        } else if forwardsAgent {
+            operation = "forwards-agent"
+        } else {
+            operation = "authenticates"
+        }
+
+        // 1. Explicit User Trust Rules (Deny overrides Allow)
+        if let ruleDecision = Self.evaluateCLITrustRules(
+            actor: actor,
+            vault: sshVault,
+            effectiveMode: effectiveMode,
+            touchedPath: touchedTarget,
+            operation: operation,
+            rules: rules,
+            now: now
+        ) {
+            return ruleDecision
+        }
+
+        // 2. Anti-Injection & Askpass Hook Abuse (`DYLD_INSERT_LIBRARIES`, `SSH_ASKPASS=/tmp/...`)
+        if actor.hasInjectionOrDebugAbuse {
+            let flags = actor.suspiciousFlags.joined(separator: ", ")
+            return PolicyDecision(
+                vault: sshVault,
+                touchedPath: touchedTarget,
+                operation: operation,
+                verdict: Self.unauthorizedVerdict(for: effectiveMode),
+                threatKind: .codeInjectionOrFlagAbuse,
+                reason: "\(actor.processName) carries dangerous runtime injection/hook flags (\(flags))."
+            )
+        }
+
+        // 3. Verify Genuine SSH Binary Identity & Supply-Chain Ancestry
+        switch verifyOwner(actor: actor, vault: sshVault, touchedPath: touchedTarget, homeDirectory: homeDirectory) {
+        case .hijackedImpersonator(let hijackReason):
+            return PolicyDecision(
+                vault: sshVault,
+                touchedPath: touchedTarget,
+                operation: operation,
+                verdict: Self.unauthorizedVerdict(for: effectiveMode),
+                threatKind: .hijackedOrTamperedApp,
+                reason: hijackReason
+            )
+        case .supplyChainAbuse(let pkgManager):
+            return PolicyDecision(
+                vault: sshVault,
+                touchedPath: touchedTarget,
+                operation: operation,
+                verdict: Self.unauthorizedVerdict(for: effectiveMode),
+                threatKind: .sshAgentAbuse,
+                reason: "Supply-chain package run (\(pkgManager) › \(actor.processName)) attempted to use \(touchedTarget)."
+            )
+        case .notOwner:
+            return PolicyDecision(
+                vault: sshVault,
+                touchedPath: touchedTarget,
+                operation: operation,
+                verdict: Self.unauthorizedVerdict(for: effectiveMode),
+                threatKind: .sshAgentAbuse,
+                reason: "\(actor.displayChain) attempted unauthorized SSH agent/key operation (\(touchedTarget))."
+            )
+        case .authorizedOwner:
+            var details: [String] = []
+            if resolvedSock != nil {
+                details.append(forwardsAgent ? "via SSH_AUTH_SOCK with agent forwarding (-A)" : "via SSH_AUTH_SOCK")
+            }
+            if let idPath = identityFiles.first {
+                details.append("identity: \(ProcessInspector.fastLastPathComponent(idPath))")
+            }
+            let targetHost: String? = {
+                guard lowerName != "ssh-add", let firstPos = positionalOperands.first, !firstPos.isEmpty else {
+                    return nil
+                }
+                if let user = loginUser, !user.isEmpty, !firstPos.contains("@") {
+                    return "\(user)@\(firstPos)"
+                }
+                return firstPos
+            }()
+            let detailSuffix = details.isEmpty ? "" : " (\(details.joined(separator: ", ")))"
+            let hostSuffix = targetHost != nil ? " -> \(targetHost!)" : ""
+            return PolicyDecision(
+                vault: sshVault,
+                touchedPath: touchedTarget,
+                operation: operation,
+                verdict: .allowed,
+                threatKind: .ownerAccess,
+                reason: "Authorized SSH tool (\(actor.processName))\(detailSuffix)\(hostSuffix)."
+            )
+        }
+    }
+
+    private static func applySSHOptionPair(
+        _ rawOption: String,
+        customIdentityAgent: inout String?,
+        identityAgentDisabled: inout Bool,
+        forwardsAgent: inout Bool
+    ) {
+        let parts = rawOption.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+        guard parts.count == 2 else { return }
+        let key = parts[0].lowercased()
+        let val = parts[1].trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+        if key == "identityagent" {
+            if val.lowercased() == "none" {
+                identityAgentDisabled = true
+            } else {
+                customIdentityAgent = val
+            }
+        } else if key == "forwardagent" {
+            let lowerVal = val.lowercased()
+            if lowerVal == "yes" || lowerVal == "true" {
+                forwardsAgent = true
+            } else if lowerVal == "no" || lowerVal == "false" {
+                forwardsAgent = false
+            }
+        }
+    }
+
     // MARK: - Internal Owner Verification
 
     private enum OwnerCheckResult {
@@ -683,6 +953,23 @@ public final class PolicyEngine: @unchecked Sendable {
         // 3f. Core macOS launchd-managed OS indexers, preference daemons (`cfprefsd` on `Library/Preferences`) & system file daemons
         if Self.isVerifiedMacOSSystemFileDaemon(actor, touchedPath: touchedPath) {
             return .authorizedOwner("Verified macOS system service (\(actor.processName)) indexing/scanning metadata.")
+        }
+
+        // 3g. Verified 1Password or Secretive SSH Agent managing its own container `SSH_AUTH_SOCK` socket
+        if vault.id == "shell.ssh",
+           ProcessInspector.isSSHAgentSocketPath(touchedPath, homeDirectory: homeDirectory),
+           let bundleID = actor.codeSignature.bundleID,
+           actor.codeSignature.isSigned,
+           actor.codeSignature.isValid,
+           !actor.codeSignature.isAdHoc {
+            let is1PasswordAgent = (bundleID.hasPrefix("com.1password.") || bundleID.hasPrefix("com.agilebits.onepassword"))
+                && actor.codeSignature.teamID == "2BUA8C4S2C"
+                && (touchedPath.hasSuffix("/2BUA8C4S2C.com.1password/t/agent.sock") || touchedPath.hasSuffix("/.1password/agent.sock"))
+            let isSecretiveAgent = bundleID.hasPrefix("com.maxgoedjen.Secretive")
+                && touchedPath.hasSuffix("/com.maxgoedjen.Secretive.SecretAgent/Data/socket.ssh")
+            if is1PasswordAgent || isSecretiveAgent {
+                return .authorizedOwner("Verified signed SSH agent provider (\(bundleID)) for \(touchedPath).")
+            }
         }
 
         // 4. Check CLI tool executable names (e.g. `ssh`, `aws`, `az`, `git`, `kubectl`)

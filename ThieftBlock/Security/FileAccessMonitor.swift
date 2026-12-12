@@ -40,6 +40,8 @@ public final class FileAccessMonitor: @unchecked Sendable {
     private var scanTimer: DispatchSourceTimer?
     private var watchedPrefixes: [String] = []
     private var watchedCPrefixes: [[UInt8]] = []
+    private var activeHomeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
+    private var sshVaultEnabled: Bool = false
     /// Per-PID syscall-delta cache: skips FD & exec inspection completely for processes that executed 0 Unix syscalls since the last tick.
     private var pidStateCache: [Int32: CachedPIDState] = [:]
     /// Negative cache of non-user (root/daemon) PIDs so we never repeat `proc_pidinfo` on system processes.
@@ -211,6 +213,9 @@ public final class FileAccessMonitor: @unchecked Sendable {
         vnodeSources.removeAll()
         vnodeFDs.removeAll()
 
+        activeHomeDirectory = homeDirectory
+        sshVaultEnabled = vaults.contains { $0.id == "shell.ssh" && $0.mode != .disabled }
+
         var prefixes: [String] = []
         let fm = FileManager.default
 
@@ -232,6 +237,16 @@ public final class FileAccessMonitor: @unchecked Sendable {
                 }
             }
         }
+
+        // Discover and monitor all active `SSH_AUTH_SOCK` UNIX domain sockets (`ssh-agent`, `gpg-agent --enable-ssh`, 1Password, Secretive)
+        if sshVaultEnabled {
+            for sockPath in ProcessInspector.discoverActiveSSHAgentSockets(homeDirectory: homeDirectory) {
+                if !prefixes.contains(sockPath) {
+                    prefixes.append(sockPath)
+                }
+            }
+        }
+
         watchedPrefixes = prefixes
         watchedCPrefixes = ProcessInspector.buildWatchedCPrefixes(from: prefixes)
         // Force a fresh FD pass across all user PIDs whenever the set of watched vault prefixes changes
@@ -283,6 +298,20 @@ public final class FileAccessMonitor: @unchecked Sendable {
         let now = Date()
         if allowedReopenCooldown.count > 512 {
             allowedReopenCooldown = allowedReopenCooldown.filter { now.timeIntervalSince($0.value) < 900.0 }
+        }
+
+        // Periodically refresh active `SSH_AUTH_SOCK` sockets (~14s) in case `ssh-agent` or `gpg-agent --enable-ssh` started mid-session
+        if sshVaultEnabled && (scanTickCounter & 15) == 0 {
+            let discoveredSockets = ProcessInspector.discoverActiveSSHAgentSockets(homeDirectory: activeHomeDirectory)
+            var addedNewSocket = false
+            for sock in discoveredSockets where !watchedPrefixes.contains(sock) {
+                watchedPrefixes.append(sock)
+                addedNewSocket = true
+            }
+            if addedNewSocket {
+                watchedCPrefixes = ProcessInspector.buildWatchedCPrefixes(from: watchedPrefixes)
+                lifecycleMonitor.addWatchedSocketPaths(discoveredSockets)
+            }
         }
 
         let rawPIDs = ProcessInspector.listAllPIDs()
@@ -399,7 +428,15 @@ public final class FileAccessMonitor: @unchecked Sendable {
                             continue
                         }
                         self.lifecycleMonitor.recordHandledPathAccess(normPath)
-                        let wasAllowed = onDetection(actor, normPath, "reads", "VNode/libproc", false, nil)
+                        let isAgentSock = ProcessInspector.isSSHAgentSocketPath(normPath, homeDirectory: self.activeHomeDirectory)
+                        let wasAllowed = onDetection(
+                            actor,
+                            normPath,
+                            isAgentSock ? "connects" : "reads",
+                            isAgentSock ? "UNIX Socket/libproc" : "VNode/libproc",
+                            false,
+                            nil
+                        )
                         if wasAllowed {
                             allowedReopenCooldown[cooldownKey] = now
                         }
@@ -414,7 +451,10 @@ public final class FileAccessMonitor: @unchecked Sendable {
                !currentlyHeldPIDs.contains(pid),
                let execPath = ProcessInspector.executablePath(for: pid) {
                 let last = ProcessInspector.fastLastPathComponent(execPath)
-                let cliGuardBinaries: Set<String> = ["security", "osascript", "gpg", "gpg2", "op", "lldb", "gcore", "mdfind"]
+                let cliGuardBinaries: Set<String> = [
+                    "security", "osascript", "gpg", "gpg2", "op", "lldb", "gcore", "mdfind",
+                    "ssh", "ssh-add", "scp", "sftp"
+                ]
                 if cliGuardBinaries.contains(last) {
                     seenCLIEvents.insert(pid)
                     if inspectedActor == nil {

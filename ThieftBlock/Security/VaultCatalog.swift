@@ -314,7 +314,7 @@ public enum VaultCatalog {
                 ],
                 ownerMatcher: OwnerMatcher(
                     allowedAppleProcessNames: ["ssh", "ssh-agent", "ssh-add", "ssh-keygen", "ssh-keyscan", "scp", "sftp"],
-                    allowedExecutableNames: ["ssh", "ssh-agent", "ssh-add", "ssh-keygen", "ssh-keyscan", "scp", "sftp", "git", "git-remote-ssh"],
+                    allowedExecutableNames: ["ssh", "ssh-agent", "gpg-agent", "ssh-add", "ssh-keygen", "ssh-keyscan", "scp", "sftp", "git", "git-remote-ssh"],
                     requireValidCodeSignatureForApps: false
                 ),
                 mode: .armedHold

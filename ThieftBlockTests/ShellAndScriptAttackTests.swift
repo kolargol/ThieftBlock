@@ -426,7 +426,7 @@ final class ShellAndScriptAttackTests: XCTestCase {
 
         var firstHeld: AccessEvent?
         for _ in 0..<30 {
-            if let hit = coordinator.pendingHeldEvents.first(where: { $0.vaultID == "shell.ssh" }) {
+            if let hit = coordinator.pendingHeldEvents.first(where: { $0.vaultID == "shell.ssh" && $0.actor.processName == "cat" }) {
                 firstHeld = hit
                 break
             }
@@ -456,7 +456,11 @@ final class ShellAndScriptAttackTests: XCTestCase {
 
         var secondHeld: AccessEvent?
         for _ in 0..<30 {
-            if let hit = coordinator.pendingHeldEvents.first(where: { $0.vaultID == "shell.ssh" && $0.actor.pid != caughtFirst.actor.pid }) {
+            if let hit = coordinator.pendingHeldEvents.first(where: {
+                $0.vaultID == "shell.ssh"
+                    && $0.actor.processName == "cat"
+                    && $0.actor.pid != caughtFirst.actor.pid
+            }) {
                 secondHeld = hit
                 break
             }
@@ -546,5 +550,69 @@ final class ShellAndScriptAttackTests: XCTestCase {
         )
         XCTAssertEqual(disguisedMatches.first?.matchedPath, "\(home)/.ssh/id_ed25519")
         XCTAssertEqual(disguisedMatches.first?.isScriptBodyMatch, true)
+    }
+
+    func testLiveAFUnixSocketClientConnectingToSSHAuthSockIsDetectedByProcPIDFDSocketInfo() throws {
+        // Bind a real AF_UNIX listening socket simulating `SSH_AUTH_SOCK`
+        let sockPath = "/tmp/tb_ssh_agent_\(getpid())_\(Int.random(in: 1000...9999)).sock"
+        unlink(sockPath)
+        defer { unlink(sockPath) }
+
+        let serverFD = socket(AF_UNIX, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(serverFD, 0)
+        defer { close(serverFD) }
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+        _ = sockPath.withCString { cStr in
+            withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+                ptr.withMemoryRebound(to: CChar.self, capacity: 104) { dst in
+                    strncpy(dst, cStr, 103)
+                }
+            }
+        }
+
+        let bindRes = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(serverFD, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        XCTAssertEqual(bindRes, 0)
+        XCTAssertEqual(Darwin.listen(serverFD, 4), 0)
+
+        ProcessInspector.registerSSHAgentSocketPath(sockPath)
+        defer { ProcessInspector.unregisterSSHAgentSocketPath(sockPath) }
+        let cPrefixes = ProcessInspector.buildWatchedCPrefixes(from: [sockPath])
+
+        // 1. Before any client connects, the server's listening socket (`unsi_caddr == ""`) must NOT self-trigger
+        let beforeConnect = ProcessInspector.openCandidateVaultPaths(for: getpid(), cPrefixes: cPrefixes)
+        XCTAssertFalse(beforeConnect.contains { PolicyEngine.normalizePath($0, homeDirectory: "") == sockPath })
+
+        // 2. Connect a client AF_UNIX socket to `sockPath` -> `PROC_PIDFDSOCKETINFO` immediately detects `sockPath`!
+        let clientFD = socket(AF_UNIX, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(clientFD, 0)
+        defer { close(clientFD) }
+
+        let connectRes = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(clientFD, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        XCTAssertEqual(connectRes, 0)
+
+        let afterConnect = ProcessInspector.openCandidateVaultPaths(for: getpid(), cPrefixes: cPrefixes)
+            .map { PolicyEngine.normalizePath($0, homeDirectory: "") }
+        XCTAssertTrue(afterConnect.contains(sockPath), "Connected AF_UNIX client socket to SSH_AUTH_SOCK must be detected via PROC_PIDFDSOCKETINFO.")
+
+        // 3. `socat - UNIX-CONNECT:$SSH_AUTH_SOCK` payload target extraction also resolves directly to `sockPath`
+        let socatMatches = CommandPayloadAnalyzer.extractTargetedVaultPaths(
+            processName: "socat",
+            arguments: ["socat", "-", "UNIX-CONNECT:\(sockPath)"],
+            cwd: "/tmp",
+            watchedPrefixes: [sockPath],
+            homeDirectory: "/Users/tester"
+        )
+        XCTAssertEqual(socatMatches.first?.matchedPath, sockPath)
     }
 }

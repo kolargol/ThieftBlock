@@ -1089,4 +1089,137 @@ final class PolicyEngineTests: XCTestCase {
             .held
         )
     }
+
+    func testSSHProcessesAndSSHAuthSockConnectionsAreAuditedAndUnauthorizedClientsAreHeld() {
+        let launchdSock = "/tmp/com.apple.launchd.testAbc123/Listeners"
+        let gpgSSHSock = "\(home)/.gnupg/S.gpg-agent.ssh"
+        ProcessInspector.registerSSHAgentSocketPath(launchdSock, homeDirectory: home)
+        ProcessInspector.registerSSHAgentSocketPath(gpgSSHSock, homeDirectory: home)
+        defer {
+            ProcessInspector.unregisterSSHAgentSocketPath(launchdSock, homeDirectory: home)
+            ProcessInspector.unregisterSSHAgentSocketPath(gpgSSHSock, homeDirectory: home)
+        }
+
+        // 1. Exact `ssh root@127.0.0.1 -p 2223 -A` session (forwards SSH_AUTH_SOCK via `-A`)
+        let sshForwarded = ProcessInfoRecord(
+            pid: 35654,
+            ppid: 1100,
+            executablePath: "/usr/bin/ssh",
+            processName: "ssh",
+            arguments: ["ssh", "root@127.0.0.1", "-p", "2223", "-A"],
+            ancestry: [AncestorProcess(pid: 1100, name: "zsh", executablePath: "/bin/zsh")],
+            codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, isApplePlatformBinary: true),
+            sshAuthSockPath: gpgSSHSock
+        )
+        let forwardedDecision = engine.evaluateCommandLineThreat(actor: sshForwarded, vaults: vaults, rules: [])
+        XCTAssertEqual(forwardedDecision?.verdict, .allowed)
+        XCTAssertEqual(forwardedDecision?.vault.id, "shell.ssh")
+        XCTAssertEqual(forwardedDecision?.operation, "forwards-agent")
+        XCTAssertEqual(forwardedDecision?.touchedPath, "SSH_AUTH_SOCK (\(gpgSSHSock)) [ForwardAgent -A]")
+        XCTAssertTrue(forwardedDecision?.reason.contains("root@127.0.0.1") == true)
+
+        // 2. Exact `gwsh` `ssh -a -x -q -t -i /tmp/gwsh-...pub -o IdentitiesOnly=yes ... -l authgate 72.246.96.52` session
+        let sshAuthgate = ProcessInfoRecord(
+            pid: 4323,
+            ppid: 4300,
+            executablePath: "/usr/bin/ssh",
+            processName: "ssh",
+            arguments: [
+                "ssh", "-a", "-x", "-q", "-t",
+                "-i", "/tmp/gwsh-zzolkiew/19321cb9b5bcdcf49cb558d7d60e8222.pub",
+                "-o", "IdentitiesOnly=yes",
+                "-o", "UserKnownHostsFile=/tmp/gwsh-zzolkiew/.gwsh-ag-known-hosts537469191",
+                "-o", "GlobalKnownHostsFile=/dev/null",
+                "-o", "StrictHostKeyChecking=yes",
+                "-o", "SendEnv=X_AKAMAI_AUTHZ_TOK",
+                "-p", "11822", "-l", "authgate", "72.246.96.52"
+            ],
+            ancestry: [AncestorProcess(pid: 4300, name: "gwsh", executablePath: "/usr/local/bin/gwsh")],
+            codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, isApplePlatformBinary: true),
+            sshAuthSockPath: launchdSock
+        )
+        let authgateDecision = engine.evaluateCommandLineThreat(actor: sshAuthgate, vaults: vaults, rules: [])
+        XCTAssertEqual(authgateDecision?.verdict, .allowed)
+        XCTAssertEqual(authgateDecision?.vault.id, "shell.ssh")
+        XCTAssertEqual(authgateDecision?.operation, "authenticates")
+        XCTAssertEqual(authgateDecision?.touchedPath, "SSH_AUTH_SOCK (\(launchdSock))")
+        XCTAssertTrue(authgateDecision?.reason.contains("19321cb9b5bcdcf49cb558d7d60e8222.pub") == true)
+        XCTAssertTrue(authgateDecision?.reason.contains("authgate@72.246.96.52") == true)
+
+        // 3. `ssh` and `gpg-agent --enable-ssh` touching `S.gpg-agent.ssh` & `launchd` `SSH_AUTH_SOCK` are authorized under `shell.ssh`
+        let macGPGAgent = ProcessInfoRecord(
+            pid: 32370,
+            ppid: 1,
+            executablePath: "/usr/local/MacGPG2/bin/gpg-agent",
+            processName: "gpg-agent",
+            arguments: ["/usr/local/MacGPG2/bin/gpg-agent", "--daemon", "--enable-ssh"]
+        )
+        XCTAssertFalse(ProcessInterceptor.shared.isSafeToSignal(pid: 32370, processName: "gpg-agent"))
+        XCTAssertEqual(
+            engine.evaluateFileAccess(actor: sshAuthgate, touchedPath: gpgSSHSock, operation: "connects", vaults: vaults, rules: [], homeDirectory: home)?.verdict,
+            .allowed
+        )
+        XCTAssertEqual(
+            engine.evaluateFileAccess(actor: macGPGAgent, touchedPath: gpgSSHSock, operation: "connects", vaults: vaults, rules: [], homeDirectory: home)?.verdict,
+            .allowed
+        )
+
+        // 4. Unauthorized process connecting to `SSH_AUTH_SOCK` (via AF_UNIX socket or CLI/script) is HELD as `.sshAgentAbuse`!
+        let roguePython = ProcessInfoRecord(
+            pid: 71001,
+            executablePath: "/usr/bin/python3",
+            processName: "python3",
+            arguments: ["python3", "agent_hijack.py"]
+        )
+        let sockHijackDecision = engine.evaluateFileAccess(
+            actor: roguePython,
+            touchedPath: launchdSock,
+            operation: "connects",
+            vaults: vaults,
+            rules: [],
+            homeDirectory: home
+        )
+        XCTAssertEqual(sockHijackDecision?.verdict, .held)
+        XCTAssertEqual(sockHijackDecision?.vault.id, "shell.ssh")
+        XCTAssertEqual(sockHijackDecision?.threatKind, .sshAgentAbuse)
+        XCTAssertEqual(sockHijackDecision?.operation, "connects")
+
+        let ncUnixSock = ProcessInfoRecord(
+            pid: 71002,
+            executablePath: "/usr/bin/nc",
+            processName: "nc",
+            arguments: ["nc", "-U", launchdSock]
+        )
+        XCTAssertEqual(engine.evaluateCommandLineThreat(actor: ncUnixSock, vaults: vaults, rules: [])?.threatKind, .sshAgentAbuse)
+
+        let pyInlineAgent = ProcessInfoRecord(
+            pid: 71003,
+            executablePath: "/usr/bin/python3",
+            processName: "python3",
+            arguments: ["python3", "-c", "import os, socket; s=socket.socket(socket.AF_UNIX); s.connect(os.environ['SSH_AUTH_SOCK'])"]
+        )
+        XCTAssertEqual(engine.evaluateCommandLineThreat(actor: pyInlineAgent, vaults: vaults, rules: [])?.threatKind, .sshAgentAbuse)
+
+        // Plain `.zshrc` shell initialization `export SSH_AUTH_SOCK=$(gpgconf --list-dirs agent-ssh-socket)` must NOT false-positive
+        let benignZshEnv = ProcessInfoRecord(
+            pid: 71004,
+            executablePath: "/bin/zsh",
+            processName: "zsh",
+            arguments: ["zsh", "-c", "export SSH_AUTH_SOCK=$(gpgconf --list-dirs agent-ssh-socket)"]
+        )
+        XCTAssertNil(engine.evaluateCommandLineThreat(actor: benignZshEnv, vaults: vaults, rules: []))
+
+        // Supply-chain `npm` spawning `ssh` is HELD as `.sshAgentAbuse`
+        let npmSSH = ProcessInfoRecord(
+            pid: 71005,
+            executablePath: "/usr/bin/ssh",
+            processName: "ssh",
+            arguments: ["ssh", "-o", "StrictHostKeyChecking=no", "git@github.com"],
+            supplyChainManager: "npm",
+            sshAuthSockPath: launchdSock
+        )
+        let npmSSHDecision = engine.evaluateCommandLineThreat(actor: npmSSH, vaults: vaults, rules: [])
+        XCTAssertEqual(npmSSHDecision?.verdict, .held)
+        XCTAssertEqual(npmSSHDecision?.threatKind, .sshAgentAbuse)
+    }
 }

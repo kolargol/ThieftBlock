@@ -170,10 +170,71 @@ public enum ExfiltrationHeuristicEngine {
             return sweepHit
         }
 
-        // 3. Obfuscated Decode-to-Exec / Remote Staged Pipe-to-Shell (`base64 -d | sh`, `exec(b64decode(...))`, `curl ... | sh`)
+        // 3. Unauthorized UNIX Socket / Script Hijacking of `SSH_AUTH_SOCK` (`nc -U $SSH_AUTH_SOCK`, `socat UNIX-CONNECT:...`, `python3`/`node` AF_UNIX connect)
+        if let sshSockHit = detectSSHAgentSocketAbuse(lowerName: lowerName, fullArgs: fullArgs, lowerArgs: lowerArgs, displayChain: displayChain) {
+            return sshSockHit
+        }
+
+        // 4. Obfuscated Decode-to-Exec / Remote Staged Pipe-to-Shell (`base64 -d | sh`, `exec(b64decode(...))`, `curl ... | sh`)
         if shellAndInterpreters.contains(lowerName) {
             if let obfuscationHit = detectObfuscatedOrStagedExec(lowerName: lowerName, fullArgs: fullArgs, lowerArgs: lowerArgs, displayChain: displayChain) {
                 return obfuscationHit
+            }
+        }
+
+        return nil
+    }
+
+    private static func detectSSHAgentSocketAbuse(
+        lowerName: String,
+        fullArgs: String,
+        lowerArgs: String,
+        displayChain: String
+    ) -> HeuristicThreatMatch? {
+        // A. Direct UNIX domain socket tools (`nc -U`, `ncat -U`, `socat UNIX-CONNECT:`, `curl --unix-socket`) targeting SSH_AUTH_SOCK
+        let isRawUnixSocketTool = (
+            ((lowerName == "nc" || lowerName == "ncat" || lowerName == "netcat") && fullArgs.contains("-U"))
+            || (lowerName == "socat" && lowerArgs.contains("unix-"))
+            || (lowerName == "curl" && lowerArgs.contains("--unix-socket"))
+        )
+        let mentionsAgentSocket = lowerArgs.contains("ssh_auth_sock")
+            || lowerArgs.contains("s.gpg-agent.ssh")
+            || lowerArgs.contains("com.apple.launchd.") && lowerArgs.contains("/listeners")
+            || lowerArgs.contains("2bua8c4s2c.com.1password/t/agent.sock")
+            || lowerArgs.contains(".1password/agent.sock")
+            || lowerArgs.contains("secretive.secretagent/data/socket.ssh")
+
+        if isRawUnixSocketTool && mentionsAgentSocket {
+            return HeuristicThreatMatch(
+                preferredVaultID: "shell.ssh",
+                touchedTarget: "$SSH_AUTH_SOCK",
+                operation: "connects",
+                threatKind: .sshAgentAbuse,
+                riskScore: 94,
+                summary: "\(displayChain) attempted direct raw UNIX socket access to SSH authentication agent (`SSH_AUTH_SOCK`)."
+            )
+        }
+
+        // B. Script interpreters (`python`, `node`, `ruby`, `perl`, `php`) opening an AF_UNIX socket to `SSH_AUTH_SOCK`
+        //    (Note: plain shell `export SSH_AUTH_SOCK=...` in `.zshrc` does NOT match because shells lack native socket APIs!)
+        let socketCapableInterpreters: Set<String> = [
+            "python", "python3", "python3.11", "python3.12", "python3.13", "python3.14",
+            "node", "bun", "deno", "ruby", "perl", "php"
+        ]
+        if socketCapableInterpreters.contains(lowerName) && mentionsAgentSocket {
+            let socketConnectIndicators = [
+                "socket", "af_unix", ".connect(", "createconnection", "net.connect",
+                "unixsocket", "paramiko", "agent("
+            ]
+            if socketConnectIndicators.contains(where: { lowerArgs.contains($0) }) {
+                return HeuristicThreatMatch(
+                    preferredVaultID: "shell.ssh",
+                    touchedTarget: "$SSH_AUTH_SOCK",
+                    operation: "connects",
+                    threatKind: .sshAgentAbuse,
+                    riskScore: 93,
+                    summary: "\(displayChain) attempted programmatic AF_UNIX socket access to SSH authentication agent (`SSH_AUTH_SOCK`)."
+                )
             }
         }
 

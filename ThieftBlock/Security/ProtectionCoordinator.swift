@@ -490,6 +490,22 @@ public final class ProtectionCoordinator: ObservableObject {
                pendingHeldEvents.contains(where: { $0.actor.pid == event.actor.pid && $0.vaultID == event.vaultID }) {
                 return
             }
+        } else if event.verdict == .allowed && event.resolutionNote == nil {
+            // Deduplicate overlapping multi-layer detections for the exact same allowed PID & vault within 3s
+            // (e.g. `ssh` audited at CLI Guard exec and simultaneously connecting to `SSH_AUTH_SOCK`).
+            let isDuplicateAllowed = accessLog.prefix(16).contains { existing in
+                existing.verdict == .allowed
+                    && existing.resolutionNote == nil
+                    && existing.actor.pid == event.actor.pid
+                    && existing.vaultID == event.vaultID
+                    && abs(event.timestamp.timeIntervalSince(existing.timestamp)) < 3.0
+                    && (existing.touchedPath == event.touchedPath
+                        || existing.detectionLayer == "CLI Guard"
+                        || event.detectionLayer == "CLI Guard")
+            }
+            if isDuplicateAllowed {
+                return
+            }
         }
 
         accessLog.insert(event, at: 0)

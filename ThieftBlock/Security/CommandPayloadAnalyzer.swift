@@ -33,7 +33,8 @@ public enum CommandPayloadAnalyzer {
     private static let optionPrefixes: [String] = [
         "if=", "of=", "--file=", "--in=", "--input=", "--key=",
         "--identity=", "--config=", "--data=", "--data-binary=",
-        "--data-raw=", "--data-urlencode=", "--upload-file=", "file://"
+        "--data-raw=", "--data-urlencode=", "--upload-file=", "--unix-socket=",
+        "unix-connect:", "unix-client:", "unix:", "file://"
     ]
 
     /// Pure directory/inode metadata tools (`lstat` only, never open/read secret file contents)
@@ -248,7 +249,8 @@ public enum CommandPayloadAnalyzer {
         var tokens: [String] = []
         var stripped = arg
 
-        for prefix in optionPrefixes where stripped.hasPrefix(prefix) {
+        let lowerStripped = stripped.lowercased()
+        for prefix in optionPrefixes where lowerStripped.hasPrefix(prefix) {
             stripped = String(stripped.dropFirst(prefix.count))
             break
         }
@@ -298,6 +300,13 @@ public enum CommandPayloadAnalyzer {
             cleaned = homeDirectory + String(cleaned.dropFirst("$HOME".count))
         } else if cleaned.hasPrefix("${HOME}/") {
             cleaned = homeDirectory + String(cleaned.dropFirst("${HOME}".count))
+        } else if cleaned == "$SSH_AUTH_SOCK" || cleaned == "${SSH_AUTH_SOCK}" {
+            guard let activeSock = ProcessInspector.activeSSHAgentSocketPaths().first
+                    ?? ProcessInfo.processInfo.environment["SSH_AUTH_SOCK"],
+                  !activeSock.isEmpty else {
+                return nil
+            }
+            cleaned = activeSock
         } else if !cleaned.hasPrefix("/") {
             guard let baseDir = cwd, !baseDir.isEmpty else {
                 return nil

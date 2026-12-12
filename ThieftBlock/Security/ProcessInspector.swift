@@ -80,6 +80,180 @@ public final class ProcessInspector: @unchecked Sendable {
     private static let electronBundleCacheLock = NSLock()
     private static var electronBundleCache: [String: Bool] = [:]
 
+    private static let sshAgentSocketLock = NSLock()
+    private static var registeredSSHAgentSockets: Set<String> = []
+
+    /// Registers a verified `SSH_AUTH_SOCK` UNIX domain socket path so `PolicyEngine`, `FileAccessMonitor`,
+    /// and `ProcessLifecycleMonitor` map connections and CLI references to `shell.ssh`.
+    public static func registerSSHAgentSocketPath(_ rawPath: String, homeDirectory: String = "") {
+        let norm = PolicyEngine.normalizePath(rawPath, homeDirectory: homeDirectory)
+        guard !norm.isEmpty, norm.hasPrefix("/") else { return }
+        sshAgentSocketLock.lock()
+        if registeredSSHAgentSockets.count > 64 {
+            registeredSSHAgentSockets.removeAll(keepingCapacity: true)
+        }
+        registeredSSHAgentSockets.insert(norm)
+        sshAgentSocketLock.unlock()
+    }
+
+    public static func unregisterSSHAgentSocketPath(_ rawPath: String, homeDirectory: String = "") {
+        let norm = PolicyEngine.normalizePath(rawPath, homeDirectory: homeDirectory)
+        sshAgentSocketLock.lock()
+        registeredSSHAgentSockets.remove(norm)
+        sshAgentSocketLock.unlock()
+    }
+
+    public static func activeSSHAgentSocketPaths() -> [String] {
+        sshAgentSocketLock.lock()
+        defer { sshAgentSocketLock.unlock() }
+        return Array(registeredSSHAgentSockets)
+    }
+
+    /// Returns `true` when `normalizedPath` is a known or active `SSH_AUTH_SOCK` UNIX domain socket
+    /// (macOS launchd `ssh-agent`, manual `/tmp/ssh-*/agent.*`, `gpg-agent --enable-ssh`, 1Password SSH agent, or Secretive).
+    public static func isSSHAgentSocketPath(_ rawPath: String, homeDirectory: String = "") -> Bool {
+        let norm = PolicyEngine.normalizePath(rawPath, homeDirectory: homeDirectory)
+        guard !norm.isEmpty else { return false }
+
+        sshAgentSocketLock.lock()
+        let isRegistered = registeredSSHAgentSockets.contains(norm)
+        sshAgentSocketLock.unlock()
+        if isRegistered {
+            return true
+        }
+
+        if norm.hasPrefix("/tmp/com.apple.launchd.") && norm.hasSuffix("/Listeners") {
+            return true
+        }
+        if (norm.hasPrefix("/tmp/ssh-") || norm.contains("/T/ssh-")) && norm.contains("/agent.") {
+            return true
+        }
+        if norm.hasSuffix("/S.gpg-agent.ssh")
+            || norm.hasSuffix("/.1password/agent.sock")
+            || norm.hasSuffix("/2BUA8C4S2C.com.1password/t/agent.sock")
+            || norm.hasSuffix("/com.maxgoedjen.Secretive.SecretAgent/Data/socket.ssh") {
+            return true
+        }
+        return false
+    }
+
+    /// Discovers all active `SSH_AUTH_SOCK` UNIX domain sockets on the host:
+    /// 1. `SSH_AUTH_SOCK` environment variable
+    /// 2. Live bound `AF_UNIX` (`SOCKINFO_UN`) listening sockets of running `ssh-agent` and `gpg-agent --enable-ssh` processes
+    /// 3. Standard filesystem socket paths (`launchd` `/tmp/com.apple.launchd.*/Listeners`, `/tmp/ssh-*/agent.*`,
+    ///    `~/.gnupg/S.gpg-agent.ssh`, 1Password `agent.sock`, Secretive `socket.ssh`).
+    @discardableResult
+    public static func discoverActiveSSHAgentSockets(
+        homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
+    ) -> [String] {
+        let normHome = PolicyEngine.normalizePath(homeDirectory, homeDirectory: homeDirectory)
+        let realUserHome = PolicyEngine.normalizePath(
+            FileManager.default.homeDirectoryForCurrentUser.path,
+            homeDirectory: FileManager.default.homeDirectoryForCurrentUser.path
+        )
+        let isRealHostHome = (normHome == realUserHome)
+        let myUID = getuid()
+        var found: Set<String> = []
+
+        func considerSocketFile(_ candidate: String) {
+            let norm = PolicyEngine.normalizePath(candidate, homeDirectory: normHome)
+            guard !norm.isEmpty else { return }
+            var st = stat()
+            if lstat(candidate, &st) == 0 || lstat(norm, &st) == 0 {
+                if (st.st_mode & S_IFMT) == S_IFSOCK && st.st_uid == myUID {
+                    found.insert(norm)
+                }
+            }
+        }
+
+        // Standard well-known agent socket paths relative to `homeDirectory`
+        let wellKnownCandidates = [
+            "\(normHome)/.gnupg/S.gpg-agent.ssh",
+            "\(normHome)/.1password/agent.sock",
+            "\(normHome)/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock",
+            "\(normHome)/Library/Containers/com.maxgoedjen.Secretive.SecretAgent/Data/socket.ssh"
+        ]
+        for candidate in wellKnownCandidates {
+            considerSocketFile(candidate)
+        }
+
+        // Only probe host-wide `/tmp` launchd sockets, process environment `SSH_AUTH_SOCK`, and live host
+        // `ssh-agent`/`gpg-agent` daemons when monitoring the real user home directory (keeps hermetic tempHome tests isolated).
+        guard isRealHostHome else {
+            return Array(found)
+        }
+
+        if let envSock = ProcessInfo.processInfo.environment["SSH_AUTH_SOCK"], !envSock.isEmpty {
+            considerSocketFile(envSock)
+        }
+
+        // Check /tmp for launchd ssh-agent (`com.apple.launchd.*/Listeners`) & manual `ssh-*/agent.*`
+        let fm = FileManager.default
+        if let tmpEntries = try? fm.contentsOfDirectory(atPath: "/tmp") {
+            for entry in tmpEntries {
+                if entry.hasPrefix("com.apple.launchd.") {
+                    considerSocketFile("/tmp/\(entry)/Listeners")
+                } else if entry.hasPrefix("ssh-") {
+                    let subDir = "/tmp/\(entry)"
+                    if let subEntries = try? fm.contentsOfDirectory(atPath: subDir) {
+                        for sub in subEntries where sub.hasPrefix("agent.") {
+                            considerSocketFile("\(subDir)/\(sub)")
+                        }
+                    }
+                }
+            }
+        }
+
+        // Inspect bound listening AF_UNIX sockets of running `ssh-agent` and `gpg-agent` processes owned by `myUID`
+        // (catches custom sockets like `/var/folders/.../T/gpg-XXXX/S.gpg-agent.ssh` set inside shell profiles).
+        let sockInfoSize = Int32(MemoryLayout<socket_fdinfo>.size)
+        for pid in listAllPIDs() where pid > 1 {
+            var bsd = proc_bsdinfo()
+            let bsdSz = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, Int32(MemoryLayout<proc_bsdinfo>.size))
+            guard bsdSz == Int32(MemoryLayout<proc_bsdinfo>.size), bsd.pbi_uid == myUID else { continue }
+            let comm = commName(from: bsd)
+            let isSSHAgent = (comm == "ssh-agent")
+            let isGPGAgent = (comm == "gpg-agent")
+            guard isSSHAgent || isGPGAgent else { continue }
+
+            let byteSize = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
+            guard byteSize > 0 else { continue }
+            var fds = [proc_fdinfo](repeating: proc_fdinfo(), count: max(Int(byteSize) / MemoryLayout<proc_fdinfo>.size, 8))
+            let actualBytes = fds.withUnsafeMutableBytes { rawBuf in
+                proc_pidinfo(pid, PROC_PIDLISTFDS, 0, rawBuf.baseAddress, Int32(rawBuf.count))
+            }
+            guard actualBytes > 0 else { continue }
+            let fdCount = Int(actualBytes) / MemoryLayout<proc_fdinfo>.size
+
+            for idx in 0..<min(fdCount, 128) where fds[idx].proc_fdtype == 2 {
+                var sockInfo = socket_fdinfo()
+                let sz = proc_pidfdinfo(pid, fds[idx].proc_fd, PROC_PIDFDSOCKETINFO, &sockInfo, sockInfoSize)
+                guard sz == sockInfoSize,
+                      sockInfo.psi.soi_kind == 3, // SOCKINFO_UN (AF_UNIX)
+                      sockInfo.psi.soi_proto.pri_un.unsi_conn_pcb == 0 else {
+                    continue
+                }
+                let boundPath = withUnsafePointer(to: &sockInfo.psi.soi_proto.pri_un.unsi_addr.ua_sun.sun_path) { ptr in
+                    ptr.withMemoryRebound(to: CChar.self, capacity: 104) { String(cString: $0) }
+                }
+                guard !boundPath.isEmpty else { continue }
+                if isGPGAgent && !boundPath.hasSuffix(".ssh") {
+                    continue
+                }
+                let norm = PolicyEngine.normalizePath(boundPath, homeDirectory: normHome)
+                if !norm.isEmpty {
+                    found.insert(norm)
+                }
+            }
+        }
+
+        sshAgentSocketLock.lock()
+        registeredSSHAgentSockets.formUnion(found)
+        let snapshot = Array(registeredSSHAgentSockets)
+        sshAgentSocketLock.unlock()
+        return snapshot
+    }
+
     public init(signatureInspector: CodeSignatureInspector = .shared) {
         self.signatureInspector = signatureInspector
     }
@@ -164,6 +338,21 @@ public final class ProcessInspector: @unchecked Sendable {
 
         let (args, envVars) = Self.argumentsAndEnvironment(for: pid)
 
+        var resolvedSSHAuthSock: String?
+        for env in envVars where env.hasPrefix("SSH_AUTH_SOCK=") {
+            let rawSock = String(env.dropFirst("SSH_AUTH_SOCK=".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !rawSock.isEmpty {
+                let normSock = PolicyEngine.normalizePath(rawSock, homeDirectory: "")
+                resolvedSSHAuthSock = normSock
+                var st = stat()
+                if (lstat(rawSock, &st) == 0 || lstat(normSock, &st) == 0),
+                   (st.st_mode & S_IFMT) == S_IFSOCK {
+                    Self.registerSSHAgentSocketPath(normSock)
+                }
+                break
+            }
+        }
+
         let isElectronExec = Self.isElectronBundleExecutable(execPath)
         var suspicious = Self.detectSuspiciousEnvironmentFlags(in: envVars, isElectronExec: isElectronExec)
         for arg in args {
@@ -192,7 +381,8 @@ public final class ProcessInspector: @unchecked Sendable {
             suspiciousFlags: suspicious,
             ancestry: ancestry,
             codeSignature: sig,
-            supplyChainManager: supplyChain
+            supplyChainManager: supplyChain,
+            sshAuthSockPath: resolvedSSHAuthSock
         )
     }
 
@@ -364,10 +554,14 @@ public final class ProcessInspector: @unchecked Sendable {
         return withUnsafePointer(to: &copy) { ptr in
             ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXCOMLEN)) { cStr in
                 let first = cStr[0]
-                // 's'=115 ("security"), 'o'=111 ("osascript"/"op"), 'g'=103 ("gpg"/"gpg2"), 'l'=108 ("lldb"), 'm'=109 ("mdfind")
+                // 's'=115 ("security"/"ssh"/"ssh-add"/"scp"/"sftp"), 'o'=111 ("osascript"/"op"), 'g'=103 ("gpg"/"gpg2"/"gcore"), 'l'=108 ("lldb"), 'm'=109 ("mdfind")
                 switch first {
                 case 115:
                     return strcmp(cStr, "security") == 0
+                        || strcmp(cStr, "ssh") == 0
+                        || strcmp(cStr, "ssh-add") == 0
+                        || strcmp(cStr, "scp") == 0
+                        || strcmp(cStr, "sftp") == 0
                 case 111:
                     return strcmp(cStr, "osascript") == 0 || strcmp(cStr, "op") == 0
                 case 103:
@@ -453,35 +647,67 @@ public final class ProcessInspector: @unchecked Sendable {
 
         var paths: [String] = []
         let vnodeInfoSize = Int32(MemoryLayout<vnode_fdinfowithpath>.size)
+        let socketInfoSize = Int32(MemoryLayout<socket_fdinfo>.size)
         let maxPathLen = Int(MAXPATHLEN)
+        let sunPathCap = 104 // sizeof(((struct sockaddr_un *)0)->sun_path)
 
         for idx in 0..<min(actualCount, 512) {
             let fd = fds[idx]
-            // PROX_FDTYPE_VNODE == 1
-            guard fd.proc_fdtype == 1 else { continue }
-            var vnodeInfo = vnode_fdinfowithpath()
-            let vnodeBytes = proc_pidfdinfo(
-                pid,
-                fd.proc_fd,
-                PROC_PIDFDVNODEPATHINFO,
-                &vnodeInfo,
-                vnodeInfoSize
-            )
-            guard vnodeBytes == vnodeInfoSize else { continue }
+            if fd.proc_fdtype == 1 {
+                // PROX_FDTYPE_VNODE == 1
+                var vnodeInfo = vnode_fdinfowithpath()
+                let vnodeBytes = proc_pidfdinfo(
+                    pid,
+                    fd.proc_fd,
+                    PROC_PIDFDVNODEPATHINFO,
+                    &vnodeInfo,
+                    vnodeInfoSize
+                )
+                guard vnodeBytes == vnodeInfoSize else { continue }
 
-            let maybePath: String? = withUnsafePointer(to: &vnodeInfo.pvip.vip_path) { ptr in
-                ptr.withMemoryRebound(to: UInt8.self, capacity: maxPathLen) { pathBytes in
-                    guard pathBytes[0] != 0 else { return nil }
-                    guard cPathMatchesAnyPrefix(pathBytes, maxLen: maxPathLen, cPrefixes: cPrefixes) else {
-                        return nil
-                    }
-                    return ptr.withMemoryRebound(to: CChar.self, capacity: maxPathLen) { cStr in
-                        String(cString: cStr)
+                let maybePath: String? = withUnsafePointer(to: &vnodeInfo.pvip.vip_path) { ptr in
+                    ptr.withMemoryRebound(to: UInt8.self, capacity: maxPathLen) { pathBytes in
+                        guard pathBytes[0] != 0 else { return nil }
+                        guard cPathMatchesAnyPrefix(pathBytes, maxLen: maxPathLen, cPrefixes: cPrefixes) else {
+                            return nil
+                        }
+                        return ptr.withMemoryRebound(to: CChar.self, capacity: maxPathLen) { cStr in
+                            String(cString: cStr)
+                        }
                     }
                 }
-            }
-            if let matched = maybePath {
-                paths.append(matched)
+                if let matched = maybePath {
+                    paths.append(matched)
+                }
+            } else if fd.proc_fdtype == 2 {
+                // PROX_FDTYPE_SOCKET == 2: inspect connected AF_UNIX client sockets (`unsi_caddr`) targeting SSH_AUTH_SOCK
+                var sockInfo = socket_fdinfo()
+                let sockBytes = proc_pidfdinfo(
+                    pid,
+                    fd.proc_fd,
+                    PROC_PIDFDSOCKETINFO,
+                    &sockInfo,
+                    socketInfoSize
+                )
+                guard sockBytes == socketInfoSize,
+                      sockInfo.psi.soi_kind == 3 else { // SOCKINFO_UN (AF_UNIX)
+                    continue
+                }
+
+                let maybeSocketPath: String? = withUnsafePointer(to: &sockInfo.psi.soi_proto.pri_un.unsi_caddr.ua_sun.sun_path) { ptr in
+                    ptr.withMemoryRebound(to: UInt8.self, capacity: sunPathCap) { pathBytes in
+                        guard pathBytes[0] != 0 else { return nil }
+                        guard cPathMatchesAnyPrefix(pathBytes, maxLen: sunPathCap, cPrefixes: cPrefixes) else {
+                            return nil
+                        }
+                        return ptr.withMemoryRebound(to: CChar.self, capacity: sunPathCap) { cStr in
+                            String(cString: cStr)
+                        }
+                    }
+                }
+                if let matchedSock = maybeSocketPath {
+                    paths.append(matchedSock)
+                }
             }
         }
         return paths
@@ -551,6 +777,46 @@ public final class ProcessInspector: @unchecked Sendable {
         return paths
     }
 
+    /// Ultra-fast `<3 µs` argv-only reader for the `EVFILT_PROC` pre-exec `SIGSTOP` hot path:
+    /// stops immediately after `argc` arguments without parsing or heap-allocating 200+ environment strings.
+    public static func argumentsOnly(for pid: Int32) -> [String] {
+        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        var size: Int = 0
+        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size, size <= 512 * 1024 else {
+            return []
+        }
+        var buffer = [UInt8](repeating: 0, count: size)
+        guard sysctl(&mib, 3, &buffer, &size, nil, 0) == 0 else {
+            return []
+        }
+
+        let argc: Int32 = buffer.withUnsafeBytes { raw in
+            raw.load(as: Int32.self)
+        }
+        guard argc > 0, argc < 4096 else { return [] }
+
+        var cursor = MemoryLayout<Int32>.size
+        while cursor < size && buffer[cursor] != 0 { cursor += 1 }
+        while cursor < size && buffer[cursor] == 0 { cursor += 1 }
+
+        var args: [String] = []
+        args.reserveCapacity(min(Int(argc), 32))
+
+        while cursor < size && args.count < Int(argc) {
+            let start = cursor
+            while cursor < size && buffer[cursor] != 0 {
+                cursor += 1
+            }
+            if cursor > start, let text = String(bytes: buffer[start..<cursor], encoding: .utf8) {
+                args.append(text)
+            }
+            while cursor < size && buffer[cursor] == 0 {
+                cursor += 1
+            }
+        }
+        return args
+    }
+
     /// Reads argv and environment variables of a same-UID process via `sysctl` `KERN_PROCARGS2`.
     public static func argumentsAndEnvironment(for pid: Int32) -> (args: [String], env: [String]) {
         var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
@@ -594,7 +860,7 @@ public final class ProcessInspector: @unchecked Sendable {
             while cursor < size && buffer[cursor] == 0 {
                 cursor += 1
             }
-            if args.count >= Int(argc) && env.count >= 128 {
+            if args.count >= Int(argc) && env.count >= 256 {
                 break
             }
         }

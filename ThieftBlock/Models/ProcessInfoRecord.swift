@@ -65,6 +65,7 @@ public struct ProcessInfoRecord: Codable, Equatable, Sendable {
     public var ancestry: [AncestorProcess]
     public var codeSignature: CodeSignatureSummary
     public var supplyChainManager: String?
+    public var sshAuthSockPath: String?
 
     public init(
         pid: Int32,
@@ -76,7 +77,8 @@ public struct ProcessInfoRecord: Codable, Equatable, Sendable {
         suspiciousFlags: [String] = [],
         ancestry: [AncestorProcess] = [],
         codeSignature: CodeSignatureSummary = CodeSignatureSummary(),
-        supplyChainManager: String? = nil
+        supplyChainManager: String? = nil,
+        sshAuthSockPath: String? = nil
     ) {
         self.pid = pid
         self.ppid = ppid
@@ -88,6 +90,7 @@ public struct ProcessInfoRecord: Codable, Equatable, Sendable {
         self.ancestry = ancestry
         self.codeSignature = codeSignature
         self.supplyChainManager = supplyChainManager
+        self.sshAuthSockPath = sshAuthSockPath
     }
 
     private static let scriptRunnerNames: Set<String> = [
