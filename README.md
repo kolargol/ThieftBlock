@@ -123,7 +123,7 @@ For ephemeral CI/CD builds (without modifying tracked files), pass `--version` /
 ./scripts/sign-and-package.sh --version 1.1.0 --build-number 104 --notarize --keychain-profile "THIEFTBLOCK_NOTARY"
 ```
 
-In GitHub Actions (`.github/workflows/macos-ci.yml`), every push automatically injects `github.run_number` as the build number, and pushing a `v*` tag (`git push origin main --tags`) automatically stamps the tag's version and publishes a GitHub Release with `.dmg`, `.zip`, and `SHA256SUMS.txt`.
+In GitHub Actions (`.github/workflows/macos-ci.yml`), builds run exclusively when pushing a semantic version tag (`vX.Y.Z`, e.g. `git push origin v1.1.0`), automatically stamping the tag's version + `github.run_number` and publishing a GitHub Release with `.dmg`, `.zip`, and `SHA256SUMS.txt`.
 
 ## Project Layout
 
@@ -135,7 +135,7 @@ ThieftBlock/
 ├── Security/          # PolicyEngine, ExfiltrationHeuristicEngine, CommandPayloadAnalyzer, FileAccessMonitor,
 │                      # ProcessLifecycleMonitor, EndpointSecurityBridge, ProcessInterceptor, CredentialHardener
 └── Views/             # SwiftUI dark-glass TrayPopoverView, ControlCenterView, LiveAccessLogView, etc.
-ThieftBlockTests/      # XCTest suite (41 tests) covering policy, heuristics, SIGSTOP preemption & hardening
+ThieftBlockTests/      # XCTest suite (43 tests) covering policy, heuristics, SIGSTOP preemption & hardening
 scripts/               # Developer ID code-signing, DMG/ZIP packaging, notarization, and bump-version.sh
 ```
 
