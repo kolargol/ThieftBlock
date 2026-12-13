@@ -669,4 +669,64 @@ final class ProtectionCoordinatorTests: XCTestCase {
         )
         XCTAssertEqual(reloaded.maxAccessLogEvents, 1000)
     }
+
+    func testFloatingAlertPopupAutoDismissesAndAdvancesWhenResolvedFromTrayPopover() {
+        let storageDir = tempRoot.appendingPathComponent("alert-sync-storage", isDirectory: true)
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: tempRoot.path,
+            storageDirectory: storageDir,
+            autoStartMonitoring: false
+        )
+        let alertController = FloatingAlertPanelController(coordinator: coordinator) { _ in }
+        defer { alertController.dismissPanel() }
+
+        coordinator.onCriticalAlert = { [weak alertController] event in
+            alertController?.presentAlert(for: event, playSound: false)
+        }
+
+        let heldFirst = AccessEvent(
+            actor: ProcessInfoRecord(pid: 901_001, executablePath: "/tmp/rogue1", processName: "rogue1"),
+            vaultID: "shell.ssh",
+            vaultName: "SSH Keys (.ssh)",
+            vaultCategory: .shellCredential,
+            touchedPath: "/Users/test/.ssh/id_ed25519",
+            verdict: .held,
+            threatKind: .unauthorizedVaultAccess,
+            reason: "Rogue #1",
+            isProcessCurrentlyHeld: true
+        )
+        let heldSecond = AccessEvent(
+            actor: ProcessInfoRecord(pid: 901_002, executablePath: "/tmp/rogue2", processName: "rogue2"),
+            vaultID: "shell.aws",
+            vaultName: "AWS & S3 Credentials (.aws / .s3cfg)",
+            vaultCategory: .shellCredential,
+            touchedPath: "/Users/test/.aws/credentials",
+            verdict: .held,
+            threatKind: .unauthorizedVaultAccess,
+            reason: "Rogue #2",
+            isProcessCurrentlyHeld: true
+        )
+
+        // 1. First held alert appears in both Tray Popover (`pendingHeldEvents`) and Floating Popup
+        coordinator.ingestDetectedEvent(heldFirst)
+        XCTAssertTrue(alertController.isPanelVisible)
+        XCTAssertEqual(alertController.currentDisplayedEvent?.id, heldFirst.id)
+
+        // 2. Second held alert arrives -> popup displays newest alert (`heldSecond`)
+        coordinator.ingestDetectedEvent(heldSecond)
+        XCTAssertTrue(alertController.isPanelVisible)
+        XCTAssertEqual(alertController.currentDisplayedEvent?.id, heldSecond.id)
+
+        // 3. User clicks "Deny & Kill" directly inside the Tray Popover (tooltip) on `heldSecond`:
+        //    popup must immediately advance to `heldFirst` without needing a click on the popup itself!
+        coordinator.denyAndKillEvent(heldSecond, createPermanentBlockRule: false)
+        XCTAssertTrue(alertController.isPanelVisible)
+        XCTAssertEqual(alertController.currentDisplayedEvent?.id, heldFirst.id)
+
+        // 4. User clicks "Allow Once" directly inside the Tray Popover (tooltip) on `heldFirst`:
+        //    popup notification must immediately close (`isPanelVisible == false`)!
+        coordinator.allowEvent(heldFirst, duration: .once, applyToAllVaults: false)
+        XCTAssertFalse(alertController.isPanelVisible, "Floating alert popup must disappear when the held event is resolved from the tray popover.")
+        XCTAssertNil(alertController.currentDisplayedEvent)
+    }
 }

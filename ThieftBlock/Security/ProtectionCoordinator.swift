@@ -307,6 +307,12 @@ public final class ProtectionCoordinator: ObservableObject {
         snapshotBox.clearOwnerLogCooldown()
         monitor.stop()
         interceptor.resumeAllHeldProcesses()
+        if !pendingHeldEvents.isEmpty {
+            pendingHeldEvents.removeAll()
+        }
+        for idx in accessLog.indices where accessLog[idx].isProcessCurrentlyHeld {
+            accessLog[idx].isProcessCurrentlyHeld = false
+        }
         cleanupSelfTestProcesses()
         endpointSecurityStatus = .disabled
     }
