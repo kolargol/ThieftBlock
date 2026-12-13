@@ -17,11 +17,29 @@
 
 ---
 
-**ThieftBlock** locks your browser logins, password manager vaults, macOS Keychain, and developer shell credentials (`~/.ssh`, `~/.aws`, `~/.s3cfg`, `~/.azure`, `~/.kube`, `~/.gnupg`, registry tokens) to the verified applications and CLI tools that actually own them. Any unauthorized process reaching for a protected secret is frozen in place (`SIGSTOP`), logged in a live forensic **Access Log** (with collapsible folder grouping for routine allowed app activity), and held for your explicit **ALLOW** or **DENY & KILL** decision.
+**ThieftBlock** locks your browser logins, password manager vaults, macOS Keychain, and developer shell credentials (`~/.ssh`, `~/.aws`, `~/.s3cfg`, `~/.azure`, `~/.kube`, `~/.gnupg`, registry tokens) to the verified applications and CLI tools that actually own them. Any unauthorized process reaching for a protected secret is frozen in place (`SIGSTOP`), logged in a live forensic **Access Log** (with collapsible folder grouping and automatic 3-day / `N`-event retention), and held for your explicit **ALLOW** or **DENY & KILL** decision.
+
+## Interface Preview
+
+### Control Center & Vault Management
+<p align="center">
+  <img src="img/activity-log.jpg" alt="ThieftBlock Control Center — Protected Vaults & Access Log" width="880">
+</p>
+<p align="center">
+  <em>Dark-glass macOS Control Center with quick switching across <strong>Access Log</strong>, <strong>Protected Vaults</strong>, <strong>Identity &amp; Hardening</strong>, and <strong>Rules &amp; Engine</strong>—showing live detection status, verified Apple Team / Bundle IDs, custom secret rules, and per-vault enforcement modes.</em>
+</p>
+
+### Real-Time Critical Alert Popup (`SIGSTOP` Hold)
+<p align="center">
+  <img src="img/popup.jpg" alt="ThieftBlock Critical Held Alert Popup" width="460">
+</p>
+<p align="center">
+  <em>Always-on-top floating notification triggered the instant an unauthorized process reaches for a protected secret or canary tripwire. Displays full process ancestry, PID, touched vault, threat class, and code-signing status while holding the process frozen for your <strong>ALLOW</strong> (Once / 5m / 1h / Always), <strong>DENY</strong> (Kill / Permanent Block), or <strong>DETAILS</strong> decision.</em>
+</p>
 
 ## Key Features
 
-- **Tray-Only macOS Experience (`LSUIElement`)**: Lives strictly in the macOS menu bar with zero Dock clutter—includes a fast Tray Popover, a 4-tab **Control Center** (`Access Log`, `Protected Vaults`, `Identity & Hardening`, `Rules & Engine`) that opens centered in your active macOS Space, an always-on-top **Critical Alert Card**, quit confirmation, and one-click **Autostart at macOS Login**.
+- **Tray-Only macOS Experience (`LSUIElement`)**: Lives strictly in the macOS menu bar with zero Dock clutter—includes a fast Tray Popover, a 4-tab **Control Center** (`Access Log`, `Protected Vaults`, `Identity & Hardening`, `Rules & Engine`) that opens centered in your active macOS Space, an always-on-top **Critical Alert Card**, automatic **English & Polish** localization (follows macOS language by default with live switching), configurable **Activity Log retention** (max 3 days or 200–2000 events), quit confirmation, and one-click **Autostart at macOS Login**.
 - **Focused Vault Coverage**:
   - **Browsers**: Safari (including Safari Cryptex & AutoFill services), Firefox, and Google Chrome (plus Keychain `"Chrome Safe Storage"` extraction protection).
   - **Password Managers, Notes, 2FA & Keychain**: 1Password, Proton Pass, macOS Keychain (`~/Library/Keychains`, `/Library/Keychains`), Apple Notes (`NoteStore.sqlite`), and macOS Messages & 2FA OTP Codes (`~/Library/Messages/chat.db`).
@@ -51,7 +69,7 @@
 # Open in Xcode
 open ThieftBlock.xcodeproj
 
-# Run the full unit & live SIGSTOP interception test suite (41 tests)
+# Run the full unit & live SIGSTOP interception test suite (59 tests)
 xcodebuild -project ThieftBlock.xcodeproj -scheme ThieftBlock -destination 'platform=macOS' test
 ```
 
@@ -150,7 +168,7 @@ ThieftBlock checks `https://saturn.onefellow.com/d/thieftblock-latest.json` peri
 ThieftBlock/
 ├── App/               # LSUIElement tray lifecycle, MenuBarController, FloatingAlertPanelController
 ├── Assets.xcassets/   # macOS squircle AppIcon.appiconset (16pt–512pt @1x/@2x)
-├── Models/            # ProtectedVault, ProcessInfoRecord, AccessEvent, TrustRule, AppIdentityReport
+├── Models/            # ProtectedVault, ProcessInfoRecord, AccessEvent, TrustRule, AppIdentityReport, Localization
 ├── Security/          # PolicyEngine, ExfiltrationHeuristicEngine, CommandPayloadAnalyzer, FileAccessMonitor,
 │                      # ProcessLifecycleMonitor, EndpointSecurityBridge, ProcessInterceptor, AutoUpdateManager
 └── Views/             # SwiftUI dark-glass TrayPopoverView, ControlCenterView, LiveAccessLogView, etc.
