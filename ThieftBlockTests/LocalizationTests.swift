@@ -1,0 +1,214 @@
+import AppKit
+import Foundation
+import SwiftUI
+import XCTest
+@testable import ThieftBlock
+
+@MainActor
+final class LocalizationTests: XCTestCase {
+    private var tempRoot: URL!
+
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LocalizationTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws {
+        LocalizationManager.shared.setPreference(.system)
+        try? FileManager.default.removeItem(at: tempRoot)
+        try super.tearDownWithError()
+    }
+
+    func testAutomaticMacOSSystemLanguageDetectionRespectsPreferredLanguagesPriority() {
+        // Polish primary macOS system language
+        XCTAssertEqual(
+            LocalizationManager.detectSystemLanguage(preferredLanguages: ["pl-PL", "en-US"]),
+            .polish
+        )
+        XCTAssertEqual(
+            LocalizationManager.detectSystemLanguage(preferredLanguages: ["pl", "en"]),
+            .polish
+        )
+        XCTAssertEqual(
+            LocalizationManager.detectSystemLanguage(preferredLanguages: ["pl_PL"]),
+            .polish
+        )
+
+        // English primary with Polish secondary -> respects priority order -> English
+        XCTAssertEqual(
+            LocalizationManager.detectSystemLanguage(preferredLanguages: ["en-PL", "pl-PL"]),
+            .english
+        )
+        XCTAssertEqual(
+            LocalizationManager.detectSystemLanguage(preferredLanguages: ["en-US", "pl-PL"]),
+            .english
+        )
+
+        // Unsupported primary with Polish secondary -> falls back to Polish before English
+        XCTAssertEqual(
+            LocalizationManager.detectSystemLanguage(preferredLanguages: ["de-DE", "pl-PL", "en-US"]),
+            .polish
+        )
+
+        // Unsupported languages only -> safe fallback to English
+        XCTAssertEqual(
+            LocalizationManager.detectSystemLanguage(preferredLanguages: ["fr-FR", "es-ES"]),
+            .english
+        )
+        XCTAssertEqual(
+            LocalizationManager.detectSystemLanguage(preferredLanguages: []),
+            .english
+        )
+    }
+
+    func testPolishThreeFormGrammaticalPluralization() {
+        XCTAssertEqual(L10n.polishPlural(1, one: "proces", few: "procesy", many: "procesów"), "proces")
+        XCTAssertEqual(L10n.polishPlural(2, one: "proces", few: "procesy", many: "procesów"), "procesy")
+        XCTAssertEqual(L10n.polishPlural(4, one: "proces", few: "procesy", many: "procesów"), "procesy")
+        XCTAssertEqual(L10n.polishPlural(5, one: "proces", few: "procesy", many: "procesów"), "procesów")
+        XCTAssertEqual(L10n.polishPlural(12, one: "proces", few: "procesy", many: "procesów"), "procesów")
+        XCTAssertEqual(L10n.polishPlural(14, one: "proces", few: "procesy", many: "procesów"), "procesów")
+        XCTAssertEqual(L10n.polishPlural(21, one: "proces", few: "procesy", many: "procesów"), "procesów")
+        XCTAssertEqual(L10n.polishPlural(22, one: "proces", few: "procesy", many: "procesów"), "procesy")
+        XCTAssertEqual(L10n.polishPlural(25, one: "proces", few: "procesy", many: "procesów"), "procesów")
+        XCTAssertEqual(L10n.polishPlural(0, one: "proces", few: "procesy", many: "procesów"), "procesów")
+    }
+
+    func testCoordinatorLanguageSelectionDefaultsToSystemSwitchesLiveAndPersists() {
+        let storageDir = tempRoot.appendingPathComponent("lang-storage", isDirectory: true)
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: tempRoot.path,
+            storageDirectory: storageDir,
+            autoStartMonitoring: false
+        )
+
+        // Defaults to automatic macOS system language
+        XCTAssertEqual(coordinator.appLanguage, .system)
+
+        // Pin explicitly to Polish
+        coordinator.appLanguage = .polish
+        XCTAssertEqual(LocalizationManager.shared.activeLanguage, .polish)
+        XCTAssertEqual(coordinator.quitConfirmationDetails().title, "Zakończyć ThieftBlock i wyłączyć ochronę?")
+        XCTAssertTrue(coordinator.launchAtLoginStatusNote.contains("pasku menu macOS"))
+
+        // Pin explicitly to English
+        coordinator.appLanguage = .english
+        XCTAssertEqual(LocalizationManager.shared.activeLanguage, .english)
+        XCTAssertEqual(coordinator.quitConfirmationDetails().title, "Quit ThieftBlock and Stop Protection?")
+        XCTAssertTrue(coordinator.launchAtLoginStatusNote.contains("macOS menu bar tray"))
+
+        // Switch back to Polish and verify persistence across reload
+        coordinator.appLanguage = .polish
+        let reloaded = ProtectionCoordinator(
+            homeDirectory: tempRoot.path,
+            storageDirectory: storageDir,
+            autoStartMonitoring: false
+        )
+        XCTAssertEqual(reloaded.appLanguage, .polish)
+        XCTAssertEqual(LocalizationManager.shared.activeLanguage, .polish)
+    }
+
+    func testPolishCatalogCompletenessAndZeroWrappingLayoutWidths() {
+        // Verify all UI enums provide non-empty, single-line Polish labels distinct from English
+        for tab in ControlCenterTab.allCases {
+            let pl = tab.localizedTitle(lang: .polish)
+            XCTAssertFalse(pl.isEmpty || pl.contains("\n"))
+            XCTAssertNotEqual(pl, tab.localizedTitle(lang: .english))
+        }
+        for mode in VaultProtectionMode.allCases {
+            let pl = mode.localizedTitle(lang: .polish)
+            let plShort = mode.localizedShortLabel(lang: .polish)
+            XCTAssertFalse(pl.isEmpty || pl.contains("\n"))
+            XCTAssertFalse(plShort.isEmpty || plShort.contains("\n"))
+            XCTAssertNotEqual(pl, mode.localizedTitle(lang: .english))
+        }
+        for cat in VaultCategory.allCases {
+            let pl = cat.localizedTitle(lang: .polish)
+            XCTAssertFalse(pl.isEmpty || pl.contains("\n"))
+            XCTAssertNotEqual(pl, cat.localizedTitle(lang: .english))
+        }
+        for verdict in AccessVerdict.allCases {
+            let pl = verdict.localizedBadgeText(lang: .polish)
+            XCTAssertFalse(pl.isEmpty || pl.contains("\n"))
+            XCTAssertNotEqual(pl, verdict.localizedBadgeText(lang: .english))
+        }
+        for kind in LogFilterKind.allCases {
+            let pl = kind.localizedTitle(lang: .polish)
+            XCTAssertFalse(pl.isEmpty || pl.contains("\n"))
+            XCTAssertNotEqual(pl, kind.localizedTitle(lang: .english))
+        }
+
+        // Render main SwiftUI surfaces in Polish and verify intrinsic widths fit comfortably without horizontal overflow
+        let storageDir = tempRoot.appendingPathComponent("ui-fit-storage", isDirectory: true)
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: tempRoot.path,
+            storageDirectory: storageDir,
+            autoStartMonitoring: false
+        )
+        coordinator.appLanguage = .polish
+
+        let sampleHeldEvent = AccessEvent(
+            actor: ProcessInfoRecord(
+                pid: 4821,
+                executablePath: "/usr/bin/python3",
+                processName: "python3",
+                arguments: ["python3", "dump_secrets.py"],
+                ancestry: [
+                    AncestorProcess(pid: 901, name: "Terminal", executablePath: "/System/Applications/Utilities/Terminal.app"),
+                    AncestorProcess(pid: 944, name: "zsh", executablePath: "/bin/zsh")
+                ]
+            ),
+            vaultID: "pm.keychain",
+            vaultName: "macOS Keychain",
+            vaultCategory: .passwordManager,
+            touchedPath: "/Users/test/Library/Keychains/login.keychain-db",
+            verdict: .held,
+            threatKind: .unauthorizedVaultAccess,
+            reason: "Nieautoryzowany odczyt.",
+            isProcessCurrentlyHeld: true
+        )
+        coordinator.ingestDetectedEvent(sampleHeldEvent)
+
+        // 1. Control Center minimum non-wrapping width (`sizeThatFits(in: .zero)`) across all 4 tabs in Polish
+        //    must fit within defaultWindowSize (1240x740) so top-bar tabs, filter pills, and buttons never clip or wrap.
+        for tab in ControlCenterTab.allCases {
+            coordinator.selectedTab = tab
+            let ccController = NSHostingController(rootView: ControlCenterView(coordinator: coordinator))
+            let minNonWrappingSize = ccController.sizeThatFits(in: .zero)
+            XCTAssertLessThanOrEqual(
+                minNonWrappingSize.width,
+                MenuBarController.defaultWindowSize.width,
+                "Polish ControlCenterView (\(tab.rawValue)) minimum non-wrapping width (\(minNonWrappingSize.width)) must fit inside defaultWindowSize (\(MenuBarController.defaultWindowSize.width))."
+            )
+        }
+
+        // 2. Tray Popover in Polish with an active held process banner fits cleanly at 500pt
+        let popoverHosting = NSHostingView(
+            rootView: TrayPopoverView(
+                coordinator: coordinator,
+                onOpenControlCenter: { _ in },
+                onQuit: {}
+            )
+        )
+        XCTAssertEqual(popoverHosting.fittingSize.width, 500)
+
+        // 3. Floating Critical Alert Card in Polish fits cleanly at 440pt and formats Polish forensic summary
+        let alertHosting = NSHostingView(
+            rootView: CriticalAlertCardView(
+                event: sampleHeldEvent,
+                onAllow: { _, _ in },
+                onDenyKill: { _ in },
+                onViewDetails: {},
+                onDismiss: {}
+            )
+        )
+        XCTAssertEqual(alertHosting.fittingSize.width, 440)
+
+        let polishReport = sampleHeldEvent.formattedForensicReport(lang: .polish)
+        XCTAssertTrue(polishReport.contains("ThieftBlock — Analiza zdarzenia"))
+        XCTAssertTrue(polishReport.contains("Pęk kluczy macOS"))
+        XCTAssertTrue(polishReport.contains("WSTRZYMANO"))
+    }
+}

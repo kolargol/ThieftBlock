@@ -11,10 +11,23 @@ public enum LogFilterKind: String, CaseIterable, Identifiable {
     case shellSecrets = "Shell Secrets"
 
     public var id: String { rawValue }
+
+    public func localizedTitle(lang: ResolvedLanguage = L10n.current) -> String {
+        guard lang == .polish else { return rawValue }
+        switch self {
+        case .all: return "Wszystko"
+        case .threats: return "Wstrzymane i blokady"
+        case .allowed: return "Dozwolone"
+        case .browsers: return "Przeglądarki"
+        case .passwordManagers: return "Sejfy i Pęk"
+        case .shellSecrets: return "Klucze powłoki"
+        }
+    }
 }
 
 public struct LiveAccessLogView: View {
     @ObservedObject var coordinator: ProtectionCoordinator
+    @ObservedObject private var l10n = LocalizationManager.shared
     @State private var searchQuery = ""
     @State private var filter: LogFilterKind = .all
     @State private var selectedEventID: UUID?
@@ -47,11 +60,14 @@ public struct LiveAccessLogView: View {
 
             let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             guard !q.isEmpty else { return true }
+            let lang = l10n.activeLanguage
             return entry.actor.processName.lowercased().contains(q)
                 || entry.actor.displayChain.lowercased().contains(q)
                 || entry.vaultName.lowercased().contains(q)
+                || entry.localizedVaultDisplayName(lang: lang).lowercased().contains(q)
                 || entry.touchedPath.lowercased().contains(q)
                 || entry.verdict.rawValue.lowercased().contains(q)
+                || entry.verdict.localizedBadgeText(lang: lang).lowercased().contains(q)
                 || "\(entry.actor.pid)".contains(q)
         }
     }
@@ -80,18 +96,34 @@ public struct LiveAccessLogView: View {
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        let lang = l10n.activeLanguage
+        let blockedCount = coordinator.threatsBlockedTodayCount
+        let subtitleText: String = {
+            if lang == .polish {
+                let phrase = L10n.polishPlural(
+                    blockedCount,
+                    one: "nieautoryzowana próba wstrzymana lub zablokowana dzisiaj",
+                    few: "nieautoryzowane próby wstrzymane lub zablokowane dzisiaj",
+                    many: "nieautoryzowanych prób wstrzymanych lub zablokowanych dzisiaj"
+                )
+                return "\(blockedCount) \(phrase) · Pełny nadzór nad dostępem do sekretów"
+            }
+            return "\(blockedCount) unauthorized attempt\(blockedCount == 1 ? "" : "s") held or stopped today · Every process reaching for a protected secret"
+        }()
+
+        return VStack(alignment: .leading, spacing: 16) {
             // Screen Header (matches antitheft.pro .aw-head)
             HStack(alignment: .center, spacing: 14) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Access log")
+                    Text(L10n.tr("Access log", "Dziennik dostępu", lang: lang))
                         .font(.system(size: 23, weight: .bold))
                         .foregroundStyle(TBTheme.textPrimary)
                         .lineLimit(1)
-                    Text("\(coordinator.threatsBlockedTodayCount) unauthorized attempt\(coordinator.threatsBlockedTodayCount == 1 ? "" : "s") held or stopped today · Every process reaching for a protected secret")
+                    Text(subtitleText)
                         .font(.system(size: 12, design: .monospaced))
                         .foregroundStyle(TBTheme.textSecondary)
                         .lineLimit(1)
+                        .minimumScaleFactor(0.88)
                 }
 
                 Spacer(minLength: 8)
@@ -101,7 +133,7 @@ public struct LiveAccessLogView: View {
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "bolt.shield.fill")
-                        Text("Simulate Attack")
+                        Text(L10n.tr("Simulate Attack", "Symuluj atak", lang: lang))
                             .lineLimit(1)
                     }
                     .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
@@ -122,7 +154,10 @@ public struct LiveAccessLogView: View {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 12))
                         .foregroundStyle(TBTheme.textMuted)
-                    TextField("Search process, vault, PID, path…", text: $searchQuery)
+                    TextField(
+                        L10n.tr("Search process, vault, PID, path…", "Szukaj procesu, sejfu, PID, ścieżki…", lang: lang),
+                        text: $searchQuery
+                    )
                         .textFieldStyle(.plain)
                         .font(.system(size: 12, design: .monospaced))
                         .foregroundStyle(TBTheme.textPrimary)
@@ -137,7 +172,7 @@ public struct LiveAccessLogView: View {
                     }
                 }
                 .padding(.horizontal, 11)
-                .frame(width: 260, height: 34)
+                .frame(width: 285, height: 34)
                 .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 9))
                 .overlay(
                     RoundedRectangle(cornerRadius: 9)
@@ -145,100 +180,118 @@ public struct LiveAccessLogView: View {
                 )
             }
 
-            // Filter Bar + Folder Grouping Toggle + Export/Clear
-            HStack(spacing: 6) {
-                ForEach(LogFilterKind.allCases) { kind in
+            // Filter Bar + Folder Grouping Toggle + Export/Clear (single-line locked, never wraps)
+            HStack(spacing: 8) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(LogFilterKind.allCases) { kind in
+                            Button {
+                                filter = kind
+                            } label: {
+                                Text(kind.localizedTitle(lang: lang))
+                                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .foregroundStyle(filter == kind ? TBTheme.textPrimary : TBTheme.textSecondary)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 7)
+                                            .fill(filter == kind ? Color.white.opacity(0.13) : Color.white.opacity(0.03))
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 7)
+                                            .strokeBorder(filter == kind ? TBTheme.glassBorder : .clear, lineWidth: 1)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
+                Spacer(minLength: 6)
+
+                HStack(spacing: 6) {
                     Button {
-                        filter = kind
+                        withAnimation(.snappy(duration: 0.18)) {
+                            groupAllowedFolders.toggle()
+                            if !groupAllowedFolders {
+                                expandedFolderIDs.removeAll()
+                            }
+                        }
                     } label: {
-                        Text(kind.rawValue)
-                            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                        HStack(spacing: 5) {
+                            Image(systemName: groupAllowedFolders ? "folder.fill" : "list.bullet")
+                                .font(.system(size: 10.5))
+                            Text(
+                                groupAllowedFolders
+                                    ? L10n.tr("Grouped Folders", "Grupowanie", lang: lang)
+                                    : L10n.tr("Flat List", "Płaska lista", lang: lang)
+                            )
+                                .lineLimit(1)
+                        }
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .fixedSize(horizontal: true, vertical: false)
+                        .foregroundStyle(groupAllowedFolders ? TBTheme.good : TBTheme.textSecondary)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(
+                            (groupAllowedFolders ? TBTheme.good : Color.white).opacity(0.10),
+                            in: RoundedRectangle(cornerRadius: 7)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .help(
+                        L10n.tr(
+                            "Group repetitive allowed application accesses into collapsible folder rows",
+                            "Grupuj powtarzające się dozwolone odczyty aplikacji w zwijane wiersze folderów",
+                            lang: lang
+                        )
+                    )
+
+                    if !expandedFolderIDs.isEmpty && groupAllowedFolders {
+                        Button(L10n.tr("Collapse All", "Zwiń", lang: lang)) {
+                            withAnimation(.snappy(duration: 0.18)) {
+                                expandedFolderIDs.removeAll()
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11, design: .monospaced))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .foregroundStyle(TBTheme.accent)
+                    }
+
+                    Text("·").foregroundStyle(TBTheme.textMuted)
+
+                    Button {
+                        exportJSON()
+                    } label: {
+                        Label(L10n.tr("Export JSON", "Eksport JSON", lang: lang), systemImage: "square.and.arrow.up")
+                            .font(.system(size: 11, design: .monospaced))
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
-                            .foregroundStyle(filter == kind ? TBTheme.textPrimary : TBTheme.textSecondary)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(
-                                RoundedRectangle(cornerRadius: 7)
-                                    .fill(filter == kind ? Color.white.opacity(0.13) : Color.white.opacity(0.03))
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 7)
-                                    .strokeBorder(filter == kind ? TBTheme.glassBorder : .clear, lineWidth: 1)
-                            )
+                            .foregroundStyle(TBTheme.textSecondary)
                     }
                     .buttonStyle(.plain)
-                }
+                    .disabled(coordinator.accessLog.isEmpty)
 
-                Spacer(minLength: 8)
+                    Text("·").foregroundStyle(TBTheme.textMuted)
 
-                Button {
-                    withAnimation(.snappy(duration: 0.18)) {
-                        groupAllowedFolders.toggle()
-                        if !groupAllowedFolders {
-                            expandedFolderIDs.removeAll()
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: groupAllowedFolders ? "folder.fill" : "list.bullet")
-                            .font(.system(size: 10.5))
-                        Text(groupAllowedFolders ? "Grouped Folders" : "Flat List")
+                    Button {
+                        coordinator.clearAccessLog()
+                        expandedFolderIDs.removeAll()
+                    } label: {
+                        Label(L10n.tr("Clear", "Wyczyść", lang: lang), systemImage: "trash")
+                            .font(.system(size: 11, design: .monospaced))
                             .lineLimit(1)
-                    }
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .fixedSize(horizontal: true, vertical: false)
-                    .foregroundStyle(groupAllowedFolders ? TBTheme.good : TBTheme.textSecondary)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
-                    .background(
-                        (groupAllowedFolders ? TBTheme.good : Color.white).opacity(0.10),
-                        in: RoundedRectangle(cornerRadius: 7)
-                    )
-                }
-                .buttonStyle(.plain)
-                .help("Group repetitive allowed application accesses into collapsible folder rows")
-
-                if !expandedFolderIDs.isEmpty && groupAllowedFolders {
-                    Button("Collapse All") {
-                        withAnimation(.snappy(duration: 0.18)) {
-                            expandedFolderIDs.removeAll()
-                        }
+                            .fixedSize(horizontal: true, vertical: false)
+                            .foregroundStyle(TBTheme.textSecondary)
                     }
                     .buttonStyle(.plain)
-                    .font(.system(size: 11, design: .monospaced))
-                    .fixedSize(horizontal: true, vertical: false)
-                    .foregroundStyle(TBTheme.accent)
+                    .disabled(coordinator.accessLog.isEmpty)
                 }
-
-                Text("·").foregroundStyle(TBTheme.textMuted)
-
-                Button {
-                    exportJSON()
-                } label: {
-                    Label("Export JSON", systemImage: "square.and.arrow.up")
-                        .font(.system(size: 11, design: .monospaced))
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .foregroundStyle(TBTheme.textSecondary)
-                }
-                .buttonStyle(.plain)
-                .disabled(coordinator.accessLog.isEmpty)
-
-                Text("·").foregroundStyle(TBTheme.textMuted)
-
-                Button {
-                    coordinator.clearAccessLog()
-                    expandedFolderIDs.removeAll()
-                } label: {
-                    Label("Clear", systemImage: "trash")
-                        .font(.system(size: 11, design: .monospaced))
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .foregroundStyle(TBTheme.textSecondary)
-                }
-                .buttonStyle(.plain)
-                .disabled(coordinator.accessLog.isEmpty)
+                .fixedSize(horizontal: true, vertical: false)
             }
 
             // Split Main Feed + Forensic Detail Drawer
@@ -303,7 +356,7 @@ public struct LiveAccessLogView: View {
                 // Right: Forensic Event Inspector
                 if let inspected = selectedEvent {
                     forensicInspector(for: inspected)
-                        .frame(width: 345)
+                        .frame(width: 380)
                         .frame(maxHeight: .infinity)
                         .tbGlassCard(cornerRadius: 14)
                 }
@@ -372,32 +425,33 @@ public struct LiveAccessLogView: View {
 
     @ViewBuilder
     private func eventContextMenu(for event: AccessEvent) -> some View {
+        let lang = l10n.activeLanguage
         Button {
-            copyToPasteboard(event.formattedForensicReport(), feedback: "Copied Report")
+            copyToPasteboard(event.formattedForensicReport(lang: lang), feedback: L10n.tr("Copied Report", "Skopiowano raport", lang: lang))
         } label: {
-            Label("Copy Forensic Summary", systemImage: "doc.on.doc")
+            Label(L10n.tr("Copy Forensic Summary", "Kopiuj raport analizy", lang: lang), systemImage: "doc.on.doc")
         }
 
         Button {
-            copyToPasteboard(event.touchedPath, feedback: "Copied Path")
+            copyToPasteboard(event.touchedPath, feedback: L10n.tr("Copied Path", "Skopiowano ścieżkę", lang: lang))
         } label: {
-            Label("Copy Touched Path", systemImage: "folder")
+            Label(L10n.tr("Copy Touched Path", "Kopiuj ścieżkę zasobu", lang: lang), systemImage: "folder")
         }
 
         if !event.actor.arguments.isEmpty {
             Button {
-                copyToPasteboard(event.actor.commandLineDisplay, feedback: "Copied Command")
+                copyToPasteboard(event.actor.commandLineDisplay, feedback: L10n.tr("Copied Command", "Skopiowano polecenie", lang: lang))
             } label: {
-                Label("Copy Command Line", systemImage: "terminal")
+                Label(L10n.tr("Copy Command Line", "Kopiuj wiersz poleceń", lang: lang), systemImage: "terminal")
             }
         }
 
         if let json = event.singleEventJSONString() {
             Divider()
             Button {
-                copyToPasteboard(json, feedback: "Copied JSON")
+                copyToPasteboard(json, feedback: L10n.tr("Copied JSON", "Skopiowano JSON", lang: lang))
             } label: {
-                Label("Copy Raw Event JSON", systemImage: "curlybraces")
+                Label(L10n.tr("Copy Raw Event JSON", "Kopiuj surowe JSON zdarzenia", lang: lang), systemImage: "curlybraces")
             }
         }
     }
@@ -438,30 +492,32 @@ public struct LiveAccessLogView: View {
                     .frame(width: 26, height: 26)
 
                     VStack(alignment: .leading, spacing: 1) {
-                        Text(group.actorTitle)
+                        Text(group.localizedActorTitle(lang: l10n.activeLanguage))
                             .font(.system(size: 12.5, weight: .semibold))
                             .foregroundStyle(TBTheme.textPrimary)
                             .lineLimit(1)
-                        Text(group.actorSubtitle)
+                        Text(group.localizedActorSubtitle(lang: l10n.activeLanguage))
                             .font(.system(size: 10, design: .monospaced))
                             .foregroundStyle(TBTheme.textMuted)
                             .lineLimit(1)
                     }
                 }
-                .frame(width: 225, alignment: .leading)
+                .frame(width: 235, alignment: .leading)
 
                 // Folder Target Summary + File Preview
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 5) {
-                        Text("accessed")
+                        Text(L10n.tr("accessed", "odczytał", lang: l10n.activeLanguage))
                             .font(.system(size: 11.5, design: .monospaced))
                             .foregroundStyle(TBTheme.textSecondary)
-                        Text(group.vaultName)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                        Text(L10n.localizedVaultName(id: group.vaultID, fallbackName: group.vaultName, lang: l10n.activeLanguage))
                             .font(.system(size: 12.5, weight: .bold))
                             .foregroundStyle(TBTheme.textPrimary)
                             .lineLimit(1)
                     }
-                    Text(group.filesPreviewText)
+                    Text(group.localizedFilesPreviewText(lang: l10n.activeLanguage))
                         .font(.system(size: 10.5, design: .monospaced))
                         .foregroundStyle(TBTheme.textMuted)
                         .lineLimit(1)
@@ -473,7 +529,7 @@ public struct LiveAccessLogView: View {
                 HStack(spacing: 4) {
                     Image(systemName: "doc.on.doc.fill")
                         .font(.system(size: 9.5))
-                    Text("\(group.events.count) items")
+                    Text(L10n.tr("\(group.events.count) items", "\(group.events.count) poz.", lang: l10n.activeLanguage))
                         .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                         .lineLimit(1)
                 }
@@ -568,7 +624,7 @@ public struct LiveAccessLogView: View {
                     .foregroundStyle(TBTheme.textMuted)
                     .lineLimit(1)
             }
-            .frame(width: 225, alignment: .leading)
+            .frame(width: 235, alignment: .leading)
 
             HStack(spacing: 5) {
                 Image(systemName: "doc.text.fill")
@@ -618,20 +674,22 @@ public struct LiveAccessLogView: View {
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(TBTheme.textPrimary)
                         .lineLimit(1)
-                    Text("pid \(event.actor.pid) · \(event.actor.codeSignature.statusBadge)")
+                    Text("pid \(event.actor.pid) · \(event.actor.codeSignature.localizedStatusBadge(lang: l10n.activeLanguage))")
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundStyle(TBTheme.textMuted)
                         .lineLimit(1)
                 }
             }
-            .frame(width: 225, alignment: .leading)
+            .frame(width: 235, alignment: .leading)
 
             // Verb + Target Summary (matches antitheft.pro `reads Chrome Login Data`)
             HStack(spacing: 5) {
-                Text(event.operation)
+                Text(L10n.localizedOperationVerb(event.operation, lang: l10n.activeLanguage))
                     .font(.system(size: 11.5, design: .monospaced))
                     .foregroundStyle(TBTheme.textSecondary)
-                Text(event.targetSummary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                Text(event.localizedTargetSummary(lang: l10n.activeLanguage))
                     .font(.system(size: 12.5, weight: .bold))
                     .foregroundStyle(TBTheme.textPrimary)
                     .lineLimit(1)
@@ -642,20 +700,21 @@ public struct LiveAccessLogView: View {
             // Inline Quick Controls if Currently Held via SIGSTOP
             if event.isProcessCurrentlyHeld {
                 HStack(spacing: 5) {
-                    Button("Allow") {
+                    Button(L10n.tr("Allow", "Zezwól", lang: l10n.activeLanguage)) {
                         coordinator.allowEvent(event, duration: .once)
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(TBTheme.accent)
                     .controlSize(.mini)
 
-                    Button("Kill") {
+                    Button(L10n.tr("Kill", "Zakończ", lang: l10n.activeLanguage)) {
                         coordinator.denyAndKillEvent(event)
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(TBTheme.critical)
                     .controlSize(.mini)
                 }
+                .fixedSize(horizontal: true, vertical: false)
             }
 
             VerdictChip(verdict: event.verdict)
@@ -666,25 +725,26 @@ public struct LiveAccessLogView: View {
     }
 
     private func forensicInspector(for event: AccessEvent) -> some View {
-        ScrollView {
+        let lang = l10n.activeLanguage
+        return ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 HStack(spacing: 8) {
-                    Text("EVENT FORENSICS")
+                    Text(L10n.tr("EVENT FORENSICS", "ANALIZA ZDARZENIA", lang: lang))
                         .font(.system(size: 10, weight: .bold, design: .monospaced))
                         .tracking(1.0)
                         .foregroundStyle(TBTheme.textMuted)
                         .lineLimit(1)
 
-                    Spacer()
+                    Spacer(minLength: 4)
 
                     // One-click Copy Details button + quick-copy format menu
                     Button {
-                        copyToPasteboard(event.formattedForensicReport(), feedback: "Copied!")
+                        copyToPasteboard(event.formattedForensicReport(lang: lang), feedback: L10n.tr("Copied!", "Skopiowano!", lang: lang))
                     } label: {
                         HStack(spacing: 4) {
                             Image(systemName: copiedFeedbackLabel != nil ? "checkmark" : "doc.on.doc")
                                 .font(.system(size: 9.5, weight: .bold))
-                            Text(copiedFeedbackLabel ?? "Copy")
+                            Text(copiedFeedbackLabel ?? L10n.tr("Copy", "Kopiuj", lang: lang))
                                 .font(.system(size: 10, weight: .bold, design: .monospaced))
                                 .lineLimit(1)
                         }
@@ -705,27 +765,27 @@ public struct LiveAccessLogView: View {
                         )
                     }
                     .buttonStyle(.plain)
-                    .help("Copy formatted forensic report to clipboard")
+                    .help(L10n.tr("Copy formatted forensic report to clipboard", "Kopiuj sformatowany raport analizy do schowka", lang: lang))
 
                     Menu {
-                        Button("Copy Formatted Report") {
-                            copyToPasteboard(event.formattedForensicReport(), feedback: "Copied!")
+                        Button(L10n.tr("Copy Formatted Report", "Kopiuj raport analizy", lang: lang)) {
+                            copyToPasteboard(event.formattedForensicReport(lang: lang), feedback: L10n.tr("Copied!", "Skopiowano!", lang: lang))
                         }
-                        Button("Copy Touched Path") {
-                            copyToPasteboard(event.touchedPath, feedback: "Copied Path")
+                        Button(L10n.tr("Copy Touched Path", "Kopiuj ścieżkę zasobu", lang: lang)) {
+                            copyToPasteboard(event.touchedPath, feedback: L10n.tr("Copied!", "Skopiowano!", lang: lang))
                         }
                         if !event.actor.arguments.isEmpty {
-                            Button("Copy Command Line") {
-                                copyToPasteboard(event.actor.commandLineDisplay, feedback: "Copied Cmd")
+                            Button(L10n.tr("Copy Command Line", "Kopiuj wiersz poleceń", lang: lang)) {
+                                copyToPasteboard(event.actor.commandLineDisplay, feedback: L10n.tr("Copied!", "Skopiowano!", lang: lang))
                             }
                         }
-                        Button("Copy Executable Path") {
-                            copyToPasteboard(event.actor.executablePath, feedback: "Copied Exec")
+                        Button(L10n.tr("Copy Executable Path", "Kopiuj ścieżkę pliku wyk.", lang: lang)) {
+                            copyToPasteboard(event.actor.executablePath, feedback: L10n.tr("Copied!", "Skopiowano!", lang: lang))
                         }
                         if let json = event.singleEventJSONString() {
                             Divider()
-                            Button("Copy Raw Event JSON") {
-                                copyToPasteboard(json, feedback: "Copied JSON")
+                            Button(L10n.tr("Copy Raw Event JSON", "Kopiuj surowe JSON zdarzenia", lang: lang)) {
+                                copyToPasteboard(json, feedback: L10n.tr("Copied!", "Skopiowano!", lang: lang))
                             }
                         }
                     } label: {
@@ -735,12 +795,12 @@ public struct LiveAccessLogView: View {
                     }
                     .menuStyle(.borderlessButton)
                     .fixedSize()
-                    .help("More copy options")
+                    .help(L10n.tr("More copy options", "Więcej opcji kopiowania", lang: lang))
 
                     VerdictChip(verdict: event.verdict)
                 }
 
-                Text(event.alertHeadline)
+                Text(event.localizedAlertHeadline(lang: lang))
                     .font(.system(size: 14, weight: .bold))
                     .foregroundStyle(TBTheme.textPrimary)
                     .textSelection(.enabled)
@@ -751,7 +811,7 @@ public struct LiveAccessLogView: View {
                     .textSelection(.enabled)
 
                 if let note = event.resolutionNote {
-                    Text(note)
+                    Text(L10n.localizedResolutionNote(note, lang: lang))
                         .font(.system(size: 11, weight: .semibold, design: .monospaced))
                         .foregroundStyle(TBTheme.good)
                         .textSelection(.enabled)
@@ -765,8 +825,9 @@ public struct LiveAccessLogView: View {
                         Button {
                             coordinator.allowEvent(event, duration: .once)
                         } label: {
-                            Label("Allow Once & Resume (SIGCONT)", systemImage: "play.fill")
+                            Label(L10n.tr("Allow Once & Resume (SIGCONT)", "Zezwól raz i wznów (SIGCONT)", lang: lang), systemImage: "play.fill")
                                 .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                .lineLimit(1)
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.borderedProminent)
@@ -775,8 +836,9 @@ public struct LiveAccessLogView: View {
                         Button {
                             coordinator.allowEvent(event, duration: .fiveMinutes)
                         } label: {
-                            Label("Allow 5m & Resume", systemImage: "clock.badge.checkmark")
+                            Label(L10n.tr("Allow 5m & Resume", "Zezwól na 5 min i wznów", lang: lang), systemImage: "clock.badge.checkmark")
                                 .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                .lineLimit(1)
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.bordered)
@@ -784,8 +846,9 @@ public struct LiveAccessLogView: View {
                         Button {
                             coordinator.denyAndKillEvent(event, createPermanentBlockRule: false)
                         } label: {
-                            Label("Deny & Terminate (SIGKILL)", systemImage: "xmark.octagon.fill")
+                            Label(L10n.tr("Deny & Terminate (SIGKILL)", "Odrzuć i zakończ (SIGKILL)", lang: lang), systemImage: "xmark.octagon.fill")
                                 .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                .lineLimit(1)
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.borderedProminent)
@@ -795,20 +858,23 @@ public struct LiveAccessLogView: View {
 
                 Divider().overlay(TBTheme.hairline)
 
-                inspectorField("VAULT", "\(event.vaultName) (\(event.vaultCategory.rawValue))")
-                inspectorField("TOUCHED PATH", event.touchedPath)
-                inspectorField("DETECTION LAYER", event.detectionLayer)
-                inspectorField("THREAT CLASS", event.threatKind.rawValue)
+                inspectorField(
+                    L10n.tr("VAULT", "SEJF", lang: lang),
+                    "\(event.localizedVaultDisplayName(lang: lang)) (\(event.vaultCategory.localizedTitle(lang: lang)))"
+                )
+                inspectorField(L10n.tr("TOUCHED PATH", "ŚCIEŻKA ZASOBU", lang: lang), event.touchedPath)
+                inspectorField(L10n.tr("DETECTION LAYER", "WARSTWA DETEKCJI", lang: lang), event.detectionLayer)
+                inspectorField(L10n.tr("THREAT CLASS", "KLASA ZAGROŻENIA", lang: lang), event.threatKind.localizedTitle(lang: lang))
 
                 Divider().overlay(TBTheme.hairline)
 
-                inspectorField("PROCESS", "\(event.actor.processName) (PID \(event.actor.pid), PPID \(event.actor.ppid))")
-                inspectorField("EXECUTABLE", event.actor.executablePath)
-                inspectorField("PROCESS TREE", event.actor.displayChain)
+                inspectorField(L10n.tr("PROCESS", "PROCES", lang: lang), "\(event.actor.processName) (PID \(event.actor.pid), PPID \(event.actor.ppid))")
+                inspectorField(L10n.tr("EXECUTABLE", "PLIK WYKONYWALNY", lang: lang), event.actor.executablePath)
+                inspectorField(L10n.tr("PROCESS TREE", "DRZEWO PROCESÓW", lang: lang), event.actor.displayChain)
                 if !event.actor.arguments.isEmpty {
-                    inspectorField("COMMAND LINE", event.actor.commandLineDisplay)
+                    inspectorField(L10n.tr("COMMAND LINE", "WIERSZ POLECEŃ", lang: lang), event.actor.commandLineDisplay)
                 }
-                inspectorField("CODE SIGNATURE", event.actor.codeSignature.statusBadge)
+                inspectorField(L10n.tr("CODE SIGNATURE", "PODPIS KODU", lang: lang), event.actor.codeSignature.localizedStatusBadge(lang: lang))
                 if let bundle = event.actor.codeSignature.bundleID {
                     inspectorField("BUNDLE ID", bundle)
                 }
@@ -816,7 +882,7 @@ public struct LiveAccessLogView: View {
                     inspectorField("TEAM ID", team)
                 }
                 if !event.actor.suspiciousFlags.isEmpty {
-                    inspectorField("INJECTION FLAGS", event.actor.suspiciousFlags.joined(separator: ", "))
+                    inspectorField(L10n.tr("INJECTION FLAGS", "FLAGI WSTRZYKIWANIA", lang: lang), event.actor.suspiciousFlags.joined(separator: ", "))
                 }
             }
             .padding(16)
@@ -832,14 +898,14 @@ public struct LiveAccessLogView: View {
                     .foregroundStyle(TBTheme.textMuted)
                 Spacer()
                 Button {
-                    copyToPasteboard(value, feedback: "Copied")
+                    copyToPasteboard(value, feedback: L10n.tr("Copied!", "Skopiowano!", lang: l10n.activeLanguage))
                 } label: {
                     Image(systemName: "doc.on.doc")
                         .font(.system(size: 9))
                         .foregroundStyle(TBTheme.textMuted)
                 }
                 .buttonStyle(.plain)
-                .help("Copy \(label.lowercased())")
+                .help(L10n.tr("Copy \(label.lowercased())", "Kopiuj: \(label.lowercased())", lang: l10n.activeLanguage))
             }
             Text(value)
                 .font(.system(size: 11, design: .monospaced))
@@ -849,14 +915,21 @@ public struct LiveAccessLogView: View {
     }
 
     private var emptyFeedPlaceholder: some View {
-        VStack(spacing: 12) {
+        let lang = l10n.activeLanguage
+        return VStack(spacing: 12) {
             Image(systemName: "shield.lefthalf.filled.badge.checkmark")
                 .font(.system(size: 36))
                 .foregroundStyle(TBTheme.accent.opacity(0.8))
-            Text("Live Guard Active — No Matching Events Yet")
+            Text(L10n.tr("Live Guard Active — No Matching Events Yet", "Ochrona na żywo aktywna — brak pasujących zdarzeń", lang: lang))
                 .font(.system(size: 15, weight: .bold))
                 .foregroundStyle(TBTheme.textPrimary)
-            Text("Monitoring Safari, Firefox, Chrome, 1Password, Proton Pass, macOS Keychain,\nand ~/.ssh, ~/.aws, ~/.s3cfg, ~/.azure, ~/.kube, ~/.gnupg, registry tokens in real time.")
+            Text(
+                L10n.tr(
+                    "Monitoring Safari, Firefox, Chrome, 1Password, Proton Pass, macOS Keychain,\nand ~/.ssh, ~/.aws, ~/.s3cfg, ~/.azure, ~/.kube, ~/.gnupg, registry tokens in real time.",
+                    "Monitorowanie Safari, Firefox, Chrome, 1Password, Proton Pass, Pęku kluczy macOS\noraz ~/.ssh, ~/.aws, ~/.s3cfg, ~/.azure, ~/.kube, ~/.gnupg i tokenów w czasie rzeczywistym.",
+                    lang: lang
+                )
+            )
                 .font(.system(size: 12, design: .monospaced))
                 .foregroundStyle(TBTheme.textSecondary)
                 .multilineTextAlignment(.center)
@@ -864,8 +937,9 @@ public struct LiveAccessLogView: View {
             Button {
                 coordinator.runLiveProtectionSelfTest()
             } label: {
-                Label("Run Benign Attack Simulation", systemImage: "bolt.shield.fill")
+                Label(L10n.tr("Run Benign Attack Simulation", "Uruchom bezpieczną symulację ataku", lang: lang), systemImage: "bolt.shield.fill")
                     .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    .lineLimit(1)
             }
             .buttonStyle(.borderedProminent)
             .tint(TBTheme.accent)

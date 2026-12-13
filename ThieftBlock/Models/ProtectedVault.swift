@@ -18,6 +18,17 @@ public enum VaultCategory: String, Codable, CaseIterable, Identifiable, Sendable
         case .custom: return "lock.doc.fill"
         }
     }
+
+    public func localizedTitle(lang: ResolvedLanguage = L10n.current) -> String {
+        guard lang == .polish else { return rawValue }
+        switch self {
+        case .browser: return "Przeglądarki"
+        case .passwordManager: return "Menedżery haseł i Pęk kluczy"
+        case .shellCredential: return "Sekrety powłoki i chmury"
+        case .canaryTrap: return "Pułapki Canary"
+        case .custom: return "Własne sekrety"
+        }
+    }
 }
 
 public enum VaultProtectionMode: String, Codable, CaseIterable, Identifiable, Sendable {
@@ -34,6 +45,36 @@ public enum VaultProtectionMode: String, Codable, CaseIterable, Identifiable, Se
         case .strictStop: return "Strict"
         case .watchOnly: return "Watched"
         case .disabled: return "Off"
+        }
+    }
+
+    public func localizedTitle(lang: ResolvedLanguage = L10n.current) -> String {
+        guard lang == .polish else { return rawValue }
+        switch self {
+        case .armedHold: return "Uzbrojony (wstrzymaj i pytaj)"
+        case .strictStop: return "Ścisły (auto-blokada)"
+        case .watchOnly: return "Tylko nadzór"
+        case .disabled: return "Wyłączony"
+        }
+    }
+
+    public func localizedTopBarTitle(lang: ResolvedLanguage = L10n.current) -> String {
+        guard lang == .polish else { return rawValue }
+        switch self {
+        case .armedHold: return "Uzbrojony (pytaj)"
+        case .strictStop: return "Ścisły (blokuj)"
+        case .watchOnly: return "Tylko nadzór"
+        case .disabled: return "Wyłączony"
+        }
+    }
+
+    public func localizedShortLabel(lang: ResolvedLanguage = L10n.current) -> String {
+        guard lang == .polish else { return shortLabel }
+        switch self {
+        case .armedHold: return "Uzbrojony"
+        case .strictStop: return "Ścisły"
+        case .watchOnly: return "Nadzór"
+        case .disabled: return "Wył."
         }
     }
 }

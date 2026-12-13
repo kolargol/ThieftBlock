@@ -1,0 +1,326 @@
+import Combine
+import Foundation
+
+public enum ResolvedLanguage: String, Codable, CaseIterable, Equatable, Sendable {
+    case english = "en"
+    case polish = "pl"
+
+    public var nativeDisplayName: String {
+        switch self {
+        case .english: return "English"
+        case .polish: return "Polski"
+        }
+    }
+}
+
+public enum AppLanguage: String, Codable, CaseIterable, Identifiable, Equatable, Sendable {
+    case system = "system"
+    case english = "en"
+    case polish = "pl"
+
+    public var id: String { rawValue }
+
+    public func resolved(preferredLanguages: [String] = LocalizationManager.macOSPreferredLanguages()) -> ResolvedLanguage {
+        switch self {
+        case .system:
+            return LocalizationManager.detectSystemLanguage(preferredLanguages: preferredLanguages)
+        case .english:
+            return .english
+        case .polish:
+            return .polish
+        }
+    }
+
+    public func pickerTitle(in activeLanguage: ResolvedLanguage, systemDetected: ResolvedLanguage = LocalizationManager.detectSystemLanguage()) -> String {
+        switch self {
+        case .system:
+            switch activeLanguage {
+            case .english:
+                return "Automatic (macOS — \(systemDetected.nativeDisplayName))"
+            case .polish:
+                return "Automatyczny (macOS — \(systemDetected.nativeDisplayName))"
+            }
+        case .english:
+            return "English"
+        case .polish:
+            return "Polski"
+        }
+    }
+}
+
+public final class LocalizationManager: ObservableObject, @unchecked Sendable {
+    public static let shared = LocalizationManager()
+
+    private let lock = NSLock()
+    private var storedPreference: AppLanguage
+    private var storedResolved: ResolvedLanguage
+
+    @Published public private(set) var languagePreference: AppLanguage
+    @Published public private(set) var activeLanguage: ResolvedLanguage
+
+    public init(
+        initialPreference: AppLanguage = .system,
+        preferredLanguages: [String] = LocalizationManager.macOSPreferredLanguages()
+    ) {
+        let resolved = initialPreference.resolved(preferredLanguages: preferredLanguages)
+        self.storedPreference = initialPreference
+        self.storedResolved = resolved
+        self.languagePreference = initialPreference
+        self.activeLanguage = resolved
+    }
+
+    public var resolvedLanguage: ResolvedLanguage {
+        lock.lock()
+        defer { lock.unlock() }
+        return storedResolved
+    }
+
+    public var preference: AppLanguage {
+        lock.lock()
+        defer { lock.unlock() }
+        return storedPreference
+    }
+
+    public func setPreference(
+        _ newPreference: AppLanguage,
+        preferredLanguages: [String] = LocalizationManager.macOSPreferredLanguages()
+    ) {
+        let newResolved = newPreference.resolved(preferredLanguages: preferredLanguages)
+        lock.lock()
+        let changed = (storedPreference != newPreference) || (storedResolved != newResolved)
+        storedPreference = newPreference
+        storedResolved = newResolved
+        lock.unlock()
+
+        guard changed else { return }
+        if Thread.isMainThread {
+            self.languagePreference = newPreference
+            self.activeLanguage = newResolved
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.languagePreference = newPreference
+                self?.activeLanguage = newResolved
+            }
+        }
+    }
+
+    /// Reads the ordered macOS preferred languages list (System Settings › General › Language & Region).
+    public static func macOSPreferredLanguages() -> [String] {
+        if let globalLangs = CFPreferencesCopyAppValue("AppleLanguages" as CFString, kCFPreferencesAnyApplication) as? [String],
+           !globalLangs.isEmpty {
+            return globalLangs
+        }
+        return Locale.preferredLanguages
+    }
+
+    /// Resolves the highest-priority supported interface language (`pl` vs `en`) from macOS preferred languages.
+    public static func detectSystemLanguage(
+        preferredLanguages: [String] = macOSPreferredLanguages()
+    ) -> ResolvedLanguage {
+        for raw in preferredLanguages {
+            let tag = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if tag == "pl" || tag.hasPrefix("pl-") || tag.hasPrefix("pl_") {
+                return .polish
+            }
+            if tag == "en" || tag.hasPrefix("en-") || tag.hasPrefix("en_") {
+                return .english
+            }
+        }
+        return .english
+    }
+}
+
+// MARK: - Concise Translation & Polish Pluralization Helper
+
+public enum L10n {
+    @inline(__always)
+    public static var current: ResolvedLanguage {
+        LocalizationManager.shared.resolvedLanguage
+    }
+
+    @inline(__always)
+    public static var isPolish: Bool {
+        current == .polish
+    }
+
+    @inline(__always)
+    public static func tr(_ en: String, _ pl: String, lang: ResolvedLanguage = LocalizationManager.shared.resolvedLanguage) -> String {
+        lang == .polish ? pl : en
+    }
+
+    /// Standard Polish 3-form grammatical pluralization (`1 proces`, `2-4 procesy`, `5+ procesów`).
+    public static func polishPlural(_ count: Int, one: String, few: String, many: String) -> String {
+        let n = abs(count)
+        if n == 1 {
+            return one
+        }
+        let mod10 = n % 10
+        let mod100 = n % 100
+        if (2...4).contains(mod10) && !(12...14).contains(mod100) {
+            return few
+        }
+        return many
+    }
+
+    public static func localizedOperationVerb(_ rawOperation: String, lang: ResolvedLanguage = current) -> String {
+        guard lang == .polish else { return rawOperation }
+        switch rawOperation.lowercased() {
+        case "reads": return "odczytuje"
+        case "opens": return "otwiera"
+        case "writes", "modifies": return "modyfikuje"
+        case "scripts", "executes": return "wykonuje"
+        case "queries": return "odpytuje"
+        case "connects": return "łączy z"
+        case "exports": return "eksportuje"
+        case "scrapes": return "przechwytuje"
+        default: return rawOperation
+        }
+    }
+
+    public static func localizedVaultName(id: String, fallbackName: String, lang: ResolvedLanguage = current) -> String {
+        guard lang == .polish else { return fallbackName }
+        switch id {
+        case "pm.keychain":
+            return "Pęk kluczy macOS"
+        case "pm.applenotes":
+            return "Notatki Apple"
+        case "system.messages":
+            return "Wiadomości macOS i kody 2FA"
+        case "shell.ssh":
+            return "Klucze SSH (.ssh)"
+        case "shell.aws":
+            return "Poświadczenia AWS i S3 (.aws / .s3cfg)"
+        case "shell.azure":
+            return "Azure CLI (.azure)"
+        case "shell.cloudkube":
+            return "Kubernetes i GCloud (.kube / gcloud)"
+        case "shell.gnupg":
+            return "Klucze GnuPG (.gnupg)"
+        case "shell.tokens":
+            return "Tokeny rejestrów i Git (.npmrc / .netrc / gh)"
+        case "shell.history":
+            return "Historia poleceń powłoki (.zsh_history / .bash_history)"
+        case "canary.honeypot":
+            return "Pułapka Canary (Honeypot)"
+        default:
+            return fallbackName
+        }
+    }
+
+    public static func localizedVaultVendor(_ rawVendor: String, lang: ResolvedLanguage = current) -> String {
+        guard lang == .polish else { return rawVendor }
+        switch rawVendor {
+        case "Apple System Vault": return "Sejf systemowy Apple"
+        case "Cloud Infrastructure": return "Infrastruktura chmurowa"
+        case "Developer Registries": return "Rejestry deweloperskie"
+        case "Interactive Shells": return "Powłoki interaktywne"
+        case "ThieftBlock Decoy Sensor": return "Sensor-pułapka ThieftBlock"
+        case "Custom Secret Path": return "Własna ścieżka sekretu"
+        default: return rawVendor
+        }
+    }
+
+    public static func localizedPersistenceLocationType(_ rawType: String, lang: ResolvedLanguage = current) -> String {
+        guard lang == .polish else { return rawType }
+        switch rawType {
+        case "User LaunchAgent": return "LaunchAgent użytkownika"
+        case "System LaunchAgent": return "LaunchAgent systemowy"
+        case "Shell Profile": return "Profil powłoki"
+        default: return rawType
+        }
+    }
+
+    public static func localizedResolutionNote(_ note: String, lang: ResolvedLanguage = current) -> String {
+        guard lang == .polish else { return note }
+        if note.hasPrefix("Allowed (") && note.hasSuffix(") — process resumed (SIGCONT)") {
+            let inner = note
+                .replacingOccurrences(of: "Allowed (", with: "")
+                .replacingOccurrences(of: ") — process resumed (SIGCONT)", with: "")
+            let localizedDur = RuleDuration(rawValue: inner)?.localizedTitle(lang: lang) ?? inner
+            return "Dozwolono (\(localizedDur)) — proces wznowiony (SIGCONT)"
+        }
+        if note.hasPrefix("Allowed (") && note.hasSuffix(") — rule added") {
+            let inner = note
+                .replacingOccurrences(of: "Allowed (", with: "")
+                .replacingOccurrences(of: ") — rule added", with: "")
+            let localizedDur = RuleDuration(rawValue: inner)?.localizedTitle(lang: lang) ?? inner
+            return "Dozwolono (\(localizedDur)) — dodano regułę"
+        }
+        switch note {
+        case "Denied & terminated (SIGKILL)":
+            return "Odrzucono i zakończono (SIGKILL)"
+        case "Denied & permanently blocked (SIGKILL)":
+            return "Odrzucono i trwale zablokowano (SIGKILL)"
+        case "Process exited before SIGSTOP landed":
+            return "Proces zakończył się przed zatrzymaniem SIGSTOP"
+        default:
+            return note
+        }
+    }
+
+    public static func localizedCredentialAuditLabel(id: String, fallback: String, lang: ResolvedLanguage = current) -> String {
+        guard lang == .polish else { return fallback }
+        switch id {
+        case "ssh.dir": return "Katalog SSH (~/.ssh)"
+        case "ssh.id_ed25519": return "Klucz prywatny SSH Ed25519"
+        case "ssh.id_rsa": return "Klucz prywatny SSH RSA"
+        case "ssh.authorized_keys": return "Zaufane klucze SSH (~/.ssh/authorized_keys)"
+        case "ssh.config": return "Konfiguracja klienta SSH"
+        case "aws.dir": return "Katalog AWS (~/.aws)"
+        case "aws.credentials": return "Plik poświadczeń AWS"
+        case "s3cfg": return "Poświadczenia S3cmd (~/.s3cfg)"
+        case "azure.dir": return "Katalog Azure CLI (~/.azure)"
+        case "gnupg.dir": return "Pęk kluczy GnuPG (~/.gnupg)"
+        case "kube.config": return "Konfiguracja Kubernetes (~/.kube/config)"
+        case "npmrc": return "Tokeny rejestru npm (~/.npmrc)"
+        case "netrc": return "Poświadczenia Netrc (~/.netrc)"
+        case "gitcred": return "Tekstowe poświadczenia Git (~/.git-credentials)"
+        case "gitconfig": return "Globalna konfiguracja Git (~/.gitconfig)"
+        case "pgpass": return "Hasła PostgreSQL (~/.pgpass)"
+        case "mycnf": return "Konfiguracja klienta MySQL (~/.my.cnf)"
+        default: return fallback
+        }
+    }
+
+    public static func localizedCredentialRecommendation(_ raw: String, lang: ResolvedLanguage = current) -> String {
+        guard lang == .polish else { return raw }
+        if raw.hasPrefix("Locked to owner only (") {
+            return raw.replacingOccurrences(of: "Locked to owner only (", with: "Dostęp wyłącznie dla właściciela (")
+        }
+        if raw == "Not present on disk" {
+            return "Brak pliku na dysku"
+        }
+        return raw
+            .replacingOccurrences(of: "Group/world readable", with: "Odczyt dla grupy/innych")
+            .replacingOccurrences(of: "— harden to", with: "— ustaw")
+            .replacingOccurrences(of: "Suspicious hardlink count", with: "Podejrzana liczba dowiązań twardych")
+            .replacingOccurrences(of: "— possible hardlink alias bypass", with: "— możliwe obejście dowiązaniem")
+            .replacingOccurrences(of: "SSH config defines ProxyCommand/LocalCommand execution hook", with: "Konfiguracja SSH definiuje hook ProxyCommand/LocalCommand")
+            .replacingOccurrences(of: "SSH config enables ForwardAgent yes (risk of remote agent socket hijacking)", with: "Konfiguracja SSH włącza ForwardAgent yes (ryzyko przejęcia agenta)")
+            .replacingOccurrences(of: "authorized_keys contains forced command=/environment= execution option", with: "authorized_keys zawiera wymuszoną opcję command=/environment=")
+            .replacingOccurrences(of: "Git config defines suspicious credential.helper / hooksPath / fsmonitor execution hook", with: "Konfiguracja Git definiuje podejrzany hook credential.helper / hooksPath / fsmonitor")
+    }
+
+    public static func localizedIdentityIssue(_ raw: String, lang: ResolvedLanguage = current) -> String {
+        guard lang == .polish else { return raw }
+        switch raw {
+        case "Application bundle has no code signature.":
+            return "Pakiet aplikacji nie posiada podpisu kryptograficznego."
+        case "Cryptographic code signature check failed (binary or framework modified).":
+            return "Weryfikacja podpisu kodu nie powiodła się (plik binarny lub biblioteka zmodyfikowana)."
+        case "Signed with ad-hoc local identity instead of vendor certificate.":
+            return "Podpisano lokalnym podpisem ad-hoc zamiast certyfikatem producenta."
+        case "Expected an Apple-signed platform application.":
+            return "Oczekiwano aplikacji systemowej podpisanej przez Apple."
+        case "Missing Apple Developer Team ID on third-party vault application.":
+            return "Brak identyfikatora Apple Developer Team ID w aplikacji sejfu."
+        default:
+            if raw.hasPrefix("Team ID mismatch: found ") {
+                return raw
+                    .replacingOccurrences(of: "Team ID mismatch: found ", with: "Niezgodny Team ID: wykryto ")
+                    .replacingOccurrences(of: ", expected ", with: ", oczekiwano ")
+            }
+            return raw
+        }
+    }
+}

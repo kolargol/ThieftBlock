@@ -535,10 +535,16 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         var prefixes: [String] = []
         var discreteFiles: [String] = []
         let fm = FileManager.default
+        let realUserHome = PolicyEngine.normalizePath(fm.homeDirectoryForCurrentUser.path, homeDirectory: "/")
+        let normalizedActiveHome = PolicyEngine.normalizePath(homeDirectory, homeDirectory: "/")
+        let isHermeticSandboxHome = (normalizedActiveHome != realUserHome)
 
         for vault in vaults where vault.mode != .disabled {
             for resolved in vault.resolvedPaths(homeDirectory: homeDirectory) {
                 let norm = PolicyEngine.normalizePath(resolved, homeDirectory: homeDirectory)
+                if isHermeticSandboxHome && !PolicyEngine.pathMatchesVaultPrefix(norm, vaultPrefix: normalizedActiveHome) {
+                    continue
+                }
                 if !prefixes.contains(norm) {
                     prefixes.append(norm)
                 }

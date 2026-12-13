@@ -4,39 +4,54 @@ import SwiftUI
 
 public struct RulesAndSettingsView: View {
     @ObservedObject var coordinator: ProtectionCoordinator
+    @ObservedObject private var l10n = LocalizationManager.shared
 
     public init(coordinator: ProtectionCoordinator) {
         self.coordinator = coordinator
     }
 
     public var body: some View {
-        ScrollView {
+        let lang = l10n.activeLanguage
+        return ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Rules & macOS Security Engine")
+                    Text(L10n.tr("Rules & macOS Security Engine", "Reguły i silnik bezpieczeństwa macOS", lang: lang))
                         .font(.system(size: 23, weight: .bold))
                         .foregroundStyle(TBTheme.textPrimary)
-                    Text("Manage trust exceptions, macOS EndpointSecurity / VNode / libproc hooks, and tray startup behavior")
+                        .lineLimit(1)
+                    Text(
+                        L10n.tr(
+                            "Manage trust exceptions, macOS EndpointSecurity / VNode / libproc hooks, language, and tray startup behavior",
+                            "Zarządzaj wyjątkami zaufania, modułami EndpointSecurity / VNode / libproc, językiem interfejsu i autostartem",
+                            lang: lang
+                        )
+                    )
                         .font(.system(size: 12, design: .monospaced))
                         .foregroundStyle(TBTheme.textSecondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.9)
                 }
 
                 // 1. macOS Native Defense Engine Status
-                engineLayersCard
+                engineLayersCard(lang: lang)
 
-                // 2. Global Protection Mode & Tray Preferences
-                preferencesCard
+                // 2. Global Protection Mode, Language & Tray Preferences
+                preferencesCard(lang: lang)
 
                 // 3. Active User Trust & Deny Rules
-                trustRulesCard
+                trustRulesCard(lang: lang)
             }
             .padding(24)
         }
     }
 
-    private var engineLayersCard: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("MACOS NATIVE PROTECTION LAYERS")
+    private func engineLayersCard(lang: ResolvedLanguage) -> some View {
+        let activeOrPausedBadge = coordinator.globalMode == .disabled
+            ? L10n.tr("PAUSED", "WSTRZYMANY", lang: lang)
+            : L10n.tr("ACTIVE", "AKTYWNY", lang: lang)
+
+        return VStack(alignment: .leading, spacing: 14) {
+            Text(L10n.tr("MACOS NATIVE PROTECTION LAYERS", "NATYWNE WARSTWY OCHRONY MACOS", lang: lang))
                 .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                 .tracking(1.0)
                 .foregroundStyle(TBTheme.textMuted)
@@ -44,35 +59,61 @@ public struct RulesAndSettingsView: View {
             layerRow(
                 icon: "cpu.fill",
                 title: "Apple EndpointSecurity Framework (ES_EVENT_TYPE_AUTH_OPEN)",
-                detail: coordinator.endpointSecurityStatus.displayTitle,
-                badge: coordinator.endpointSecurityStatus.isKernelBlockingActive ? "KERNEL PRE-OPEN" : "READY",
+                detail: coordinator.endpointSecurityStatus.localizedDisplayTitle(lang: lang),
+                badge: coordinator.endpointSecurityStatus.isKernelBlockingActive
+                    ? L10n.tr("KERNEL PRE-OPEN", "BLOKADA JĄDRA", lang: lang)
+                    : L10n.tr("READY", "GOTOWY", lang: lang),
                 tint: coordinator.endpointSecurityStatus.isKernelBlockingActive ? TBTheme.good : TBTheme.accent
             )
             Divider().overlay(TBTheme.hairline)
 
             layerRow(
                 icon: "terminal.fill",
-                title: "XNU EVFILT_PROC Fork/Exec + Script & Symlink Analyzer + APFS Atime Sentinel",
-                detail: "Intercepts sub-millisecond shell commands (cat ~/.ssh/key), scripts, symlinks & builtin redirections",
-                badge: coordinator.globalMode == .disabled ? "PAUSED" : "ACTIVE",
+                title: L10n.tr(
+                    "XNU EVFILT_PROC Fork/Exec + Script & Symlink Analyzer + APFS Atime Sentinel",
+                    "XNU EVFILT_PROC Fork/Exec + Analizator skryptów i dowiązań + Strażnik APFS Atime",
+                    lang: lang
+                ),
+                detail: L10n.tr(
+                    "Intercepts sub-millisecond shell commands (cat ~/.ssh/key), scripts, symlinks & builtin redirections",
+                    "Przechwytuje submilisekundowe polecenia powłoki (cat ~/.ssh/key), skrypty, dowiązania i przekierowania",
+                    lang: lang
+                ),
+                badge: activeOrPausedBadge,
                 tint: coordinator.globalMode == .disabled ? TBTheme.textMuted : TBTheme.good
             )
             Divider().overlay(TBTheme.hairline)
 
             layerRow(
                 icon: "waveform.path.ecg.rectangle.fill",
-                title: "Darwin VNode kqueue + libproc FD & CLI Inspector",
-                detail: "Real-time EVFILT_VNODE watchers + proc_pidfdinfo vnode attribution + security/osascript CLI guard",
-                badge: coordinator.globalMode == .disabled ? "PAUSED" : "ACTIVE",
+                title: L10n.tr(
+                    "Darwin VNode kqueue + libproc FD & CLI Inspector",
+                    "Darwin VNode kqueue + Inspektor deskryptorów libproc, CLI i SSH_AUTH_SOCK",
+                    lang: lang
+                ),
+                detail: L10n.tr(
+                    "Real-time EVFILT_VNODE watchers + proc_pidfdinfo vnode attribution + security/osascript CLI guard",
+                    "Czujki EVFILT_VNODE w czasie rzeczywistym + atrybucja proc_pidfdinfo + strażnik CLI security/osascript/ssh",
+                    lang: lang
+                ),
+                badge: activeOrPausedBadge,
                 tint: coordinator.globalMode == .disabled ? TBTheme.textMuted : TBTheme.good
             )
             Divider().overlay(TBTheme.hairline)
 
             layerRow(
                 icon: "pause.circle.fill",
-                title: "POSIX SIGSTOP Process Hold & SIGCONT / SIGKILL Gate",
-                detail: "Freezes unauthorized user processes immediately on detection until you click ALLOW or DENY",
-                badge: "ARMED",
+                title: L10n.tr(
+                    "POSIX SIGSTOP Process Hold & SIGCONT / SIGKILL Gate",
+                    "Bramka wstrzymywania procesów POSIX SIGSTOP oraz SIGCONT / SIGKILL",
+                    lang: lang
+                ),
+                detail: L10n.tr(
+                    "Freezes unauthorized user processes immediately on detection until you click ALLOW or DENY",
+                    "Natychmiast zamraża nieautoryzowane procesy po wykryciu do czasu kliknięcia ZEZWÓL lub ODRZUĆ",
+                    lang: lang
+                ),
+                badge: L10n.tr("ARMED", "UZBROJONY", lang: lang),
                 tint: TBTheme.good
             )
             Divider().overlay(TBTheme.hairline)
@@ -84,12 +125,22 @@ public struct RulesAndSettingsView: View {
                     .frame(width: 28)
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("macOS Full Disk Access (TCC Permission)")
+                    Text(L10n.tr("macOS Full Disk Access (TCC Permission)", "Pełny dostęp do dysku macOS (uprawnienie TCC)", lang: lang))
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(TBTheme.textPrimary)
-                    Text(coordinator.hasFullDiskAccess
-                         ? "Granted — Safari & TCC-protected container vaults are directly observable."
-                         : "Recommended for monitoring ~/Library/Safari and sandboxed password manager containers.")
+                    Text(
+                        coordinator.hasFullDiskAccess
+                            ? L10n.tr(
+                                "Granted — Safari & TCC-protected container vaults are directly observable.",
+                                "Przyznano — sejfy Safari i kontenery chronione przez TCC są bezpośrednio monitorowane.",
+                                lang: lang
+                            )
+                            : L10n.tr(
+                                "Recommended for monitoring ~/Library/Safari and sandboxed password manager containers.",
+                                "Zalecane do monitorowania ~/Library/Safari oraz kontenerów menedżerów haseł.",
+                                lang: lang
+                            )
+                    )
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(TBTheme.textSecondary)
                 }
@@ -97,16 +148,19 @@ public struct RulesAndSettingsView: View {
                 Spacer()
 
                 if !coordinator.hasFullDiskAccess {
-                    Button("Open Privacy Settings") {
+                    Button(L10n.tr("Open Privacy Settings", "Otwórz ustawienia prywatności", lang: lang)) {
                         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
                             NSWorkspace.shared.open(url)
                         }
                     }
                     .buttonStyle(.bordered)
+                    .fixedSize(horizontal: true, vertical: false)
                 } else {
-                    Text("GRANTED")
+                    Text(L10n.tr("GRANTED", "PRZYZNANO", lang: lang))
                         .font(.system(size: 10, weight: .bold, design: .monospaced))
                         .foregroundStyle(TBTheme.good)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
             }
         }
@@ -135,25 +189,64 @@ public struct RulesAndSettingsView: View {
             Text(badge)
                 .font(.system(size: 10, weight: .bold, design: .monospaced))
                 .foregroundStyle(tint)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
                 .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 6))
         }
     }
 
-    private var preferencesCard: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("TRAY & ENFORCEMENT PREFERENCES")
+    private func preferencesCard(lang: ResolvedLanguage) -> some View {
+        let systemDetected = LocalizationManager.detectSystemLanguage()
+
+        return VStack(alignment: .leading, spacing: 14) {
+            Text(L10n.tr("TRAY, LANGUAGE & ENFORCEMENT PREFERENCES", "PREFERENCJE ZASOBNIKA, JĘZYKA I OCHRONY", lang: lang))
                 .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                 .tracking(1.0)
                 .foregroundStyle(TBTheme.textMuted)
 
-            HStack {
+            // Interface Language Selector (defaults to Automatic macOS System Language)
+            HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Default Enforcement Policy")
+                    Text(L10n.tr("Interface Language", "Język interfejsu", lang: lang))
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(TBTheme.textPrimary)
-                    Text("Armed freezes unauthorized readers with SIGSTOP and prompts you; Strict kills immediately.")
+                    Text(
+                        L10n.tr(
+                            "Automatically follows your macOS language by default, or lets you pin English or Polish.",
+                            "Domyślnie dopasowuje się automatycznie do języka systemu macOS lub pozwala wybrać Polski / English.",
+                            lang: lang
+                        )
+                    )
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(TBTheme.textSecondary)
+                }
+                Spacer()
+                Picker("", selection: $coordinator.appLanguage) {
+                    ForEach(AppLanguage.allCases) { option in
+                        Text(option.pickerTitle(in: lang, systemDetected: systemDetected))
+                            .tag(option)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 265)
+            }
+
+            Divider().overlay(TBTheme.hairline)
+
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(L10n.tr("Default Enforcement Policy", "Domyślny tryb egzekwowania ochrony", lang: lang))
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(TBTheme.textPrimary)
+                    Text(
+                        L10n.tr(
+                            "Armed freezes unauthorized readers with SIGSTOP and prompts you; Strict kills immediately.",
+                            "Uzbrojony zamraża obce procesy sygnałem SIGSTOP i pyta o decyzję; Ścisły kończy je natychmiast.",
+                            lang: lang
+                        )
+                    )
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(TBTheme.textSecondary)
                 }
@@ -163,18 +256,24 @@ public struct RulesAndSettingsView: View {
                     set: { coordinator.setGlobalProtectionMode($0) }
                 )) {
                     ForEach(VaultProtectionMode.allCases) { mode in
-                        Text(mode.rawValue).tag(mode)
+                        Text(mode.localizedTitle(lang: lang)).tag(mode)
                     }
                 }
                 .labelsHidden()
-                .frame(width: 210)
+                .frame(width: 265)
             }
 
             Divider().overlay(TBTheme.hairline)
 
-            HStack {
+            HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Start ThieftBlock Automatically When macOS Starts")
+                    Text(
+                        L10n.tr(
+                            "Start ThieftBlock Automatically When macOS Starts",
+                            "Uruchamiaj ThieftBlock automatycznie wraz ze startem macOS",
+                            lang: lang
+                        )
+                    )
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(TBTheme.textPrimary)
                     Text(coordinator.launchAtLoginStatusNote)
@@ -192,12 +291,18 @@ public struct RulesAndSettingsView: View {
 
             Divider().overlay(TBTheme.hairline)
 
-            HStack {
+            HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Confirm Before Quitting ThieftBlock")
+                    Text(L10n.tr("Confirm Before Quitting ThieftBlock", "Potwierdzaj przed zamknięciem ThieftBlock", lang: lang))
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(TBTheme.textPrimary)
-                    Text("Shows a confirmation prompt before disarming protection and exiting the menu bar tray.")
+                    Text(
+                        L10n.tr(
+                            "Shows a confirmation prompt before disarming protection and exiting the menu bar tray.",
+                            "Wyświetla okno potwierdzenia przed wyłączeniem ochrony i zamknięciem ikony w pasku menu.",
+                            lang: lang
+                        )
+                    )
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(TBTheme.textSecondary)
                 }
@@ -211,36 +316,51 @@ public struct RulesAndSettingsView: View {
 
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("Automatically Download & Install Signed Updates")
+                    Text(
+                        L10n.tr(
+                            "Automatically Download & Install Signed Updates",
+                            "Automatycznie pobieraj i instaluj podpisane aktualizacje",
+                            lang: lang
+                        )
+                    )
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(TBTheme.textPrimary)
-                    Text(coordinator.autoUpdateStatus.summaryText)
+                    Text(coordinator.autoUpdateStatus.localizedSummaryText(lang: lang))
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(updateStatusTint)
-                    Text("Feed: \(coordinator.updateManifestFeedURLString) · Pinned Developer ID Team 74K56878JF + SHA-256")
+                    Text(
+                        L10n.tr(
+                            "Feed: \(coordinator.updateManifestFeedURLString) · Pinned Developer ID Team 74K56878JF + SHA-256",
+                            "Kanał: \(coordinator.updateManifestFeedURLString) · Przypięty zespół Developer ID 74K56878JF + SHA-256",
+                            lang: lang
+                        )
+                    )
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundStyle(TBTheme.textMuted)
                 }
                 Spacer()
 
                 if case .deferredPendingHeldAlerts = coordinator.autoUpdateStatus {
-                    Button("Install & Restart") {
+                    Button(L10n.tr("Install & Restart", "Zainstaluj i uruchom ponownie", lang: lang)) {
                         coordinator.installStagedUpdateNow()
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
+                    .fixedSize(horizontal: true, vertical: false)
                 } else if case .readyToInstall = coordinator.autoUpdateStatus {
-                    Button("Install & Restart") {
+                    Button(L10n.tr("Install & Restart", "Zainstaluj i uruchom ponownie", lang: lang)) {
                         coordinator.installStagedUpdateNow()
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
+                    .fixedSize(horizontal: true, vertical: false)
                 } else {
-                    Button("Check Now") {
+                    Button(L10n.tr("Check Now", "Sprawdź teraz", lang: lang)) {
                         coordinator.checkForUpdates(userInitiated: true)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .fixedSize(horizontal: true, vertical: false)
                     .disabled(coordinator.autoUpdateStatus == .checking)
                 }
 
@@ -266,43 +386,67 @@ public struct RulesAndSettingsView: View {
         }
     }
 
-    private var trustRulesCard: some View {
+    private func trustRulesCard(lang: ResolvedLanguage) -> some View {
         let displayRules = coordinator.trustRules.filter { $0.allowedPID == nil }
 
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("ACTIVE USER ALLOW / DENY RULES (\(displayRules.count))")
+                Text(
+                    L10n.tr(
+                        "ACTIVE USER ALLOW / DENY RULES (\(displayRules.count))",
+                        "AKTYWNE REGUŁY UŻYTKOWNIKA ZEZWÓL / BLOKUJ (\(displayRules.count))",
+                        lang: lang
+                    )
+                )
                     .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                     .tracking(1.0)
                     .foregroundStyle(TBTheme.textMuted)
                 Spacer()
                 if !displayRules.isEmpty {
-                    Button("Purge Expired") {
+                    Button(L10n.tr("Purge Expired", "Usuń wygasłe", lang: lang)) {
                         coordinator.purgeExpiredRules()
                     }
                     .buttonStyle(.plain)
                     .font(.system(size: 11, design: .monospaced))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                     .foregroundStyle(TBTheme.accent)
                 }
             }
 
             if displayRules.isEmpty {
-                Text("No custom overrides active — only verified vault owner applications and CLI tools are permitted.")
+                Text(
+                    L10n.tr(
+                        "No custom overrides active — only verified vault owner applications and CLI tools are permitted.",
+                        "Brak własnych wyjątków — dostęp mają wyłącznie zweryfikowane aplikacje właścicieli sejfów i narzędzia CLI.",
+                        lang: lang
+                    )
+                )
                     .font(.system(size: 11.5, design: .monospaced))
                     .foregroundStyle(TBTheme.textSecondary)
                     .padding(.vertical, 10)
             } else {
                 ForEach(displayRules) { rule in
+                    let targetVaultDisplay: String = {
+                        guard let vid = rule.vaultID else {
+                            return L10n.tr("All Vaults", "Wszystkie sejfy", lang: lang)
+                        }
+                        let rawName = coordinator.vaults.first(where: { $0.id == vid })?.name ?? vid
+                        return L10n.localizedVaultName(id: vid, fallbackName: rawName, lang: lang)
+                    }()
+
                     HStack(spacing: 12) {
-                        Text(rule.action.rawValue.uppercased())
+                        Text(rule.action.localizedTitle(lang: lang).uppercased())
                             .font(.system(size: 10, weight: .bold, design: .monospaced))
                             .foregroundStyle(rule.action == .allow ? TBTheme.good : TBTheme.critical)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                             .padding(.horizontal, 8)
                             .padding(.vertical, 3)
                             .background((rule.action == .allow ? TBTheme.good : TBTheme.critical).opacity(0.15), in: RoundedRectangle(cornerRadius: 6))
 
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("\(rule.processName) → \(rule.vaultID ?? "All Vaults")")
+                            Text("\(rule.processName) → \(targetVaultDisplay)")
                                 .font(.system(size: 12.5, weight: .semibold))
                                 .foregroundStyle(TBTheme.textPrimary)
                             Text(rule.executablePath)
@@ -314,13 +458,23 @@ public struct RulesAndSettingsView: View {
                         Spacer()
 
                         if let exp = rule.expiresAt {
-                            Text("Expires \(exp.formatted(date: .omitted, time: .shortened))")
+                            Text(
+                                L10n.tr(
+                                    "Expires \(exp.formatted(date: .omitted, time: .shortened))",
+                                    "Wygasa \(exp.formatted(date: .omitted, time: .shortened))",
+                                    lang: lang
+                                )
+                            )
                                 .font(.system(size: 10.5, design: .monospaced))
                                 .foregroundStyle(TBTheme.textMuted)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                         } else {
-                            Text("Permanent")
+                            Text(L10n.tr("Permanent", "Stała", lang: lang))
                                 .font(.system(size: 10.5, design: .monospaced))
                                 .foregroundStyle(TBTheme.textMuted)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                         }
 
                         Button {

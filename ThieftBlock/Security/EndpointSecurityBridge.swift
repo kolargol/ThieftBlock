@@ -27,6 +27,24 @@ public enum EndpointSecurityStatus: Equatable, Sendable {
         }
     }
 
+    public func localizedDisplayTitle(lang: ResolvedLanguage = L10n.current) -> String {
+        guard lang == .polish else { return displayTitle }
+        switch self {
+        case .activeKernelAuth:
+            return "Autoryzacja jądra EndpointSecurity aktywna"
+        case .entitlementNotPresent:
+            return "Ochrona VNode + libproc aktywna (uprawnienie ES opcjonalne)"
+        case .rootPrivilegesRequired:
+            return "Ochrona przestrzeni użytkownika aktywna (ES Auth wymaga root)"
+        case .fullDiskAccessRequired:
+            return "Klient ES wymaga Pełnego dostępu do dysku"
+        case .disabled:
+            return "Wstrzymano"
+        case .error(let msg):
+            return "Aktywna ochrona zastępcza (\(msg))"
+        }
+    }
+
     public var isKernelBlockingActive: Bool {
         self == .activeKernelAuth
     }

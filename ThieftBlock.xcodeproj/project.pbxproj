@@ -15,6 +15,7 @@
 		778719C5E4DE58C64AF00A4F /* AccessEvent.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7804F7E4D0A88E40432AB4CA /* AccessEvent.swift */; };
 		0EF985FDF61F29BBC5438A69 /* TrustRule.swift in Sources */ = {isa = PBXBuildFile; fileRef = D948C78D551F0FB7A65F7393 /* TrustRule.swift */; };
 		81DDA21082CAC275F706E094 /* AppIdentityReport.swift in Sources */ = {isa = PBXBuildFile; fileRef = C8AD17B69D62C45CAF1F46E9 /* AppIdentityReport.swift */; };
+		E3A71D4490B24C189F6E51A2 /* Localization.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1C92B3378A14E208D5C62B3 /* Localization.swift */; };
 		BDFA13B847FF700BDD55B477 /* VaultCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9850B832D1C0B0BDF3AA9C1E /* VaultCatalog.swift */; };
 		6C5C081C6FCFEB9522AA47F3 /* CodeSignatureInspector.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0EA39CB383C8D04DC911877D /* CodeSignatureInspector.swift */; };
 		33C03F6FD4D383AB6D800AF4 /* ProcessInspector.swift in Sources */ = {isa = PBXBuildFile; fileRef = ADE9DB5CC1A60D62CF023118 /* ProcessInspector.swift */; };
@@ -46,6 +47,7 @@
 		6A69E31A292A387352C849CA /* AutoStartAndQuitConfirmationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2F8748782CDA4B44E165FD8C /* AutoStartAndQuitConfirmationTests.swift */; };
 		C103871192A6005740ED8926 /* ShellAndScriptAttackTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E524C6B865AE7C2130C71571 /* ShellAndScriptAttackTests.swift */; };
 		D64E7FA50B167243C9DE65F7 /* AutoUpdateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C73D6E94FA056132B8CD54E6 /* AutoUpdateTests.swift */; };
+		A52F8D9013E447C1B8D273E9 /* LocalizationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B63E9EA124F548D2C9E384FA /* LocalizationTests.swift */; };
 		1C74BC850C34132B952A2185 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = E14A4D720F54FCEFB64D25F8 /* Assets.xcassets */; };
 /* End PBXBuildFile section */
 
@@ -68,6 +70,7 @@
 		7804F7E4D0A88E40432AB4CA /* AccessEvent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "AccessEvent.swift"; path = "ThieftBlock/Models/AccessEvent.swift"; sourceTree = "<group>"; };
 		D948C78D551F0FB7A65F7393 /* TrustRule.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "TrustRule.swift"; path = "ThieftBlock/Models/TrustRule.swift"; sourceTree = "<group>"; };
 		C8AD17B69D62C45CAF1F46E9 /* AppIdentityReport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "AppIdentityReport.swift"; path = "ThieftBlock/Models/AppIdentityReport.swift"; sourceTree = "<group>"; };
+		F1C92B3378A14E208D5C62B3 /* Localization.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "Localization.swift"; path = "ThieftBlock/Models/Localization.swift"; sourceTree = "<group>"; };
 		9850B832D1C0B0BDF3AA9C1E /* VaultCatalog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "VaultCatalog.swift"; path = "ThieftBlock/Security/VaultCatalog.swift"; sourceTree = "<group>"; };
 		0EA39CB383C8D04DC911877D /* CodeSignatureInspector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CodeSignatureInspector.swift"; path = "ThieftBlock/Security/CodeSignatureInspector.swift"; sourceTree = "<group>"; };
 		ADE9DB5CC1A60D62CF023118 /* ProcessInspector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ProcessInspector.swift"; path = "ThieftBlock/Security/ProcessInspector.swift"; sourceTree = "<group>"; };
@@ -99,6 +102,7 @@
 		2F8748782CDA4B44E165FD8C /* AutoStartAndQuitConfirmationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "AutoStartAndQuitConfirmationTests.swift"; path = "ThieftBlockTests/AutoStartAndQuitConfirmationTests.swift"; sourceTree = "<group>"; };
 		E524C6B865AE7C2130C71571 /* ShellAndScriptAttackTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ShellAndScriptAttackTests.swift"; path = "ThieftBlockTests/ShellAndScriptAttackTests.swift"; sourceTree = "<group>"; };
 		C73D6E94FA056132B8CD54E6 /* AutoUpdateTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "AutoUpdateTests.swift"; path = "ThieftBlockTests/AutoUpdateTests.swift"; sourceTree = "<group>"; };
+		B63E9EA124F548D2C9E384FA /* LocalizationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "LocalizationTests.swift"; path = "ThieftBlockTests/LocalizationTests.swift"; sourceTree = "<group>"; };
 		2551A99615A5A3FC8F5A7AF0 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; name = "Info.plist"; path = "ThieftBlock/Info.plist"; sourceTree = "<group>"; };
 		1786AE143CDC2C9522BC88DE /* ThieftBlock.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; name = "ThieftBlock.entitlements"; path = "ThieftBlock/ThieftBlock.entitlements"; sourceTree = "<group>"; };
 		E14A4D720F54FCEFB64D25F8 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; name = "Assets.xcassets"; path = "ThieftBlock/Assets.xcassets"; sourceTree = "<group>"; };
@@ -144,6 +148,7 @@
 				7804F7E4D0A88E40432AB4CA /* AccessEvent.swift */,
 				D948C78D551F0FB7A65F7393 /* TrustRule.swift */,
 				C8AD17B69D62C45CAF1F46E9 /* AppIdentityReport.swift */,
+				F1C92B3378A14E208D5C62B3 /* Localization.swift */,
 				9850B832D1C0B0BDF3AA9C1E /* VaultCatalog.swift */,
 				0EA39CB383C8D04DC911877D /* CodeSignatureInspector.swift */,
 				ADE9DB5CC1A60D62CF023118 /* ProcessInspector.swift */,
@@ -185,6 +190,7 @@
 				2F8748782CDA4B44E165FD8C /* AutoStartAndQuitConfirmationTests.swift */,
 				E524C6B865AE7C2130C71571 /* ShellAndScriptAttackTests.swift */,
 				C73D6E94FA056132B8CD54E6 /* AutoUpdateTests.swift */,
+				B63E9EA124F548D2C9E384FA /* LocalizationTests.swift */,
 			);
 			name = ThieftBlockTests;
 			sourceTree = "<group>";
@@ -261,6 +267,7 @@
 			hasScannedForEncodings = 0;
 			knownRegions = (
 				en,
+				pl,
 				Base,
 			);
 			mainGroup = ADCF10F76EBF2A74473E9DC4;
@@ -305,6 +312,7 @@
 				778719C5E4DE58C64AF00A4F /* AccessEvent.swift in Sources */,
 				0EF985FDF61F29BBC5438A69 /* TrustRule.swift in Sources */,
 				81DDA21082CAC275F706E094 /* AppIdentityReport.swift in Sources */,
+				E3A71D4490B24C189F6E51A2 /* Localization.swift in Sources */,
 				BDFA13B847FF700BDD55B477 /* VaultCatalog.swift in Sources */,
 				6C5C081C6FCFEB9522AA47F3 /* CodeSignatureInspector.swift in Sources */,
 				33C03F6FD4D383AB6D800AF4 /* ProcessInspector.swift in Sources */,
@@ -343,6 +351,7 @@
 				6A69E31A292A387352C849CA /* AutoStartAndQuitConfirmationTests.swift in Sources */,
 				C103871192A6005740ED8926 /* ShellAndScriptAttackTests.swift in Sources */,
 				D64E7FA50B167243C9DE65F7 /* AutoUpdateTests.swift in Sources */,
+				A52F8D9013E447C1B8D273E9 /* LocalizationTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

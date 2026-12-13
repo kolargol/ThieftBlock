@@ -104,6 +104,13 @@ public final class ProtectionCoordinator: ObservableObject {
             configurePeriodicAutoUpdateTimer()
         }
     }
+    @Published public var appLanguage: AppLanguage {
+        didSet {
+            LocalizationManager.shared.setPreference(appLanguage)
+            syncLaunchAtLoginState()
+            persistConfiguration()
+        }
+    }
     @Published public private(set) var autoUpdateStatus: AutoUpdateStatus = .idle
     @Published public private(set) var stagedUpdateManifest: UpdateManifest?
     @Published public private(set) var stagedUpdateAppURL: URL?
@@ -144,6 +151,7 @@ public final class ProtectionCoordinator: ObservableObject {
         var persistenceBaselineHashes: [String: String]
         var confirmBeforeQuit: Bool?
         var autoUpdateEnabled: Bool?
+        var appLanguage: AppLanguage?
     }
 
     public init(
@@ -176,6 +184,7 @@ public final class ProtectionCoordinator: ObservableObject {
         self.trustRules = []
         self.confirmBeforeQuit = true
         self.autoUpdateEnabled = true
+        self.appLanguage = .system
         self.snapshotBox = SynchronizedSnapshotBox(
             PolicySnapshot(
                 vaults: initialVaults,
@@ -186,6 +195,7 @@ public final class ProtectionCoordinator: ObservableObject {
         )
 
         loadConfigurationIfPresent()
+        LocalizationManager.shared.setPreference(self.appLanguage)
         autoStartManager.refreshExecutablePathIfNeeded(homeDirectory: homeDirectory)
         syncLaunchAtLoginState()
         syncCanaryState()
@@ -1058,7 +1068,10 @@ public final class ProtectionCoordinator: ObservableObject {
             refreshSecurityPosture()
         } catch {
             launchAtLoginEnabled = autoStartManager.isEnabled(homeDirectory: homeDirectory)
-            launchAtLoginStatusNote = "Failed to update LaunchAgent: \(error.localizedDescription)"
+            launchAtLoginStatusNote = L10n.tr(
+                "Failed to update LaunchAgent: \(error.localizedDescription)",
+                "Nie udało się zaktualizować LaunchAgent: \(error.localizedDescription)"
+            )
         }
     }
 
@@ -1067,13 +1080,37 @@ public final class ProtectionCoordinator: ObservableObject {
         launchAtLoginEnabled = enabled
         let plistPath = autoStartManager.launchAgentPlistURL(homeDirectory: homeDirectory).path
         if enabled {
-            launchAtLoginStatusNote = "Active via macOS LaunchAgent (\(plistPath))"
+            launchAtLoginStatusNote = L10n.tr(
+                "Active via macOS LaunchAgent (\(plistPath))",
+                "Aktywne przez macOS LaunchAgent (\(plistPath))"
+            )
         } else {
-            launchAtLoginStatusNote = "Runs strictly from the macOS menu bar tray when enabled at login."
+            launchAtLoginStatusNote = L10n.tr(
+                "Runs strictly from the macOS menu bar tray when enabled at login.",
+                "Uruchamia się wyłącznie w pasku menu macOS po zalogowaniu."
+            )
         }
     }
 
-    public func quitConfirmationDetails() -> (title: String, message: String) {
+    public func quitConfirmationDetails(lang: ResolvedLanguage = L10n.current) -> (title: String, message: String) {
+        if lang == .polish {
+            let count = activeProtectedVaultCount
+            let vaultWord = L10n.polishPlural(count, one: "chronionego sejfu", few: "chronionych sejfów", many: "chronionych sejfów")
+            let title = "Zakończyć ThieftBlock i wyłączyć ochronę?"
+            var message = "Zamknięcie ThieftBlock wyłączy ochronę sekretów w czasie rzeczywistym dla \(count) \(vaultWord) (przeglądarki, menedżery haseł, Pęk kluczy oraz klucze powłoki)."
+            if !pendingHeldEvents.isEmpty {
+                let heldCount = pendingHeldEvents.count
+                let heldPhrase = L10n.polishPlural(
+                    heldCount,
+                    one: "wstrzymany proces oczekujący na Twoją decyzję zostanie wznowiony",
+                    few: "wstrzymane procesy oczekujące na Twoją decyzję zostaną wznowione",
+                    many: "wstrzymanych procesów oczekujących na Twoją decyzję zostanie wznowionych"
+                )
+                message += "\n\nOstrzeżenie: \(heldCount) aktualnie \(heldPhrase) przy wyjściu."
+            }
+            return (title, message)
+        }
+
         let title = "Quit ThieftBlock and Stop Protection?"
         var message = "Quitting ThieftBlock will disarm real-time secret monitoring across \(activeProtectedVaultCount) protected vaults (browsers, password managers, Keychain, and shell keys)."
         if !pendingHeldEvents.isEmpty {
@@ -1271,7 +1308,8 @@ public final class ProtectionCoordinator: ObservableObject {
             trustRules: trustRules.filter { !$0.isExpired() && $0.allowedPID == nil },
             persistenceBaselineHashes: persistenceBaselineHashes,
             confirmBeforeQuit: confirmBeforeQuit,
-            autoUpdateEnabled: autoUpdateEnabled
+            autoUpdateEnabled: autoUpdateEnabled,
+            appLanguage: appLanguage
         )
         if let data = try? JSONEncoder().encode(payload) {
             try? data.write(to: configFileURL, options: .atomic)
@@ -1301,5 +1339,6 @@ public final class ProtectionCoordinator: ObservableObject {
         self.persistenceBaselineHashes = decoded.persistenceBaselineHashes
         self.confirmBeforeQuit = decoded.confirmBeforeQuit ?? true
         self.autoUpdateEnabled = decoded.autoUpdateEnabled ?? true
+        self.appLanguage = decoded.appLanguage ?? .system
     }
 }

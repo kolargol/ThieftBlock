@@ -4,6 +4,15 @@ public enum IdentityHealth: String, Codable, Sendable {
     case verified = "Verified"
     case notInstalled = "Not Installed"
     case tamperedOrHijacked = "Hijacked / Tampered"
+
+    public func localizedTitle(lang: ResolvedLanguage = L10n.current) -> String {
+        guard lang == .polish else { return rawValue }
+        switch self {
+        case .verified: return "Zweryfikowano"
+        case .notInstalled: return "Niezainstalowano"
+        case .tamperedOrHijacked: return "Podmieniono / Naruszono"
+        }
+    }
 }
 
 public struct AppIdentityReport: Codable, Identifiable, Equatable, Sendable {

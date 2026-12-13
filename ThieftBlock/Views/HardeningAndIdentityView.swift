@@ -2,52 +2,65 @@ import SwiftUI
 
 public struct HardeningAndIdentityView: View {
     @ObservedObject var coordinator: ProtectionCoordinator
-    @State private var lastHardenedBanner: String?
+    @ObservedObject private var l10n = LocalizationManager.shared
+    @State private var lastHardenedCount: Int?
 
     public init(coordinator: ProtectionCoordinator) {
         self.coordinator = coordinator
     }
 
     public var body: some View {
-        ScrollView {
+        let lang = l10n.activeLanguage
+        return ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 // Header
                 HStack {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("Identity, Hardening & Tripwires")
+                        Text(L10n.tr("Identity, Hardening & Tripwires", "Tożsamość, utwardzanie i pułapki", lang: lang))
                             .font(.system(size: 23, weight: .bold))
                             .foregroundStyle(TBTheme.textPrimary)
-                        Text("Cryptographic anti-hijack verification, SSH/cloud permission locking, canary honeypots & persistence watch")
+                            .lineLimit(1)
+                        Text(
+                            L10n.tr(
+                                "Cryptographic anti-hijack verification, SSH/cloud permission locking, canary honeypots & persistence watch",
+                                "Kryptograficzna weryfikacja aplikacji, blokada uprawnień SSH/chmury, pułapki Canary i nadzór autostartu",
+                                lang: lang
+                            )
+                        )
                             .font(.system(size: 12, design: .monospaced))
                             .foregroundStyle(TBTheme.textSecondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.9)
                     }
                     Spacer()
                     Button {
                         coordinator.refreshSecurityPosture()
                     } label: {
-                        Label("Re-Scan System", systemImage: "arrow.clockwise")
+                        Label(L10n.tr("Re-Scan System", "Skanuj ponownie", lang: lang), systemImage: "arrow.clockwise")
                             .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                            .lineLimit(1)
                     }
                     .buttonStyle(.bordered)
+                    .fixedSize(horizontal: true, vertical: false)
                 }
 
                 // 1. Canary Honeypot Tripwire Card
-                canaryCard
+                canaryCard(lang: lang)
 
                 // 2. Installed Browser & Password Manager Cryptographic Identity Check
-                identityCard
+                identityCard(lang: lang)
 
                 // 3. Shell & Cloud Credential Hardening (.ssh, .aws, .azure, .gnupg, .kube)
-                credentialHardeningCard
+                credentialHardeningCard(lang: lang)
 
                 // 4. macOS LaunchAgents & Shell Profile Persistence Watch
-                persistenceWatchCard
+                persistenceWatchCard(lang: lang)
             }
             .padding(24)
         }
     }
 
-    private var canaryCard: some View {
+    private func canaryCard(lang: ResolvedLanguage) -> some View {
         HStack(spacing: 16) {
             ZStack {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -60,17 +73,30 @@ public struct HardeningAndIdentityView: View {
 
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 8) {
-                    Text("Canary Honeypot Secret Trap")
+                    Text(L10n.tr("Canary Honeypot Secret Trap", "Pułapka sekretów Canary (Honeypot)", lang: lang))
                         .font(.system(size: 15, weight: .bold))
                         .foregroundStyle(TBTheme.textPrimary)
-                    Text(coordinator.isCanaryDeployed ? "ARMED" : "INACTIVE")
+                        .lineLimit(1)
+                    Text(
+                        coordinator.isCanaryDeployed
+                            ? L10n.tr("ARMED", "UZBROJONA", lang: lang)
+                            : L10n.tr("INACTIVE", "NIEAKTYWNA", lang: lang)
+                    )
                         .font(.system(size: 10, weight: .bold, design: .monospaced))
                         .foregroundStyle(coordinator.isCanaryDeployed ? TBTheme.good : TBTheme.textMuted)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2)
                         .background((coordinator.isCanaryDeployed ? TBTheme.good : Color.white).opacity(0.12), in: Capsule())
                 }
-                Text("Deploys realistic decoy credentials (`~/.thieftblock-canary/aws_recovery_keys.ini`). Because zero legitimate apps own this file, any infostealer or rogue agent enumerating secrets triggers an instant SIGSTOP freeze.")
+                Text(
+                    L10n.tr(
+                        "Deploys realistic decoy credentials (`~/.thieftblock-canary/aws_recovery_keys.ini`). Because zero legitimate apps own this file, any infostealer or rogue agent enumerating secrets triggers an instant SIGSTOP freeze.",
+                        "Tworzy realistyczną przynętę z kluczami (`~/.thieftblock-canary/aws_recovery_keys.ini`). Żadna legalna aplikacja nie jest jej właścicielem, więc każdy infostealer lub obcy skrypt skanujący sekrety powoduje natychmiastowe zamrożenie SIGSTOP.",
+                        lang: lang
+                    )
+                )
                     .font(.system(size: 11.5))
                     .foregroundStyle(TBTheme.textSecondary)
             }
@@ -88,17 +114,22 @@ public struct HardeningAndIdentityView: View {
         .tbGlassCard(cornerRadius: 14, borderTint: coordinator.isCanaryDeployed ? TBTheme.good.opacity(0.4) : TBTheme.glassBorder)
     }
 
-    private var identityCard: some View {
+    private func identityCard(lang: ResolvedLanguage) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Label("APP IDENTITY & ANTI-HIJACK VERIFICATION", systemImage: "checkmark.seal.fill")
+                Label(
+                    L10n.tr("APP IDENTITY & ANTI-HIJACK VERIFICATION", "WERYFIKACJA TOŻSAMOŚCI APLIKACJI I OCHRONA PRZED PODMIANĄ", lang: lang),
+                    systemImage: "checkmark.seal.fill"
+                )
                     .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                     .tracking(1.0)
                     .foregroundStyle(TBTheme.textMuted)
+                    .lineLimit(1)
                 Spacer()
-                Text("Security.framework SecStaticCode Check")
+                Text(L10n.tr("Security.framework SecStaticCode Check", "Kontrola Security.framework SecStaticCode", lang: lang))
                     .font(.system(size: 10.5, design: .monospaced))
                     .foregroundStyle(TBTheme.textMuted)
+                    .lineLimit(1)
             }
 
             VStack(spacing: 0) {
@@ -111,25 +142,27 @@ public struct HardeningAndIdentityView: View {
 
                         VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 8) {
-                                Text(report.vaultName)
+                                Text(L10n.localizedVaultName(id: report.id, fallbackName: report.vaultName, lang: lang))
                                     .font(.system(size: 13.5, weight: .semibold))
                                     .foregroundStyle(TBTheme.textPrimary)
-                                Text(report.vendor)
+                                    .lineLimit(1)
+                                Text(L10n.localizedVaultVendor(report.vendor, lang: lang))
                                     .font(.system(size: 11, design: .monospaced))
                                     .foregroundStyle(TBTheme.textMuted)
+                                    .lineLimit(1)
                             }
                             Text(report.appPath)
                                 .font(.system(size: 10.5, design: .monospaced))
                                 .foregroundStyle(TBTheme.textSecondary)
                                 .lineLimit(1)
                             if let sha = report.signature.sha256 {
-                                Text("SHA-256: \(sha.prefix(24))… · \(report.signature.signingAuthority ?? report.signature.statusBadge)")
+                                Text("SHA-256: \(sha.prefix(24))… · \(report.signature.signingAuthority ?? report.signature.localizedStatusBadge(lang: lang))")
                                     .font(.system(size: 10, design: .monospaced))
                                     .foregroundStyle(TBTheme.textMuted)
                                     .lineLimit(1)
                             }
                             ForEach(report.issues, id: \.self) { issue in
-                                Text("⚠ \(issue)")
+                                Text("⚠ \(L10n.localizedIdentityIssue(issue, lang: lang))")
                                     .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                                     .foregroundStyle(TBTheme.critical)
                             }
@@ -137,9 +170,11 @@ public struct HardeningAndIdentityView: View {
 
                         Spacer()
 
-                        Text(report.health.rawValue.uppercased())
+                        Text(report.health.localizedTitle(lang: lang).uppercased())
                             .font(.system(size: 10, weight: .bold, design: .monospaced))
                             .foregroundStyle(healthColor(report.health))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                             .padding(.horizontal, 9)
                             .padding(.vertical, 4)
                             .background(healthColor(report.health).opacity(0.14), in: RoundedRectangle(cornerRadius: 7))
@@ -160,36 +195,59 @@ public struct HardeningAndIdentityView: View {
         .tbGlassCard(cornerRadius: 14)
     }
 
-    private var credentialHardeningCard: some View {
+    private func credentialHardeningCard(lang: ResolvedLanguage) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Label("SHELL & CLOUD CREDENTIAL HARDENING (POSIX + BSD IMMUTABLE LOCK)", systemImage: "key.horizontal.fill")
+                Label(
+                    L10n.tr(
+                        "SHELL & CLOUD CREDENTIAL HARDENING (POSIX + BSD IMMUTABLE LOCK)",
+                        "UTWARDZANIE POŚWIADCZEŃ POWŁOKI I CHMURY (POSIX + BLOKADA BSD UCHG)",
+                        lang: lang
+                    ),
+                    systemImage: "key.horizontal.fill"
+                )
                     .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                     .tracking(1.0)
                     .foregroundStyle(TBTheme.textMuted)
+                    .lineLimit(1)
 
                 Spacer()
 
-                if let banner = lastHardenedBanner {
-                    Text(banner)
+                if let count = lastHardenedCount {
+                    let bannerText = lang == .polish
+                        ? "Zabezpieczono \(count) \(L10n.polishPlural(count, one: "element", few: "elementy", many: "elementów")) (0700/0600)"
+                        : "Locked \(count) item\(count == 1 ? "" : "s") to 0700/0600"
+                    Text(bannerText)
                         .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                         .foregroundStyle(TBTheme.good)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
 
                 Button {
-                    let count = coordinator.hardenAllShellCredentials()
-                    lastHardenedBanner = "Locked \(count) item\(count == 1 ? "" : "s") to 0700/0600"
+                    lastHardenedCount = coordinator.hardenAllShellCredentials()
                 } label: {
-                    Label("Harden Permissions (0700/0600)", systemImage: "lock.fill")
+                    Label(
+                        L10n.tr("Harden Permissions (0700/0600)", "Utwardź uprawnienia (0700/0600)", lang: lang),
+                        systemImage: "lock.fill"
+                    )
                         .font(.system(size: 11, weight: .bold, design: .monospaced))
+                        .lineLimit(1)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(TBTheme.accent)
+                .fixedSize(horizontal: true, vertical: false)
             }
 
             let existingItems = coordinator.credentialAuditItems.filter(\.exists)
             if existingItems.isEmpty {
-                Text("No local shell credential files (~/.ssh, ~/.aws, ~/.azure, ~/.kube, ~/.gnupg) detected yet.")
+                Text(
+                    L10n.tr(
+                        "No local shell credential files (~/.ssh, ~/.aws, ~/.azure, ~/.kube, ~/.gnupg) detected yet.",
+                        "Nie wykryto jeszcze lokalnych plików poświadczeń powłoki (~/.ssh, ~/.aws, ~/.azure, ~/.kube, ~/.gnupg).",
+                        lang: lang
+                    )
+                )
                     .font(.system(size: 11.5, design: .monospaced))
                     .foregroundStyle(TBTheme.textSecondary)
                     .padding(.vertical, 8)
@@ -201,10 +259,11 @@ public struct HardeningAndIdentityView: View {
                                 .foregroundStyle(item.isSecure ? TBTheme.good : TBTheme.warning)
 
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(item.label)
+                                Text(L10n.localizedCredentialAuditLabel(id: item.id, fallback: item.label, lang: lang))
                                     .font(.system(size: 12.5, weight: .semibold))
                                     .foregroundStyle(TBTheme.textPrimary)
-                                Text("\(item.path) · \(item.recommendation)")
+                                    .lineLimit(1)
+                                Text("\(item.path) · \(L10n.localizedCredentialRecommendation(item.recommendation, lang: lang))")
                                     .font(.system(size: 10.5, design: .monospaced))
                                     .foregroundStyle(item.isSecure ? TBTheme.textSecondary : TBTheme.warning)
                                     .lineLimit(1)
@@ -212,9 +271,11 @@ public struct HardeningAndIdentityView: View {
 
                             Spacer()
 
-                            Text("MODE \(item.posixPermissionsOctal)")
+                            Text("\(L10n.tr("MODE", "TRYB", lang: lang)) \(item.posixPermissionsOctal)")
                                 .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                                 .foregroundStyle(item.isSecure ? TBTheme.good : TBTheme.warning)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 3)
                                 .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
@@ -224,11 +285,17 @@ public struct HardeningAndIdentityView: View {
                             } label: {
                                 HStack(spacing: 4) {
                                     Image(systemName: item.isImmutableLocked ? "lock.shield.fill" : "lock.open")
-                                    Text(item.isImmutableLocked ? "Immutable (uchg)" : "Mutable")
+                                    Text(
+                                        item.isImmutableLocked
+                                            ? L10n.tr("Immutable (uchg)", "Niezmienny (uchg)", lang: lang)
+                                            : L10n.tr("Mutable", "Zapisywalny", lang: lang)
+                                    )
+                                        .lineLimit(1)
                                 }
                                 .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                             }
                             .buttonStyle(.bordered)
+                            .fixedSize(horizontal: true, vertical: false)
                             .tint(item.isImmutableLocked ? TBTheme.good : nil)
                         }
                         .padding(.vertical, 9)
@@ -244,27 +311,45 @@ public struct HardeningAndIdentityView: View {
         .tbGlassCard(cornerRadius: 14)
     }
 
-    private var persistenceWatchCard: some View {
+    private func persistenceWatchCard(lang: ResolvedLanguage) -> some View {
         let changedCount = coordinator.persistenceEntries.filter(\.isNewlyAddedOrChanged).count
 
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Label("AUTOSTART & PERSISTENCE WATCH (LAUNCHAGENTS & SHELL PROFILES)", systemImage: "clock.badge.checkmark.fill")
+                Label(
+                    L10n.tr(
+                        "AUTOSTART & PERSISTENCE WATCH (LAUNCHAGENTS & SHELL PROFILES)",
+                        "NADZÓR AUTOSTARTU I TRWAŁOŚCI (LAUNCHAGENTS I PROFILE POWŁOKI)",
+                        lang: lang
+                    ),
+                    systemImage: "clock.badge.checkmark.fill"
+                )
                     .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                     .tracking(1.0)
                     .foregroundStyle(TBTheme.textMuted)
+                    .lineLimit(1)
                 Spacer()
                 if changedCount > 0 {
-                    Button("Mark \(changedCount) Change\(changedCount == 1 ? "" : "s") Reviewed") {
+                    let buttonTitle = lang == .polish
+                        ? "Oznacz \(changedCount) \(L10n.polishPlural(changedCount, one: "zmianę", few: "zmiany", many: "zmian")) jako sprawdzone"
+                        : "Mark \(changedCount) Change\(changedCount == 1 ? "" : "s") Reviewed"
+                    Button(buttonTitle) {
                         coordinator.acknowledgePersistenceChanges()
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(TBTheme.warning)
                     .controlSize(.small)
+                    .fixedSize(horizontal: true, vertical: false)
                 } else {
-                    Text("\(coordinator.persistenceEntries.count) entries match baseline")
+                    let total = coordinator.persistenceEntries.count
+                    let statusText = lang == .polish
+                        ? "\(total) \(L10n.polishPlural(total, one: "wpis zgodny", few: "wpisy zgodne", many: "wpisów zgodnych")) z bazą"
+                        : "\(total) entries match baseline"
+                    Text(statusText)
                         .font(.system(size: 10.5, design: .monospaced))
                         .foregroundStyle(TBTheme.good)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
             }
 
@@ -274,10 +359,11 @@ public struct HardeningAndIdentityView: View {
                         .foregroundStyle(entry.isNewlyAddedOrChanged ? TBTheme.warning : TBTheme.good)
                         .font(.system(size: 12))
 
-                    Text(entry.locationType)
+                    Text(L10n.localizedPersistenceLocationType(entry.locationType, lang: lang))
                         .font(.system(size: 10, weight: .semibold, design: .monospaced))
                         .foregroundStyle(TBTheme.textMuted)
-                        .frame(width: 130, alignment: .leading)
+                        .lineLimit(1)
+                        .frame(width: 175, alignment: .leading)
 
                     Text(entry.path)
                         .font(.system(size: 11, design: .monospaced))
@@ -287,9 +373,15 @@ public struct HardeningAndIdentityView: View {
 
                     Spacer()
 
-                    Text(entry.isNewlyAddedOrChanged ? "MODIFIED" : "CLEAR")
+                    Text(
+                        entry.isNewlyAddedOrChanged
+                            ? L10n.tr("MODIFIED", "ZMIENIONO", lang: lang)
+                            : L10n.tr("CLEAR", "OK", lang: lang)
+                    )
                         .font(.system(size: 10, weight: .bold, design: .monospaced))
                         .foregroundStyle(entry.isNewlyAddedOrChanged ? TBTheme.warning : TBTheme.good)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
                 .padding(.vertical, 3)
             }

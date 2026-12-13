@@ -42,14 +42,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.informativeText = details.message
         alert.icon = NSApp.applicationIconImage ?? NSImage(systemSymbolName: "exclamationmark.shield.fill", accessibilityDescription: "Quit ThieftBlock")
 
-        let keepButton = alert.addButton(withTitle: "Keep Protecting")
+        let keepButton = alert.addButton(withTitle: L10n.tr("Keep Protecting", "Kontynuuj ochronę"))
         keepButton.keyEquivalent = "\r"
 
-        let quitButton = alert.addButton(withTitle: "Quit & Stop Protection")
+        let quitButton = alert.addButton(withTitle: L10n.tr("Quit & Stop Protection", "Zakończ i wyłącz ochronę"))
         quitButton.hasDestructiveAction = true
 
         alert.showsSuppressionButton = true
-        alert.suppressionButton?.title = "Don't ask again when quitting"
+        alert.suppressionButton?.title = L10n.tr("Don't ask again when quitting", "Nie pytaj ponownie przy zamykaniu")
 
         let response = alert.runModal()
         if response == .alertSecondButtonReturn {

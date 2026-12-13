@@ -193,6 +193,43 @@ public enum AutoUpdateStatus: Equatable, Sendable {
         default: return nil
         }
     }
+
+    public func localizedSummaryText(lang: ResolvedLanguage = L10n.current) -> String {
+        guard lang == .polish else { return summaryText }
+        switch self {
+        case .idle:
+            return "Automatyczne aktualizacje uzbrojone (saturn.onefellow.com)."
+        case .checking:
+            return "Sprawdzanie podpisanych aktualizacji na saturn.onefellow.com…"
+        case .upToDate(let date):
+            return "Aktualna wersja (sprawdzono \(date.formatted(date: .omitted, time: .shortened)))."
+        case .updateAvailable(let ver):
+            return "Dostępna nowa wersja v\(ver)."
+        case .downloading(let ver):
+            return "Pobieranie ThieftBlock v\(ver)…"
+        case .verifyingSignature(let ver):
+            return "Weryfikacja SHA-256 i podpisu Apple Developer ID dla v\(ver)…"
+        case .deferredPendingHeldAlerts(let ver, _):
+            return "v\(ver) zweryfikowana — oczekuje na rozstrzygnięcie wstrzymanych alertów przed restartem."
+        case .readyToInstall(let ver, _):
+            return "v\(ver) zweryfikowana i gotowa do instalacji."
+        case .installing(let ver):
+            return "Instalowanie v\(ver) i ponowne uruchamianie ThieftBlock…"
+        case .error(let msg):
+            return msg
+        }
+    }
+
+    public func localizedPendingVersionBadge(lang: ResolvedLanguage = L10n.current) -> String? {
+        guard lang == .polish else { return pendingVersionBadge }
+        switch self {
+        case .downloading(let v): return "Pobieranie v\(v)…"
+        case .verifyingSignature(let v): return "Weryfikacja v\(v)…"
+        case .deferredPendingHeldAlerts(let v, _), .readyToInstall(let v, _): return "Aktualizacja v\(v)"
+        case .installing(let v): return "Instalacja v\(v)…"
+        default: return nil
+        }
+    }
 }
 
 // MARK: - Hardened Security Policy & Pinning Constants

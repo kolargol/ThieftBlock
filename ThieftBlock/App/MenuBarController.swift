@@ -4,8 +4,8 @@ import SwiftUI
 
 @MainActor
 public final class MenuBarController: NSObject {
-    public static let defaultWindowSize = NSSize(width: 1160, height: 720)
-    public static let minimumWindowSize = NSSize(width: 1080, height: 640)
+    public static let defaultWindowSize = NSSize(width: 1240, height: 740)
+    public static let minimumWindowSize = NSSize(width: 1160, height: 640)
 
     private let coordinator: ProtectionCoordinator
     private let statusItem: NSStatusItem
@@ -82,22 +82,29 @@ public final class MenuBarController: NSObject {
         }
     }
 
-    private var lastStatusState: (mode: VaultProtectionMode, heldCount: Int)?
+    private var lastStatusState: (mode: VaultProtectionMode, heldCount: Int, lang: ResolvedLanguage)?
 
     private func observeCoordinator() {
-        Publishers.CombineLatest(coordinator.$globalMode, coordinator.$pendingHeldEvents)
+        Publishers.CombineLatest3(coordinator.$globalMode, coordinator.$pendingHeldEvents, coordinator.$appLanguage)
             .receive(on: RunLoop.main)
-            .sink { [weak self] mode, held in
-                self?.updateStatusIcon(mode: mode, heldCount: held.count)
+            .sink { [weak self] mode, held, _ in
+                guard let self else { return }
+                self.updateStatusIcon(mode: mode, heldCount: held.count)
+                self.controlCenterWindow?.title = Self.localizedWindowTitle()
             }
             .store(in: &cancellables)
     }
 
+    private static func localizedWindowTitle() -> String {
+        L10n.tr("ThieftBlock — macOS Secrets & Vault Guard", "ThieftBlock — Ochrona sekretów i sejfów macOS")
+    }
+
     private func updateStatusIcon(mode: VaultProtectionMode, heldCount: Int) {
-        if let prev = lastStatusState, prev.mode == mode && prev.heldCount == heldCount {
+        let lang = L10n.current
+        if let prev = lastStatusState, prev.mode == mode && prev.heldCount == heldCount && prev.lang == lang {
             return
         }
-        lastStatusState = (mode, heldCount)
+        lastStatusState = (mode, heldCount, lang)
         guard let button = statusItem.button else { return }
         let symbolName: String
         if heldCount > 0 {
@@ -119,9 +126,21 @@ public final class MenuBarController: NSObject {
         button.image = img
         button.imagePosition = heldCount > 0 ? .imageLeading : .imageOnly
         button.title = heldCount > 0 ? " \(heldCount)" : ""
-        button.toolTip = heldCount > 0
-            ? "ThieftBlock — \(heldCount) unauthorized process(es) held"
-            : "ThieftBlock — \(mode.rawValue)"
+        if heldCount > 0 {
+            if lang == .polish {
+                let phrase = L10n.polishPlural(
+                    heldCount,
+                    one: "wstrzymany nieautoryzowany proces",
+                    few: "wstrzymane nieautoryzowane procesy",
+                    many: "wstrzymanych nieautoryzowanych procesów"
+                )
+                button.toolTip = "ThieftBlock — \(heldCount) \(phrase)"
+            } else {
+                button.toolTip = "ThieftBlock — \(heldCount) unauthorized process(es) held"
+            }
+        } else {
+            button.toolTip = "ThieftBlock — \(mode.localizedTitle(lang: lang))"
+        }
     }
 
     @objc private func handleStatusItemClick(_ sender: NSStatusBarButton) {
@@ -146,20 +165,29 @@ public final class MenuBarController: NSObject {
     }
 
     private func presentContextMenu(on button: NSStatusBarButton) {
+        let lang = L10n.current
         let menu = NSMenu()
 
-        let openLog = NSMenuItem(title: "Open Live Access Log…", action: #selector(openLogAction), keyEquivalent: "l")
+        let openLog = NSMenuItem(
+            title: L10n.tr("Open Live Access Log…", "Otwórz dziennik dostępu…", lang: lang),
+            action: #selector(openLogAction),
+            keyEquivalent: "l"
+        )
         openLog.target = self
         menu.addItem(openLog)
 
-        let openVaults = NSMenuItem(title: "Open Protected Vaults…", action: #selector(openVaultsAction), keyEquivalent: "v")
+        let openVaults = NSMenuItem(
+            title: L10n.tr("Open Protected Vaults…", "Otwórz chronione sejfy…", lang: lang),
+            action: #selector(openVaultsAction),
+            keyEquivalent: "v"
+        )
         openVaults.target = self
         menu.addItem(openVaults)
 
         menu.addItem(.separator())
 
         for mode in VaultProtectionMode.allCases {
-            let item = NSMenuItem(title: mode.rawValue, action: #selector(selectModeAction(_:)), keyEquivalent: "")
+            let item = NSMenuItem(title: mode.localizedTitle(lang: lang), action: #selector(selectModeAction(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = mode.rawValue
             item.state = (coordinator.globalMode == mode) ? .on : .off
@@ -168,30 +196,69 @@ public final class MenuBarController: NSObject {
 
         menu.addItem(.separator())
 
-        let testItem = NSMenuItem(title: "Run Benign Attack Self-Test", action: #selector(runSelfTestAction), keyEquivalent: "t")
+        let testItem = NSMenuItem(
+            title: L10n.tr("Run Benign Attack Self-Test", "Uruchom bezpieczny autotest ochrony", lang: lang),
+            action: #selector(runSelfTestAction),
+            keyEquivalent: "t"
+        )
         testItem.target = self
         menu.addItem(testItem)
 
-        let updateTitle = coordinator.autoUpdateStatus.pendingVersionBadge ?? "Check for Updates…"
+        let updateTitle = coordinator.autoUpdateStatus.localizedPendingVersionBadge(lang: lang)
+            ?? L10n.tr("Check for Updates…", "Sprawdź dostępność aktualizacji…", lang: lang)
         let checkUpdatesItem = NSMenuItem(title: updateTitle, action: #selector(checkForUpdatesAction), keyEquivalent: "u")
         checkUpdatesItem.target = self
         menu.addItem(checkUpdatesItem)
 
         menu.addItem(.separator())
 
-        let autoStartItem = NSMenuItem(title: "Start Automatically When macOS Starts", action: #selector(toggleAutoStartAction), keyEquivalent: "")
+        // Interface Language submenu
+        let languageMenuItem = NSMenuItem(
+            title: L10n.tr("Interface Language", "Język interfejsu", lang: lang),
+            action: nil,
+            keyEquivalent: ""
+        )
+        let languageSubmenu = NSMenu()
+        let systemDetected = LocalizationManager.detectSystemLanguage()
+        for option in AppLanguage.allCases {
+            let langItem = NSMenuItem(
+                title: option.pickerTitle(in: lang, systemDetected: systemDetected),
+                action: #selector(selectLanguageAction(_:)),
+                keyEquivalent: ""
+            )
+            langItem.target = self
+            langItem.representedObject = option.rawValue
+            langItem.state = (coordinator.appLanguage == option) ? .on : .off
+            languageSubmenu.addItem(langItem)
+        }
+        languageMenuItem.submenu = languageSubmenu
+        menu.addItem(languageMenuItem)
+
+        let autoStartItem = NSMenuItem(
+            title: L10n.tr("Start Automatically When macOS Starts", "Uruchamiaj automatycznie ze startem macOS", lang: lang),
+            action: #selector(toggleAutoStartAction),
+            keyEquivalent: ""
+        )
         autoStartItem.target = self
         autoStartItem.state = coordinator.launchAtLoginEnabled ? .on : .off
         menu.addItem(autoStartItem)
 
-        let confirmQuitItem = NSMenuItem(title: "Confirm Before Quitting", action: #selector(toggleConfirmQuitAction), keyEquivalent: "")
+        let confirmQuitItem = NSMenuItem(
+            title: L10n.tr("Confirm Before Quitting", "Potwierdzaj przed zamknięciem", lang: lang),
+            action: #selector(toggleConfirmQuitAction),
+            keyEquivalent: ""
+        )
         confirmQuitItem.target = self
         confirmQuitItem.state = coordinator.confirmBeforeQuit ? .on : .off
         menu.addItem(confirmQuitItem)
 
         menu.addItem(.separator())
 
-        let quitItem = NSMenuItem(title: "Quit ThieftBlock…", action: #selector(quitAction), keyEquivalent: "q")
+        let quitItem = NSMenuItem(
+            title: L10n.tr("Quit ThieftBlock…", "Zakończ ThieftBlock…", lang: lang),
+            action: #selector(quitAction),
+            keyEquivalent: "q"
+        )
         quitItem.target = self
         menu.addItem(quitItem)
 
@@ -207,6 +274,12 @@ public final class MenuBarController: NSObject {
         guard let raw = sender.representedObject as? String,
               let mode = VaultProtectionMode(rawValue: raw) else { return }
         coordinator.setGlobalProtectionMode(mode)
+    }
+
+    @objc private func selectLanguageAction(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let option = AppLanguage(rawValue: raw) else { return }
+        coordinator.appLanguage = option
     }
 
     @objc private func runSelfTestAction() {
@@ -296,7 +369,7 @@ public final class MenuBarController: NSObject {
             backing: .buffered,
             defer: false
         )
-        window.title = "ThieftBlock — macOS Secrets & Vault Guard"
+        window.title = Self.localizedWindowTitle()
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
         window.isMovableByWindowBackground = false

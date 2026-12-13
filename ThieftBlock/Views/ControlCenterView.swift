@@ -16,10 +16,21 @@ public enum ControlCenterTab: String, CaseIterable, Identifiable, Sendable {
         case .settings: return "slider.horizontal.3"
         }
     }
+
+    public func localizedTitle(lang: ResolvedLanguage = L10n.current) -> String {
+        guard lang == .polish else { return rawValue }
+        switch self {
+        case .accessLog: return "Dziennik dostępu"
+        case .vaults: return "Chronione sejfy"
+        case .hardening: return "Tożsamość i ochrona"
+        case .settings: return "Reguły i silnik"
+        }
+    }
 }
 
 public struct ControlCenterView: View {
     @ObservedObject var coordinator: ProtectionCoordinator
+    @ObservedObject private var l10n = LocalizationManager.shared
 
     public init(coordinator: ProtectionCoordinator) {
         self.coordinator = coordinator
@@ -69,7 +80,7 @@ public struct ControlCenterView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .frame(minWidth: 1080, minHeight: 640)
+        .frame(minWidth: 1160, minHeight: 640)
         .preferredColorScheme(.dark)
     }
 
@@ -80,7 +91,8 @@ public struct ControlCenterView: View {
     }
 
     private var topBar: some View {
-        HStack(spacing: 14) {
+        let lang = l10n.activeLanguage
+        return HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 1) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text("thieftblock")
@@ -92,7 +104,7 @@ public struct ControlCenterView: View {
                         .foregroundStyle(TBTheme.textMuted)
                         .lineLimit(1)
 
-                    if let updateBadge = coordinator.autoUpdateStatus.pendingVersionBadge {
+                    if let updateBadge = coordinator.autoUpdateStatus.localizedPendingVersionBadge(lang: lang) {
                         Button {
                             coordinator.selectedTab = .settings
                         } label: {
@@ -100,6 +112,7 @@ public struct ControlCenterView: View {
                                 .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                                 .foregroundStyle(TBTheme.good)
                                 .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
                                 .background(TBTheme.good.opacity(0.16), in: Capsule())
@@ -107,7 +120,7 @@ public struct ControlCenterView: View {
                         .buttonStyle(.plain)
                     }
                 }
-                Text("macOS secrets guard")
+                Text(L10n.tr("macOS secrets guard", "ochrona sekretów macOS", lang: lang))
                     .font(.system(size: 10.5, design: .monospaced))
                     .foregroundStyle(TBTheme.textMuted)
                     .lineLimit(1)
@@ -116,7 +129,7 @@ public struct ControlCenterView: View {
 
             Spacer(minLength: 10)
 
-            // Navigation Pills — single-line locked so menu titles never wrap
+            // Navigation Pills — single-line locked so menu titles never wrap in English or Polish
             HStack(spacing: 6) {
                 ForEach(ControlCenterTab.allCases) { tab in
                     Button {
@@ -127,8 +140,8 @@ public struct ControlCenterView: View {
                         HStack(spacing: 6) {
                             Image(systemName: tab.symbolName)
                                 .font(.system(size: 11.5))
-                            Text(tab.rawValue)
-                                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                            Text(tab.localizedTitle(lang: lang))
+                                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                                 .lineLimit(1)
                             if tab == .accessLog && !coordinator.pendingHeldEvents.isEmpty {
                                 Text("\(coordinator.pendingHeldEvents.count)")
@@ -142,7 +155,7 @@ public struct ControlCenterView: View {
                         }
                         .fixedSize(horizontal: true, vertical: false)
                         .foregroundStyle(coordinator.selectedTab == tab ? TBTheme.textPrimary : TBTheme.textSecondary)
-                        .padding(.horizontal, 12)
+                        .padding(.horizontal, 11)
                         .padding(.vertical, 7)
                         .background(
                             RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -177,7 +190,7 @@ public struct ControlCenterView: View {
                             coordinator.setGlobalProtectionMode(mode)
                         } label: {
                             HStack {
-                                Text(mode.rawValue)
+                                Text(mode.localizedTitle(lang: lang))
                                 if coordinator.globalMode == mode {
                                     Image(systemName: "checkmark")
                                 }
@@ -185,7 +198,7 @@ public struct ControlCenterView: View {
                         }
                     }
                 } label: {
-                    Text(coordinator.globalMode.rawValue)
+                    Text(coordinator.globalMode.localizedTopBarTitle(lang: lang))
                         .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                         .lineLimit(1)
                 }

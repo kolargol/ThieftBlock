@@ -126,7 +126,13 @@ public final class CodeSignatureInspector: @unchecked Sendable {
             return CodeSignatureSummary(sha256: hash)
         }
 
-        let isApplePlatform = isValid && Self.satisfiesAnchorApple(code)
+        let flags = (dict[kSecCodeInfoFlags as String] as? UInt32) ?? 0
+        let isAdHoc = (flags & 0x0002) != 0 // kSecCodeSignatureAdhoc
+        let platformID = (dict[kSecCodeInfoPlatformIdentifier as String] as? Int) ?? 0
+        let hasThirdPartyTeam = ((dict[kSecCodeInfoTeamIdentifier as String] as? String)?.isEmpty == false)
+        let isApplePlatform = isValid && !isAdHoc && (
+            platformID > 0 || (!hasThirdPartyTeam && Self.satisfiesAnchorApple(code))
+        )
         let summary = Self.buildSummary(from: dict, isValid: isValid, isApplePlatform: isApplePlatform, sha256: hash)
         if let stamp = currentStamp {
             storeCache(path: path, stamp: stamp, summary: summary)

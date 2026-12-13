@@ -56,6 +56,7 @@ public struct PulsingStatusDot: View {
 
 public struct VerdictChip: View {
     public let verdict: AccessVerdict
+    @ObservedObject private var l10n = LocalizationManager.shared
 
     public init(verdict: AccessVerdict) {
         self.verdict = verdict
@@ -75,10 +76,12 @@ public struct VerdictChip: View {
             Circle()
                 .fill(tint)
                 .frame(width: 5.5, height: 5.5)
-            Text(verdict.badgeText.uppercased())
+            Text(verdict.localizedBadgeText(lang: l10n.activeLanguage).uppercased())
                 .font(.system(size: 10, weight: .bold, design: .monospaced))
                 .tracking(0.7)
+                .lineLimit(1)
         }
+        .fixedSize(horizontal: true, vertical: false)
         .foregroundStyle(tint)
         .padding(.horizontal, 8)
         .padding(.vertical, 4)

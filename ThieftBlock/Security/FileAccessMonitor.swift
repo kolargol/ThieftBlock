@@ -70,7 +70,11 @@ public final class FileAccessMonitor: @unchecked Sendable {
         self.processInspector = processInspector
         self.esBridge = esBridge
         self.lifecycleMonitor = lifecycleMonitor ?? ProcessLifecycleMonitor(processInspector: processInspector)
-        self.hasFullDiskAccess = Self.probeFullDiskAccess()
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
+            self.hasFullDiskAccess = false
+        } else {
+            self.hasFullDiskAccess = Self.probeFullDiskAccess()
+        }
     }
 
     deinit {
@@ -78,7 +82,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
     }
 
     public func refreshFullDiskAccessStatus() -> Bool {
-        let status = Self.probeFullDiskAccess()
+        let status = Self.probeFullDiskAccess(homeDirectory: activeHomeDirectory)
         hasFullDiskAccess = status
         return status
     }
@@ -222,10 +226,18 @@ public final class FileAccessMonitor: @unchecked Sendable {
 
         var prefixes: [String] = []
         let fm = FileManager.default
+        let realUserHome = PolicyEngine.normalizePath(fm.homeDirectoryForCurrentUser.path, homeDirectory: "/")
+        let normalizedActiveHome = PolicyEngine.normalizePath(homeDirectory, homeDirectory: "/")
+        let isHermeticSandboxHome = (normalizedActiveHome != realUserHome)
 
         for vault in vaults where vault.mode != .disabled {
             for resolved in vault.resolvedPaths(homeDirectory: homeDirectory) {
                 let norm = PolicyEngine.normalizePath(resolved, homeDirectory: homeDirectory)
+                // When monitoring an isolated sandbox homeDirectory (e.g. XCTest tempHome), never attach O_EVTONLY watchers
+                // to global host paths like `/Library/Keychains` outside that sandbox.
+                if isHermeticSandboxHome && !PolicyEngine.pathMatchesVaultPrefix(norm, vaultPrefix: normalizedActiveHome) {
+                    continue
+                }
                 if !prefixes.contains(norm) {
                     prefixes.append(norm)
                 }
@@ -522,8 +534,13 @@ public final class FileAccessMonitor: @unchecked Sendable {
     public static func probeFullDiskAccess(
         homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
     ) -> Bool {
-        let safariDir = (homeDirectory as NSString).appendingPathComponent("Library/Safari")
         let fm = FileManager.default
+        let realUserHome = PolicyEngine.normalizePath(fm.homeDirectoryForCurrentUser.path, homeDirectory: "/")
+        let normalizedHome = PolicyEngine.normalizePath(homeDirectory, homeDirectory: "/")
+        if normalizedHome != realUserHome {
+            return true
+        }
+        let safariDir = (homeDirectory as NSString).appendingPathComponent("Library/Safari")
         guard fm.fileExists(atPath: safariDir) else {
             // If Safari directory has never been created, check ~/Library/Application Support/com.apple.TCC
             let tccDir = "/Library/Application Support/com.apple.TCC"

@@ -2,6 +2,7 @@ import SwiftUI
 
 public struct TrayPopoverView: View {
     @ObservedObject var coordinator: ProtectionCoordinator
+    @ObservedObject private var l10n = LocalizationManager.shared
     let onOpenControlCenter: (ControlCenterTab) -> Void
     let onQuit: () -> Void
 
@@ -27,20 +28,35 @@ public struct TrayPopoverView: View {
     }
 
     private var statusHeadline: String {
+        let lang = l10n.activeLanguage
         let heldCount = coordinator.pendingHeldEvents.count
         if heldCount > 0 {
+            if lang == .polish {
+                let phrase = L10n.polishPlural(
+                    heldCount,
+                    one: "proces wstrzymany — czeka na decyzję",
+                    few: "procesy wstrzymane — czekają na decyzję",
+                    many: "procesów wstrzymanych — czeka na decyzję"
+                )
+                return "\(heldCount) \(phrase)"
+            }
             return "\(heldCount) process\(heldCount == 1 ? "" : "es") held for your verdict"
         }
         switch coordinator.globalMode {
-        case .armedHold: return "Armed · Vaults locked to owners"
-        case .strictStop: return "Strict · Unauthorized readers auto-stopped"
-        case .watchOnly: return "Watch Only · Auditing secret reads"
-        case .disabled: return "Protection Paused"
+        case .armedHold:
+            return L10n.tr("Armed · Vaults locked to owners", "Uzbrojony · Sejfy chronione przed obcymi", lang: lang)
+        case .strictStop:
+            return L10n.tr("Strict · Unauthorized readers auto-stopped", "Ścisły · Obcy dostęp automatycznie blokowany", lang: lang)
+        case .watchOnly:
+            return L10n.tr("Watch Only · Auditing secret reads", "Tylko nadzór · Audyt odczytu sekretów", lang: lang)
+        case .disabled:
+            return L10n.tr("Protection Paused", "Ochrona wstrzymana", lang: lang)
         }
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let lang = l10n.activeLanguage
+        return VStack(alignment: .leading, spacing: 12) {
             // Header
             HStack(spacing: 10) {
                 ZStack {
@@ -77,7 +93,7 @@ public struct TrayPopoverView: View {
                             coordinator.setGlobalProtectionMode(mode)
                         } label: {
                             HStack {
-                                Text(mode.rawValue)
+                                Text(mode.localizedTitle(lang: lang))
                                 if coordinator.globalMode == mode {
                                     Image(systemName: "checkmark")
                                 }
@@ -85,7 +101,7 @@ public struct TrayPopoverView: View {
                         }
                     }
                 } label: {
-                    Text(coordinator.globalMode.shortLabel.uppercased())
+                    Text(coordinator.globalMode.localizedShortLabel(lang: lang).uppercased())
                         .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                         .lineLimit(1)
                         .padding(.horizontal, 9)
@@ -100,12 +116,12 @@ public struct TrayPopoverView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 6) {
                         PulsingStatusDot(color: TBTheme.warning, size: 7)
-                        Text("HELD PROCESS (PID \(held.actor.pid))")
+                        Text(L10n.tr("HELD PROCESS (PID \(held.actor.pid))", "WSTRZYMANY PROCES (PID \(held.actor.pid))", lang: lang))
                             .font(.system(size: 10, weight: .bold, design: .monospaced))
                             .foregroundStyle(TBTheme.warning)
                             .lineLimit(1)
                         Spacer()
-                        Button("Inspect →") {
+                        Button(L10n.tr("Inspect →", "Szczegóły →", lang: lang)) {
                             coordinator.focusEventInAccessLog(held.id)
                             onOpenControlCenter(.accessLog)
                         }
@@ -114,7 +130,13 @@ public struct TrayPopoverView: View {
                         .foregroundStyle(TBTheme.accent)
                         .fixedSize(horizontal: true, vertical: false)
                     }
-                    Text("\(held.actor.displayChain) tried to access \(held.targetSummary)")
+                    Text(
+                        L10n.tr(
+                            "\(held.actor.displayChain) tried to access \(held.targetSummary)",
+                            "\(held.actor.displayChain) próbował uzyskać dostęp do: \(held.localizedTargetSummary(lang: lang))",
+                            lang: lang
+                        )
+                    )
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(TBTheme.textPrimary)
                         .lineLimit(2)
@@ -123,7 +145,7 @@ public struct TrayPopoverView: View {
                         Button {
                             coordinator.allowEvent(held, duration: .once, applyToAllVaults: false)
                         } label: {
-                            Label("Allow Once", systemImage: "play.fill")
+                            Label(L10n.tr("Allow Once", "Zezwól raz", lang: lang), systemImage: "play.fill")
                                 .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                                 .lineLimit(1)
                                 .frame(maxWidth: .infinity)
@@ -134,7 +156,7 @@ public struct TrayPopoverView: View {
                         Button {
                             coordinator.denyAndKillEvent(held, createPermanentBlockRule: false)
                         } label: {
-                            Label("Deny & Kill", systemImage: "xmark.octagon.fill")
+                            Label(L10n.tr("Deny & Kill", "Odrzuć i zakończ", lang: lang), systemImage: "xmark.octagon.fill")
                                 .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                                 .lineLimit(1)
                                 .frame(maxWidth: .infinity)
@@ -151,21 +173,23 @@ public struct TrayPopoverView: View {
             HStack(spacing: 8) {
                 statTile(
                     value: "\(coordinator.activeProtectedVaultCount)",
-                    label: "Vaults Guarded",
+                    label: L10n.tr("Vaults Guarded", "Chronione sejfy", lang: lang),
                     tint: TBTheme.accent
                 ) {
                     onOpenControlCenter(.vaults)
                 }
                 statTile(
                     value: "\(coordinator.threatsBlockedTodayCount)",
-                    label: "Held / Stopped",
+                    label: L10n.tr("Held / Stopped", "Wstrzymane dziś", lang: lang),
                     tint: coordinator.threatsBlockedTodayCount > 0 ? TBTheme.critical : TBTheme.good
                 ) {
                     onOpenControlCenter(.accessLog)
                 }
                 statTile(
-                    value: coordinator.isCanaryDeployed ? "ON" : "OFF",
-                    label: "Canary Trap",
+                    value: coordinator.isCanaryDeployed
+                        ? L10n.tr("ON", "WŁ.", lang: lang)
+                        : L10n.tr("OFF", "WYŁ.", lang: lang),
+                    label: L10n.tr("Canary Trap", "Pułapka Canary", lang: lang),
                     tint: coordinator.isCanaryDeployed ? TBTheme.good : TBTheme.textSecondary
                 ) {
                     onOpenControlCenter(.hardening)
@@ -175,14 +199,18 @@ public struct TrayPopoverView: View {
             // Live Mini Access Log (clean header without redundant "Full Log" button)
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Text("LIVE ACCESS LOG")
+                    Text(L10n.tr("LIVE ACCESS LOG", "DZIENNIK DOSTĘPU NA ŻYWO", lang: lang))
                         .font(.system(size: 10, weight: .bold, design: .monospaced))
                         .tracking(1.0)
                         .foregroundStyle(TBTheme.textMuted)
                         .lineLimit(1)
                     Spacer()
                     if !coordinator.accessLog.isEmpty {
-                        Text("\(coordinator.accessLog.count) event\(coordinator.accessLog.count == 1 ? "" : "s")")
+                        let evCount = coordinator.accessLog.count
+                        let evLabel = lang == .polish
+                            ? "\(evCount) \(L10n.polishPlural(evCount, one: "zdarzenie", few: "zdarzenia", many: "zdarzeń"))"
+                            : "\(evCount) event\(evCount == 1 ? "" : "s")"
+                        Text(evLabel)
                             .font(.system(size: 10, design: .monospaced))
                             .foregroundStyle(TBTheme.textMuted)
                             .lineLimit(1)
@@ -194,10 +222,17 @@ public struct TrayPopoverView: View {
                         Image(systemName: "waveform.path.ecg")
                             .font(.system(size: 18))
                             .foregroundStyle(TBTheme.textMuted)
-                        Text("Watching browsers, password vaults, Keychain & shell keys…")
+                        Text(
+                            L10n.tr(
+                                "Watching browsers, password vaults, Keychain & shell keys…",
+                                "Ochrona przeglądarek, sejfów haseł, Pęku kluczy i kluczy powłoki…",
+                                lang: lang
+                            )
+                        )
                             .font(.system(size: 11, design: .monospaced))
                             .foregroundStyle(TBTheme.textSecondary)
                             .lineLimit(1)
+                            .minimumScaleFactor(0.9)
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 22)
@@ -219,7 +254,7 @@ public struct TrayPopoverView: View {
                                         .foregroundStyle(TBTheme.textPrimary)
                                         .lineLimit(1)
 
-                                    Text(entry.vaultName)
+                                    Text(entry.localizedVaultDisplayName(lang: lang))
                                         .font(.system(size: 10.5, design: .monospaced))
                                         .foregroundStyle(TBTheme.textSecondary)
                                         .lineLimit(1)
@@ -285,14 +320,14 @@ public struct TrayPopoverView: View {
 
             Divider().overlay(TBTheme.hairline)
 
-            // Footer Actions — single-line locked across generous 460pt width so words never wrap
+            // Footer Actions — single-line locked across generous 500pt width so English & Polish words never wrap
             HStack(spacing: 8) {
                 Button {
                     onOpenControlCenter(.accessLog)
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "macwindow")
-                        Text("Control Center")
+                        Text(L10n.tr("Control Center", "Centrum sterowania", lang: lang))
                             .lineLimit(1)
                     }
                     .font(.system(size: 11.5, weight: .semibold))
@@ -313,7 +348,7 @@ public struct TrayPopoverView: View {
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "bolt.shield.fill")
-                        Text("Self-Test")
+                        Text(L10n.tr("Self-Test", "Autotest", lang: lang))
                             .lineLimit(1)
                     }
                     .font(.system(size: 11, weight: .medium, design: .monospaced))
@@ -331,7 +366,7 @@ public struct TrayPopoverView: View {
                     HStack(spacing: 5) {
                         Image(systemName: coordinator.launchAtLoginEnabled ? "checkmark.circle.fill" : "circle")
                             .foregroundStyle(coordinator.launchAtLoginEnabled ? TBTheme.good : TBTheme.textMuted)
-                        Text("Autostart")
+                        Text(L10n.tr("Autostart", "Autostart", lang: lang))
                             .lineLimit(1)
                     }
                     .font(.system(size: 11, weight: .medium, design: .monospaced))
@@ -345,7 +380,7 @@ public struct TrayPopoverView: View {
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(coordinator.launchAtLoginEnabled ? TBTheme.textPrimary : TBTheme.textSecondary)
-                .help("Start ThieftBlock automatically when macOS logs in")
+                .help(L10n.tr("Start ThieftBlock automatically when macOS logs in", "Uruchamiaj ThieftBlock automatycznie po zalogowaniu w macOS", lang: lang))
 
                 Spacer(minLength: 6)
 
@@ -357,11 +392,11 @@ public struct TrayPopoverView: View {
                         .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 7))
                 }
                 .buttonStyle(.plain)
-                .help("Quit ThieftBlock")
+                .help(L10n.tr("Quit ThieftBlock", "Zakończ ThieftBlock", lang: lang))
             }
         }
         .padding(16)
-        .frame(width: 460)
+        .frame(width: 500)
         .background(TBTheme.canvas)
         .preferredColorScheme(.dark)
     }

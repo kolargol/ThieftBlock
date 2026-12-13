@@ -3,6 +3,14 @@ import Foundation
 public enum RuleAction: String, Codable, CaseIterable, Sendable {
     case allow = "Allow"
     case deny = "Deny"
+
+    public func localizedTitle(lang: ResolvedLanguage = L10n.current) -> String {
+        guard lang == .polish else { return rawValue }
+        switch self {
+        case .allow: return "Zezwól"
+        case .deny: return "Blokuj"
+        }
+    }
 }
 
 public enum RuleDuration: String, Codable, CaseIterable, Identifiable, Sendable {
@@ -12,6 +20,16 @@ public enum RuleDuration: String, Codable, CaseIterable, Identifiable, Sendable 
     case forever = "Always"
 
     public var id: String { rawValue }
+
+    public func localizedTitle(lang: ResolvedLanguage = L10n.current) -> String {
+        guard lang == .polish else { return rawValue }
+        switch self {
+        case .once: return "Zezwól raz"
+        case .fiveMinutes: return "5 minut"
+        case .oneHour: return "1 godzina"
+        case .forever: return "Zawsze"
+        }
+    }
 
     public func expirationDate(from now: Date = Date()) -> Date? {
         switch self {

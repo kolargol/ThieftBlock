@@ -6,6 +6,7 @@ public struct CriticalAlertCardView: View {
     public let onDenyKill: (Bool) -> Void
     public let onViewDetails: () -> Void
     public let onDismiss: () -> Void
+    @ObservedObject private var l10n = LocalizationManager.shared
 
     public init(
         event: AccessEvent,
@@ -26,24 +27,32 @@ public struct CriticalAlertCardView: View {
     }
 
     private var severityLabel: String {
-        event.verdict == .held ? "CRITICAL · HELD" : "CRITICAL · STOPPED"
+        let lang = l10n.activeLanguage
+        if event.verdict == .held {
+            return L10n.tr("CRITICAL · HELD", "KRYTYCZNE · WSTRZYMANO", lang: lang)
+        }
+        return L10n.tr("CRITICAL · STOPPED", "KRYTYCZNE · ZABLOKOWANO", lang: lang)
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        let lang = l10n.activeLanguage
+        return VStack(alignment: .leading, spacing: 0) {
             // Top Header Bar (matches antitheft.pro .notif-head)
             HStack(spacing: 10) {
                 Text("thieftblock")
                     .font(.system(size: 14, weight: .bold, design: .rounded))
                     .foregroundStyle(TBTheme.textPrimary)
+                    .lineLimit(1)
 
                 HStack(spacing: 6) {
                     PulsingStatusDot(color: severityColor, size: 7)
                     Text(severityLabel)
                         .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                        .tracking(0.9)
+                        .tracking(0.8)
                         .foregroundStyle(severityColor)
+                        .lineLimit(1)
                 }
+                .fixedSize(horizontal: true, vertical: false)
 
                 Spacer()
 
@@ -65,7 +74,7 @@ public struct CriticalAlertCardView: View {
 
             // Main Body
             VStack(alignment: .leading, spacing: 14) {
-                Text(event.alertHeadline)
+                Text(event.localizedAlertHeadline(lang: lang))
                     .font(.system(size: 16.5, weight: .bold))
                     .foregroundStyle(TBTheme.textPrimary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -107,13 +116,26 @@ public struct CriticalAlertCardView: View {
                 }
 
                 // Facts Table (TOUCHED / TYPE / SIGNING)
+                let localizedVault = event.localizedVaultDisplayName(lang: lang)
                 VStack(spacing: 0) {
                     Divider().overlay(TBTheme.hairline)
-                    factRow(label: "TOUCHED", icon: event.vaultCategory.symbolName, value: "\(event.vaultName) · \(ProcessInspector.fastLastPathComponent(event.touchedPath))")
+                    factRow(
+                        label: L10n.tr("TOUCHED", "ZASÓB", lang: lang),
+                        icon: event.vaultCategory.symbolName,
+                        value: "\(localizedVault) · \(ProcessInspector.fastLastPathComponent(event.touchedPath))"
+                    )
                     Divider().overlay(TBTheme.hairline)
-                    factRow(label: "TYPE", icon: event.threatKind.symbolName, value: event.threatKind.rawValue)
+                    factRow(
+                        label: L10n.tr("TYPE", "TYP", lang: lang),
+                        icon: event.threatKind.symbolName,
+                        value: event.threatKind.localizedTitle(lang: lang)
+                    )
                     Divider().overlay(TBTheme.hairline)
-                    factRow(label: "SIGNING", icon: "checkmark.seal", value: event.actor.codeSignature.statusBadge)
+                    factRow(
+                        label: L10n.tr("SIGNING", "PODPIS", lang: lang),
+                        icon: "checkmark.seal",
+                        value: event.actor.codeSignature.localizedStatusBadge(lang: lang)
+                    )
                     Divider().overlay(TBTheme.hairline)
                 }
             }
@@ -122,36 +144,38 @@ public struct CriticalAlertCardView: View {
             .padding(.bottom, 14)
 
             // Action Buttons Row (matches antitheft.pro macOS Held Controls: ALLOW ▾ / DENY ▾ / DETAILS)
+            let localizedVault = event.localizedVaultDisplayName(lang: lang)
             HStack(spacing: 8) {
                 Menu {
                     if event.isProcessCurrentlyHeld {
-                        Button("Allow Once (Resume Frozen PID \(event.actor.pid))") {
+                        Button(L10n.tr("Allow Once (Resume Frozen PID \(event.actor.pid))", "Zezwól raz (wznów wstrzymany PID \(event.actor.pid))", lang: lang)) {
                             onAllow(.once, false)
                         }
                     } else {
-                        Button("Allow Next Run Once (30s)") {
+                        Button(L10n.tr("Allow Next Run Once (30s)", "Zezwól na kolejne uruchomienie (30 s)", lang: lang)) {
                             onAllow(.once, false)
                         }
                     }
-                    Button("Allow for 5 Minutes (\(event.vaultName))") {
+                    Button(L10n.tr("Allow for 5 Minutes (\(localizedVault))", "Zezwól na 5 minut (\(localizedVault))", lang: lang)) {
                         onAllow(.fiveMinutes, false)
                     }
-                    Button("Allow for 1 Hour (\(event.vaultName))") {
+                    Button(L10n.tr("Allow for 1 Hour (\(localizedVault))", "Zezwól na 1 godzinę (\(localizedVault))", lang: lang)) {
                         onAllow(.oneHour, false)
                     }
                     Divider()
-                    Button("Always Trust \(event.actor.processName) for \(event.vaultName)") {
+                    Button(L10n.tr("Always Trust \(event.actor.processName) for \(localizedVault)", "Zawsze ufaj \(event.actor.processName) dla \(localizedVault)", lang: lang)) {
                         onAllow(.forever, false)
                     }
-                    Button("Always Trust \(event.actor.processName) for All Vaults") {
+                    Button(L10n.tr("Always Trust \(event.actor.processName) for All Vaults", "Zawsze ufaj \(event.actor.processName) dla wszystkich sejfów", lang: lang)) {
                         onAllow(.forever, true)
                     }
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "play.fill")
                             .font(.system(size: 10))
-                        Text("ALLOW")
+                        Text(L10n.tr("ALLOW", "ZEZWÓL", lang: lang))
                             .font(.system(size: 11, weight: .bold, design: .monospaced))
+                            .lineLimit(1)
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 8)
@@ -160,18 +184,19 @@ public struct CriticalAlertCardView: View {
                 .tint(TBTheme.accent)
 
                 Menu {
-                    Button("Deny & Kill Process (SIGKILL)") {
+                    Button(L10n.tr("Deny & Kill Process (SIGKILL)", "Odrzuć i zakończ proces (SIGKILL)", lang: lang)) {
                         onDenyKill(false)
                     }
-                    Button("Kill & Permanently Block \(event.actor.processName)") {
+                    Button(L10n.tr("Kill & Permanently Block \(event.actor.processName)", "Zakończ i trwale zablokuj \(event.actor.processName)", lang: lang)) {
                         onDenyKill(true)
                     }
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "hand.raised.fill")
                             .font(.system(size: 10))
-                        Text("DENY")
+                        Text(L10n.tr("DENY", "ODRZUĆ", lang: lang))
                             .font(.system(size: 11, weight: .bold, design: .monospaced))
+                            .lineLimit(1)
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 8)
@@ -183,9 +208,11 @@ public struct CriticalAlertCardView: View {
                     HStack(spacing: 4) {
                         Image(systemName: "arrow.up.right")
                             .font(.system(size: 10, weight: .bold))
-                        Text("DETAILS")
+                        Text(L10n.tr("DETAILS", "SZCZEGÓŁY", lang: lang))
                             .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                            .lineLimit(1)
                     }
+                    .fixedSize(horizontal: true, vertical: false)
                     .foregroundStyle(TBTheme.textPrimary)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 9)
@@ -200,7 +227,7 @@ public struct CriticalAlertCardView: View {
             .padding(.horizontal, 16)
             .padding(.bottom, 15)
         }
-        .frame(width: 400)
+        .frame(width: 440)
         .background(
             ZStack {
                 TBTheme.canvas
@@ -227,7 +254,8 @@ public struct CriticalAlertCardView: View {
                 .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
                 .tracking(0.8)
                 .foregroundStyle(TBTheme.textMuted)
-                .frame(width: 60, alignment: .leading)
+                .lineLimit(1)
+                .frame(width: 68, alignment: .leading)
 
             Image(systemName: icon)
                 .font(.system(size: 11))

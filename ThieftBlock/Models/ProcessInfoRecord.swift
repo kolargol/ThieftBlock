@@ -52,6 +52,16 @@ public struct CodeSignatureSummary: Codable, Equatable, Sendable {
         if let team = teamID { return "Verified (\(team))" }
         return "Signed"
     }
+
+    public func localizedStatusBadge(lang: ResolvedLanguage = L10n.current) -> String {
+        guard lang == .polish else { return statusBadge }
+        if !isSigned { return "Brak podpisu" }
+        if !isValid { return "Nieprawidłowy podpis" }
+        if isApplePlatformBinary { return "Platforma Apple" }
+        if isAdHoc { return "Podpis Ad-Hoc" }
+        if let team = teamID { return "Zweryfikowany (\(team))" }
+        return "Podpisany"
+    }
 }
 
 public struct ProcessInfoRecord: Codable, Equatable, Sendable {

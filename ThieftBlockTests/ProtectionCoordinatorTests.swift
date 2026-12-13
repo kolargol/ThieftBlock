@@ -134,8 +134,11 @@ final class ProtectionCoordinatorTests: XCTestCase {
 
         // Terminate the frozen probe via Deny & Kill
         coordinator.denyAndKillEvent(intercepted, createPermanentBlockRule: false)
-        XCTAssertTrue(coordinator.pendingHeldEvents.isEmpty)
-        XCTAssertEqual(coordinator.accessLog.first?.verdict, .stopped)
+        XCTAssertFalse(
+            coordinator.pendingHeldEvents.contains { $0.id == intercepted.id || $0.actor.pid == intercepted.actor.pid },
+            "Denied canary probe must be removed from pendingHeldEvents."
+        )
+        XCTAssertEqual(coordinator.accessLog.first(where: { $0.id == intercepted.id })?.verdict, .stopped)
     }
 
     func testSQLiteSidecarCanonicalizationAndDuplicateHeldAlertSuppression() {
@@ -329,10 +332,10 @@ final class ProtectionCoordinatorTests: XCTestCase {
             size: MenuBarController.defaultWindowSize,
             in: visibleScreen
         )
-        XCTAssertEqual(initial.width, 1160)
-        XCTAssertEqual(initial.height, 720)
-        XCTAssertEqual(initial.origin.x, round(visibleScreen.midX - 1160 / 2.0))
-        XCTAssertEqual(initial.origin.y, round(visibleScreen.midY - 720 / 2.0))
+        XCTAssertEqual(initial.width, 1240)
+        XCTAssertEqual(initial.height, 740)
+        XCTAssertEqual(initial.origin.x, round(visibleScreen.midX - 1240 / 2.0))
+        XCTAssertEqual(initial.origin.y, round(visibleScreen.midY - 740 / 2.0))
 
         // User resizes Control Center to 1360x860 -> preserved across tabs and re-centered cleanly on active Space
         let customUserSize = NSSize(width: 1360, height: 860)

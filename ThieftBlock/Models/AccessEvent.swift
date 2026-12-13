@@ -18,6 +18,16 @@ public enum AccessVerdict: String, Codable, CaseIterable, Identifiable, Sendable
     public var badgeText: String {
         rawValue
     }
+
+    public func localizedBadgeText(lang: ResolvedLanguage = L10n.current) -> String {
+        guard lang == .polish else { return rawValue }
+        switch self {
+        case .allowed: return "dozwolono"
+        case .held: return "wstrzymano"
+        case .stopped: return "zablokowano"
+        case .watched: return "nadzór"
+        }
+    }
 }
 
 public enum ThreatKind: String, Codable, CaseIterable, Sendable {
@@ -53,6 +63,27 @@ public enum ThreatKind: String, Codable, CaseIterable, Sendable {
         case .canaryTripwire: return "sensor.tag.radiowaves.forward.fill"
         case .persistenceModification: return "clock.badge.exclamationmark.fill"
         case .heuristicDataLeak: return "antenna.radiowaves.left.and.right.slash"
+        }
+    }
+
+    public func localizedTitle(lang: ResolvedLanguage = L10n.current) -> String {
+        guard lang == .polish else { return rawValue }
+        switch self {
+        case .ownerAccess: return "Autoryzowany właściciel"
+        case .trustedRule: return "Dozwolono regułą użytkownika"
+        case .unauthorizedVaultAccess: return "Dostęp do magazynu sekretów"
+        case .shellOrScriptSecretAccess: return "Dostęp z powłoki / skryptu"
+        case .symlinkOrAliasBypass: return "Próba obejścia dowiązaniem"
+        case .hijackedOrTamperedApp: return "Podmieniona aplikacja"
+        case .codeInjectionOrFlagAbuse: return "Wstrzyknięcie kodu / flagi debug"
+        case .keychainCLIDump: return "Odczyt Pęku kluczy przez CLI"
+        case .sshAgentAbuse: return "Odpytanie gniazda agenta SSH"
+        case .clipboardOrHistoryScraping: return "Odczyt schowka / historii"
+        case .fakePasswordPrompt: return "Fałszywe okno hasła"
+        case .supplyChainScript: return "Skrypt pakietu (supply-chain)"
+        case .canaryTripwire: return "Uruchomiono pułapkę Canary"
+        case .persistenceModification: return "Zmiana autostartu / trwałości"
+        case .heuristicDataLeak: return "Heurystyczny wyciek / obejście"
         }
     }
 }
@@ -119,9 +150,88 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
         return "\(actor.effectiveDisplayName) tried to access \(targetSummary) — \(suffix)"
     }
 
+    public func localizedVaultDisplayName(lang: ResolvedLanguage = L10n.current) -> String {
+        L10n.localizedVaultName(id: vaultID, fallbackName: vaultName, lang: lang)
+    }
+
+    public func localizedTargetSummary(lang: ResolvedLanguage = L10n.current) -> String {
+        guard lang == .polish else { return targetSummary }
+        let localizedVault = localizedVaultDisplayName(lang: lang)
+        let last = ProcessInspector.fastLastPathComponent(touchedPath)
+        if last.isEmpty || last == vaultName || last == localizedVault {
+            return localizedVault
+        }
+        if last == "Login Data" {
+            return "\(localizedVault) — zapisane hasła"
+        }
+        if last == "Cookies" || last == "cookies.sqlite" || last == "Cookies.binarycookies" {
+            return "\(localizedVault) — ciasteczka"
+        }
+        if last == "logins.json" || last == "key4.db" {
+            return "\(localizedVault) — logowania (\(last))"
+        }
+        if last.hasSuffix(".keychain-db") || last.hasSuffix(".keychain") {
+            return "Pęk kluczy macOS (\(last))"
+        }
+        return "\(localizedVault) (\(last))"
+    }
+
+    public func localizedAlertHeadline(lang: ResolvedLanguage = L10n.current) -> String {
+        guard lang == .polish else { return alertHeadline }
+        let suffix: String
+        switch verdict {
+        case .held: suffix = "wstrzymano"
+        case .stopped: suffix = "zablokowano"
+        case .watched: suffix = "wykryto"
+        case .allowed: suffix = "dozwolono"
+        }
+        return "\(actor.effectiveDisplayName) próbował uzyskać dostęp do: \(localizedTargetSummary(lang: lang)) — \(suffix)"
+    }
+
     /// Formats a clean, structured multi-line forensic report ready for pasting into notes, terminals, tickets, or chat.
-    public func formattedForensicReport() -> String {
+    public func formattedForensicReport(lang: ResolvedLanguage = .english) -> String {
         let iso = ISO8601DateFormatter()
+        if lang == .polish {
+            var lines: [String] = [
+                "ThieftBlock — Analiza zdarzenia",
+                "────────────────────────────────────────",
+                "Czas            : \(iso.string(from: timestamp))",
+                "Werdykt         : \(verdict.localizedBadgeText(lang: .polish).uppercased())\(isProcessCurrentlyHeld ? " (Wstrzymany przez SIGSTOP)" : "")",
+                "Podsumowanie    : \(localizedAlertHeadline(lang: .polish))",
+                "Powód           : \(reason)"
+            ]
+            if let note = resolutionNote, !note.isEmpty {
+                lines.append("Rozstrzygnięcie : \(L10n.localizedResolutionNote(note, lang: .polish))")
+            }
+            lines.append(contentsOf: [
+                "Sejf            : \(localizedVaultDisplayName(lang: .polish)) [\(vaultID) · \(vaultCategory.localizedTitle(lang: .polish))]",
+                "Ścieżka zasobu  : \(touchedPath)",
+                "Operacja        : \(L10n.localizedOperationVerb(operation, lang: .polish))",
+                "Warstwa detekcji: \(detectionLayer)",
+                "Klasa zagrożenia: \(threatKind.localizedTitle(lang: .polish))",
+                "Proces          : \(actor.processName) (PID \(actor.pid), PPID \(actor.ppid), UID \(actor.uid))",
+                "Plik wyk.       : \(actor.executablePath)",
+                "Drzewo procesów : \(actor.displayChain)"
+            ])
+            if !actor.arguments.isEmpty {
+                lines.append("Wiersz poleceń  : \(actor.commandLineDisplay)")
+            }
+            lines.append("Podpis kodu     : \(actor.codeSignature.localizedStatusBadge(lang: .polish))")
+            if let authority = actor.codeSignature.signingAuthority {
+                lines.append("Wystawca        : \(authority)")
+            }
+            if let bundle = actor.codeSignature.bundleID {
+                lines.append("Bundle ID       : \(bundle)")
+            }
+            if let team = actor.codeSignature.teamID {
+                lines.append("Team ID         : \(team)")
+            }
+            if !actor.suspiciousFlags.isEmpty {
+                lines.append("Flagi wstrzyk.  : \(actor.suspiciousFlags.joined(separator: ", "))")
+            }
+            return lines.joined(separator: "\n")
+        }
+
         var lines: [String] = [
             "ThieftBlock Event Forensics",
             "────────────────────────────────────────",
@@ -216,9 +326,25 @@ public struct AllowedAccessGroup: Identifiable, Equatable, Sendable {
         return "\(primaryProcessName) +\(extra) helper\(extra == 1 ? "" : "s")"
     }
 
+    public func localizedActorTitle(lang: ResolvedLanguage = L10n.current) -> String {
+        guard lang == .polish else { return actorTitle }
+        if distinctProcessNames.count <= 1 {
+            return primaryProcessName
+        }
+        let extra = distinctProcessNames.count - 1
+        return "\(primaryProcessName) +\(extra) \(L10n.polishPlural(extra, one: "pomocniczy", few: "pomocnicze", many: "pomocniczych"))"
+    }
+
     public var actorSubtitle: String {
         let sig = latestEvent.actor.codeSignature.statusBadge
         return "\(events.count) allowed accesses · \(sig)"
+    }
+
+    public func localizedActorSubtitle(lang: ResolvedLanguage = L10n.current) -> String {
+        guard lang == .polish else { return actorSubtitle }
+        let sig = latestEvent.actor.codeSignature.localizedStatusBadge(lang: lang)
+        let noun = L10n.polishPlural(events.count, one: "dozwolony dostęp", few: "dozwolone dostępy", many: "dozwolonych dostępów")
+        return "\(events.count) \(noun) · \(sig)"
     }
 
     public var distinctFileNames: [String] {
@@ -239,6 +365,16 @@ public struct AllowedAccessGroup: Identifiable, Equatable, Sendable {
         let head = files.prefix(3).joined(separator: ", ")
         if files.count > 3 {
             return "\(head) +\(files.count - 3) more"
+        }
+        return head
+    }
+
+    public func localizedFilesPreviewText(lang: ResolvedLanguage = L10n.current) -> String {
+        guard lang == .polish else { return filesPreviewText }
+        let files = distinctFileNames
+        let head = files.prefix(3).joined(separator: ", ")
+        if files.count > 3 {
+            return "\(head) +\(files.count - 3) więcej"
         }
         return head
     }

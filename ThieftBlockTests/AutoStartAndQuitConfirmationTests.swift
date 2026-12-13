@@ -55,6 +55,8 @@ final class AutoStartAndQuitConfirmationTests: XCTestCase {
             storageDirectory: storageDir,
             autoStartMonitoring: false
         )
+        coordinator.appLanguage = .english
+        defer { LocalizationManager.shared.setPreference(.system) }
 
         // 1. Quit confirmation is enabled by default and warns when held processes exist
         XCTAssertTrue(coordinator.confirmBeforeQuit)
