@@ -568,4 +568,105 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertTrue(exportedText.contains("<REDACTED>"))
         XCTAssertTrue(exportedText.contains("custom-tool"))
     }
+
+    func testAccessLogRetentionEnforcesThreeDayAgeLimitAndMaxEventCapWhilePreservingHeldProcesses() {
+        let storageDir = tempRoot.appendingPathComponent("retention-storage", isDirectory: true)
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: tempRoot.path,
+            storageDirectory: storageDir,
+            autoStartMonitoring: false
+        )
+        XCTAssertEqual(coordinator.maxAccessLogEvents, 500)
+
+        let now = Date()
+
+        // 1. Ingest a >3-day-old resolved event (4 days old) and a within-window event (2 days 23 hours old)
+        let staleEvent = AccessEvent(
+            timestamp: now.addingTimeInterval(-4 * 24 * 3600),
+            actor: ProcessInfoRecord(pid: 700_001, executablePath: "/usr/bin/git", processName: "git"),
+            vaultID: "shell.ssh",
+            vaultName: "SSH Keys (.ssh)",
+            vaultCategory: .shellCredential,
+            touchedPath: "/Users/test/.ssh/config",
+            verdict: .allowed,
+            threatKind: .ownerAccess,
+            reason: "Owner access"
+        )
+        let recentTwoDayEvent = AccessEvent(
+            timestamp: now.addingTimeInterval(-(3 * 24 * 3600 - 3600)),
+            actor: ProcessInfoRecord(pid: 700_002, executablePath: "/usr/bin/ssh", processName: "ssh"),
+            vaultID: "shell.ssh",
+            vaultName: "SSH Keys (.ssh)",
+            vaultCategory: .shellCredential,
+            touchedPath: "/Users/test/.ssh/id_ed25519.pub",
+            verdict: .allowed,
+            threatKind: .ownerAccess,
+            reason: "Owner access"
+        )
+        // Active held process must never be dropped even if older than 3 days or past count cap
+        let unresolvedHeldEvent = AccessEvent(
+            timestamp: now.addingTimeInterval(-5 * 24 * 3600),
+            actor: ProcessInfoRecord(pid: 700_999, executablePath: "/tmp/stealer", processName: "stealer"),
+            vaultID: "browser.chrome",
+            vaultName: "Google Chrome",
+            vaultCategory: .browser,
+            touchedPath: "/Users/test/Library/Application Support/Google/Chrome/Default/Login Data",
+            verdict: .held,
+            threatKind: .unauthorizedVaultAccess,
+            reason: "Unauthorized access",
+            isProcessCurrentlyHeld: true
+        )
+
+        coordinator.ingestDetectedEvent(unresolvedHeldEvent)
+        coordinator.ingestDetectedEvent(staleEvent)
+        coordinator.ingestDetectedEvent(recentTwoDayEvent)
+
+        // Stale >3-day resolved event is automatically pruned, while 2d23h event and active held process remain
+        XCTAssertFalse(coordinator.accessLog.contains { $0.id == staleEvent.id })
+        XCTAssertTrue(coordinator.accessLog.contains { $0.id == recentTwoDayEvent.id })
+        XCTAssertTrue(coordinator.accessLog.contains { $0.id == unresolvedHeldEvent.id })
+
+        // 2. Configure N-event limit (`maxAccessLogEvents = 12`) and ingest 18 distinct fresh events
+        coordinator.maxAccessLogEvents = 12
+        var newestIDs: [UUID] = []
+        for i in 0..<18 {
+            let ev = AccessEvent(
+                timestamp: now.addingTimeInterval(TimeInterval(i)),
+                actor: ProcessInfoRecord(pid: Int32(710_000 + i), executablePath: "/usr/bin/curl", processName: "curl"),
+                vaultID: "shell.aws",
+                vaultName: "AWS & S3 Credentials (.aws / .s3cfg)",
+                vaultCategory: .shellCredential,
+                touchedPath: "/Users/test/.aws/credentials-\(i)",
+                verdict: .stopped,
+                threatKind: .unauthorizedVaultAccess,
+                reason: "Blocked curl #\(i)"
+            )
+            newestIDs.append(ev.id)
+            coordinator.ingestDetectedEvent(ev)
+        }
+
+        // Total count is strictly capped at 12, preserving the 1 unresolved held event + 11 newest stopped events
+        XCTAssertEqual(coordinator.accessLog.count, 12)
+        XCTAssertTrue(coordinator.accessLog.contains { $0.id == unresolvedHeldEvent.id })
+        for keptID in newestIDs.suffix(11) {
+            XCTAssertTrue(coordinator.accessLog.contains { $0.id == keptID })
+        }
+        for overwrittenID in newestIDs.prefix(7) {
+            XCTAssertFalse(coordinator.accessLog.contains { $0.id == overwrittenID })
+        }
+
+        // Resolving the 5-day-old held event allows pruneAccessLog() to evict it by age immediately
+        coordinator.denyAndKillEvent(unresolvedHeldEvent, createPermanentBlockRule: false)
+        XCTAssertFalse(coordinator.accessLog.contains { $0.id == unresolvedHeldEvent.id })
+        XCTAssertEqual(coordinator.accessLog.count, 11)
+
+        // 3. Verify persistence of custom maxAccessLogEvents across reload
+        coordinator.maxAccessLogEvents = 1000
+        let reloaded = ProtectionCoordinator(
+            homeDirectory: tempRoot.path,
+            storageDirectory: storageDir,
+            autoStartMonitoring: false
+        )
+        XCTAssertEqual(reloaded.maxAccessLogEvents, 1000)
+    }
 }

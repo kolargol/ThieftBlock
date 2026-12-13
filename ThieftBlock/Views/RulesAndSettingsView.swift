@@ -199,6 +199,11 @@ public struct RulesAndSettingsView: View {
 
     private func preferencesCard(lang: ResolvedLanguage) -> some View {
         let systemDetected = LocalizationManager.detectSystemLanguage()
+        var logCapChoices = ProtectionCoordinator.supportedMaxAccessLogEventLimits
+        if !logCapChoices.contains(coordinator.maxAccessLogEvents) {
+            logCapChoices.append(coordinator.maxAccessLogEvents)
+            logCapChoices.sort()
+        }
 
         return VStack(alignment: .leading, spacing: 14) {
             Text(L10n.tr("TRAY, LANGUAGE & ENFORCEMENT PREFERENCES", "PREFERENCJE ZASOBNIKA, JĘZYKA I OCHRONY", lang: lang))
@@ -257,6 +262,41 @@ public struct RulesAndSettingsView: View {
                 )) {
                     ForEach(VaultProtectionMode.allCases) { mode in
                         Text(mode.localizedTitle(lang: lang)).tag(mode)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 265)
+            }
+
+            Divider().overlay(TBTheme.hairline)
+
+            // Activity Log Retention Limit (max 3 days or N events, ring-buffer overwrite)
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(L10n.tr("Activity Log Retention Limit", "Limit pamięci dziennika dostępu", lang: lang))
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(TBTheme.textPrimary)
+                    Text(
+                        L10n.tr(
+                            "Keeps events for at most 3 days or up to the chosen limit, automatically overwriting oldest entries.",
+                            "Przechowuje zdarzenia maksymalnie przez 3 dni lub do wybranego limitu, nadpisując najstarsze wpisy.",
+                            lang: lang
+                        )
+                    )
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(TBTheme.textSecondary)
+                }
+                Spacer()
+                Picker("", selection: $coordinator.maxAccessLogEvents) {
+                    ForEach(logCapChoices, id: \.self) { limit in
+                        Text(
+                            L10n.tr(
+                                "\(limit) events · max 3 days",
+                                "\(limit) zdarzeń · maks. 3 dni",
+                                lang: lang
+                            )
+                        )
+                        .tag(limit)
                     }
                 }
                 .labelsHidden()

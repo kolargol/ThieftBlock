@@ -208,12 +208,13 @@ public struct TrayPopoverView: View {
                     if !coordinator.accessLog.isEmpty {
                         let evCount = coordinator.accessLog.count
                         let evLabel = lang == .polish
-                            ? "\(evCount) \(L10n.polishPlural(evCount, one: "zdarzenie", few: "zdarzenia", many: "zdarzeń"))"
-                            : "\(evCount) event\(evCount == 1 ? "" : "s")"
+                            ? "\(evCount)/\(coordinator.maxAccessLogEvents) · maks. 3 dni"
+                            : "\(evCount)/\(coordinator.maxAccessLogEvents) · max 3d"
                         Text(evLabel)
                             .font(.system(size: 10, design: .monospaced))
                             .foregroundStyle(TBTheme.textMuted)
                             .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                 }
 

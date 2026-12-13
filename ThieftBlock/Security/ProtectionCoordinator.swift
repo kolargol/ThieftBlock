@@ -73,6 +73,11 @@ private final class SynchronizedSnapshotBox: @unchecked Sendable {
 
 @MainActor
 public final class ProtectionCoordinator: ObservableObject {
+    public static let maxAccessLogRetentionDays: Int = 3
+    public static let maxAccessLogAgeSeconds: TimeInterval = TimeInterval(3 * 24 * 60 * 60)
+    public static let defaultMaxAccessLogEvents: Int = 500
+    public static let supportedMaxAccessLogEventLimits: [Int] = [200, 500, 1000, 2000]
+
     @Published public var selectedTab: ControlCenterTab = .accessLog
     @Published public var focusedEventID: UUID?
     @Published public var globalMode: VaultProtectionMode {
@@ -111,6 +116,17 @@ public final class ProtectionCoordinator: ObservableObject {
             persistConfiguration()
         }
     }
+    @Published public var maxAccessLogEvents: Int {
+        didSet {
+            let clamped = max(10, maxAccessLogEvents)
+            if maxAccessLogEvents != clamped {
+                maxAccessLogEvents = clamped
+                return
+            }
+            pruneAccessLog()
+            persistConfiguration()
+        }
+    }
     @Published public private(set) var autoUpdateStatus: AutoUpdateStatus = .idle
     @Published public private(set) var stagedUpdateManifest: UpdateManifest?
     @Published public private(set) var stagedUpdateAppURL: URL?
@@ -141,6 +157,8 @@ public final class ProtectionCoordinator: ObservableObject {
     private var persistenceBaselineHashes: [String: String] = [:]
     private var selfTestProcesses: [Int32: Process] = [:]
     private var autoUpdateTimer: DispatchSourceTimer?
+    private var logRetentionTimer: DispatchSourceTimer?
+    private var wakeObserver: NSObjectProtocol?
     private var isUpdateCheckInFlight: Bool = false
     private let allowBackgroundUpdateSchedule: Bool
 
@@ -152,6 +170,7 @@ public final class ProtectionCoordinator: ObservableObject {
         var confirmBeforeQuit: Bool?
         var autoUpdateEnabled: Bool?
         var appLanguage: AppLanguage?
+        var maxAccessLogEvents: Int?
     }
 
     public init(
@@ -185,6 +204,7 @@ public final class ProtectionCoordinator: ObservableObject {
         self.confirmBeforeQuit = true
         self.autoUpdateEnabled = true
         self.appLanguage = .system
+        self.maxAccessLogEvents = Self.defaultMaxAccessLogEvents
         self.snapshotBox = SynchronizedSnapshotBox(
             PolicySnapshot(
                 vaults: initialVaults,
@@ -206,6 +226,7 @@ public final class ProtectionCoordinator: ObservableObject {
             startMonitoring()
         }
         configurePeriodicAutoUpdateTimer()
+        configureLogRetentionMaintenance()
     }
 
     // MARK: - Computed Dashboard Metrics
@@ -271,11 +292,18 @@ public final class ProtectionCoordinator: ObservableObject {
             self.endpointSecurityStatus = self.monitor.endpointSecurityStatus
             self.hasFullDiskAccess = self.monitor.hasFullDiskAccess
         }
+        configureLogRetentionMaintenance()
     }
 
     public func stopMonitoring() {
         autoUpdateTimer?.cancel()
         autoUpdateTimer = nil
+        logRetentionTimer?.cancel()
+        logRetentionTimer = nil
+        if let obs = wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+            wakeObserver = nil
+        }
         snapshotBox.clearOwnerLogCooldown()
         monitor.stop()
         interceptor.resumeAllHeldProcesses()
@@ -612,9 +640,7 @@ public final class ProtectionCoordinator: ObservableObject {
         }
 
         accessLog.insert(event, at: 0)
-        if accessLog.count > 500 {
-            accessLog.removeLast(accessLog.count - 500)
-        }
+        pruneAccessLog()
 
         if event.verdict == .held || event.verdict == .stopped {
             lastHighlightedVaultID = event.vaultID
@@ -819,6 +845,7 @@ public final class ProtectionCoordinator: ObservableObject {
             accessLog[idx].isProcessCurrentlyHeld = false
             accessLog[idx].resolutionNote = note
         }
+        pruneAccessLog()
         if pendingHeldEvents.isEmpty, case .deferredPendingHeldAlerts = autoUpdateStatus {
             installStagedUpdateNow()
         }
@@ -881,6 +908,72 @@ public final class ProtectionCoordinator: ObservableObject {
     public func clearAccessLog() {
         snapshotBox.clearOwnerLogCooldown()
         accessLog.removeAll { !$0.isProcessCurrentlyHeld }
+    }
+
+    /// Enforces Activity Log retention: keeps events for at most 3 days (`maxAccessLogAgeSeconds`)
+    /// and caps total stored events at `maxAccessLogEvents`, overwriting/evicting oldest resolved entries
+    /// while never dropping an active currently-held (`isProcessCurrentlyHeld == true`) process prompt.
+    public func pruneAccessLog(now: Date = Date()) {
+        guard !accessLog.isEmpty else { return }
+        let cutoff = now.addingTimeInterval(-Self.maxAccessLogAgeSeconds)
+        let cap = max(10, maxAccessLogEvents)
+
+        let hasExpiredByAge = accessLog.contains { !$0.isProcessCurrentlyHeld && $0.timestamp < cutoff }
+        let exceedsCountCap = accessLog.count > cap
+        guard hasExpiredByAge || exceedsCountCap else { return }
+
+        var updated = hasExpiredByAge
+            ? accessLog.filter { $0.isProcessCurrentlyHeld || $0.timestamp >= cutoff }
+            : accessLog
+
+        if updated.count > cap {
+            var excess = updated.count - cap
+            var idx = updated.count - 1
+            while excess > 0 && idx >= 0 {
+                if !updated[idx].isProcessCurrentlyHeld {
+                    updated.remove(at: idx)
+                    excess -= 1
+                }
+                idx -= 1
+            }
+        }
+
+        if updated.count != accessLog.count {
+            accessLog = updated
+        }
+    }
+
+    private func configureLogRetentionMaintenance() {
+        logRetentionTimer?.cancel()
+        logRetentionTimer = nil
+        if let obs = wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+            wakeObserver = nil
+        }
+
+        guard allowBackgroundUpdateSchedule else { return }
+
+        // Coalesced 30-minute housekeeping sweep + wake-from-sleep sweep (zero idle CPU overhead)
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + .seconds(1800), repeating: .seconds(1800), leeway: .seconds(120))
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.pruneAccessLog()
+            self.purgeExpiredRules()
+        }
+        self.logRetentionTimer = timer
+        timer.resume()
+
+        self.wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.pruneAccessLog()
+                self?.purgeExpiredRules()
+            }
+        }
     }
 
     // MARK: - Hardening, Canary & Persistence Controls
@@ -1309,7 +1402,8 @@ public final class ProtectionCoordinator: ObservableObject {
             persistenceBaselineHashes: persistenceBaselineHashes,
             confirmBeforeQuit: confirmBeforeQuit,
             autoUpdateEnabled: autoUpdateEnabled,
-            appLanguage: appLanguage
+            appLanguage: appLanguage,
+            maxAccessLogEvents: maxAccessLogEvents
         )
         if let data = try? JSONEncoder().encode(payload) {
             try? data.write(to: configFileURL, options: .atomic)
@@ -1340,5 +1434,6 @@ public final class ProtectionCoordinator: ObservableObject {
         self.confirmBeforeQuit = decoded.confirmBeforeQuit ?? true
         self.autoUpdateEnabled = decoded.autoUpdateEnabled ?? true
         self.appLanguage = decoded.appLanguage ?? .system
+        self.maxAccessLogEvents = max(10, decoded.maxAccessLogEvents ?? Self.defaultMaxAccessLogEvents)
     }
 }
