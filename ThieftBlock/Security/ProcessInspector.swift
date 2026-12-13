@@ -315,6 +315,73 @@ public final class ProcessInspector: @unchecked Sendable {
         return String(trimmed)
     }
 
+    /// Generation-bound `audit_token_t` process inspection for `EndpointSecurity` pre-open authorization:
+    /// verifies live code signature via `kSecGuestAttributeAudit` and confirms `proc_pidpath_audittoken` has not recycled to another PID generation.
+    public func inspectProcess(auditToken: audit_token_t) -> ProcessInfoRecord? {
+        let pid = Int32(bitPattern: auditToken.val.5)
+        guard pid > 0 else { return nil }
+
+        var tokenCopy = auditToken
+        var tokenPathBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        guard proc_pidpath_audittoken(&tokenCopy, &tokenPathBuf, UInt32(tokenPathBuf.count)) > 0 else {
+            return nil
+        }
+        let tokenExecPath = String(cString: tokenPathBuf)
+        guard !tokenExecPath.isEmpty else { return nil }
+
+        var bsd = proc_bsdinfo()
+        let bsdSize = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, Int32(MemoryLayout<proc_bsdinfo>.size))
+        guard bsdSize == Int32(MemoryLayout<proc_bsdinfo>.size) else {
+            return nil
+        }
+
+        let lastComp = Self.fastLastPathComponent(tokenExecPath)
+        let procName = (lastComp.isEmpty || lastComp == "/") ? Self.commName(from: bsd) : lastComp
+        let (args, envVars) = Self.argumentsAndEnvironment(for: pid)
+
+        var resolvedSSHAuthSock: String?
+        for env in envVars where env.hasPrefix("SSH_AUTH_SOCK=") {
+            let rawSock = String(env.dropFirst("SSH_AUTH_SOCK=".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !rawSock.isEmpty {
+                resolvedSSHAuthSock = PolicyEngine.normalizePath(rawSock, homeDirectory: "")
+                break
+            }
+        }
+
+        let isElectronExec = Self.isElectronBundleExecutable(tokenExecPath)
+        var suspicious = Self.detectSuspiciousEnvironmentFlags(in: envVars, isElectronExec: isElectronExec)
+        for arg in args {
+            for needle in Self.dangerousArgSubstrings where arg.contains(needle) && !suspicious.contains(needle) {
+                suspicious.append(needle)
+            }
+        }
+
+        let ancestry = Self.buildAncestry(startingFromPPID: Int32(bsd.pbi_ppid))
+        let supplyChain = Self.detectSupplyChain(actorName: procName, actorArgs: args, ancestry: ancestry)
+        let liveSig = signatureInspector.inspectAuditToken(auditToken)
+
+        // Re-verify audit token path after reading PID metadata so a mid-call PID wraparound cannot mix attributes
+        var postPathBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        guard proc_pidpath_audittoken(&tokenCopy, &postPathBuf, UInt32(postPathBuf.count)) > 0,
+              String(cString: postPathBuf) == tokenExecPath else {
+            return nil
+        }
+
+        return ProcessInfoRecord(
+            pid: pid,
+            ppid: Int32(bsd.pbi_ppid),
+            uid: bsd.pbi_uid,
+            executablePath: tokenExecPath,
+            processName: procName,
+            arguments: args,
+            suspiciousFlags: suspicious,
+            ancestry: ancestry,
+            codeSignature: liveSig,
+            supplyChainManager: supplyChain,
+            sshAuthSockPath: resolvedSSHAuthSock
+        )
+    }
+
     public func inspectProcess(pid: Int32) -> ProcessInfoRecord? {
         guard pid > 0 else { return nil }
 

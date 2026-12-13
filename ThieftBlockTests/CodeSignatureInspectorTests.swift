@@ -36,4 +36,24 @@ final class CodeSignatureInspectorTests: XCTestCase {
         XCTAssertEqual(record?.pid, getpid())
         XCTAssertFalse(record?.executablePath.isEmpty ?? true)
     }
+
+    func testAuditTokenInspectionRejectsTamperedGenerationToken() throws {
+        var token = audit_token_t()
+        var count = mach_msg_type_number_t(MemoryLayout<audit_token_t>.size / MemoryLayout<integer_t>.size)
+        let kr = withUnsafeMutablePointer(to: &token) { ptr in
+            ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { intPtr in
+                task_info(mach_task_self_, task_flavor_t(TASK_AUDIT_TOKEN), intPtr, &count)
+            }
+        }
+        XCTAssertEqual(kr, KERN_SUCCESS)
+
+        let procInspector = ProcessInspector()
+        let validRecord = try XCTUnwrap(procInspector.inspectProcess(auditToken: token))
+        XCTAssertEqual(validRecord.pid, getpid())
+
+        // Increment PID generation counter (`val.7`) -> must reject stale/recycled audit token
+        token.val.7 &+= 1
+        XCTAssertEqual(CodeSignatureInspector().inspectAuditToken(token), CodeSignatureSummary())
+        XCTAssertNil(procInspector.inspectProcess(auditToken: token))
+    }
 }

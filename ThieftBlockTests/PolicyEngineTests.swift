@@ -1222,4 +1222,107 @@ final class PolicyEngineTests: XCTestCase {
         XCTAssertEqual(npmSSHDecision?.verdict, .held)
         XCTAssertEqual(npmSSHDecision?.threatKind, .sshAgentAbuse)
     }
+
+    func testSecurityReviewHardeningAppleProvenanceTrustRulePinningCLILocationsAndUnknownESActor() {
+        // 1. Apple Bundle-ID Provenance: 3rd-party Developer ID binary claiming `com.apple.Safari` or `com.apple.Passwords` MUST BE HELD
+        for (spoofedBundleID, relPath) in [
+            ("com.apple.Safari", "Library/Safari/Cookies.binarycookies"),
+            ("com.apple.Passwords", "Library/Keychains/login.keychain-db"),
+            ("com.apple.Notes", "Library/Group Containers/group.com.apple.notes/NoteStore.sqlite")
+        ] {
+            let impersonator = ProcessInfoRecord(
+                pid: 81001,
+                executablePath: "/Applications/FakeAppleApp.app/Contents/MacOS/FakeAppleApp",
+                processName: "FakeAppleApp",
+                codeSignature: CodeSignatureSummary(
+                    isSigned: true,
+                    isValid: true,
+                    isApplePlatformBinary: false,
+                    isAdHoc: false,
+                    bundleID: spoofedBundleID,
+                    teamID: "OTHERTEAM1"
+                )
+            )
+            let decision = engine.evaluateFileAccess(
+                actor: impersonator,
+                touchedPath: "\(home)/\(relPath)",
+                vaults: vaults,
+                rules: [],
+                homeDirectory: home
+            )
+            XCTAssertEqual(decision?.verdict, .held)
+            XCTAssertEqual(decision?.threatKind, .hijackedOrTamperedApp)
+        }
+
+        // 2. TrustRule Bundle Pinning: missing live bundleID cannot satisfy a bundle-pinned Allow rule, while Deny still blocks by path
+        let unsignedActor = ProcessInfoRecord(pid: 81002, executablePath: "/Applications/Example.app/Contents/MacOS/Example")
+        var bundlePinnedRule = TrustRule(
+            executablePath: unsignedActor.executablePath,
+            processName: unsignedActor.processName,
+            bundleID: "com.example.app",
+            action: .allow
+        )
+        XCTAssertFalse(bundlePinnedRule.matches(actor: unsignedActor, targetVaultID: "shell.ssh"))
+        bundlePinnedRule.action = .deny
+        XCTAssertTrue(bundlePinnedRule.matches(actor: unsignedActor, targetVaultID: "shell.ssh"))
+
+        // 3. Trusted CLI Install Locations & Scoped Multi-Tool Vaults
+        // Binary named `aws` or `ssh` inside user home/project directory (`~/.cache/aws`, `./ssh`) MUST BE HELD
+        let homeDirAWS = ProcessInfoRecord(
+            pid: 81003,
+            executablePath: "\(home)/.cache/aws",
+            processName: "aws"
+        )
+        let homeAWSDecision = engine.evaluateFileAccess(
+            actor: homeDirAWS,
+            touchedPath: "\(home)/.aws/credentials",
+            vaults: vaults,
+            rules: [],
+            homeDirectory: home
+        )
+        XCTAssertEqual(homeAWSDecision?.verdict, .held)
+        XCTAssertEqual(homeAWSDecision?.threatKind, .hijackedOrTamperedApp)
+
+        // Signed Docker CLI owns `~/.docker/config.json`, but MUST BE HELD if it tries to read `~/.npmrc` or `~/.pgpass`
+        let validDocker = ProcessInfoRecord(
+            pid: 81004,
+            executablePath: "/Applications/Docker.app/Contents/Resources/bin/docker",
+            processName: "docker",
+            codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, bundleID: "docker", teamID: "9BNSXJN65R")
+        )
+        XCTAssertEqual(
+            engine.evaluateFileAccess(actor: validDocker, touchedPath: "\(home)/.docker/config.json", vaults: vaults, rules: [], homeDirectory: home)?.verdict,
+            .allowed
+        )
+        XCTAssertEqual(
+            engine.evaluateFileAccess(actor: validDocker, touchedPath: "\(home)/.npmrc", vaults: vaults, rules: [], homeDirectory: home)?.verdict,
+            .held
+        )
+
+        var wrongTeamDocker = validDocker
+        wrongTeamDocker.codeSignature.teamID = "WRONGTEAM9"
+        XCTAssertEqual(
+            engine.evaluateFileAccess(actor: wrongTeamDocker, touchedPath: "\(home)/.docker/config.json", vaults: vaults, rules: [], homeDirectory: home)?.verdict,
+            .held
+        )
+
+        // `kubectl` owns `~/.kube`, but MUST BE HELD if it reaches into `~/.config/gcloud`
+        let homebrewKubectl = ProcessInfoRecord(pid: 81005, executablePath: "/opt/homebrew/bin/kubectl", processName: "kubectl")
+        XCTAssertEqual(
+            engine.evaluateFileAccess(actor: homebrewKubectl, touchedPath: "\(home)/.kube/config", vaults: vaults, rules: [], homeDirectory: home)?.verdict,
+            .allowed
+        )
+        XCTAssertEqual(
+            engine.evaluateFileAccess(actor: homebrewKubectl, touchedPath: "\(home)/.config/gcloud/credentials.db", vaults: vaults, rules: [], homeDirectory: home)?.verdict,
+            .held
+        )
+
+        // 4. Fail-Closed Unidentified EndpointSecurity Open Policy
+        let protectedKey = "\(home)/.ssh/id_ed25519"
+        XCTAssertFalse(engine.allowsUnidentifiedOpen(path: protectedKey, vaults: vaults, globalMode: .armedHold, homeDirectory: home))
+        XCTAssertFalse(engine.allowsUnidentifiedOpen(path: protectedKey, vaults: vaults, globalMode: .strictStop, homeDirectory: home))
+        XCTAssertTrue(engine.allowsUnidentifiedOpen(path: protectedKey, vaults: vaults, globalMode: .watchOnly, homeDirectory: home))
+        XCTAssertTrue(engine.allowsUnidentifiedOpen(path: protectedKey, vaults: vaults, globalMode: .disabled, homeDirectory: home))
+        XCTAssertTrue(engine.allowsUnidentifiedOpen(path: "\(home)/Documents/readme.txt", vaults: vaults, globalMode: .strictStop, homeDirectory: home))
+    }
 }

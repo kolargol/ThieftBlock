@@ -1,15 +1,32 @@
 import CryptoKit
+import Darwin
 import Foundation
 import Security
 
 public final class CodeSignatureInspector: @unchecked Sendable {
     public static let shared = CodeSignatureInspector()
 
+    private struct InodeStamp: Equatable {
+        let dev: dev_t
+        let ino: ino_t
+        let mtimeSec: Int
+        let mtimeNsec: Int
+    }
+
     private let lock = NSLock()
-    private var cache: [String: (mtime: Date?, summary: CodeSignatureSummary)] = [:]
+    private var cache: [String: (stamp: InodeStamp, summary: CodeSignatureSummary)] = [:]
 
     // SecCodeSignatureFlags bitmask constants from <Security/CSCommon.h>
     private static let adhocFlag: UInt32 = 0x0002
+
+    /// Precompiled cryptographic `anchor apple` requirement (never inferred from certificate display names).
+    private static let anchorAppleRequirement: SecRequirement? = {
+        var req: SecRequirement?
+        guard SecRequirementCreateWithString("anchor apple" as CFString, [], &req) == errSecSuccess else {
+            return nil
+        }
+        return req
+    }()
 
     private static let commonSystemBinaries: [String] = [
         "/bin/zsh", "/bin/bash", "/bin/sh", "/bin/cat", "/bin/cp", "/bin/dd", "/bin/ln",
@@ -31,16 +48,49 @@ public final class CodeSignatureInspector: @unchecked Sendable {
         }
     }
 
+    /// Verifies a live kernel guest directly from its generation-bound `audit_token_t` (used by `EndpointSecurity` pre-open hooks).
+    public func inspectAuditToken(_ token: audit_token_t) -> CodeSignatureSummary {
+        var mutableToken = token
+        let tokenData = withUnsafeBytes(of: &mutableToken) { Data($0) }
+        let attrs = [kSecGuestAttributeAudit: tokenData] as CFDictionary
+
+        var guest: SecCode?
+        var infoRef: CFDictionary?
+        let flags = SecCSFlags(rawValue: kSecCSSigningInformation | kSecCSDynamicInformation)
+
+        guard SecCodeCopyGuestWithAttributes(nil, attrs, [], &guest) == errSecSuccess,
+              let liveGuest = guest,
+              SecCodeCheckValidity(liveGuest, [], nil) == errSecSuccess,
+              SecCodeCopySigningInformation(unsafeBitCast(liveGuest, to: SecStaticCode.self), flags, &infoRef) == errSecSuccess,
+              let dict = infoRef as? [String: Any],
+              let status = dict[kSecCodeInfoStatus as String] as? UInt32,
+              (status & SecCodeStatus.valid.rawValue) != 0 else {
+            return CodeSignatureSummary()
+        }
+
+        let staticCode = unsafeBitCast(liveGuest, to: SecStaticCode.self)
+        let isApplePlatform = ((status & SecCodeStatus.platform.rawValue) != 0)
+            || Self.satisfiesAnchorApple(staticCode)
+        return Self.buildSummary(from: dict, isValid: true, isApplePlatform: isApplePlatform, sha256: nil)
+    }
+
     public func inspect(executableOrBundlePath path: String, computeHash: Bool = false) -> CodeSignatureSummary {
         guard !path.isEmpty else {
             return CodeSignatureSummary()
         }
 
-        let fm = FileManager.default
-        let mtime = (try? fm.attributesOfItem(atPath: path)[.modificationDate]) as? Date
+        var st = stat()
+        let currentStamp: InodeStamp? = (lstat(path, &st) == 0)
+            ? InodeStamp(
+                dev: st.st_dev,
+                ino: st.st_ino,
+                mtimeSec: st.st_mtimespec.tv_sec,
+                mtimeNsec: st.st_mtimespec.tv_nsec
+            )
+            : nil
 
         lock.lock()
-        if !computeHash, let cached = cache[path], cached.mtime == mtime {
+        if !computeHash, let stamp = currentStamp, let cached = cache[path], cached.stamp == stamp {
             lock.unlock()
             return cached.summary
         }
@@ -55,7 +105,9 @@ public final class CodeSignatureInspector: @unchecked Sendable {
                 isValid: false,
                 sha256: computeHash ? Self.sha256Hex(forFileAt: path) : nil
             )
-            storeCache(path: path, mtime: mtime, summary: fallback)
+            if let stamp = currentStamp {
+                storeCache(path: path, stamp: stamp, summary: fallback)
+            }
             return fallback
         }
 
@@ -69,40 +121,50 @@ public final class CodeSignatureInspector: @unchecked Sendable {
             &infoRef
         )
 
-        var isSigned = false
-        var isApplePlatform = false
-        var isAdHoc = false
-        var bundleID: String?
-        var teamID: String?
-        var authority: String?
-
-        if copyStatus == errSecSuccess, let dict = infoRef as? [String: Any] {
-            bundleID = dict[kSecCodeInfoIdentifier as String] as? String
-            teamID = dict[kSecCodeInfoTeamIdentifier as String] as? String
-
-            if let flags = dict[kSecCodeInfoFlags as String] as? UInt32 {
-                isAdHoc = (flags & Self.adhocFlag) != 0
-            }
-            if let platform = dict[kSecCodeInfoPlatformIdentifier as String] as? Int, platform > 0 {
-                isApplePlatform = true
-            }
-            if let certs = dict[kSecCodeInfoCertificates as String] as? [SecCertificate],
-               let leaf = certs.first {
-                var commonName: CFString?
-                if SecCertificateCopyCommonName(leaf, &commonName) == errSecSuccess,
-                   let cn = commonName as String? {
-                    authority = cn
-                    if cn.contains("Apple") && (bundleID?.hasPrefix("com.apple.") == true || path.hasPrefix("/System/") || path.hasPrefix("/usr/")) {
-                        isApplePlatform = true
-                    }
-                }
-            }
-            isSigned = (bundleID != nil) || (authority != nil) || isAdHoc
+        let hash: String? = computeHash ? Self.sha256Hex(forFileAt: Self.resolveMainExecutable(for: path)) : nil
+        guard copyStatus == errSecSuccess, let dict = infoRef as? [String: Any] else {
+            return CodeSignatureSummary(sha256: hash)
         }
 
-        let hash: String? = computeHash ? Self.sha256Hex(forFileAt: Self.resolveMainExecutable(for: path)) : nil
+        let isApplePlatform = isValid && Self.satisfiesAnchorApple(code)
+        let summary = Self.buildSummary(from: dict, isValid: isValid, isApplePlatform: isApplePlatform, sha256: hash)
+        if let stamp = currentStamp {
+            storeCache(path: path, stamp: stamp, summary: summary)
+        }
+        return summary
+    }
 
-        let summary = CodeSignatureSummary(
+    private static func satisfiesAnchorApple(_ code: SecStaticCode) -> Bool {
+        guard let appleReq = anchorAppleRequirement else { return false }
+        return SecStaticCodeCheckValidity(
+            code,
+            SecCSFlags(rawValue: kSecCSDoNotValidateResources),
+            appleReq
+        ) == errSecSuccess
+    }
+
+    private static func buildSummary(
+        from dict: [String: Any],
+        isValid: Bool,
+        isApplePlatform: Bool,
+        sha256: String?
+    ) -> CodeSignatureSummary {
+        let bundleID = dict[kSecCodeInfoIdentifier as String] as? String
+        let teamID = dict[kSecCodeInfoTeamIdentifier as String] as? String
+        let flags = (dict[kSecCodeInfoFlags as String] as? UInt32) ?? 0
+        let isAdHoc = (flags & adhocFlag) != 0
+
+        var authority: String?
+        if let certs = dict[kSecCodeInfoCertificates as String] as? [SecCertificate],
+           let leaf = certs.first {
+            var commonName: CFString?
+            if SecCertificateCopyCommonName(leaf, &commonName) == errSecSuccess {
+                authority = commonName as String?
+            }
+        }
+
+        let isSigned = (bundleID != nil) || (authority != nil) || isAdHoc
+        return CodeSignatureSummary(
             isSigned: isSigned,
             isValid: isValid && isSigned,
             isApplePlatformBinary: isApplePlatform,
@@ -110,18 +172,16 @@ public final class CodeSignatureInspector: @unchecked Sendable {
             bundleID: bundleID,
             teamID: teamID,
             signingAuthority: authority,
-            sha256: hash
+            sha256: sha256
         )
-        storeCache(path: path, mtime: mtime, summary: summary)
-        return summary
     }
 
-    private func storeCache(path: String, mtime: Date?, summary: CodeSignatureSummary) {
+    private func storeCache(path: String, stamp: InodeStamp, summary: CodeSignatureSummary) {
         lock.lock()
         if cache.count > 512 {
             cache.removeAll(keepingCapacity: true)
         }
-        cache[path] = (mtime, summary)
+        cache[path] = (stamp, summary)
         lock.unlock()
     }
 

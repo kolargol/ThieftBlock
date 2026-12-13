@@ -1,6 +1,7 @@
 import CoreServices
 import Darwin
 import Foundation
+import OSLog
 
 /// Multi-layered macOS real-time secrets & vault access monitor:
 /// 1. Apple `EndpointSecurity` kernel pre-open authorization (`ES_EVENT_TYPE_AUTH_OPEN`) when entitled.
@@ -16,6 +17,8 @@ public final class FileAccessMonitor: @unchecked Sendable {
         _ isPreAuthorizedKernelCall: Bool,
         _ payloadMatch: PayloadTargetMatch?
     ) -> Bool
+
+    private static let logger = Logger(subsystem: "pro.thieftblock.macos", category: "kernel-authorization")
 
     private let processInspector: ProcessInspector
     private let esBridge: EndpointSecurityBridge
@@ -53,8 +56,6 @@ public final class FileAccessMonitor: @unchecked Sendable {
     /// Tracks active `(pid|canonicalPath)` file descriptors currently open so an unclosed FD
     /// (including FDs held open by long-running browsers or SIGSTOP-frozen processes) triggers ONLY on rising edge.
     private var activeOpenProcessFiles: Set<String> = []
-    /// Cooldown for allowed owner re-opens so routine background SQLite transactions don't flood the live log.
-    private var allowedReopenCooldown: [String: Date] = [:]
     private var seenCLIEvents: Set<Int32> = []
     private var isRunning = false
 
@@ -86,6 +87,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
         vaults: [ProtectedVault],
         homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path,
         shouldPreemptivelyFreeze: ProcessLifecycleMonitor.PreExecFreezeCheck? = nil,
+        allowUnidentifiedProtectedOpen: (@Sendable (String) -> Bool)? = nil,
         onDetection: @escaping DetectionCallback
     ) {
         // Pre-warm Security.framework signature cache for common CLI binaries off the main thread
@@ -95,16 +97,21 @@ public final class FileAccessMonitor: @unchecked Sendable {
 
         monitorQueue.async { [weak self] in
             guard let self else { return }
-            self.stopLocked(preserveCooldowns: true)
+            self.stopLocked()
             self.isRunning = true
             self.hasFullDiskAccess = Self.probeFullDiskAccess(homeDirectory: homeDirectory)
             self.updateWatchedPathsLocked(vaults: vaults, homeDirectory: homeDirectory, onDetection: onDetection)
 
-            // 1. Attempt EndpointSecurity kernel pre-open hook
-            self.endpointSecurityStatus = self.esBridge.start { [weak self] pid, path in
+            // 1. Attempt EndpointSecurity kernel pre-open hook (generation-bound audit_token_t + fail-closed unknown actor policy)
+            self.endpointSecurityStatus = self.esBridge.start { [weak self] auditToken, path in
                 guard let self else { return true }
                 guard self.matchesWatchedPrefix(path) else { return true }
-                guard let actor = self.processInspector.inspectProcess(pid: pid) else { return true }
+                guard let actor = self.processInspector.inspectProcess(auditToken: auditToken) else {
+                    let pid = Int32(bitPattern: auditToken.val.5)
+                    let allow = allowUnidentifiedProtectedOpen?(path) ?? false
+                    Self.logger.error("Protected open from unidentified PID \(pid): allowed=\(allow)")
+                    return allow
+                }
                 return onDetection(actor, path, "opens", "EndpointSecurity", true, nil)
             }
 
@@ -172,13 +179,13 @@ public final class FileAccessMonitor: @unchecked Sendable {
 
     public func stop() {
         monitorQueue.sync {
-            stopLocked(preserveCooldowns: false)
+            stopLocked()
         }
     }
 
     // MARK: - Internal Monitoring Mechanics
 
-    private func stopLocked(preserveCooldowns: Bool = false) {
+    private func stopLocked() {
         isRunning = false
         vnodeScanScheduled = false
         scanTimer?.cancel()
@@ -195,10 +202,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
         endpointSecurityStatus = .disabled
         pidStateCache.removeAll()
         knownOtherUIDPIDs.removeAll()
-        if !preserveCooldowns {
-            activeOpenProcessFiles.removeAll()
-            allowedReopenCooldown.removeAll()
-        }
+        activeOpenProcessFiles.removeAll()
         seenCLIEvents.removeAll()
     }
 
@@ -249,8 +253,9 @@ public final class FileAccessMonitor: @unchecked Sendable {
 
         watchedPrefixes = prefixes
         watchedCPrefixes = ProcessInspector.buildWatchedCPrefixes(from: prefixes)
-        // Force a fresh FD pass across all user PIDs whenever the set of watched vault prefixes changes
+        // Force a fresh FD & policy pass across all user PIDs whenever watched vaults or modes change
         pidStateCache.removeAll()
+        activeOpenProcessFiles.removeAll()
     }
 
     private func attachVNodeWatcherLocked(path: String, onDetection: @escaping DetectionCallback) {
@@ -294,11 +299,6 @@ public final class FileAccessMonitor: @unchecked Sendable {
         guard isRunning, !watchedPrefixes.isEmpty else { return }
         lastScanUptimeNS = DispatchTime.now().uptimeNanoseconds
         scanTickCounter &+= 1
-
-        let now = Date()
-        if allowedReopenCooldown.count > 512 {
-            allowedReopenCooldown = allowedReopenCooldown.filter { now.timeIntervalSince($0.value) < 900.0 }
-        }
 
         // Periodically refresh active `SSH_AUTH_SOCK` sockets (~14s) in case `ssh-agent` or `gpg-agent --enable-ssh` started mid-session
         if sshVaultEnabled && (scanTickCounter & 15) == 0 {
@@ -415,21 +415,15 @@ public final class FileAccessMonitor: @unchecked Sendable {
                         continue
                     }
 
-                    // Suppress noisy close+reopen churn for already-verified allowed owner reads within 15m
-                    // Keyed by executablePath (rather than transient XPC PID) so short-lived Apple XPC helpers don't spam the log.
+                    // Always evaluate every rising-edge open against live PolicyEngine rules (never skip policy before evaluation!).
+                    // Log-flood deduplication for verified built-in vault owners is applied AFTER PolicyEngine evaluation.
                     if inspectedActor == nil {
                         inspectedActor = processInspector.inspectProcess(pid: pid)
                     }
                     if let actor = inspectedActor {
-                        let cooldownPath = Self.normalizedAllowedCooldownPath(normPath)
-                        let cooldownKey = "\(actor.executablePath)|\(cooldownPath)"
-                        if let lastAllowed = allowedReopenCooldown[cooldownKey], now.timeIntervalSince(lastAllowed) < 900.0 {
-                            self.lifecycleMonitor.recordHandledPathAccess(normPath)
-                            continue
-                        }
                         self.lifecycleMonitor.recordHandledPathAccess(normPath)
                         let isAgentSock = ProcessInspector.isSSHAgentSocketPath(normPath, homeDirectory: self.activeHomeDirectory)
-                        let wasAllowed = onDetection(
+                        _ = onDetection(
                             actor,
                             normPath,
                             isAgentSock ? "connects" : "reads",
@@ -437,9 +431,6 @@ public final class FileAccessMonitor: @unchecked Sendable {
                             false,
                             nil
                         )
-                        if wasAllowed {
-                            allowedReopenCooldown[cooldownKey] = now
-                        }
                     }
                 }
             }

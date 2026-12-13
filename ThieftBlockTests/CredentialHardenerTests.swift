@@ -124,4 +124,33 @@ final class CredentialHardenerTests: XCTestCase {
         let changedInTempHome = rescanned.filter { $0.path.hasPrefix(tempHome.path) && $0.isNewlyAddedOrChanged }
         XCTAssertEqual(changedInTempHome.count, 2, "Both modified .zshrc and newly added LaunchAgent must be flagged.")
     }
+
+    func testHardenPermissionsNeverFollowsSymlinkOutsideVaultAndPreservesOwnerExecBit() throws {
+        let fm = FileManager.default
+        let sshDir = tempHome.appendingPathComponent(".ssh", isDirectory: true)
+        try fm.createDirectory(at: sshDir, withIntermediateDirectories: true)
+
+        // 1. Outside target file with 0644 permissions + symlink planted inside ~/.ssh
+        let outsideFile = tempHome.appendingPathComponent("outside_public.txt")
+        try "public".write(to: outsideFile, atomically: true, encoding: .utf8)
+        _ = chmod(outsideFile.path, 0o644)
+
+        let plantedSymlink = sshDir.appendingPathComponent("id_symlink")
+        _ = symlink(outsideFile.path, plantedSymlink.path)
+
+        // 2. Executable script inside ~/.ssh with 0755 -> should become 0700 (preserving owner execute bit 0100!)
+        let execHook = sshDir.appendingPathComponent("rc")
+        try "#!/bin/sh\nexit 0\n".write(to: execHook, atomically: true, encoding: .utf8)
+        _ = chmod(execHook.path, 0o755)
+
+        _ = hardener.hardenPermissions(homeDirectory: tempHome.path)
+
+        var outStat = stat()
+        XCTAssertEqual(stat(outsideFile.path, &outStat), 0)
+        XCTAssertEqual(outStat.st_mode & 0o777, 0o644, "hardenPermissions must NEVER follow a symlink outside the vault.")
+
+        var hookStat = stat()
+        XCTAssertEqual(stat(execHook.path, &hookStat), 0)
+        XCTAssertEqual(hookStat.st_mode & 0o777, 0o700, "Owner execute bit must be preserved while group/other bits are stripped.")
+    }
 }

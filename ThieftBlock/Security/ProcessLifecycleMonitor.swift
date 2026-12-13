@@ -394,7 +394,7 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         // thread catches the new executable inside _dyld_start (<15 µs after execve) BEFORE main()/open()/write(stdout)!
         // Skip spin-polling for GUI app bundles / system XPC daemons, which rely on NOTE_EXEC with zero CPU spin.
         let needsShellForkHandoff = isForkEvent && (
-            ProcessInterceptor.isInteractiveShellSession(processName: fastProcName, arguments: fastArgs)
+            ProcessInterceptor.isInteractiveShellSession(executablePath: fastExecPath, arguments: fastArgs)
             || (fastArgs.isEmpty && !Self.isGUIBundleOrSystemDaemonPath(fastExecPath))
         )
         if needsShellForkHandoff {
@@ -407,7 +407,7 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
                 }
                 var updatedName = ProcessInspector.fastLastPathComponent(updatedPath)
                 let updatedArgs = ProcessInspector.argumentsOnly(for: pid)
-                if !updatedArgs.isEmpty && !ProcessInterceptor.isInteractiveShellSession(processName: updatedName, arguments: updatedArgs) {
+                if !updatedArgs.isEmpty && !ProcessInterceptor.isInteractiveShellSession(executablePath: updatedPath, arguments: updatedArgs) {
                     // Guard against split-read race where execve() completed between executablePath() and argumentsAndEnvironment()
                     if updatedPath == initialForkPath,
                        let postArgsPath = ProcessInspector.executablePath(for: pid),
@@ -457,7 +457,11 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
             let matchedPaths = matches.map(\.matchedPath)
             if (!matchedPaths.isEmpty || Self.preFreezeCLICandidateNames.contains(fastProcName.lowercased())),
                freezeCheck(pid, fastExecPath, fastProcName, fastArgs, matchedPaths) {
-                let outcome = ProcessInterceptor.shared.holdProcess(pid: pid, processName: fastProcName)
+                let outcome = ProcessInterceptor.shared.holdProcess(
+                    pid: pid,
+                    processName: fastProcName,
+                    executablePath: fastExecPath
+                )
                 didPreFreeze = (outcome == .held)
             }
         }

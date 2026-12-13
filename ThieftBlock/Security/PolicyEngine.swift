@@ -85,6 +85,26 @@ public final class PolicyEngine: @unchecked Sendable {
         return false
     }
 
+    /// Determines whether an `EndpointSecurity` pre-open request from an unidentified/exited actor may proceed:
+    /// fails closed (`false`) in `.armedHold` / `.strictStop` and allows (`true`) in `.watchOnly` / `.disabled` or non-vault paths.
+    public func allowsUnidentifiedOpen(
+        path: String,
+        vaults: [ProtectedVault],
+        globalMode: VaultProtectionMode,
+        homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
+    ) -> Bool {
+        guard globalMode != .disabled else { return true }
+        guard let vault = matchingVault(forPath: path, in: vaults, homeDirectory: homeDirectory) else {
+            return true
+        }
+        switch Self.resolveEffectiveMode(globalMode: globalMode, vaultMode: vault.mode) {
+        case .armedHold, .strictStop:
+            return false
+        case .watchOnly, .disabled:
+            return true
+        }
+    }
+
     /// Evaluates whether `actor` is allowed to perform `operation` on `touchedPath`.
     public func evaluateFileAccess(
         actor: ProcessInfoRecord,
@@ -887,6 +907,11 @@ public final class PolicyEngine: @unchecked Sendable {
                             "\(actor.processName) claims bundle ID \(bundleID) for \(vault.name), but its code signature is invalid or ad-hoc."
                         )
                     }
+                    if bundleID.hasPrefix("com.apple.") && !actor.codeSignature.isApplePlatformBinary {
+                        return .hijackedImpersonator(
+                            "\(actor.processName) claims Apple bundle ID \(bundleID) for \(vault.name), but is not signed by Apple."
+                        )
+                    }
                     if !matcher.allowedTeamIDs.isEmpty && !actor.codeSignature.isApplePlatformBinary {
                         guard let team = actor.codeSignature.teamID, matcher.allowedTeamIDs.contains(team) else {
                             let actualTeam = actor.codeSignature.teamID ?? "none"
@@ -912,7 +937,8 @@ public final class PolicyEngine: @unchecked Sendable {
         }
 
         // 3. Check Apple Platform system process allowlist (never generic shells!)
-        if matcher.allowedAppleProcessNames.contains(actor.processName) {
+        if matcher.allowedAppleProcessNames.contains(actor.processName),
+           vault.category != .shellCredential || Self.isTrustedCLIInstallLocation(actor.executablePath, processName: actor.processName) {
             if actor.codeSignature.isValid && actor.codeSignature.isApplePlatformBinary {
                 if let pkg = actor.supplyChainManager, vault.category == .shellCredential {
                     return .supplyChainAbuse(pkg)
@@ -972,24 +998,129 @@ public final class PolicyEngine: @unchecked Sendable {
             }
         }
 
-        // 4. Check CLI tool executable names (e.g. `ssh`, `aws`, `az`, `git`, `kubectl`)
+        // 4. Check CLI tool executable names (e.g. `ssh`, `aws`, `az`, `git`, `kubectl`, `docker`, `gpg`)
         if matcher.allowedExecutableNames.contains(actor.processName) {
             // Guard against a poisoned npm/pip/cargo install running `aws` or `ssh` in a postinstall hook!
             if let pkg = actor.supplyChainManager,
                !matcher.allowedExecutableNames.contains(pkg) {
                 return .supplyChainAbuse(pkg)
             }
-            // Ensure binary isn't running from /tmp or ~/Downloads masquerading as `aws` or `ssh`
-            let suspiciousDirs = ["/tmp/", "/private/tmp/", "/var/tmp/", "/Downloads/"]
-            if suspiciousDirs.contains(where: { actor.executablePath.contains($0) }) {
+            // Enforce trusted OS / package-manager / app-bundle installation prefixes — reject any binary running from
+            // arbitrary user-writable locations (`/Users/...`, `/tmp/...`, `/var/tmp/...`, `/Volumes/...`, `./ssh`).
+            guard Self.isTrustedCLIInstallLocation(actor.executablePath, processName: actor.processName) else {
                 return .hijackedImpersonator(
-                    "Untrusted binary '\(actor.processName)' running from temporary/downloads directory (\(actor.executablePath))."
+                    "Untrusted binary '\(actor.processName)' running outside trusted system/toolchain prefixes (\(actor.executablePath))."
                 )
+            }
+            // Binaries claiming Apple SSV system paths (`/bin`, `/usr/bin`, `/sbin`, `/usr/sbin`, `/usr/libexec`, `/System`)
+            // MUST carry a valid Apple platform signature; binaries inside `/Applications/*.app/` (e.g. Docker CLI) must carry a valid vendor signature.
+            if Self.isAppleSystemBinaryPath(actor.executablePath) {
+                guard actor.codeSignature.isValid && actor.codeSignature.isApplePlatformBinary && !actor.codeSignature.isAdHoc else {
+                    return .hijackedImpersonator(
+                        "Binary '\(actor.processName)' at system path \(actor.executablePath) lacks a valid Apple platform signature."
+                    )
+                }
+            } else if actor.executablePath.hasPrefix("/Applications/") {
+                guard actor.codeSignature.isSigned && actor.codeSignature.isValid && !actor.codeSignature.isAdHoc else {
+                    return .hijackedImpersonator(
+                        "App-bundled CLI '\(actor.processName)' at \(actor.executablePath) lacks a valid vendor signature."
+                    )
+                }
+                if actor.processName == "docker" && actor.codeSignature.teamID != "9BNSXJN65R" {
+                    return .hijackedImpersonator(
+                        "Docker CLI at \(actor.executablePath) failed Docker Inc. Team ID verification (9BNSXJN65R)."
+                    )
+                }
+            }
+            // Enforce per-tool credential scoping inside multi-tool vaults (`shell.tokens` & `shell.cloudkube`)
+            // so e.g. `docker` cannot read `~/.npmrc` or `~/.pgpass`, and `kubectl` cannot read `~/.config/gcloud`.
+            guard Self.cliMatchesScopedVaultTarget(
+                processName: actor.processName,
+                vaultID: vault.id,
+                touchedPath: touchedPath,
+                homeDirectory: homeDirectory
+            ) else {
+                return .notOwner
             }
             return .authorizedOwner("Authorized CLI tool (\(actor.processName)) for \(vault.name).")
         }
 
         return .notOwner
+    }
+
+    public static func isAppleSystemBinaryPath(_ execPath: String) -> Bool {
+        let appleRoots = ["/bin/", "/usr/bin/", "/sbin/", "/usr/sbin/", "/usr/libexec/", "/System/"]
+        return appleRoots.contains { execPath.hasPrefix($0) }
+    }
+
+    public static func isTrustedCLIInstallLocation(_ execPath: String, processName: String) -> Bool {
+        guard !processName.isEmpty,
+              !processName.contains("/"),
+              !execPath.contains("/../"),
+              ProcessInspector.fastLastPathComponent(execPath) == processName else {
+            return false
+        }
+        let trustedPrefixes = [
+            "/bin/",
+            "/usr/bin/",
+            "/sbin/",
+            "/usr/sbin/",
+            "/usr/libexec/",
+            "/System/",
+            "/Library/Developer/",
+            "/opt/homebrew/",
+            "/usr/local/",
+            "/opt/local/",
+            "/nix/store/",
+            "/Applications/"
+        ]
+        return trustedPrefixes.contains { execPath.hasPrefix($0) }
+    }
+
+    private static func cliMatchesScopedVaultTarget(
+        processName: String,
+        vaultID: String,
+        touchedPath: String,
+        homeDirectory: String
+    ) -> Bool {
+        let normPath = normalizePath(touchedPath, homeDirectory: homeDirectory)
+        if vaultID == "shell.cloudkube" {
+            switch processName {
+            case "kubectl", "helm", "k9s":
+                return normPath.contains("/.kube")
+            case "gcloud", "gsutil", "bq":
+                return normPath.contains("/.config/gcloud")
+            default:
+                return false
+            }
+        }
+        if vaultID == "shell.tokens" {
+            switch processName {
+            case "npm", "pnpm", "yarn":
+                return normPath.hasSuffix("/.npmrc")
+            case "twine":
+                return normPath.hasSuffix("/.pypirc")
+            case "git", "git-credential-osxkeychain":
+                return normPath.hasSuffix("/.git-credentials") || normPath.hasSuffix("/.netrc") || normPath.hasPrefix("Git credential helper")
+            case "docker":
+                return normPath.contains("/.docker/") || normPath.hasSuffix("/.docker/config.json")
+            case "gh":
+                return normPath.contains("/.config/gh/")
+            case "cargo":
+                return normPath.contains("/.cargo/credentials")
+            case "gem", "bundle":
+                return normPath.contains("/.gem/credentials")
+            case "composer":
+                return normPath.contains("/.composer/auth.json")
+            case "psql", "pg_dump", "pg_restore":
+                return normPath.hasSuffix("/.pgpass")
+            case "mysql", "mysqldump":
+                return normPath.hasSuffix("/.my.cnf")
+            default:
+                return false
+            }
+        }
+        return true
     }
 
     public static func resolveEffectiveMode(

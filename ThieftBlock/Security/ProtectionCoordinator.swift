@@ -12,6 +12,7 @@ private struct PolicySnapshot: Sendable {
 private final class SynchronizedSnapshotBox: @unchecked Sendable {
     private let lock = NSLock()
     private var snapshot: PolicySnapshot
+    private var verifiedOwnerLogCooldown: [String: Date] = [:]
 
     init(_ initial: PolicySnapshot) {
         self.snapshot = initial
@@ -25,8 +26,34 @@ private final class SynchronizedSnapshotBox: @unchecked Sendable {
 
     func write(_ newValue: PolicySnapshot) {
         lock.lock()
+        if newValue.globalMode != snapshot.globalMode || newValue.vaults != snapshot.vaults {
+            verifiedOwnerLogCooldown.removeAll()
+        }
         snapshot = newValue
         lock.unlock()
+    }
+
+    func clearOwnerLogCooldown() {
+        lock.lock()
+        verifiedOwnerLogCooldown.removeAll()
+        lock.unlock()
+    }
+
+    func shouldSuppressVerifiedOwnerLog(executablePath: String, touchedPath: String, now: Date = Date()) -> Bool {
+        let cooldownPath = FileAccessMonitor.normalizedAllowedCooldownPath(touchedPath)
+        let cooldownKey = "\(executablePath)|\(cooldownPath)"
+        lock.lock()
+        defer { lock.unlock() }
+        if verifiedOwnerLogCooldown.count > 512 {
+            verifiedOwnerLogCooldown = verifiedOwnerLogCooldown.filter {
+                now.timeIntervalSince($0.value) < 900.0
+            }
+        }
+        if let prev = verifiedOwnerLogCooldown[cooldownKey], now.timeIntervalSince(prev) < 900.0 {
+            return true
+        }
+        verifiedOwnerLogCooldown[cooldownKey] = now
+        return false
     }
 
     func consumeRuleUse(id: UUID) {
@@ -210,10 +237,21 @@ public final class ProtectionCoordinator: ObservableObject {
 
         let preFreeze = makePreExecFreezeCallback()
         let handler = makeDetectionCallback()
+        let box = self.snapshotBox
+        let engine = self.policyEngine
         monitor.start(
             vaults: vaults,
             homeDirectory: homeDirectory,
             shouldPreemptivelyFreeze: preFreeze,
+            allowUnidentifiedProtectedOpen: { path in
+                let snap = box.read()
+                return engine.allowsUnidentifiedOpen(
+                    path: path,
+                    vaults: snap.vaults,
+                    globalMode: snap.globalMode,
+                    homeDirectory: snap.homeDirectory
+                )
+            },
             onDetection: handler
         )
 
@@ -228,6 +266,7 @@ public final class ProtectionCoordinator: ObservableObject {
     public func stopMonitoring() {
         autoUpdateTimer?.cancel()
         autoUpdateTimer = nil
+        snapshotBox.clearOwnerLogCooldown()
         monitor.stop()
         interceptor.resumeAllHeldProcesses()
         cleanupSelfTestProcesses()
@@ -244,10 +283,10 @@ public final class ProtectionCoordinator: ObservableObject {
             guard snap.globalMode == .armedHold || snap.globalMode == .strictStop else {
                 return false
             }
-            guard procInterceptor.isSafeToSignal(pid: pid, processName: processName) else {
+            guard procInterceptor.isSafeToSignal(pid: pid, processName: processName, executablePath: executablePath) else {
                 return false
             }
-            guard !ProcessInterceptor.isInteractiveShellSession(processName: processName, arguments: arguments) else {
+            guard !ProcessInterceptor.isInteractiveShellSession(executablePath: executablePath, arguments: arguments) else {
                 return false
             }
             // Skip installed GUI .app bundles in /Applications and Apple Signed System Volume services
@@ -312,11 +351,8 @@ public final class ProtectionCoordinator: ObservableObject {
 
                 let isCandidateCLI = vault.ownerMatcher.allowedExecutableNames.contains(processName)
                     || vault.ownerMatcher.allowedAppleProcessNames.contains(processName)
-                if isCandidateCLI {
-                    let suspiciousDirs = ["/tmp/", "/private/tmp/", "/var/tmp/", "/Downloads/"]
-                    if !suspiciousDirs.contains(where: { executablePath.contains($0) }) {
-                        continue
-                    }
+                if isCandidateCLI && PolicyEngine.isTrustedCLIInstallLocation(executablePath, processName: processName) {
+                    continue
                 }
 
                 return true
@@ -446,22 +482,52 @@ public final class ProtectionCoordinator: ObservableObject {
                 box.consumeRuleUse(id: matchedRuleID)
             }
 
+            // Post-policy log-flood cooldown: ONLY suppress redundant 15m re-open entries AFTER PolicyEngine verified
+            // genuine built-in vault ownership (`.ownerAccess` with no user TrustRule involved).
+            if (layer == "VNode/libproc" || layer == "UNIX Socket/libproc"),
+               resolvedDecision.verdict == .allowed,
+               resolvedDecision.threatKind == .ownerAccess,
+               resolvedDecision.matchedRuleID == nil,
+               box.shouldSuppressVerifiedOwnerLog(
+                   executablePath: actor.executablePath,
+                   touchedPath: resolvedDecision.touchedPath
+               ) {
+                return true
+            }
+
             var isCurrentlyHeld = false
             var finalVerdict = resolvedDecision.verdict
+            var signalNote: String?
             let isTopLevelInteractiveShell = ProcessInterceptor.isInteractiveShellSession(actor)
+            // Post-hoc APFS atime heuristics lack direct causal FD/argv proof, so alert without signaling a bystander PID
+            let isHeuristicAtimeOnly = (layer == "APFS Atime Sentinel")
 
-            if !isKernelPreOpen && !isTopLevelInteractiveShell {
+            if !isKernelPreOpen && !isTopLevelInteractiveShell && !isHeuristicAtimeOnly {
                 switch resolvedDecision.verdict {
                 case .held:
                     if procInterceptor.currentlyHeldPIDs().contains(actor.pid) {
                         isCurrentlyHeld = true
                     } else {
-                        let outcome = procInterceptor.holdProcess(pid: actor.pid, processName: actor.processName)
+                        let outcome = procInterceptor.holdProcess(
+                            pid: actor.pid,
+                            processName: actor.processName,
+                            executablePath: actor.executablePath
+                        )
                         isCurrentlyHeld = (outcome == .held)
+                        if outcome == .processAlreadyExited {
+                            signalNote = "Process exited before SIGSTOP hold"
+                        }
                     }
                 case .stopped:
-                    _ = procInterceptor.terminateProcess(pid: actor.pid, processName: actor.processName)
+                    let outcome = procInterceptor.terminateProcess(
+                        pid: actor.pid,
+                        processName: actor.processName,
+                        executablePath: actor.executablePath
+                    )
                     finalVerdict = .stopped
+                    if outcome == .processAlreadyExited {
+                        signalNote = "Process exited before SIGKILL delivery"
+                    }
                 case .allowed, .watched:
                     break
                 }
@@ -469,7 +535,10 @@ public final class ProtectionCoordinator: ObservableObject {
                 // In EndpointSecurity pre-open kernel mode, denying open() stops the access cleanly without killing
                 if resolvedDecision.verdict == .held || resolvedDecision.verdict == .stopped {
                     finalVerdict = .stopped
+                    signalNote = "Open denied at EndpointSecurity kernel gate"
                 }
+            } else if isHeuristicAtimeOnly && (resolvedDecision.verdict == .held || resolvedDecision.verdict == .stopped) {
+                signalNote = "Detected via APFS atime sentinel (alert-only; no process signal sent)"
             }
 
             let event = AccessEvent(
@@ -483,7 +552,8 @@ public final class ProtectionCoordinator: ObservableObject {
                 threatKind: resolvedDecision.threatKind,
                 reason: resolvedDecision.reason,
                 detectionLayer: layer,
-                isProcessCurrentlyHeld: isCurrentlyHeld
+                isProcessCurrentlyHeld: isCurrentlyHeld,
+                resolutionNote: signalNote
             )
 
             let matchedRuleID = resolvedDecision.matchedRuleID
@@ -522,7 +592,7 @@ public final class ProtectionCoordinator: ObservableObject {
                     && existing.actor.pid == event.actor.pid
                     && existing.vaultID == event.vaultID
                     && abs(event.timestamp.timeIntervalSince(existing.timestamp)) < 3.0
-                    && (existing.touchedPath == event.touchedPath
+                    && (FileAccessMonitor.normalizedAllowedCooldownPath(existing.touchedPath) == FileAccessMonitor.normalizedAllowedCooldownPath(event.touchedPath)
                         || existing.detectionLayer == "CLI Guard"
                         || event.detectionLayer == "CLI Guard")
             }
@@ -682,7 +752,11 @@ public final class ProtectionCoordinator: ObservableObject {
             createdDenyRule = rule
         }
 
-        _ = interceptor.terminateProcess(pid: event.actor.pid, processName: event.actor.processName)
+        _ = interceptor.terminateProcess(
+            pid: event.actor.pid,
+            processName: event.actor.processName,
+            executablePath: event.actor.executablePath
+        )
         selfTestProcesses.removeValue(forKey: event.actor.pid)
 
         updateEventState(
@@ -698,7 +772,11 @@ public final class ProtectionCoordinator: ObservableObject {
                 denyRule.matches(actor: pending.actor, targetVaultID: pending.vaultID, now: now)
             }
             for pending in matchingQueued {
-                _ = interceptor.terminateProcess(pid: pending.actor.pid, processName: pending.actor.processName)
+                _ = interceptor.terminateProcess(
+                    pid: pending.actor.pid,
+                    processName: pending.actor.processName,
+                    executablePath: pending.actor.executablePath
+                )
                 selfTestProcesses.removeValue(forKey: pending.actor.pid)
                 updateEventState(
                     eventID: pending.id,
@@ -791,6 +869,7 @@ public final class ProtectionCoordinator: ObservableObject {
     }
 
     public func clearAccessLog() {
+        snapshotBox.clearOwnerLogCooldown()
         accessLog.removeAll { !$0.isProcessCurrentlyHeld }
     }
 
@@ -904,10 +983,58 @@ public final class ProtectionCoordinator: ObservableObject {
     }
 
     public func exportAccessLogJSON() -> Data? {
+        let sanitizedLog = accessLog.map { Self.redactExportedEventSecrets($0) }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
-        return try? encoder.encode(accessLog)
+        return try? encoder.encode(sanitizedLog)
+    }
+
+    /// Redacts accidental inline passwords, bearer/API tokens, or PEM key blocks from exported `actor.arguments`
+    /// while preserving full executable paths, command flags, and vault filenames for forensic debugging.
+    public static func redactExportedEventSecrets(_ event: AccessEvent) -> AccessEvent {
+        guard !event.actor.arguments.isEmpty else { return event }
+        var copy = event
+        var redactedArgs = event.actor.arguments
+        let secretValueFlags: Set<String> = ["-p", "-w", "--password", "--passphrase", "--token", "--secret", "--api-key"]
+
+        var idx = 0
+        while idx < redactedArgs.count {
+            let arg = redactedArgs[idx]
+            let lower = arg.lowercased()
+
+            if secretValueFlags.contains(lower), (idx + 1) < redactedArgs.count {
+                // Note: in `/usr/bin/security find-generic-password -w`, `-w` is a boolean flag when last or followed by `-s`
+                let next = redactedArgs[idx + 1]
+                if lower != "-w" && !next.hasPrefix("-") {
+                    redactedArgs[idx + 1] = "<REDACTED>"
+                    idx += 2
+                    continue
+                }
+            }
+
+            if let eqIdx = arg.firstIndex(of: "=") {
+                let key = String(arg[..<eqIdx]).lowercased()
+                if key.contains("password") || key.contains("passphrase") || key.contains("token") || key.contains("secret") || key.contains("apikey") || key.contains("api_key") {
+                    redactedArgs[idx] = String(arg[...eqIdx]) + "<REDACTED>"
+                    idx += 1
+                    continue
+                }
+            }
+
+            if arg.contains("-----BEGIN ") && arg.contains("PRIVATE KEY-----") {
+                redactedArgs[idx] = "<REDACTED_PRIVATE_KEY>"
+            } else if arg.range(of: #"(AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{16,})"#, options: .regularExpression) != nil {
+                redactedArgs[idx] = arg.replacingOccurrences(
+                    of: #"(AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{16,})"#,
+                    with: "<REDACTED_TOKEN>",
+                    options: .regularExpression
+                )
+            }
+            idx += 1
+        }
+        copy.actor.arguments = redactedArgs
+        return copy
     }
 
     // MARK: - Autostart at macOS Login & Quit Confirmation

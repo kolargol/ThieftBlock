@@ -46,6 +46,11 @@ public final class CredentialHardener: @unchecked Sendable {
             if sig.isAdHoc {
                 issues.append("Signed with ad-hoc local identity instead of vendor certificate.")
             }
+            if vault.ownerMatcher.allowedBundleIDPrefixes.contains(where: { $0.hasPrefix("com.apple.") }),
+               vault.ownerMatcher.allowedTeamIDs.isEmpty,
+               !sig.isApplePlatformBinary {
+                issues.append("Expected an Apple-signed platform application.")
+            }
             if !vault.ownerMatcher.allowedTeamIDs.isEmpty && !sig.isApplePlatformBinary {
                 if let actualTeam = sig.teamID {
                     if !vault.ownerMatcher.allowedTeamIDs.contains(actualTeam) {
@@ -176,7 +181,8 @@ public final class CredentialHardener: @unchecked Sendable {
         }
     }
 
-    /// Enforces strict `0700` on secret directories and `0600` on secret files inside `homeDirectory`.
+    /// Enforces strict `0700` on secret directories and owner-only permissions (`0600`, preserving owner `0100` execute bit if set)
+    /// on secret files inside `homeDirectory`, using `O_SYMLINK` + `fchmod` so symlinks can never be followed outside the vault.
     @discardableResult
     public func hardenPermissions(
         homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
@@ -187,18 +193,20 @@ public final class CredentialHardener: @unchecked Sendable {
         let secretDirs = [".ssh", ".aws", ".azure", ".gnupg", ".kube"]
         for dir in secretDirs {
             let dirPath = (homeDirectory as NSString).appendingPathComponent(dir)
-            var isDir: ObjCBool = false
-            if fm.fileExists(atPath: dirPath, isDirectory: &isDir), isDir.boolValue {
-                if chmod(dirPath, mode_t(0o700)) == 0 {
-                    hardenedCount += 1
-                }
+            if Self.applyNoFollowMode(atPath: dirPath, expectDirectory: true) {
+                hardenedCount += 1
                 if let children = try? fm.contentsOfDirectory(atPath: dirPath) {
                     for child in children where !child.hasSuffix(".pub") && child != "known_hosts" {
                         let childPath = (dirPath as NSString).appendingPathComponent(child)
-                        var childIsDir: ObjCBool = false
-                        if fm.fileExists(atPath: childPath, isDirectory: &childIsDir) {
-                            let targetMode: mode_t = childIsDir.boolValue ? 0o700 : 0o600
-                            if chmod(childPath, targetMode) == 0 {
+                        var st = stat()
+                        guard lstat(childPath, &st) == 0 else { continue }
+                        let fmt = st.st_mode & S_IFMT
+                        if fmt == S_IFDIR {
+                            if Self.applyNoFollowMode(atPath: childPath, expectDirectory: true) {
+                                hardenedCount += 1
+                            }
+                        } else if fmt == S_IFREG {
+                            if Self.applyNoFollowMode(atPath: childPath, expectDirectory: false) {
                                 hardenedCount += 1
                             }
                         }
@@ -210,27 +218,51 @@ public final class CredentialHardener: @unchecked Sendable {
         let standaloneFiles = [".s3cfg", ".npmrc", ".pypirc", ".netrc", ".git-credentials", ".pgpass", ".my.cnf"]
         for file in standaloneFiles {
             let path = (homeDirectory as NSString).appendingPathComponent(file)
-            if fm.fileExists(atPath: path) {
-                if chmod(path, mode_t(0o600)) == 0 {
-                    hardenedCount += 1
-                }
+            if Self.applyNoFollowMode(atPath: path, expectDirectory: false) {
+                hardenedCount += 1
             }
         }
 
         return hardenedCount
     }
 
-    /// Toggles macOS BSD `UF_IMMUTABLE` flag (`chflags uchg` / `nouchg`) on a credential file to prevent tampering.
-    public func setImmutableLock(atPath path: String, locked: Bool) -> Bool {
+    private static func applyNoFollowMode(atPath path: String, expectDirectory: Bool) -> Bool {
+        let fd = open(path, O_RDONLY | O_SYMLINK)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+
         var st = stat()
-        guard stat(path, &st) == 0 else { return false }
+        guard fstat(fd, &st) == 0, st.st_uid == getuid() else { return false }
+        let fmt = st.st_mode & S_IFMT
+        if expectDirectory {
+            guard fmt == S_IFDIR else { return false }
+            return fchmod(fd, mode_t(0o700)) == 0
+        } else {
+            guard fmt == S_IFREG else { return false }
+            let preservedOwnerExec = st.st_mode & mode_t(0o100)
+            return fchmod(fd, mode_t(0o600) | preservedOwnerExec) == 0
+        }
+    }
+
+    /// Toggles macOS BSD `UF_IMMUTABLE` flag (`chflags uchg` / `nouchg`) on a credential file without following symlinks.
+    public func setImmutableLock(atPath path: String, locked: Bool) -> Bool {
+        let fd = open(path, O_RDONLY | O_SYMLINK)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+
+        var st = stat()
+        guard fstat(fd, &st) == 0,
+              st.st_uid == getuid(),
+              (st.st_mode & S_IFMT) != S_IFLNK else {
+            return false
+        }
         var newFlags = st.st_flags
         if locked {
             newFlags |= UInt32(UF_IMMUTABLE)
         } else {
             newFlags &= ~UInt32(UF_IMMUTABLE)
         }
-        return chflags(path, newFlags) == 0
+        return fchflags(fd, newFlags) == 0
     }
 
     // MARK: - 3. Canary Honeypot Tripwire Deployment

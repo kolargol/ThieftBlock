@@ -144,8 +144,11 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
                 return false
             }
         }
-        if let expectedBundle = bundleID, !expectedBundle.isEmpty,
-           let actualBundle = actor.codeSignature.bundleID {
+        if let expectedBundle = bundleID, !expectedBundle.isEmpty {
+            guard let actualBundle = actor.codeSignature.bundleID else {
+                // Missing signer bundle ID cannot satisfy a bundle-pinned Allow rule; retain path-based Deny enforcement.
+                return action == .deny && executablePath == actor.executablePath
+            }
             if let expectedTeam = teamID, !expectedTeam.isEmpty {
                 return expectedBundle == actualBundle
             }

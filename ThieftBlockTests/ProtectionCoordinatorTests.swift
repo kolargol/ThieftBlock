@@ -512,4 +512,57 @@ final class ProtectionCoordinatorTests: XCTestCase {
         let decodedLegacy = try JSONDecoder().decode(TrustRule.self, from: legacyJSON)
         XCTAssertTrue(decodedLegacy.allowedSuspiciousFlags.isEmpty)
     }
+
+    func testLimitedUseTrustRuleAccountingAndExportSecretRedaction() throws {
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: tempRoot.path,
+            storageDirectory: tempRoot.appendingPathComponent("rule-redact-storage"),
+            autoStartMonitoring: false
+        )
+        let actor = ProcessInfoRecord(
+            pid: 888_222,
+            executablePath: "/opt/homebrew/bin/custom-tool",
+            processName: "custom-tool",
+            arguments: [
+                "custom-tool",
+                "-p", "SuperSecretKeychainPassword123",
+                "--token=ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ123456",
+                "AWS_KEY=AKIAIOSFODNN7EXAMPLE"
+            ]
+        )
+        let twoUseRule = TrustRule(
+            executablePath: actor.executablePath,
+            processName: actor.processName,
+            action: .allow,
+            remainingUses: 2
+        )
+        coordinator.trustRules = [twoUseRule]
+
+        var ev1 = AccessEvent(
+            actor: actor,
+            vaultID: "browser.chrome",
+            vaultName: "Google Chrome",
+            vaultCategory: .browser,
+            touchedPath: "/Users/test/Library/Application Support/Google/Chrome/Default/Local Storage/leveldb/0001.ldb",
+            verdict: .allowed,
+            threatKind: .trustedRule,
+            reason: "Permitted by active trust rule"
+        )
+        coordinator.ingestDetectedEvent(ev1, matchedRuleID: twoUseRule.id)
+        XCTAssertEqual(coordinator.trustRules.first?.remainingUses, 1)
+
+        ev1.touchedPath = "/Users/test/Library/Application Support/Google/Chrome/Default/Local Storage/leveldb/0002.ldb"
+        coordinator.ingestDetectedEvent(ev1, matchedRuleID: twoUseRule.id)
+        XCTAssertTrue(coordinator.trustRules.isEmpty, "2nd rotating open must consume remainingUses even when allowed log rows deduplicate.")
+        XCTAssertEqual(coordinator.accessLog.count, 1)
+
+        // Verify JSON export redacts inline passwords and tokens while retaining binary/flag forensics
+        let exportedData = try XCTUnwrap(coordinator.exportAccessLogJSON())
+        let exportedText = try XCTUnwrap(String(data: exportedData, encoding: .utf8))
+        XCTAssertFalse(exportedText.contains("SuperSecretKeychainPassword123"))
+        XCTAssertFalse(exportedText.contains("ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ123456"))
+        XCTAssertFalse(exportedText.contains("AKIAIOSFODNN7EXAMPLE"))
+        XCTAssertTrue(exportedText.contains("<REDACTED>"))
+        XCTAssertTrue(exportedText.contains("custom-tool"))
+    }
 }
