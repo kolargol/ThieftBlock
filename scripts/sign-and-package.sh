@@ -35,6 +35,7 @@ OVERRIDE_VERSION="${APP_VERSION:-}"
 OVERRIDE_BUILD="${BUILD_NUMBER:-}"
 UPDATE_BASE_URL="${UPDATE_BASE_URL:-https://saturn.onefellow.com/d}"
 RELEASE_NOTES="${RELEASE_NOTES:-}"
+UPDATE_SITE=1
 
 usage() {
   cat <<EOF
@@ -50,6 +51,7 @@ Options:
   --build-number <N>             Override CURRENT_PROJECT_VERSION for this build (or set BUILD_NUMBER env)
   --update-base-url <HTTPS_URL>  Base URL hosting DMG & thieftblock-latest.json (default: ${UPDATE_BASE_URL})
   --release-notes <TEXT>         Release notes embedded in dist/thieftblock-latest.json
+  --no-site-update               Skip updating download links & version badges in site/
   --no-timestamp                 Disable RFC-3161 secure timestamping (for offline builds)
   --notarize                     Submit signed DMG to Apple Notary Service and staple ticket
   --keychain-profile <PROFILE>   notarytool stored credential profile name
@@ -70,6 +72,7 @@ while [[ $# -gt 0 ]]; do
     --build-number) OVERRIDE_BUILD="$2"; shift 2 ;;
     --update-base-url) UPDATE_BASE_URL="${2%/}"; shift 2 ;;
     --release-notes) RELEASE_NOTES="$2"; shift 2 ;;
+    --no-site-update) UPDATE_SITE=0; shift ;;
     --no-timestamp) USE_TIMESTAMP=0; shift ;;
     --notarize)     DO_NOTARIZE=1; shift ;;
     --keychain-profile) NOTARY_PROFILE="$2"; shift 2 ;;
@@ -314,6 +317,62 @@ if [[ "${DO_NOTARIZE}" -eq 1 ]]; then
   xcrun stapler staple "${STAGE_APP}" || true
 fi
 
+# Update download links and version strings in the bilingual website (`site/index.html`, `site/app.js`)
+update_website_download_links() {
+  local version="$1"
+  local download_url="$2"
+  local site_dir="${PROJECT_ROOT}/site"
+  local index_file="${site_dir}/index.html"
+  local app_js_file="${site_dir}/app.js"
+
+  if [[ ! -f "${index_file}" ]]; then
+    return 0
+  fi
+
+  /usr/bin/python3 - "${index_file}" "${app_js_file}" "${version}" "${download_url}" <<'PYEOF'
+import pathlib, re, sys
+
+index_path = pathlib.Path(sys.argv[1])
+app_js_path = pathlib.Path(sys.argv[2])
+version = sys.argv[3]
+download_url = sys.argv[4]
+dmg_name = f"ThieftBlock-{version}-macOS.dmg"
+
+def update_file(path: pathlib.Path) -> bool:
+    if not path.exists():
+        return False
+    original = path.read_text(encoding="utf-8")
+    updated = original
+    # 1. Replace full HTTPS DMG download URLs
+    updated = re.sub(
+        r"https://[^\s\"'<>]+/ThieftBlock-[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.]+)?-macOS\.dmg",
+        download_url,
+        updated,
+    )
+    # 2. Replace standalone DMG filename references
+    updated = re.sub(
+        r"ThieftBlock-[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.]+)?-macOS\.dmg",
+        dmg_name,
+        updated,
+    )
+    # 3. Replace version badges & download CTA version strings (EN & PL)
+    updated = re.sub(
+        r"\bv[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.]+)?(?=\s*(?:·\s*macOS|DMG|\"|<))",
+        f"v{version}",
+        updated,
+    )
+    if updated != original:
+        path.write_text(updated, encoding="utf-8")
+        return True
+    return False
+
+changed_index = update_file(index_path)
+changed_js = update_file(app_js_path)
+print(f"updated_index={changed_index} updated_js={changed_js}")
+PYEOF
+  echo "==> Updated website download links in ${site_dir}/ to v${version} (${download_url})"
+}
+
 # 7. Generate Auto-Update Manifest (`dist/thieftblock-latest.json`) & Cryptographic SHA-256 Checksums
 MANIFEST_PATH="${DIST_DIR}/thieftblock-latest.json"
 rm -f "${MANIFEST_PATH}"
@@ -362,6 +421,9 @@ with open(out_path, "w", encoding="utf-8") as fh:
     fh.write("\n")
 PYEOF
   echo "==> Generated auto-update manifest: ${MANIFEST_PATH} (${DOWNLOAD_URL})"
+  if [[ "${UPDATE_SITE}" -eq 1 ]]; then
+    update_website_download_links "${VERSION}" "${DOWNLOAD_URL}"
+  fi
 fi
 
 CHECKSUM_FILE="${DIST_DIR}/SHA256SUMS.txt"
