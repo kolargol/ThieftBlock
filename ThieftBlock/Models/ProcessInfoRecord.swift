@@ -4,13 +4,15 @@ public struct AncestorProcess: Codable, Equatable, Sendable, Identifiable {
     public var pid: Int32
     public var name: String
     public var executablePath: String
+    public var scriptPath: String?
 
     public var id: String { "\(pid):\(name)" }
 
-    public init(pid: Int32, name: String, executablePath: String) {
+    public init(pid: Int32, name: String, executablePath: String, scriptPath: String? = nil) {
         self.pid = pid
         self.name = name
         self.executablePath = executablePath
+        self.scriptPath = scriptPath
     }
 }
 

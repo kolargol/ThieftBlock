@@ -1325,4 +1325,174 @@ final class PolicyEngineTests: XCTestCase {
         XCTAssertTrue(engine.allowsUnidentifiedOpen(path: protectedKey, vaults: vaults, globalMode: .disabled, homeDirectory: home))
         XCTAssertTrue(engine.allowsUnidentifiedOpen(path: "\(home)/Documents/readme.txt", vaults: vaults, globalMode: .strictStop, homeDirectory: home))
     }
+
+    func testPowerlevel10kAtimeAttributionMacGPGFixGpgHomeAndAvatarCacheFiltering() {
+        let appleSig = CodeSignatureSummary(
+            isSigned: true,
+            isValid: true,
+            isApplePlatformBinary: true,
+            isAdHoc: false,
+            bundleID: "com.apple.bash",
+            signingAuthority: "macOS Software Signing"
+        )
+
+        // 1. Powerlevel10k instant prompt (`cat -- /var/folders/.../p10k-instant-prompt-output-*`)
+        //    must NEVER be blamed by APFS Atime Sentinel for an unrelated secret file's atime bump!
+        let p10kCat = ProcessInfoRecord(
+            pid: 1429,
+            executablePath: "/bin/cat",
+            processName: "cat",
+            arguments: ["cat", "--", "/var/folders/qv/8rg6mpxj3ws5vwt0w10l26040000gn/T//p10k-instant-prompt-output-zbyszek-1342"],
+            ancestry: [AncestorProcess(pid: 1342, name: "zsh", executablePath: "/bin/zsh")],
+            codeSignature: appleSig
+        )
+        XCTAssertNil(
+            ProcessLifecycleMonitor.findPlausibleAtimeCandidate(
+                forSecretFile: "\(home)/.ssh/id_ed25519",
+                in: [p10kCat],
+                homeDirectory: home
+            ),
+            "Unrelated p10k temp-file `cat` must not be blamed for secret file atime changes."
+        )
+
+        // By contrast, a real `cat ~/.ssh/id_ed25519` or a custom binary without unrelated file operands IS selected!
+        let realSecretCat = ProcessInfoRecord(
+            pid: 1430,
+            executablePath: "/bin/cat",
+            processName: "cat",
+            arguments: ["cat", "\(home)/.ssh/id_ed25519"],
+            codeSignature: appleSig
+        )
+        XCTAssertEqual(
+            ProcessLifecycleMonitor.findPlausibleAtimeCandidate(
+                forSecretFile: "\(home)/.ssh/id_ed25519",
+                in: [realSecretCat, p10kCat],
+                homeDirectory: home
+            )?.pid,
+            1430
+        )
+
+        // 2. Root-owned `/usr/local/MacGPG2/libexec/fixGpgHome` and its `chmod` / `chown` / `sed` (`.conf`) children are allowed
+        let fixGpgBash = ProcessInfoRecord(
+            pid: 924,
+            executablePath: "/bin/bash",
+            processName: "bash",
+            arguments: ["/bin/bash", "/usr/local/MacGPG2/libexec/fixGpgHome"],
+            ancestry: [AncestorProcess(pid: 900, name: "bash", executablePath: "/bin/bash")],
+            codeSignature: appleSig
+        )
+        XCTAssertTrue(
+            PolicyEngine.isVerifiedMacGPGHomeFixer(
+                actor: fixGpgBash,
+                touchedPath: "\(home)/.gnupg",
+                homeDirectory: home,
+                verifyRootOwnedScript: { _ in true }
+            )
+        )
+        // Must REJECT if `/usr/local/MacGPG2/libexec/fixGpgHome` is NOT root-owned (`0755`)!
+        XCTAssertFalse(
+            PolicyEngine.isVerifiedMacGPGHomeFixer(
+                actor: fixGpgBash,
+                touchedPath: "\(home)/.gnupg",
+                homeDirectory: home,
+                verifyRootOwnedScript: { _ in false }
+            )
+        )
+
+        let fixParent = [AncestorProcess(pid: 924, name: "bash", executablePath: "/bin/bash", scriptPath: "/usr/local/MacGPG2/libexec/fixGpgHome")]
+        let fixChmod = ProcessInfoRecord(
+            pid: 1289,
+            executablePath: "/bin/chmod",
+            processName: "chmod",
+            arguments: ["chmod", "-R", "u+rwX,go=", "\(home)/.gnupg"],
+            ancestry: fixParent,
+            codeSignature: appleSig
+        )
+        let fixChown = ProcessInfoRecord(
+            pid: 1242,
+            executablePath: "/usr/sbin/chown",
+            processName: "chown",
+            arguments: ["chown", "-Rh", "501", "\(home)/.gnupg"],
+            ancestry: fixParent,
+            codeSignature: appleSig
+        )
+        let fixSedConf = ProcessInfoRecord(
+            pid: 1292,
+            executablePath: "/usr/bin/sed",
+            processName: "sed",
+            arguments: ["sed", "-En", #"/^[ \t]*pinentry-program "?([^"]*)"?/{s//\1/p;q;}"#, "\(home)/.gnupg/gpg-agent.conf"],
+            ancestry: fixParent,
+            codeSignature: appleSig
+        )
+
+        XCTAssertTrue(PolicyEngine.isVerifiedMacGPGHomeFixer(actor: fixChmod, touchedPath: "\(home)/.gnupg", homeDirectory: home, verifyRootOwnedScript: { _ in true }))
+        XCTAssertTrue(PolicyEngine.isVerifiedMacGPGHomeFixer(actor: fixChown, touchedPath: "\(home)/.gnupg/private-keys-v1.d/501", homeDirectory: home, verifyRootOwnedScript: { _ in true }))
+        XCTAssertTrue(PolicyEngine.isVerifiedMacGPGHomeFixer(actor: fixSedConf, touchedPath: "\(home)/.gnupg/gpg-agent.conf", homeDirectory: home, verifyRootOwnedScript: { _ in true }))
+
+        // Even under a `fixGpgHome` parent, `sed` targeting a private key (`private-keys-v1.d/*.key`) MUST BE BLOCKED!
+        let rogueSedKey = ProcessInfoRecord(
+            pid: 1299,
+            executablePath: "/usr/bin/sed",
+            processName: "sed",
+            arguments: ["sed", "p", "\(home)/.gnupg/private-keys-v1.d/secret.key"],
+            ancestry: fixParent,
+            codeSignature: appleSig
+        )
+        XCTAssertFalse(
+            PolicyEngine.isVerifiedMacGPGHomeFixer(
+                actor: rogueSedKey,
+                touchedPath: "\(home)/.gnupg/private-keys-v1.d/secret.key",
+                homeDirectory: home,
+                verifyRootOwnedScript: { _ in true }
+            )
+        )
+
+        // Interactive user `bash` (without `fixGpgHome` parent) running `sed ~/.gnupg/gpg-agent.conf` MUST REMAIN HELD!
+        let userBashParent = [AncestorProcess(pid: 555, name: "bash", executablePath: "/bin/bash")]
+        let interactiveSed = ProcessInfoRecord(
+            pid: 1300,
+            executablePath: "/usr/bin/sed",
+            processName: "sed",
+            arguments: ["sed", "p", "\(home)/.gnupg/gpg-agent.conf"],
+            ancestry: userBashParent,
+            codeSignature: appleSig
+        )
+        XCTAssertEqual(
+            engine.evaluateFileAccess(actor: interactiveSed, touchedPath: "\(home)/.gnupg/gpg-agent.conf", vaults: vaults, rules: [], homeDirectory: home)?.verdict,
+            .held
+        )
+
+        // 3. Non-secret iMessage `NickNameCache` & Safari `Favicon Cache` are skipped, while `chat.db` & `Cookies` remain protected!
+        XCTAssertNil(engine.matchingVault(forPath: "\(home)/Library/Messages/NickNameCache/6mVsKiigbLZzggRb1q940A==-ad", in: vaults, homeDirectory: home))
+        XCTAssertNil(engine.matchingVault(forPath: "\(home)/Library/Safari/Favicon Cache/favicons.db", in: vaults, homeDirectory: home))
+        XCTAssertNil(engine.matchingVault(forPath: "\(home)/Library/Safari/Touch Icons Cache/TouchIconCacheSettings.db", in: vaults, homeDirectory: home))
+        XCTAssertEqual(engine.matchingVault(forPath: "\(home)/Library/Messages/chat.db", in: vaults, homeDirectory: home)?.id, "system.messages")
+        XCTAssertEqual(
+            engine.matchingVault(
+                forPath: "\(home)/Library/Containers/com.apple.Safari/Data/Library/Cookies/Cookies.binarycookies",
+                in: vaults,
+                homeDirectory: home
+            )?.id,
+            "browser.safari"
+        )
+
+        // 4. `mkdir -m 700 -p ~/.zsh_sessions` must NOT false-redact directory path after `-p`
+        let mkdirEvent = AccessEvent(
+            actor: ProcessInfoRecord(
+                pid: 1575,
+                executablePath: "/bin/mkdir",
+                processName: "mkdir",
+                arguments: ["mkdir", "-m", "700", "-p", "\(home)/.zsh_sessions"]
+            ),
+            vaultID: "shell.history",
+            vaultName: "Shell Command Histories",
+            vaultCategory: .shellCredential,
+            touchedPath: "\(home)/.zsh_sessions",
+            verdict: .allowed,
+            threatKind: .ownerAccess,
+            reason: "Terminal history setup"
+        )
+        let sanitizedMkdir = ProtectionCoordinator.redactExportedEventSecrets(mkdirEvent)
+        XCTAssertEqual(sanitizedMkdir.actor.arguments.last, "\(home)/.zsh_sessions")
+    }
 }

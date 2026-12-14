@@ -985,6 +985,12 @@ public final class PolicyEngine: @unchecked Sendable {
             return .authorizedOwner("Verified macOS Terminal shell session history manager (\(actor.processName)).")
         }
 
+        // 3e2. GPG Suite (`MacGPG2`) root-owned `/usr/local/MacGPG2/libexec/fixGpgHome` permission & `gpg-agent.conf` repair helper
+        if vault.id == "shell.gnupg",
+           Self.isVerifiedMacGPGHomeFixer(actor: actor, touchedPath: touchedPath, homeDirectory: homeDirectory) {
+            return .authorizedOwner("Verified root-owned MacGPG2 home permission helper (\(actor.processName)).")
+        }
+
         // 3f. Core macOS launchd-managed OS indexers, preference daemons (`cfprefsd` on `Library/Preferences`) & system file daemons
         if Self.isVerifiedMacOSSystemFileDaemon(actor, touchedPath: touchedPath) {
             return .authorizedOwner("Verified macOS system service (\(actor.processName)) indexing/scanning metadata.")
@@ -1236,7 +1242,9 @@ public final class PolicyEngine: @unchecked Sendable {
         return true
     }
 
-    /// Excludes non-secret WebGL/Metal shader, bytecode, web-worker asset cache, and crashpad directories inside Chromium/Electron/Browser folders.
+    /// Excludes non-secret WebGL/Metal shader, bytecode, web-worker asset cache, crashpad, iMessage avatar cache,
+    /// and Safari icon/link-preview cache directories so actual credential stores (`Cookies`, `Login Data`, `History.db`, `chat.db`)
+    /// stand out without non-secret image/shader churn.
     public static func isNonSecretRuntimeCachePath(_ normalizedPath: String) -> Bool {
         let cacheSegments = [
             "/GPUCache/",
@@ -1249,7 +1257,13 @@ public final class PolicyEngine: @unchecked Sendable {
             "/Code Cache/",
             "/Service Worker/CacheStorage/",
             "/Cache/Cache_Data/",
-            "/Crashpad/"
+            "/Crashpad/",
+            "/Library/Messages/NickNameCache/",
+            "/Library/Messages/CollaborationNoticeCache/",
+            "/Library/Safari/Favicon Cache/",
+            "/Library/Safari/Touch Icons Cache/",
+            "/Library/Safari/Metadata Cache/",
+            "/Library/Safari/ReadingListArchives/"
         ]
         if cacheSegments.contains(where: { normalizedPath.contains($0) }) {
             return true
@@ -1328,6 +1342,137 @@ public final class PolicyEngine: @unchecked Sendable {
             "/usr/sbin/"
         ]
         return ssvDaemonPrefixes.contains { actor.executablePath.hasPrefix($0) }
+    }
+
+    /// Verifies GPG Suite (`MacGPG2`) official `root:wheel` maintenance helper `/usr/local/MacGPG2/libexec/fixGpgHome`
+    /// and its bounded permission/config repair commands (`chmod`, `chown`, `mkdir`, `stat` on `~/.gnupg`, and `sed`/`cp`
+    /// strictly on non-secret `.conf` files such as `gpg-agent.conf`, NEVER private keys).
+    public static let macGPGFixHomeScriptPath = "/usr/local/MacGPG2/libexec/fixGpgHome"
+
+    public static func isRootOwnedImmutableHelperPath(_ path: String) -> Bool {
+        let chainToVerify = [
+            "/usr/local/MacGPG2",
+            "/usr/local/MacGPG2/libexec",
+            path
+        ]
+        for target in chainToVerify {
+            var st = stat()
+            guard lstat(target, &st) == 0 else { return false }
+            let fmt = st.st_mode & S_IFMT
+            guard fmt == S_IFREG || fmt == S_IFDIR else { return false } // rejects symlinks (`S_IFLNK`)
+            guard st.st_uid == 0 else { return false }
+            guard (st.st_mode & mode_t(0o022)) == 0 else { return false } // rejects group/world-writable
+        }
+        return true
+    }
+
+    public static func isVerifiedMacGPGHomeFixer(
+        actor: ProcessInfoRecord,
+        touchedPath: String,
+        homeDirectory: String,
+        verifyRootOwnedScript: (String) -> Bool = PolicyEngine.isRootOwnedImmutableHelperPath
+    ) -> Bool {
+        guard actor.codeSignature.isSigned,
+              actor.codeSignature.isValid,
+              actor.codeSignature.isApplePlatformBinary,
+              !actor.codeSignature.isAdHoc,
+              !actor.hasInjectionOrDebugAbuse,
+              actor.supplyChainManager == nil else {
+            return false
+        }
+
+        let normHome = normalizePath(homeDirectory, homeDirectory: homeDirectory)
+        let gnupgRoot = "\(normHome)/.gnupg"
+        let normTouched = normalizePath(touchedPath, homeDirectory: normHome)
+        guard normTouched == gnupgRoot || normTouched.hasPrefix(gnupgRoot + "/") else {
+            return false
+        }
+
+        // Case 1: `/bin/bash /usr/local/MacGPG2/libexec/fixGpgHome` itself (no `-c` inline code flag)
+        if actor.executablePath == "/bin/bash" || actor.executablePath == "/bin/sh" {
+            guard !actor.arguments.contains("-c"),
+                  let scriptArg = actor.arguments.dropFirst().first(where: { !$0.hasPrefix("-") }),
+                  scriptArg == macGPGFixHomeScriptPath else {
+                return false
+            }
+            return verifyRootOwnedScript(macGPGFixHomeScriptPath)
+        }
+
+        // Case 2: Direct child maintenance utility spawned by a verified `fixGpgHome` parent
+        let allowedHelperUtilities: Set<String> = [
+            "/bin/chmod", "/usr/sbin/chown", "/bin/mkdir", "/usr/bin/stat", "/usr/bin/sed", "/bin/cp"
+        ]
+        guard allowedHelperUtilities.contains(actor.executablePath) else {
+            return false
+        }
+
+        let hasVerifiedFixGpgHomeParent = actor.ancestry.contains { anc in
+            guard anc.executablePath == "/bin/bash" || anc.executablePath == "/bin/sh" else {
+                return false
+            }
+            if anc.scriptPath == macGPGFixHomeScriptPath {
+                return true
+            }
+            if anc.pid > 1 {
+                let liveArgs = ProcessInspector.argumentsOnly(for: anc.pid)
+                if !liveArgs.contains("-c"),
+                   liveArgs.dropFirst().first(where: { !$0.hasPrefix("-") }) == macGPGFixHomeScriptPath {
+                    return true
+                }
+            }
+            return false
+        }
+        guard hasVerifiedFixGpgHomeParent, verifyRootOwnedScript(macGPGFixHomeScriptPath) else {
+            return false
+        }
+
+        switch actor.executablePath {
+        case "/bin/chmod", "/usr/sbin/chown", "/bin/mkdir", "/usr/bin/stat":
+            // Strictly require all path operands to target `~/.gnupg` (or children inside `~/.gnupg`)
+            let pathArgs = actor.arguments.dropFirst().filter { arg in
+                !arg.hasPrefix("-")
+                    && !arg.isEmpty
+                    && arg != "u+rwX,go="
+                    && arg != "0700"
+                    && arg != "700"
+                    && arg.range(of: #"^[0-9]+(:[A-Za-z0-9_.-]+)?$"#, options: .regularExpression) == nil
+                    && !arg.hasPrefix("%")
+            }
+            guard !pathArgs.isEmpty else { return false }
+            return pathArgs.allSatisfy { raw in
+                let norm = normalizePath(raw, homeDirectory: normHome)
+                return norm == gnupgRoot || norm.hasPrefix(gnupgRoot + "/")
+            }
+
+        case "/usr/bin/sed":
+            // `fixGpgHome` only reads/updates `gpg-agent.conf` (`*.conf`) — NEVER private keys (`private-keys-v1.d/*`, `*.key`, `secring.gpg`)
+            guard normTouched.hasSuffix(".conf"),
+                  !normTouched.contains("/private-keys-") else {
+                return false
+            }
+            let confTargets = actor.arguments.dropFirst().filter { $0.contains("/.gnupg/") }
+            guard !confTargets.isEmpty else { return false }
+            return confTargets.allSatisfy { raw in
+                let norm = normalizePath(raw, homeDirectory: normHome)
+                return norm.hasPrefix(gnupgRoot + "/") && norm.hasSuffix(".conf") && !norm.contains("/private-keys-")
+            }
+
+        case "/bin/cp":
+            // `addDefaultConfig` copies `/usr/local/MacGPG2/etc/skel/.gnupg/*.conf` INTO `$GNUPGHOME/` — never copies out of `~/.gnupg`!
+            let operands = actor.arguments.dropFirst().filter { !$0.hasPrefix("-") && !$0.isEmpty }
+            guard operands.count == 2 else { return false }
+            let src = operands[0]
+            let dst = normalizePath(operands[1], homeDirectory: normHome)
+            guard !src.contains(".gnupg/") || src.hasPrefix("/usr/local/MacGPG2/etc/skel/"),
+                  src.hasSuffix(".conf"),
+                  (dst == gnupgRoot || (dst.hasPrefix(gnupgRoot + "/") && dst.hasSuffix(".conf"))) else {
+                return false
+            }
+            return true
+
+        default:
+            return false
+        }
     }
 
     /// Fast pre-check + full signature verification for macOS `/etc/zshrc_Apple_Terminal` & `/etc/bashrc_Apple_Terminal`

@@ -549,10 +549,13 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
                     prefixes.append(norm)
                 }
 
-                // Track discrete secret files for shell credentials, canary traps, and custom secret paths
-                guard vault.category == .shellCredential
+                // Track discrete secret files for shell credentials, canary traps, and custom secret paths.
+                // Exclude `shell.history` because interactive shells update `st_atimespec` on `~/.zsh_sessions/*` and `*_history`
+                // during routine tab startup/prompt rendering (external readers remain covered by EVFILT_PROC and VNode/libproc).
+                guard vault.id != "shell.history",
+                      (vault.category == .shellCredential
                         || vault.category == .canaryTrap
-                        || vault.category == .custom else {
+                        || vault.category == .custom) else {
                     continue
                 }
 
@@ -639,13 +642,89 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
             let candidates = recentExecRing.filter { now.timeIntervalSince($0.timestamp) <= 2.0 }
             stateLock.unlock()
 
-            // Attribute to the most recent short-lived user command, or active interactive shell session
-            if let recent = candidates.last {
-                onAtimeSecretRead(recent.actor, file)
+            // Attribute to the most recent short-lived user command that could plausibly have read `file`
+            // (never blame unrelated POSIX utilities like `cat -- /var/folders/.../p10k-instant-prompt-output-*`
+            // whose explicit file operands point exclusively to non-vault temp files), or active interactive shell session.
+            if let plausible = Self.findPlausibleAtimeCandidate(
+                forSecretFile: file,
+                in: candidates.map(\.actor),
+                homeDirectory: homeDirectory
+            ) {
+                onAtimeSecretRead(plausible, file)
             } else if let activeShell = findActiveInteractiveShellActor() {
                 onAtimeSecretRead(activeShell, file)
             }
         }
+    }
+
+    private static let explicitOperandFileUtilities: Set<String> = [
+        "cat", "head", "tail", "sed", "awk", "grep", "egrep", "fgrep", "rg",
+        "touch", "mkdir", "rm", "cp", "mv", "chmod", "chown", "stat", "ls",
+        "wc", "sort", "uniq", "tr", "cut", "tee"
+    ]
+
+    /// Selects the most recent executed actor that could plausibly have read `secretFile`, skipping standard file
+    /// utilities (`cat`, `touch`, `mkdir`, `rm`, etc.) when they were invoked with explicit non-flag path operands
+    /// that all resolve outside `secretFile` (e.g. Powerlevel10k `cat -- /var/folders/.../p10k-instant-prompt-output-*`).
+    public static func findPlausibleAtimeCandidate(
+        forSecretFile secretFile: String,
+        in candidates: [ProcessInfoRecord],
+        homeDirectory: String
+    ) -> ProcessInfoRecord? {
+        let normSecret = PolicyEngine.normalizePath(secretFile, homeDirectory: homeDirectory)
+        let resolvedSecret = (try? FileManager.default.destinationOfSymbolicLink(atPath: normSecret))
+            .map { PolicyEngine.normalizePath($0, homeDirectory: homeDirectory) } ?? normSecret
+
+        for actor in candidates.reversed() {
+            let lowerName = actor.processName.lowercased()
+            if explicitOperandFileUtilities.contains(lowerName) {
+                var operands: [String] = []
+                var afterDoubleDash = false
+                for arg in actor.arguments.dropFirst() {
+                    if !afterDoubleDash && arg == "--" {
+                        afterDoubleDash = true
+                        continue
+                    }
+                    if !afterDoubleDash && arg.hasPrefix("-") {
+                        continue
+                    }
+                    if !arg.isEmpty {
+                        operands.append(arg)
+                    }
+                }
+                if !operands.isEmpty {
+                    let touchesTarget = operands.contains { raw in
+                        let expanded = PolicyEngine.normalizePath(raw, homeDirectory: homeDirectory)
+                        if expanded == normSecret || expanded == resolvedSecret {
+                            return true
+                        }
+                        if normSecret.hasPrefix(expanded + "/") || expanded.hasPrefix(normSecret + "/") {
+                            return true
+                        }
+                        if expanded.hasPrefix("/"),
+                           let symDest = try? FileManager.default.destinationOfSymbolicLink(atPath: expanded) {
+                            let normDest = PolicyEngine.normalizePath(symDest, homeDirectory: homeDirectory)
+                            if normDest == normSecret || normDest == resolvedSecret {
+                                return true
+                            }
+                        }
+                        // Relative operand without leading `/` (could match basename when CWD was already gone)
+                        if !raw.hasPrefix("/") && !raw.hasPrefix("~") {
+                            let base = ProcessInspector.fastLastPathComponent(normSecret)
+                            if raw == base || raw.hasSuffix("/" + base) {
+                                return true
+                            }
+                        }
+                        return false
+                    }
+                    if !touchesTarget {
+                        continue
+                    }
+                }
+            }
+            return actor
+        }
+        return nil
     }
 
     private func findActiveInteractiveShellActor() -> ProcessInfoRecord? {
@@ -663,11 +742,18 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
     }
 
     private static func isTrackableSecretFile(_ path: String) -> Bool {
+        if path.contains("/.zsh_sessions/") || path.contains("/.bash_sessions/") {
+            return false
+        }
         let name = ProcessInspector.fastLastPathComponent(path)
         if name == ".DS_Store" || name == ".metadata_never_index" || name == "known_hosts" || name == "known_hosts.old" {
             return false
         }
-        if name.hasSuffix(".pub") || name.hasSuffix("_history") {
+        if name.hasSuffix(".pub")
+            || name.hasSuffix("_history")
+            || name.hasSuffix(".history")
+            || name.hasSuffix(".historynew")
+            || name.hasSuffix(".session") {
             // Shell history files update atime on every interactive prompt command, so rely on EVFILT_PROC/FD for history
             return false
         }

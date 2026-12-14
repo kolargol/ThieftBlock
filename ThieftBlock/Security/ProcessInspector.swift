@@ -948,7 +948,15 @@ public final class ProcessInspector: @unchecked Sendable {
             let name = (lastComp.isEmpty || lastComp == "/")
                 ? commName(from: bsd)
                 : lastComp
-            chain.insert(AncestorProcess(pid: current, name: name, executablePath: path), at: 0)
+            var resolvedScript: String? = nil
+            if name == "bash" || name == "sh" || name == "zsh" {
+                let ancArgs = argumentsOnly(for: current)
+                if !ancArgs.contains("-c"),
+                   let firstScript = ancArgs.dropFirst().first(where: { !$0.hasPrefix("-") && $0.hasPrefix("/") }) {
+                    resolvedScript = firstScript
+                }
+            }
+            chain.insert(AncestorProcess(pid: current, name: name, executablePath: path, scriptPath: resolvedScript), at: 0)
             current = Int32(bsd.pbi_ppid)
         }
         return chain

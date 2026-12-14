@@ -1153,11 +1153,17 @@ public final class ProtectionCoordinator: ObservableObject {
 
     /// Redacts accidental inline passwords, bearer/API tokens, or PEM key blocks from exported `actor.arguments`
     /// while preserving full executable paths, command flags, and vault filenames for forensic debugging.
-    public static func redactExportedEventSecrets(_ event: AccessEvent) -> AccessEvent {
+    public nonisolated static func redactExportedEventSecrets(_ event: AccessEvent) -> AccessEvent {
         guard !event.actor.arguments.isEmpty else { return event }
         var copy = event
         var redactedArgs = event.actor.arguments
         let secretValueFlags: Set<String> = ["-p", "-w", "--password", "--passphrase", "--token", "--secret", "--api-key"]
+
+        let nonPasswordShortPBinaries: Set<String> = [
+            "mkdir", "cp", "mv", "rm", "ln", "chmod", "chown",
+            "ssh", "scp", "sftp", "lsof", "ps", "kill", "nice", "renice", "pgrep", "pkill"
+        ]
+        let lowerProcName = copy.actor.processName.lowercased()
 
         var idx = 0
         while idx < redactedArgs.count {
@@ -1165,6 +1171,10 @@ public final class ProtectionCoordinator: ObservableObject {
             let lower = arg.lowercased()
 
             if secretValueFlags.contains(lower), (idx + 1) < redactedArgs.count {
+                if lower == "-p" && nonPasswordShortPBinaries.contains(lowerProcName) {
+                    idx += 1
+                    continue
+                }
                 // Note: in `/usr/bin/security find-generic-password -w`, `-w` is a boolean flag when last or followed by `-s`
                 let next = redactedArgs[idx + 1]
                 if lower != "-w" && !next.hasPrefix("-") {
