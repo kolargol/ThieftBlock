@@ -103,7 +103,7 @@ public final class FloatingAlertPanelController {
 
         let hosting = NSHostingView(rootView: card)
         let fitting = hosting.fittingSize
-        let size = NSSize(width: max(fitting.width, 440), height: max(fitting.height, 265))
+        let size = NSSize(width: 440, height: max(fitting.height, 265))
 
         let activePanel: NSPanel
         if let existing = panel {

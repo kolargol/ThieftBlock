@@ -113,6 +113,9 @@ public final class ProtectionCoordinator: ObservableObject {
         didSet {
             LocalizationManager.shared.setPreference(appLanguage)
             syncLaunchAtLoginState()
+            if let lastErr = lastAutoUpdateError, case .error = autoUpdateStatus {
+                autoUpdateStatus = .error(message: lastErr.localizedMessage(lang: L10n.current))
+            }
             persistConfiguration()
         }
     }
@@ -128,6 +131,7 @@ public final class ProtectionCoordinator: ObservableObject {
         }
     }
     @Published public private(set) var autoUpdateStatus: AutoUpdateStatus = .idle
+    @Published public private(set) var lastAutoUpdateError: AutoUpdateError?
     @Published public private(set) var stagedUpdateManifest: UpdateManifest?
     @Published public private(set) var stagedUpdateAppURL: URL?
     @Published public private(set) var isRestartingForVerifiedUpdate: Bool = false
@@ -852,8 +856,9 @@ public final class ProtectionCoordinator: ObservableObject {
             accessLog[idx].resolutionNote = note
         }
         pruneAccessLog()
-        if pendingHeldEvents.isEmpty, case .deferredPendingHeldAlerts = autoUpdateStatus {
-            installStagedUpdateNow()
+        if pendingHeldEvents.isEmpty, case .deferredPendingHeldAlerts(let ver, let stagedPath) = autoUpdateStatus {
+            // Transition to readyToInstall and strictly wait for explicit user click (never auto-quit)
+            autoUpdateStatus = .readyToInstall(version: ver, stagedAppPath: stagedPath)
         }
     }
 
@@ -1177,7 +1182,8 @@ public final class ProtectionCoordinator: ObservableObject {
     private func syncLaunchAtLoginState() {
         let enabled = autoStartManager.isEnabled(homeDirectory: homeDirectory)
         launchAtLoginEnabled = enabled
-        let plistPath = autoStartManager.launchAgentPlistURL(homeDirectory: homeDirectory).path
+        let plistPath = (autoStartManager.launchAgentPlistURL(homeDirectory: homeDirectory).path as NSString)
+            .abbreviatingWithTildeInPath
         if enabled {
             launchAtLoginStatusNote = L10n.tr(
                 "Active via macOS LaunchAgent (\(plistPath))",
@@ -1225,6 +1231,22 @@ public final class ProtectionCoordinator: ObservableObject {
         autoUpdateManager.manifestURL.absoluteString
     }
 
+    public var hasStagedVerifiedUpdate: Bool {
+        guard let url = stagedUpdateAppURL, stagedUpdateManifest != nil else { return false }
+        return FileManager.default.fileExists(atPath: url.path)
+    }
+
+    public func revealStagedUpdateInFinder() {
+        guard let url = stagedUpdateAppURL, FileManager.default.fileExists(atPath: url.path) else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+
+    public func openAppManagementPrivacySettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
     private func currentInstalledVersionAndBuild() -> (version: String, build: Int) {
         let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
         let buildStr = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
@@ -1236,7 +1258,7 @@ public final class ProtectionCoordinator: ObservableObject {
         autoUpdateTimer = nil
 
         guard allowBackgroundUpdateSchedule, autoUpdateEnabled else {
-            if !autoUpdateEnabled {
+            if !autoUpdateEnabled && !hasStagedVerifiedUpdate {
                 autoUpdateStatus = .idle
             }
             return
@@ -1258,14 +1280,16 @@ public final class ProtectionCoordinator: ObservableObject {
         timer.resume()
     }
 
+    /// Checks the pinned HTTPS manifest, downloads & verifies any newer signed release into `0700` staging,
+    /// and transitions to `.readyToInstall` — NEVER quitting or installing without explicit user action.
     public func checkForUpdates(
         userInitiated: Bool = false,
         currentVersionOverride: String? = nil,
-        currentBuildOverride: Int? = nil,
-        targetAppURLOverride: URL? = nil
+        currentBuildOverride: Int? = nil
     ) {
         guard !isUpdateCheckInFlight else { return }
         isUpdateCheckInFlight = true
+        lastAutoUpdateError = nil
         autoUpdateStatus = .checking
 
         let installed = currentInstalledVersionAndBuild()
@@ -1283,7 +1307,23 @@ public final class ProtectionCoordinator: ObservableObject {
                     currentBuild: curBuild
                 )
                 guard isNewer else {
+                    self.stagedUpdateManifest = nil
+                    self.stagedUpdateAppURL = nil
                     self.autoUpdateStatus = .upToDate(checkedAt: Date())
+                    return
+                }
+
+                // Reuse already-staged verified bundle if identical version/build was already downloaded
+                if let existingManifest = self.stagedUpdateManifest,
+                   let existingURL = self.stagedUpdateAppURL,
+                   existingManifest.version == manifest.version,
+                   existingManifest.buildNumber == manifest.buildNumber,
+                   existingManifest.sha256 == manifest.sha256,
+                   FileManager.default.fileExists(atPath: existingURL.path) {
+                    self.autoUpdateStatus = .readyToInstall(
+                        version: manifest.version,
+                        stagedAppPath: existingURL.path
+                    )
                     return
                 }
 
@@ -1302,72 +1342,114 @@ public final class ProtectionCoordinator: ObservableObject {
 
                 self.stagedUpdateManifest = manifest
                 self.stagedUpdateAppURL = stagedAppURL
-
-                // Never interrupt an active held-process prompt automatically; defer swap until user resolves pending alerts
-                if !self.pendingHeldEvents.isEmpty && !userInitiated {
-                    self.autoUpdateStatus = .deferredPendingHeldAlerts(
-                        version: manifest.version,
-                        stagedAppPath: stagedAppURL.path
-                    )
-                    return
-                }
-
-                await self.performVerifiedInstallOrStageReady(
-                    stagedAppURL: stagedAppURL,
-                    manifest: manifest,
-                    targetAppURL: targetAppURLOverride ?? Bundle.main.bundleURL
+                self.lastAutoUpdateError = nil
+                // Always wait for explicit user confirmation ("Install & Restart") before replacing & quitting
+                self.autoUpdateStatus = .readyToInstall(
+                    version: manifest.version,
+                    stagedAppPath: stagedAppURL.path
                 )
             } catch {
-                self.autoUpdateStatus = .error(message: error.localizedDescription)
+                let typedErr = error as? AutoUpdateError
+                self.lastAutoUpdateError = typedErr
+                let msg = typedErr?.localizedMessage(lang: L10n.current) ?? error.localizedDescription
+                self.autoUpdateStatus = .error(message: msg)
             }
         }
     }
 
-    public func installStagedUpdateNow(targetAppURLOverride: URL? = nil) {
+    public func installStagedUpdateNow(
+        targetAppURLOverride: URL? = nil,
+        relaunchHandler: (@Sendable (URL) async throws -> Void)? = nil,
+        terminationHandler: (@MainActor () -> Void)? = nil
+    ) {
+        if case .installing = autoUpdateStatus {
+            return
+        }
         guard let stagedAppURL = stagedUpdateAppURL,
-              let manifest = stagedUpdateManifest else {
+              let manifest = stagedUpdateManifest,
+              FileManager.default.fileExists(atPath: stagedAppURL.path) else {
             checkForUpdates(userInitiated: true)
             return
         }
+
+        // If a suspicious process is currently frozen via SIGSTOP, ask explicit confirmation before restarting
+        if !pendingHeldEvents.isEmpty,
+           ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
+            NSApp.activate(ignoringOtherApps: true)
+            let lang = L10n.current
+            let count = pendingHeldEvents.count
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = L10n.tr(
+                "Install Update v\(manifest.version) and Restart ThieftBlock?",
+                "Zainstalować aktualizację v\(manifest.version) i uruchomić ponownie ThieftBlock?",
+                lang: lang
+            )
+            alert.informativeText = L10n.tr(
+                "\(count) frozen process\(count == 1 ? "" : "es") awaiting your verdict will be resumed during restart.",
+                "Podczas restartu wznowione zostaną wstrzymane procesy oczekujące na Twoją decyzję (\(count)).",
+                lang: lang
+            )
+            alert.addButton(withTitle: L10n.tr("Install & Restart", "Zainstaluj i uruchom ponownie", lang: lang))
+            alert.addButton(withTitle: L10n.tr("Cancel", "Anuluj", lang: lang))
+            if alert.runModal() != .alertFirstButtonReturn {
+                return
+            }
+        }
+
+        self.lastAutoUpdateError = nil
+        self.autoUpdateStatus = .installing(version: manifest.version)
+
         Task { @MainActor [weak self] in
             guard let self else { return }
-            await self.performVerifiedInstallOrStageReady(
+            await self.performVerifiedInstall(
                 stagedAppURL: stagedAppURL,
                 manifest: manifest,
-                targetAppURL: targetAppURLOverride ?? Bundle.main.bundleURL
+                targetAppURL: targetAppURLOverride ?? Bundle.main.bundleURL,
+                relaunchHandler: relaunchHandler,
+                terminationHandler: terminationHandler
             )
         }
     }
 
-    private func performVerifiedInstallOrStageReady(
+    private func performVerifiedInstall(
         stagedAppURL: URL,
         manifest: UpdateManifest,
-        targetAppURL: URL
+        targetAppURL: URL,
+        relaunchHandler: (@Sendable (URL) async throws -> Void)? = nil,
+        terminationHandler: (@MainActor () -> Void)? = nil
     ) async {
-        do {
-            try AutoUpdateManager.validateTargetInstallBundleURL(targetAppURL)
-        } catch {
-            // Running from a read-only DMG or Xcode DerivedData: keep verified update staged and report clear guidance
-            self.autoUpdateStatus = .readyToInstall(version: manifest.version, stagedAppPath: stagedAppURL.path)
-            return
-        }
-
+        self.lastAutoUpdateError = nil
         self.autoUpdateStatus = .installing(version: manifest.version)
+
         do {
             try await autoUpdateManager.installVerifiedStagedAppAndRelaunch(
                 stagedAppURL: stagedAppURL,
                 manifest: manifest,
                 targetAppURL: targetAppURL,
+                prepareForRelaunch: { [weak self] in
+                    guard let self else { return }
+                    self.isRestartingForVerifiedUpdate = true
+                    self.stopMonitoring()
+                },
+                relaunchHandler: relaunchHandler,
                 triggerCleanTermination: { [weak self] in
                     guard let self else { return }
                     self.isRestartingForVerifiedUpdate = true
                     self.stopMonitoring()
-                    NSApplication.shared.terminate(nil)
+                    if let terminationHandler {
+                        terminationHandler()
+                    } else {
+                        NSApplication.shared.terminate(nil)
+                    }
                 }
             )
         } catch {
             self.isRestartingForVerifiedUpdate = false
-            self.autoUpdateStatus = .error(message: error.localizedDescription)
+            let typedErr = error as? AutoUpdateError
+            self.lastAutoUpdateError = typedErr
+            let msg = typedErr?.localizedMessage(lang: L10n.current) ?? error.localizedDescription
+            self.autoUpdateStatus = .error(message: msg)
         }
     }
 

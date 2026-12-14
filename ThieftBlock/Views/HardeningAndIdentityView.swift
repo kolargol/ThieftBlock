@@ -99,9 +99,10 @@ public struct HardeningAndIdentityView: View {
                 )
                     .font(.system(size: 11.5))
                     .foregroundStyle(TBTheme.textSecondary)
+                    .lineLimit(3)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-
-            Spacer()
+            .frame(maxWidth: .infinity, alignment: .leading)
 
             Toggle("", isOn: Binding(
                 get: { coordinator.isCanaryDeployed },
@@ -155,26 +156,30 @@ public struct HardeningAndIdentityView: View {
                                 .font(.system(size: 10.5, design: .monospaced))
                                 .foregroundStyle(TBTheme.textSecondary)
                                 .lineLimit(1)
+                                .truncationMode(.middle)
                             if let sha = report.signature.sha256 {
                                 Text("SHA-256: \(sha.prefix(24))… · \(report.signature.signingAuthority ?? report.signature.localizedStatusBadge(lang: lang))")
                                     .font(.system(size: 10, design: .monospaced))
                                     .foregroundStyle(TBTheme.textMuted)
                                     .lineLimit(1)
+                                    .truncationMode(.tail)
                             }
                             ForEach(report.issues, id: \.self) { issue in
                                 Text("⚠ \(L10n.localizedIdentityIssue(issue, lang: lang))")
                                     .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                                     .foregroundStyle(TBTheme.critical)
+                                    .lineLimit(2)
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
                         }
-
-                        Spacer()
+                        .frame(maxWidth: .infinity, alignment: .leading)
 
                         Text(report.health.localizedTitle(lang: lang).uppercased())
                             .font(.system(size: 10, weight: .bold, design: .monospaced))
                             .foregroundStyle(healthColor(report.health))
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
+                            .layoutPriority(1)
                             .padding(.horizontal, 9)
                             .padding(.vertical, 4)
                             .background(healthColor(report.health).opacity(0.14), in: RoundedRectangle(cornerRadius: 7))
@@ -267,9 +272,9 @@ public struct HardeningAndIdentityView: View {
                                     .font(.system(size: 10.5, design: .monospaced))
                                     .foregroundStyle(item.isSecure ? TBTheme.textSecondary : TBTheme.warning)
                                     .lineLimit(1)
+                                    .truncationMode(.middle)
                             }
-
-                            Spacer()
+                            .frame(maxWidth: .infinity, alignment: .leading)
 
                             Text("\(L10n.tr("MODE", "TRYB", lang: lang)) \(item.posixPermissionsOctal)")
                                 .font(.system(size: 10.5, weight: .semibold, design: .monospaced))

@@ -128,6 +128,7 @@ public struct RulesAndSettingsView: View {
                     Text(L10n.tr("macOS Full Disk Access (TCC Permission)", "Pełny dostęp do dysku macOS (uprawnienie TCC)", lang: lang))
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(TBTheme.textPrimary)
+                        .lineLimit(1)
                     Text(
                         coordinator.hasFullDiskAccess
                             ? L10n.tr(
@@ -143,9 +144,10 @@ public struct RulesAndSettingsView: View {
                     )
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(TBTheme.textSecondary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-
-                Spacer()
+                .frame(maxWidth: .infinity, alignment: .leading)
 
                 if !coordinator.hasFullDiskAccess {
                     Button(L10n.tr("Open Privacy Settings", "Otwórz ustawienia prywatności", lang: lang)) {
@@ -179,18 +181,22 @@ public struct RulesAndSettingsView: View {
                 Text(title)
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(TBTheme.textPrimary)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
                 Text(detail)
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(TBTheme.textSecondary)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-
-            Spacer()
+            .frame(maxWidth: .infinity, alignment: .leading)
 
             Text(badge)
                 .font(.system(size: 10, weight: .bold, design: .monospaced))
                 .foregroundStyle(tint)
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(1)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
                 .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 6))
@@ -226,8 +232,11 @@ public struct RulesAndSettingsView: View {
                     )
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(TBTheme.textSecondary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                Spacer()
+                .frame(maxWidth: .infinity, alignment: .leading)
+
                 Picker("", selection: $coordinator.appLanguage) {
                     ForEach(AppLanguage.allCases) { option in
                         Text(option.pickerTitle(in: lang, systemDetected: systemDetected))
@@ -236,6 +245,7 @@ public struct RulesAndSettingsView: View {
                 }
                 .labelsHidden()
                 .frame(width: 265)
+                .layoutPriority(1)
             }
 
             Divider().overlay(TBTheme.hairline)
@@ -254,8 +264,11 @@ public struct RulesAndSettingsView: View {
                     )
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(TBTheme.textSecondary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                Spacer()
+                .frame(maxWidth: .infinity, alignment: .leading)
+
                 Picker("", selection: Binding(
                     get: { coordinator.globalMode },
                     set: { coordinator.setGlobalProtectionMode($0) }
@@ -266,6 +279,7 @@ public struct RulesAndSettingsView: View {
                 }
                 .labelsHidden()
                 .frame(width: 265)
+                .layoutPriority(1)
             }
 
             Divider().overlay(TBTheme.hairline)
@@ -285,8 +299,11 @@ public struct RulesAndSettingsView: View {
                     )
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(TBTheme.textSecondary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                Spacer()
+                .frame(maxWidth: .infinity, alignment: .leading)
+
                 Picker("", selection: $coordinator.maxAccessLogEvents) {
                     ForEach(logCapChoices, id: \.self) { limit in
                         Text(
@@ -301,6 +318,7 @@ public struct RulesAndSettingsView: View {
                 }
                 .labelsHidden()
                 .frame(width: 265)
+                .layoutPriority(1)
             }
 
             Divider().overlay(TBTheme.hairline)
@@ -319,14 +337,19 @@ public struct RulesAndSettingsView: View {
                     Text(coordinator.launchAtLoginStatusNote)
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(coordinator.launchAtLoginEnabled ? TBTheme.good : TBTheme.textSecondary)
+                        .lineLimit(2)
+                        .truncationMode(.middle)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                Spacer()
+                .frame(maxWidth: .infinity, alignment: .leading)
+
                 Toggle("", isOn: Binding(
                     get: { coordinator.launchAtLoginEnabled },
                     set: { coordinator.setLaunchAtLoginEnabled($0) }
                 ))
                 .toggleStyle(.switch)
                 .labelsHidden()
+                .layoutPriority(1)
             }
 
             Divider().overlay(TBTheme.hairline)
@@ -345,21 +368,25 @@ public struct RulesAndSettingsView: View {
                     )
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(TBTheme.textSecondary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                Spacer()
+                .frame(maxWidth: .infinity, alignment: .leading)
+
                 Toggle("", isOn: $coordinator.confirmBeforeQuit)
                     .toggleStyle(.switch)
                     .labelsHidden()
+                    .layoutPriority(1)
             }
 
             Divider().overlay(TBTheme.hairline)
 
-            HStack(spacing: 12) {
+            HStack(alignment: .center, spacing: 12) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(
                         L10n.tr(
-                            "Automatically Download & Install Signed Updates",
-                            "Automatycznie pobieraj i instaluj podpisane aktualizacje",
+                            "Automatically Check & Download Signed Updates",
+                            "Automatycznie sprawdzaj i pobieraj podpisane aktualizacje",
                             lang: lang
                         )
                     )
@@ -368,45 +395,79 @@ public struct RulesAndSettingsView: View {
                     Text(coordinator.autoUpdateStatus.localizedSummaryText(lang: lang))
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(updateStatusTint)
+                        .lineLimit(3)
+                        .truncationMode(.tail)
+                        .fixedSize(horizontal: false, vertical: true)
                     Text(
                         L10n.tr(
-                            "Feed: \(coordinator.updateManifestFeedURLString) · Pinned Developer ID Team 74K56878JF + SHA-256",
-                            "Kanał: \(coordinator.updateManifestFeedURLString) · Przypięty zespół Developer ID 74K56878JF + SHA-256",
+                            "Feed: \(coordinator.updateManifestFeedURLString) · Developer ID 74K56878JF + SHA-256 · Never restarts without your click",
+                            "Kanał: \(coordinator.updateManifestFeedURLString) · Developer ID 74K56878JF + SHA-256 · Nigdy nie restartuje bez Twojej zgody",
                             lang: lang
                         )
                     )
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundStyle(TBTheme.textMuted)
+                        .lineLimit(2)
+                        .truncationMode(.middle)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                Spacer()
+                .frame(maxWidth: .infinity, alignment: .leading)
 
-                if case .deferredPendingHeldAlerts = coordinator.autoUpdateStatus {
-                    Button(L10n.tr("Install & Restart", "Zainstaluj i uruchom ponownie", lang: lang)) {
-                        coordinator.installStagedUpdateNow()
+                HStack(spacing: 8) {
+                    if case .error = coordinator.autoUpdateStatus,
+                       coordinator.lastAutoUpdateError?.requiresAppManagementSettings == true {
+                        Button(L10n.tr("App Management", "Zarządzanie aplikacjami", lang: lang)) {
+                            coordinator.openAppManagementPrivacySettings()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .fixedSize(horizontal: true, vertical: false)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .fixedSize(horizontal: true, vertical: false)
-                } else if case .readyToInstall = coordinator.autoUpdateStatus {
-                    Button(L10n.tr("Install & Restart", "Zainstaluj i uruchom ponownie", lang: lang)) {
-                        coordinator.installStagedUpdateNow()
+
+                    if case .error = coordinator.autoUpdateStatus, coordinator.hasStagedVerifiedUpdate {
+                        Button(L10n.tr("Show in Finder", "Pokaż w Finderze", lang: lang)) {
+                            coordinator.revealStagedUpdateInFinder()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .fixedSize(horizontal: true, vertical: false)
+
+                        Button(L10n.tr("Install & Restart", "Zainstaluj i uruchom ponownie", lang: lang)) {
+                            coordinator.installStagedUpdateNow()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .fixedSize(horizontal: true, vertical: false)
+                    } else if case .deferredPendingHeldAlerts = coordinator.autoUpdateStatus {
+                        Button(L10n.tr("Install & Restart", "Zainstaluj i uruchom ponownie", lang: lang)) {
+                            coordinator.installStagedUpdateNow()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .fixedSize(horizontal: true, vertical: false)
+                    } else if case .readyToInstall = coordinator.autoUpdateStatus {
+                        Button(L10n.tr("Install & Restart", "Zainstaluj i uruchom ponownie", lang: lang)) {
+                            coordinator.installStagedUpdateNow()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .fixedSize(horizontal: true, vertical: false)
+                    } else {
+                        Button(L10n.tr("Check Now", "Sprawdź teraz", lang: lang)) {
+                            coordinator.checkForUpdates(userInitiated: true)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .disabled(coordinator.autoUpdateStatus == .checking)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .fixedSize(horizontal: true, vertical: false)
-                } else {
-                    Button(L10n.tr("Check Now", "Sprawdź teraz", lang: lang)) {
-                        coordinator.checkForUpdates(userInitiated: true)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .disabled(coordinator.autoUpdateStatus == .checking)
+
+                    Toggle("", isOn: $coordinator.autoUpdateEnabled)
+                        .toggleStyle(.switch)
+                        .labelsHidden()
                 }
-
-                Toggle("", isOn: $coordinator.autoUpdateEnabled)
-                    .toggleStyle(.switch)
-                    .labelsHidden()
+                .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(1)
             }
         }
         .padding(18)
@@ -489,13 +550,14 @@ public struct RulesAndSettingsView: View {
                             Text("\(rule.processName) → \(targetVaultDisplay)")
                                 .font(.system(size: 12.5, weight: .semibold))
                                 .foregroundStyle(TBTheme.textPrimary)
+                                .lineLimit(1)
                             Text(rule.executablePath)
                                 .font(.system(size: 10.5, design: .monospaced))
                                 .foregroundStyle(TBTheme.textSecondary)
                                 .lineLimit(1)
+                                .truncationMode(.middle)
                         }
-
-                        Spacer()
+                        .frame(maxWidth: .infinity, alignment: .leading)
 
                         if let exp = rule.expiresAt {
                             Text(

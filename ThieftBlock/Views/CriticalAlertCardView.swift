@@ -77,6 +77,9 @@ public struct CriticalAlertCardView: View {
                 Text(event.localizedAlertHeadline(lang: lang))
                     .font(.system(size: 16.5, weight: .bold))
                     .foregroundStyle(TBTheme.textPrimary)
+                    .lineLimit(3)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
 
                 // Actor Card
@@ -100,9 +103,13 @@ public struct CriticalAlertCardView: View {
                                 .font(.system(size: 13.5, weight: .semibold))
                                 .foregroundStyle(TBTheme.textPrimary)
                                 .lineLimit(1)
+                                .truncationMode(.middle)
                             Text("PID \(event.actor.pid)")
                                 .font(.system(size: 10, weight: .medium, design: .monospaced))
                                 .foregroundStyle(TBTheme.textSecondary)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .layoutPriority(1)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
                                 .background(Color.white.opacity(0.08), in: Capsule())
@@ -113,6 +120,7 @@ public struct CriticalAlertCardView: View {
                             .lineLimit(1)
                             .truncationMode(.middle)
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
 
                 // Facts Table (TOUCHED / TYPE / SIGNING)

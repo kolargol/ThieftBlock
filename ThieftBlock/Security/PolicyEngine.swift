@@ -124,6 +124,15 @@ public final class PolicyEngine: @unchecked Sendable {
         let effectiveMode = Self.resolveEffectiveMode(globalMode: globalMode, vaultMode: vault.mode)
         guard effectiveMode != .disabled else { return nil }
 
+        // 0. Verified ThieftBlock self-handoff during in-place update restart (strictly pinned to Apple Developer ID Team 74K56878JF, zero injection flags)
+        if actor.suspiciousFlags.isEmpty,
+           actor.codeSignature.isValid,
+           !actor.codeSignature.isAdHoc,
+           actor.codeSignature.teamID == AutoUpdateSecurityPolicy.expectedTeamID,
+           actor.codeSignature.bundleID == AutoUpdateSecurityPolicy.expectedBundleID {
+            return nil
+        }
+
         // 1. Explicit User Trust Rules (Deny overrides Allow)
         let matchingRules = rules.filter { $0.matches(actor: actor, targetVaultID: vault.id, now: now) }
         if let denyRule = matchingRules.first(where: { $0.action == .deny }) {

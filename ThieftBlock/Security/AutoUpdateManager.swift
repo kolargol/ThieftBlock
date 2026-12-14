@@ -1,4 +1,5 @@
 import AppKit
+import CoreServices
 import CryptoKit
 import Darwin
 import Foundation
@@ -109,40 +110,146 @@ public enum AutoUpdateError: LocalizedError, Equatable, Sendable {
     case bundleMetadataReplayMismatch(expectedVersion: String, actualVersion: String)
     case readOnlyOrTranslocatedInstallLocation(String)
     case installationWritePermissionDenied(String)
+    case appManagementPermissionRequired(String)
+    case relaunchFailed(String)
     case networkFailure(String)
 
+    private static func compactDetail(_ raw: String, maxLength: Int = 140) -> String {
+        let singleLine = raw
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        guard singleLine.count > maxLength else { return singleLine }
+        return String(singleLine.prefix(maxLength - 1)) + "…"
+    }
+
+    private static func abbreviateHomePath(_ path: String) -> String {
+        (path as NSString).abbreviatingWithTildeInPath
+    }
+
+    public var requiresAppManagementSettings: Bool {
+        if case .appManagementPermissionRequired = self { return true }
+        return false
+    }
+
     public var errorDescription: String? {
+        localizedMessage(lang: L10n.current)
+    }
+
+    public func localizedMessage(lang: ResolvedLanguage = L10n.current) -> String {
         switch self {
         case .insecureTransport(let detail):
-            return "Blocked insecure update URL (HTTPS required): \(detail)"
+            let d = Self.compactDetail(detail, maxLength: 90)
+            return L10n.tr(
+                "Blocked insecure update URL (HTTPS required): \(d)",
+                "Zablokowano niezabezpieczony adres aktualizacji (wymagane HTTPS): \(d)",
+                lang: lang
+            )
         case .untrustedDownloadHost(let host):
-            return "Blocked update redirect/download from unpinned host '\(host)'."
+            let h = Self.compactDetail(host, maxLength: 60)
+            return L10n.tr(
+                "Blocked update from unpinned host '\(h)'.",
+                "Zablokowano aktualizację z nieprzypiętego hosta '\(h)'.",
+                lang: lang
+            )
         case .invalidManifest(let detail):
-            return "Invalid update manifest: \(detail)"
+            let d = Self.compactDetail(detail, maxLength: 110)
+            return L10n.tr(
+                "Invalid update manifest: \(d)",
+                "Nieprawidłowy manifest aktualizacji: \(d)",
+                lang: lang
+            )
         case .incompatibleSystemVersion(let required, let current):
-            return "Update requires macOS \(required) or newer (current: \(current))."
+            return L10n.tr(
+                "Update requires macOS \(required)+ (current: \(current)).",
+                "Aktualizacja wymaga macOS \(required)+ (obecny: \(current)).",
+                lang: lang
+            )
         case .downgradeOrSameVersionRejected(let remote, let current):
-            return "Remote version \(remote) is not newer than installed \(current)."
+            return L10n.tr(
+                "Remote version \(remote) is not newer than installed \(current).",
+                "Zdalna wersja \(remote) nie jest nowsza od zainstalowanej \(current).",
+                lang: lang
+            )
         case .downloadSizeExceeded(let bytes):
-            return "Update archive size (\(bytes) bytes) exceeds safety limit."
+            return L10n.tr(
+                "Update archive (\(bytes) B) exceeds safety limit.",
+                "Archiwum aktualizacji (\(bytes) B) przekracza limit bezpieczeństwa.",
+                lang: lang
+            )
         case .sha256Mismatch(let expected, let actual):
-            return "SHA-256 integrity check failed (expected \(expected.prefix(12))…, got \(actual.prefix(12))…)."
+            return L10n.tr(
+                "SHA-256 mismatch (expected \(expected.prefix(10))…, got \(actual.prefix(10))…).",
+                "Niezgodność SHA-256 (oczekiwano \(expected.prefix(10))…, otrzymano \(actual.prefix(10))…).",
+                lang: lang
+            )
         case .stagingDirectoryInsecure(let detail):
-            return "Insecure update staging directory rejected: \(detail)"
+            let d = Self.compactDetail(detail, maxLength: 110)
+            return L10n.tr(
+                "Update staging check failed: \(d)",
+                "Błąd katalogu roboczego aktualizacji: \(d)",
+                lang: lang
+            )
         case .dmgMountFailed(let detail):
-            return "Failed to mount update disk image safely: \(detail)"
+            let d = Self.compactDetail(detail, maxLength: 100)
+            return L10n.tr(
+                "Failed to mount update image: \(d)",
+                "Nie udało się zamontować obrazu aktualizacji: \(d)",
+                lang: lang
+            )
         case .appBundleNotFoundInDMG:
-            return "ThieftBlock.app was not found inside mounted update image."
+            return L10n.tr(
+                "ThieftBlock.app was not found inside update image.",
+                "Nie znaleziono ThieftBlock.app w obrazie aktualizacji.",
+                lang: lang
+            )
         case .codeSignatureVerificationFailed(let detail):
-            return "Cryptographic Developer ID signature verification failed: \(detail)"
+            let d = Self.compactDetail(detail, maxLength: 110)
+            return L10n.tr(
+                "Developer ID signature check failed: \(d)",
+                "Weryfikacja podpisu Developer ID nie powiodła się: \(d)",
+                lang: lang
+            )
         case .bundleMetadataReplayMismatch(let expected, let actual):
-            return "Signed bundle version (\(actual)) does not match manifest version (\(expected))."
+            return L10n.tr(
+                "Bundle version (\(actual)) does not match manifest (\(expected)).",
+                "Wersja pakietu (\(actual)) nie zgadza się z manifestem (\(expected)).",
+                lang: lang
+            )
         case .readOnlyOrTranslocatedInstallLocation(let path):
-            return "Move ThieftBlock.app to /Applications to enable in-place auto-updates (currently at \(path))."
+            let shortPath = Self.compactDetail(Self.abbreviateHomePath(path), maxLength: 75)
+            return L10n.tr(
+                "Move ThieftBlock.app to /Applications to update in place (running from \(shortPath)).",
+                "Przenieś ThieftBlock.app do /Applications, aby aktualizować automatycznie (uruchomiono z \(shortPath)).",
+                lang: lang
+            )
         case .installationWritePermissionDenied(let dir):
-            return "Insufficient write permission on '\(dir)' for automatic swap."
+            let shortDir = Self.compactDetail(Self.abbreviateHomePath(dir), maxLength: 75)
+            return L10n.tr(
+                "No write permission in '\(shortDir)'. Replace ThieftBlock.app from Finder or use an admin account.",
+                "Brak uprawnień zapisu w '\(shortDir)'. Zastąp ThieftBlock.app w Finderze lub użyj konta administratora.",
+                lang: lang
+            )
+        case .appManagementPermissionRequired:
+            return L10n.tr(
+                "macOS blocked replacing ThieftBlock.app. Allow ThieftBlock in System Settings → Privacy & Security → App Management, then click Install & Restart.",
+                "macOS zablokował podmianę ThieftBlock.app. Zezwól ThieftBlock w Ustawienia systemowe → Prywatność i ochrona → Zarządzanie aplikacjami i kliknij Zainstaluj.",
+                lang: lang
+            )
+        case .relaunchFailed(let detail):
+            let d = Self.compactDetail(detail, maxLength: 100)
+            return L10n.tr(
+                "Update installed, but automatic restart failed (\(d)). Please reopen ThieftBlock manually.",
+                "Zainstalowano aktualizację, lecz automatyczny restart nie powiódł się (\(d)). Uruchom ThieftBlock ręcznie.",
+                lang: lang
+            )
         case .networkFailure(let detail):
-            return "Update network check failed: \(detail)"
+            let d = Self.compactDetail(detail, maxLength: 110)
+            return L10n.tr(
+                "Update check failed: \(d)",
+                "Sprawdzanie aktualizacji nie powiodło się: \(d)",
+                lang: lang
+            )
         }
     }
 }
@@ -176,7 +283,7 @@ public enum AutoUpdateStatus: Equatable, Sendable {
         case .deferredPendingHeldAlerts(let ver, _):
             return "v\(ver) verified & staged — waiting for held security alerts to resolve before relaunch."
         case .readyToInstall(let ver, _):
-            return "v\(ver) verified & ready to install."
+            return "v\(ver) verified & ready — waiting for your confirmation to install & restart."
         case .installing(let ver):
             return "Installing v\(ver) and restarting ThieftBlock…"
         case .error(let msg):
@@ -212,7 +319,7 @@ public enum AutoUpdateStatus: Equatable, Sendable {
         case .deferredPendingHeldAlerts(let ver, _):
             return "v\(ver) zweryfikowana — oczekuje na rozstrzygnięcie wstrzymanych alertów przed restartem."
         case .readyToInstall(let ver, _):
-            return "v\(ver) zweryfikowana i gotowa do instalacji."
+            return "v\(ver) zweryfikowana i gotowa — kliknij Zainstaluj i uruchom ponownie, aby zaktualizować."
         case .installing(let ver):
             return "Instalowanie v\(ver) i ponowne uruchamianie ThieftBlock…"
         case .error(let msg):
@@ -713,14 +820,34 @@ public final class AutoUpdateManager: @unchecked Sendable {
         }
     }
 
-    // MARK: - 4. Safe Atomic Bundle Replacement & Detached Relaunch
+    // MARK: - 4. Safe In-Process Atomic Bundle Replacement & macOS Tahoe Relaunch
+
+    /// Resolves Gatekeeper App Translocation URLs (`/private/var/folders/.../AppTranslocation/.../d/ThieftBlock.app`)
+    /// back to the real on-disk `.app` bundle URL when available via `Security.framework`.
+    public static func resolveUntranslocatedBundleURL(_ appURL: URL) -> URL {
+        let rawPath = appURL.standardizedFileURL.path
+        guard rawPath.contains("/AppTranslocation/") else {
+            return appURL.standardizedFileURL
+        }
+        typealias SecTranslocateCreateOriginalFn = @convention(c) (CFURL, UnsafeMutablePointer<Unmanaged<CFError>?>?) -> Unmanaged<CFURL>?
+        guard let secHandle = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_LAZY),
+              let sym = dlsym(secHandle, "SecTranslocateCreateOriginalPathForURL") else {
+            return appURL.standardizedFileURL
+        }
+        let fn = unsafeBitCast(sym, to: SecTranslocateCreateOriginalFn.self)
+        var err: Unmanaged<CFError>?
+        if let resolved = fn(appURL as CFURL, &err)?.takeRetainedValue() as URL? {
+            return resolved.standardizedFileURL
+        }
+        return appURL.standardizedFileURL
+    }
 
     public static func validateTargetInstallBundleURL(_ currentAppURL: URL) throws {
         let path = currentAppURL.standardizedFileURL.path
         guard path.hasSuffix(".app") else {
             throw AutoUpdateError.readOnlyOrTranslocatedInstallLocation(path)
         }
-        // Refuse to overwrite a read-only mounted DMG (`/Volumes/...`), App Translocation mount, or Xcode DerivedData build
+        // Refuse to overwrite a read-only mounted DMG (`/Volumes/...`), unresolved App Translocation mount, or Xcode DerivedData build
         if path.hasPrefix("/Volumes/")
             || path.contains("/AppTranslocation/")
             || path.contains("/DerivedData/")
@@ -734,16 +861,56 @@ public final class AutoUpdateManager: @unchecked Sendable {
         }
     }
 
-    /// Atomically stages the verified update next to the live `.app` bundle on the target volume, re-verifies its
-    /// cryptographic Developer ID signature in place, spawns a rollback-safe positional-arg swap & relaunch helper,
-    /// and invokes `triggerCleanTermination()` so ThieftBlock restarts seamlessly into the new version.
+    private static func classifyBundleWriteError(_ error: Error, targetPath: String, parentDir: String) -> AutoUpdateError {
+        if let autoErr = error as? AutoUpdateError {
+            if case .stagingDirectoryInsecure(let msg) = autoErr {
+                let lower = msg.lowercased()
+                if lower.contains("operation not permitted") {
+                    return .appManagementPermissionRequired(targetPath)
+                }
+                if lower.contains("permission denied") {
+                    return FileManager.default.isWritableFile(atPath: parentDir)
+                        ? .appManagementPermissionRequired(targetPath)
+                        : .installationWritePermissionDenied(parentDir)
+                }
+            }
+            return autoErr
+        }
+
+        let nsErr = error as NSError
+        let underlyingPOSIX = (nsErr.userInfo[NSUnderlyingErrorKey] as? NSError)
+        if nsErr.domain == NSPOSIXErrorDomain && nsErr.code == Int(EPERM) {
+            return .appManagementPermissionRequired(targetPath)
+        }
+        if underlyingPOSIX?.domain == NSPOSIXErrorDomain && underlyingPOSIX?.code == Int(EPERM) {
+            return .appManagementPermissionRequired(targetPath)
+        }
+        if nsErr.domain == NSCocoaErrorDomain && nsErr.code == NSFileWriteNoPermissionError {
+            return FileManager.default.isWritableFile(atPath: parentDir)
+                ? .appManagementPermissionRequired(targetPath)
+                : .installationWritePermissionDenied(parentDir)
+        }
+        if (nsErr.domain == NSPOSIXErrorDomain && nsErr.code == Int(EACCES))
+            || (underlyingPOSIX?.domain == NSPOSIXErrorDomain && underlyingPOSIX?.code == Int(EACCES)) {
+            return .installationWritePermissionDenied(parentDir)
+        }
+        return .installationWritePermissionDenied(error.localizedDescription)
+    }
+
+    /// Performs the atomic APFS bundle swap **in-process** while ThieftBlock is still alive (so macOS Tahoe
+    /// properly attributes any `App Management` TCC check to ThieftBlock and never strand-kills an orphaned `/bin/sh`
+    /// inside a terminating `runningboardd` application coalition), re-registers the bundle with LaunchServices,
+    /// spawns a fresh independent application instance via `NSWorkspace` / LaunchServices, and terminates cleanly.
     public func installVerifiedStagedAppAndRelaunch(
         stagedAppURL: URL,
         manifest: UpdateManifest,
         targetAppURL: URL = Bundle.main.bundleURL,
+        prepareForRelaunch: (@MainActor () -> Void)? = nil,
+        relaunchHandler: (@Sendable (URL) async throws -> Void)? = nil,
         triggerCleanTermination: @MainActor () -> Void
     ) async throws {
-        try Self.validateTargetInstallBundleURL(targetAppURL)
+        let resolvedTargetURL = Self.resolveUntranslocatedBundleURL(targetAppURL)
+        try Self.validateTargetInstallBundleURL(resolvedTargetURL)
 
         // Re-verify staged bundle immediately prior to swap
         try Self.verifyStagedAppBundle(
@@ -753,7 +920,7 @@ public final class AutoUpdateManager: @unchecked Sendable {
         )
 
         let fm = FileManager.default
-        let targetStandardURL = targetAppURL.standardizedFileURL
+        let targetStandardURL = resolvedTargetURL.standardizedFileURL
         let parentDirURL = targetStandardURL.deletingLastPathComponent()
         let swapToken = UUID().uuidString.prefix(8)
         let adjacentTempAppURL = parentDirURL.appendingPathComponent(".ThieftBlock-update-\(swapToken).app", isDirectory: true)
@@ -762,11 +929,26 @@ public final class AutoUpdateManager: @unchecked Sendable {
         if fm.fileExists(atPath: adjacentTempAppURL.path) {
             try? fm.removeItem(at: adjacentTempAppURL)
         }
+        if fm.fileExists(atPath: adjacentBackupAppURL.path) {
+            try? fm.removeItem(at: adjacentBackupAppURL)
+        }
 
-        // Copy onto target filesystem (e.g. `/Applications/.ThieftBlock-update-XXXX.app`) so `mv` swap is atomic on APFS
-        try Self.copyAppBundleWithDitto(from: stagedAppURL.path, to: adjacentTempAppURL.path)
+        // Bring app active before touching `/Applications` so macOS Tahoe `tccd` can present the native
+        // App Management consent dialog if not yet granted.
+        await MainActor.run {
+            NSApp.activate(ignoringOtherApps: true)
+        }
+
+        // Step 1: Copy verified bundle onto target filesystem (`/Applications/.ThieftBlock-update-XXXX.app`)
+        do {
+            try Self.copyAppBundleWithDitto(from: stagedAppURL.path, to: adjacentTempAppURL.path)
+        } catch {
+            try? fm.removeItem(at: adjacentTempAppURL)
+            throw Self.classifyBundleWriteError(error, targetPath: targetStandardURL.path, parentDir: parentDirURL.path)
+        }
         Self.stripQuarantineRecursively(atPath: adjacentTempAppURL.path)
 
+        // Step 2: Re-verify cryptographic Developer ID signature & version in-place on target volume
         do {
             try Self.verifyStagedAppBundle(
                 at: adjacentTempAppURL,
@@ -778,64 +960,88 @@ public final class AutoUpdateManager: @unchecked Sendable {
             throw error
         }
 
-        // Spawn detached POSIX swapper using strictly positional `$1..$5` parameters (zero shell path-interpolation risk).
-        // Waits up to 15s for our PID to exit cleanly, swaps new bundle into place with automatic backup rollback on error,
-        // cleans up staging directory, and relaunches ThieftBlock.
-        let currentPID = String(getpid())
-        let sessionDirPath = stagedAppURL.deletingLastPathComponent().deletingLastPathComponent().path
-        let swapScript = """
-        pid="$1"
-        new_app="$2"
-        target_app="$3"
-        backup_app="$4"
-        stage_dir="$5"
-        ticks=0
-        while /bin/kill -0 "$pid" 2>/dev/null && [ "$ticks" -lt 75 ]; do
-          /bin/sleep 0.2
-          ticks=$((ticks + 1))
-        done
-        /bin/rm -rf "$backup_app" 2>/dev/null || true
-        if [ -d "$target_app" ]; then
-          if ! /bin/mv "$target_app" "$backup_app"; then
-            /bin/rm -rf "$new_app" 2>/dev/null || true
-            exit 1
-          fi
-        fi
-        if /bin/mv "$new_app" "$target_app"; then
-          /bin/rm -rf "$backup_app" "$stage_dir" 2>/dev/null || true
-          /usr/bin/open -a "$target_app"
-        else
-          /bin/mv "$backup_app" "$target_app" 2>/dev/null || true
-          /bin/rm -rf "$new_app" 2>/dev/null || true
-          exit 1
-        fi
-        """
-
-        let helper = Process()
-        helper.executableURL = URL(fileURLWithPath: "/bin/sh")
-        helper.arguments = [
-            "-c",
-            swapScript,
-            "thieftblock-updater",
-            currentPID,
-            adjacentTempAppURL.path,
-            targetStandardURL.path,
-            adjacentBackupAppURL.path,
-            sessionDirPath
-        ]
-        helper.standardInput = FileHandle.nullDevice
-        helper.standardOutput = FileHandle.nullDevice
-        helper.standardError = FileHandle.nullDevice
-
-        do {
-            try helper.run()
-        } catch {
-            try? fm.removeItem(at: adjacentTempAppURL)
-            throw AutoUpdateError.installationWritePermissionDenied(error.localizedDescription)
+        // Step 3: In-process atomic APFS rename (`target -> backup`, `new -> target`) with automatic rollback on error.
+        // Unlike Windows, macOS/APFS allows renaming the running `.app` directory bundle while its Mach-O vnode stays mapped,
+        // preventing silent post-exit failures on macOS Tahoe.
+        let hadExistingTarget = fm.fileExists(atPath: targetStandardURL.path)
+        if hadExistingTarget {
+            do {
+                try fm.moveItem(at: targetStandardURL, to: adjacentBackupAppURL)
+            } catch {
+                try? fm.removeItem(at: adjacentTempAppURL)
+                throw Self.classifyBundleWriteError(error, targetPath: targetStandardURL.path, parentDir: parentDirURL.path)
+            }
         }
 
+        do {
+            try fm.moveItem(at: adjacentTempAppURL, to: targetStandardURL)
+        } catch {
+            // Immediate rollback so the existing app bundle is never lost
+            if hadExistingTarget && fm.fileExists(atPath: adjacentBackupAppURL.path) {
+                try? fm.moveItem(at: adjacentBackupAppURL, to: targetStandardURL)
+            }
+            try? fm.removeItem(at: adjacentTempAppURL)
+            throw Self.classifyBundleWriteError(error, targetPath: targetStandardURL.path, parentDir: parentDirURL.path)
+        }
+
+        // Step 4: Clean up backup & staging session directory now that `targetStandardURL` holds the verified update
+        try? fm.removeItem(at: adjacentBackupAppURL)
+        Self.stripQuarantineRecursively(atPath: targetStandardURL.path)
+        let sessionDirURL = stagedAppURL.deletingLastPathComponent().deletingLastPathComponent()
+        if sessionDirURL.lastPathComponent.hasPrefix("session-") {
+            try? fm.removeItem(at: sessionDirURL)
+        }
+
+        // Step 5: Refresh LaunchServices registration so macOS Tahoe immediately sees the new CFBundleVersion
+        _ = LSRegisterURL(targetStandardURL as CFURL, true)
+
+        // Step 6: Disarm active monitors & release O_EVTONLY FDs BEFORE spawning the replacement instance
+        if let prepareForRelaunch {
+            await MainActor.run {
+                prepareForRelaunch()
+            }
+        }
+
+        // Step 7: Launch the updated `.app` in a fresh independent launchd / runningboardd application job
+        if let relaunchHandler {
+            try await relaunchHandler(targetStandardURL)
+        } else {
+            try await Self.launchReplacementApplicationInstance(at: targetStandardURL)
+        }
+
+        // Step 8: Terminate the old instance cleanly without quit-confirmation prompt
         await MainActor.run {
             triggerCleanTermination()
+        }
+    }
+
+    private static func launchReplacementApplicationInstance(at targetAppURL: URL) async throws {
+        let config = NSWorkspace.OpenConfiguration()
+        config.createsNewApplicationInstance = true
+        config.activates = false
+        config.promptsUserIfNeeded = false
+
+        do {
+            _ = try await NSWorkspace.shared.openApplication(at: targetAppURL, configuration: config)
+            return
+        } catch {
+            // Fallback to LaunchServices `/usr/bin/open -n` XPC call
+            let openProc = Process()
+            openProc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+            openProc.arguments = ["-n", targetAppURL.path]
+            let errPipe = Pipe()
+            openProc.standardInput = FileHandle.nullDevice
+            openProc.standardOutput = FileHandle.nullDevice
+            openProc.standardError = errPipe
+            try openProc.run()
+            openProc.waitUntilExit()
+
+            if openProc.terminationStatus != 0 {
+                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                let detail = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    ?? error.localizedDescription
+                throw AutoUpdateError.relaunchFailed(detail)
+            }
         }
     }
 

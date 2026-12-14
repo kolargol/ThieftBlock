@@ -83,9 +83,9 @@ public struct TrayPopoverView: View {
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(statusTint)
                         .lineLimit(1)
+                        .truncationMode(.tail)
                 }
-
-                Spacer(minLength: 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
 
                 Menu {
                     ForEach(VaultProtectionMode.allCases) { mode in
@@ -109,6 +109,15 @@ public struct TrayPopoverView: View {
                 }
                 .menuStyle(.borderedButton)
                 .fixedSize()
+            }
+
+            // Staged Signed Update Banner (always waits for explicit user click)
+            if case .readyToInstall(let ver, _) = coordinator.autoUpdateStatus {
+                updateReadyBanner(version: ver, lang: lang)
+            } else if case .deferredPendingHeldAlerts(let ver, _) = coordinator.autoUpdateStatus {
+                updateReadyBanner(version: ver, lang: lang)
+            } else if case .error(let errMsg) = coordinator.autoUpdateStatus, coordinator.hasStagedVerifiedUpdate {
+                updateErrorRecoveryBanner(message: errMsg, lang: lang)
             }
 
             // Urgent Held Process Banner (if any process is currently SIGSTOP'd)
@@ -140,6 +149,9 @@ public struct TrayPopoverView: View {
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(TBTheme.textPrimary)
                         .lineLimit(2)
+                        .truncationMode(.middle)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
 
                     HStack(spacing: 8) {
                         Button {
@@ -254,15 +266,18 @@ public struct TrayPopoverView: View {
                                         .font(.system(size: 11.5, weight: .semibold))
                                         .foregroundStyle(TBTheme.textPrimary)
                                         .lineLimit(1)
+                                        .truncationMode(.tail)
 
                                     Text(entry.localizedVaultDisplayName(lang: lang))
                                         .font(.system(size: 10.5, design: .monospaced))
                                         .foregroundStyle(TBTheme.textSecondary)
                                         .lineLimit(1)
+                                        .truncationMode(.tail)
 
                                     Spacer(minLength: 6)
 
                                     VerdictChip(verdict: entry.verdict)
+                                        .layoutPriority(1)
                                 }
                                 .padding(.horizontal, 11)
                                 .padding(.vertical, 7)
@@ -300,6 +315,7 @@ public struct TrayPopoverView: View {
                                     Spacer(minLength: 6)
 
                                     VerdictChip(verdict: .allowed)
+                                        .layoutPriority(1)
                                 }
                                 .padding(.horizontal, 11)
                                 .padding(.vertical, 7)
@@ -400,6 +416,91 @@ public struct TrayPopoverView: View {
         .frame(width: 500)
         .background(TBTheme.canvas)
         .preferredColorScheme(.dark)
+    }
+
+    private func updateReadyBanner(version: String, lang: ResolvedLanguage) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "arrow.down.circle.fill")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(TBTheme.good)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(L10n.tr("Update v\(version) Ready", "Aktualizacja v\(version) gotowa", lang: lang))
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(TBTheme.textPrimary)
+                    .lineLimit(1)
+                Text(
+                    L10n.tr(
+                        "Verified SHA-256 & Developer ID · Waiting for your action",
+                        "Zweryfikowano SHA-256 i Developer ID · Czeka na decyzję",
+                        lang: lang
+                    )
+                )
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(TBTheme.textSecondary)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            Button {
+                coordinator.installStagedUpdateNow()
+            } label: {
+                Text(L10n.tr("Install & Restart", "Zainstaluj", lang: lang))
+                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                    .lineLimit(1)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(TBTheme.good)
+            .controlSize(.small)
+            .fixedSize(horizontal: true, vertical: false)
+            .layoutPriority(1)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .tbGlassCard(cornerRadius: 10, borderTint: TBTheme.good.opacity(0.42))
+    }
+
+    private func updateErrorRecoveryBanner(message: String, lang: ResolvedLanguage) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text(message)
+                .font(.system(size: 10.5, design: .monospaced))
+                .foregroundStyle(TBTheme.critical)
+                .lineLimit(3)
+                .truncationMode(.tail)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: 8) {
+                if coordinator.lastAutoUpdateError?.requiresAppManagementSettings == true {
+                    Button(L10n.tr("App Management", "Zarządzanie aplikacjami", lang: lang)) {
+                        coordinator.openAppManagementPrivacySettings()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .fixedSize(horizontal: true, vertical: false)
+                }
+
+                Button(L10n.tr("Show in Finder", "Pokaż w Finderze", lang: lang)) {
+                    coordinator.revealStagedUpdateInFinder()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .fixedSize(horizontal: true, vertical: false)
+
+                Spacer(minLength: 4)
+
+                Button(L10n.tr("Retry Install", "Ponów instalację", lang: lang)) {
+                    coordinator.installStagedUpdateNow()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.mini)
+                .fixedSize(horizontal: true, vertical: false)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .tbGlassCard(cornerRadius: 10, borderTint: TBTheme.critical.opacity(0.42))
     }
 
     private func statTile(value: String, label: String, tint: Color, action: @escaping () -> Void) -> some View {

@@ -208,8 +208,7 @@ public struct VaultsView: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
-
-            Spacer(minLength: 12)
+            .frame(maxWidth: .infinity, alignment: .leading)
 
             // Allowed Owner Summary
             Text(ownerSummary(for: vault, lang: lang))
@@ -217,6 +216,7 @@ public struct VaultsView: View {
                 .foregroundStyle(TBTheme.textMuted)
                 .lineLimit(1)
                 .frame(maxWidth: 215, alignment: .trailing)
+                .layoutPriority(1)
 
             // Protection Mode Selector (widened to 108pt + single-line locked so Polish "Uzbrojony" never wraps)
             Menu {

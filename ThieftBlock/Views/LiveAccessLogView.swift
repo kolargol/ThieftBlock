@@ -521,9 +521,9 @@ public struct LiveAccessLogView: View {
                         .font(.system(size: 10.5, design: .monospaced))
                         .foregroundStyle(TBTheme.textMuted)
                         .lineLimit(1)
+                        .truncationMode(.middle)
                 }
-
-                Spacer(minLength: 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
 
                 // Folder Count Badge
                 HStack(spacing: 4) {
@@ -534,6 +534,7 @@ public struct LiveAccessLogView: View {
                         .lineLimit(1)
                 }
                 .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(1)
                 .foregroundStyle(TBTheme.textSecondary)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 3)
@@ -543,6 +544,7 @@ public struct LiveAccessLogView: View {
                 )
 
                 VerdictChip(verdict: .allowed)
+                    .layoutPriority(1)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
@@ -693,9 +695,9 @@ public struct LiveAccessLogView: View {
                     .font(.system(size: 12.5, weight: .bold))
                     .foregroundStyle(TBTheme.textPrimary)
                     .lineLimit(1)
+                    .truncationMode(.middle)
             }
-
-            Spacer(minLength: 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
 
             // Inline Quick Controls if Currently Held via SIGSTOP
             if event.isProcessCurrentlyHeld {
@@ -715,9 +717,11 @@ public struct LiveAccessLogView: View {
                     .controlSize(.mini)
                 }
                 .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(1)
             }
 
             VerdictChip(verdict: event.verdict)
+                .layoutPriority(1)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
@@ -803,17 +807,28 @@ public struct LiveAccessLogView: View {
                 Text(event.localizedAlertHeadline(lang: lang))
                     .font(.system(size: 14, weight: .bold))
                     .foregroundStyle(TBTheme.textPrimary)
+                    .lineLimit(3)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
 
                 Text(event.reason)
                     .font(.system(size: 11.5))
                     .foregroundStyle(TBTheme.textSecondary)
+                    .lineLimit(4)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
 
                 if let note = event.resolutionNote {
                     Text(L10n.localizedResolutionNote(note, lang: lang))
                         .font(.system(size: 11, weight: .semibold, design: .monospaced))
                         .foregroundStyle(TBTheme.good)
+                        .lineLimit(3)
+                        .truncationMode(.tail)
+                        .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
                         .padding(8)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -886,7 +901,9 @@ public struct LiveAccessLogView: View {
                 }
             }
             .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .clipped()
     }
 
     private func inspectorField(_ label: String, _ value: String) -> some View {
@@ -896,6 +913,7 @@ public struct LiveAccessLogView: View {
                     .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                     .tracking(0.8)
                     .foregroundStyle(TBTheme.textMuted)
+                    .lineLimit(1)
                 Spacer()
                 Button {
                     copyToPasteboard(value, feedback: L10n.tr("Copied!", "Skopiowano!", lang: l10n.activeLanguage))
@@ -910,8 +928,13 @@ public struct LiveAccessLogView: View {
             Text(value)
                 .font(.system(size: 11, design: .monospaced))
                 .foregroundStyle(TBTheme.textPrimary)
+                .lineLimit(6)
+                .truncationMode(.middle)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var emptyFeedPlaceholder: some View {

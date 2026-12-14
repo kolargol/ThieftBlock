@@ -82,12 +82,17 @@ public final class MenuBarController: NSObject {
         }
     }
 
-    private var lastStatusState: (mode: VaultProtectionMode, heldCount: Int, lang: ResolvedLanguage)?
+    private var lastStatusState: (mode: VaultProtectionMode, heldCount: Int, updateReady: String?, lang: ResolvedLanguage)?
 
     private func observeCoordinator() {
-        Publishers.CombineLatest3(coordinator.$globalMode, coordinator.$pendingHeldEvents, coordinator.$appLanguage)
+        Publishers.CombineLatest4(
+            coordinator.$globalMode,
+            coordinator.$pendingHeldEvents,
+            coordinator.$appLanguage,
+            coordinator.$autoUpdateStatus
+        )
             .receive(on: RunLoop.main)
-            .sink { [weak self] mode, held, _ in
+            .sink { [weak self] mode, held, _, _ in
                 guard let self else { return }
                 self.updateStatusIcon(mode: mode, heldCount: held.count)
                 self.controlCenterWindow?.title = Self.localizedWindowTitle()
@@ -101,10 +106,19 @@ public final class MenuBarController: NSObject {
 
     private func updateStatusIcon(mode: VaultProtectionMode, heldCount: Int) {
         let lang = L10n.current
-        if let prev = lastStatusState, prev.mode == mode && prev.heldCount == heldCount && prev.lang == lang {
+        let readyBadge: String? = {
+            switch coordinator.autoUpdateStatus {
+            case .readyToInstall(let v, _), .deferredPendingHeldAlerts(let v, _):
+                return v
+            default:
+                return nil
+            }
+        }()
+        if let prev = lastStatusState,
+           prev.mode == mode && prev.heldCount == heldCount && prev.updateReady == readyBadge && prev.lang == lang {
             return
         }
-        lastStatusState = (mode, heldCount, lang)
+        lastStatusState = (mode, heldCount, readyBadge, lang)
         guard let button = statusItem.button else { return }
         let symbolName: String
         if heldCount > 0 {
@@ -138,6 +152,12 @@ public final class MenuBarController: NSObject {
             } else {
                 button.toolTip = "ThieftBlock — \(heldCount) unauthorized process(es) held"
             }
+        } else if let ver = readyBadge {
+            button.toolTip = L10n.tr(
+                "ThieftBlock — \(mode.localizedTitle(lang: lang)) · Update v\(ver) ready to install",
+                "ThieftBlock — \(mode.localizedTitle(lang: lang)) · Aktualizacja v\(ver) gotowa do instalacji",
+                lang: lang
+            )
         } else {
             button.toolTip = "ThieftBlock — \(mode.localizedTitle(lang: lang))"
         }
@@ -204,8 +224,15 @@ public final class MenuBarController: NSObject {
         testItem.target = self
         menu.addItem(testItem)
 
-        let updateTitle = coordinator.autoUpdateStatus.localizedPendingVersionBadge(lang: lang)
-            ?? L10n.tr("Check for Updates…", "Sprawdź dostępność aktualizacji…", lang: lang)
+        let updateTitle: String = {
+            switch coordinator.autoUpdateStatus {
+            case .readyToInstall(let v, _), .deferredPendingHeldAlerts(let v, _):
+                return L10n.tr("Install Update v\(v) & Restart", "Zainstaluj aktualizację v\(v) i uruchom ponownie", lang: lang)
+            default:
+                return coordinator.autoUpdateStatus.localizedPendingVersionBadge(lang: lang)
+                    ?? L10n.tr("Check for Updates…", "Sprawdź dostępność aktualizacji…", lang: lang)
+            }
+        }()
         let checkUpdatesItem = NSMenuItem(title: updateTitle, action: #selector(checkForUpdatesAction), keyEquivalent: "u")
         checkUpdatesItem.target = self
         menu.addItem(checkUpdatesItem)
@@ -358,8 +385,9 @@ public final class MenuBarController: NSObject {
 
         let contentView = ControlCenterView(coordinator: coordinator)
         let hosting = NSHostingController(rootView: contentView)
-        // Lock hosting sizingOptions to .minSize so switching SwiftUI tabs NEVER alters the user's chosen window size
-        hosting.sizingOptions = [.minSize]
+        // Disable automatic hosting window-sizing constraints so neither tab switches nor long dynamic status/error
+        // messages can ever push NSHostingView wider than the user's window frame.
+        hosting.sizingOptions = []
 
         let initialFrame = Self.centeredWindowFrame(size: Self.defaultWindowSize, in: visibleFrame)
 

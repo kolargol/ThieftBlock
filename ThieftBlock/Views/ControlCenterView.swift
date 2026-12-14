@@ -78,6 +78,7 @@ public struct ControlCenterView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .clipped()
             }
         }
         .frame(minWidth: 1160, minHeight: 640)

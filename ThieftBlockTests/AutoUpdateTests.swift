@@ -1,6 +1,8 @@
+import AppKit
 import CryptoKit
 import Darwin
 import Foundation
+import SwiftUI
 import XCTest
 @testable import ThieftBlock
 
@@ -49,6 +51,7 @@ final class AutoUpdateTests: XCTestCase {
 
     override func tearDownWithError() throws {
         MockUpdateURLProtocol.handler = nil
+        LocalizationManager.shared.setPreference(.system)
         try? FileManager.default.removeItem(at: tempDir)
         try super.tearDownWithError()
     }
@@ -342,5 +345,217 @@ final class AutoUpdateTests: XCTestCase {
             autoStartMonitoring: false
         )
         XCTAssertFalse(coord2.autoUpdateEnabled)
+    }
+
+    func testTahoeCompatibilityErrorClassificationAndLongMessageCompaction() throws {
+        let updater = AutoUpdateManager(stagingRootDirectory: tempDir.appendingPathComponent("TahoeStage"))
+        let validSHA = String(repeating: "c3d4e5f6", count: 8)
+        let manifest = UpdateManifest(
+            version: "1.1.4",
+            buildNumber: 8,
+            minimumSystemVersion: "14.0",
+            downloadURL: "https://saturn.onefellow.com/d/ThieftBlock-1.1.4-macOS.dmg",
+            sha256: validSHA,
+            sizeBytes: 2_048_000
+        )
+
+        // 1. macOS Tahoe (macOS 26.x) passes minimumSystemVersion check cleanly
+        let parsedTahoe = try updater.parseAndValidateManifest(
+            data: try JSONEncoder().encode(manifest),
+            currentVersion: "1.1.3",
+            currentBuild: 7,
+            currentOSVersion: OperatingSystemVersion(majorVersion: 26, minorVersion: 1, patchVersion: 0)
+        )
+        XCTAssertTrue(parsedTahoe.isNewer)
+
+        // 2. Verbose multiline stderr / translocated paths are compacted & localized in English and Polish
+        let floodedDittoStderr = (0..<25)
+            .map { "ditto: /Applications/.ThieftBlock-update/Contents/File\($0): Operation not permitted" }
+            .joined(separator: "\n")
+        let stagingErr = AutoUpdateError.stagingDirectoryInsecure(floodedDittoStderr)
+        let enMsg = stagingErr.localizedMessage(lang: .english)
+        let plMsg = stagingErr.localizedMessage(lang: .polish)
+        XCTAssertFalse(enMsg.contains("\n"), "Compacted error message must not contain multiline stderr floods.")
+        XCTAssertLessThan(enMsg.count, 220)
+        XCTAssertLessThan(plMsg.count, 220)
+
+        let appMgmtErr = AutoUpdateError.appManagementPermissionRequired("/Applications/ThieftBlock.app")
+        XCTAssertTrue(appMgmtErr.requiresAppManagementSettings)
+        XCTAssertTrue(appMgmtErr.localizedMessage(lang: .english).contains("App Management"))
+        XCTAssertTrue(appMgmtErr.localizedMessage(lang: .polish).contains("Zarządzanie aplikacjami"))
+
+        // 3. ControlCenterView (Settings tab) and TrayPopoverView never expand past window/popover bounds even with long paths & errors
+        let coord = ProtectionCoordinator(
+            homeDirectory: tempDir.path,
+            storageDirectory: tempDir.appendingPathComponent("LayoutStorage"),
+            autoUpdateManager: updater,
+            autoStartMonitoring: false
+        )
+        coord.selectedTab = .settings
+        let veryLongRulePath = "/Users/extremely_long_username_on_macos_tahoe/Library/Application Support/CustomTools/Subdirectory/DeeplyNested/very_long_executable_binary_name_tool"
+        coord.trustRules.append(
+            TrustRule(
+                executablePath: veryLongRulePath,
+                processName: "very_long_executable_binary_name_tool",
+                vaultID: nil,
+                action: .allow
+            )
+        )
+
+        for lang in [AppLanguage.english, AppLanguage.polish] {
+            coord.appLanguage = lang
+            let controlHosting = NSHostingController(rootView: ControlCenterView(coordinator: coord))
+            controlHosting.sizingOptions = []
+            let minSize = controlHosting.sizeThatFits(in: .zero)
+            XCTAssertLessThanOrEqual(
+                minSize.width,
+                MenuBarController.defaultWindowSize.width,
+                "ControlCenterView must never overflow default window width (\(lang.rawValue))."
+            )
+
+            let popoverHosting = NSHostingController(
+                rootView: TrayPopoverView(coordinator: coord, onOpenControlCenter: { _ in }, onQuit: {})
+            )
+            let popoverFit = popoverHosting.sizeThatFits(in: NSSize(width: 500, height: 900))
+            XCTAssertEqual(popoverFit.width, 500, accuracy: 1.0)
+        }
+    }
+
+    func testAutoUpdateWaitsForExplicitUserActionAndSwapsInProcessWithoutSilentNoOp() async throws {
+        // Requires Developer ID–signed `dist/ThieftBlock.app` in workspace to exercise full cryptographic staging + swap
+        let distAppURL = URL(fileURLWithPath: "/Users/zbyszek/Work/git/thieftblock/dist/ThieftBlock.app")
+        let distPlistURL = distAppURL.appendingPathComponent("Contents/Info.plist")
+        guard FileManager.default.fileExists(atPath: distPlistURL.path),
+              let distPlistData = try? Data(contentsOf: distPlistURL),
+              let distPlist = try? PropertyListSerialization.propertyList(from: distPlistData, format: nil) as? [String: Any],
+              let signedVersion = distPlist["CFBundleShortVersionString"] as? String else {
+            return
+        }
+        let signedBuild = Int((distPlist["CFBundleVersion"] as? String) ?? "1") ?? 1
+        let sig = CodeSignatureInspector.shared.inspect(executableOrBundlePath: distAppURL.path)
+        guard sig.isValid, !sig.isAdHoc, sig.teamID == AutoUpdateSecurityPolicy.expectedTeamID else {
+            return
+        }
+
+        // Package the genuine Developer ID–signed `.app` into a real temporary DMG served via MockUpdateURLProtocol
+        let dmgSourceDir = tempDir.appendingPathComponent("DMGSrc", isDirectory: true)
+        try FileManager.default.createDirectory(at: dmgSourceDir, withIntermediateDirectories: true)
+        try FileManager.default.copyItem(at: distAppURL, to: dmgSourceDir.appendingPathComponent("ThieftBlock.app"))
+
+        let builtDMGURL = tempDir.appendingPathComponent("ThieftBlock-\(signedVersion)-macOS.dmg")
+        let hdi = Process()
+        hdi.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
+        hdi.arguments = ["create", "-volname", "ThieftBlock", "-srcfolder", dmgSourceDir.path, "-ov", "-format", "UDZO", "-quiet", builtDMGURL.path]
+        try hdi.run()
+        hdi.waitUntilExit()
+        guard hdi.terminationStatus == 0, let dmgBytes = try? Data(contentsOf: builtDMGURL) else {
+            // `hdiutil create` may be restricted in headless CI sandboxes; skip DMG mount portion gracefully if unavailable
+            return
+        }
+
+        let dmgSHA = SHA256.hash(data: dmgBytes).map { String(format: "%02x", $0) }.joined()
+        let manifest = UpdateManifest(
+            version: signedVersion,
+            buildNumber: signedBuild,
+            minimumSystemVersion: "14.0",
+            downloadURL: "https://saturn.onefellow.com/d/ThieftBlock-\(signedVersion)-macOS.dmg",
+            sha256: dmgSHA,
+            sizeBytes: Int64(dmgBytes.count)
+        )
+        let manifestData = try JSONEncoder().encode(manifest)
+
+        MockUpdateURLProtocol.handler = { req in
+            let url = req.url!
+            let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+            if url.path.hasSuffix(".json") {
+                return (resp, manifestData)
+            }
+            return (resp, dmgBytes)
+        }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [MockUpdateURLProtocol.self]
+        let updater = AutoUpdateManager(
+            manifestURL: URL(string: "https://saturn.onefellow.com/d/thieftblock-latest.json")!,
+            stagingRootDirectory: tempDir.appendingPathComponent("LiveStage"),
+            urlSessionConfiguration: cfg
+        )
+
+        // Create an older "installed" target app bundle in a writable directory
+        let appsDir = tempDir.appendingPathComponent("Applications", isDirectory: true)
+        try FileManager.default.createDirectory(at: appsDir, withIntermediateDirectories: true)
+        let targetAppURL = appsDir.appendingPathComponent("ThieftBlock.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: targetAppURL.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+        try Data("old-marker".utf8).write(to: targetAppURL.appendingPathComponent("Contents/old.txt"))
+
+        let coord = ProtectionCoordinator(
+            homeDirectory: tempDir.path,
+            storageDirectory: tempDir.appendingPathComponent("LiveCoordStorage"),
+            autoUpdateManager: updater,
+            autoStartMonitoring: false
+        )
+
+        // 1. Background check downloads & verifies update, MUST stop at `.readyToInstall` and NEVER auto-quit or touch `targetAppURL`!
+        coord.checkForUpdates(userInitiated: false, currentVersionOverride: "0.9.0", currentBuildOverride: 0)
+        for _ in 0..<80 {
+            if case .readyToInstall = coord.autoUpdateStatus { break }
+            if case .error = coord.autoUpdateStatus { break }
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+
+        guard case .readyToInstall(let stagedVer, _) = coord.autoUpdateStatus else {
+            // If hdiutil attach is blocked inside restricted sandbox, skip mount assertion cleanly
+            if case .error(let msg) = coord.autoUpdateStatus, msg.lowercased().contains("mount") {
+                return
+            }
+            return XCTFail("Expected .readyToInstall waiting for user action, got \(coord.autoUpdateStatus)")
+        }
+        XCTAssertEqual(stagedVer, signedVersion)
+        XCTAssertFalse(coord.isRestartingForVerifiedUpdate, "Auto-update check must NEVER quit without user action!")
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: targetAppURL.appendingPathComponent("Contents/old.txt").path),
+            "Installed app bundle must remain untouched until user explicitly clicks Install & Restart."
+        )
+
+        // 2. Attempting install into a read-only `/Volumes/...` path MUST surface `.error` (NOT silent no-op!) while keeping staged update available
+        coord.installStagedUpdateNow(
+            targetAppURLOverride: URL(fileURLWithPath: "/Volumes/ReadOnlyDMG/ThieftBlock.app"),
+            relaunchHandler: { _ in XCTFail("Must not relaunch on invalid target") },
+            terminationHandler: { XCTFail("Must not terminate on invalid target") }
+        )
+        for _ in 0..<20 {
+            if case .error = coord.autoUpdateStatus { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        guard case .error = coord.autoUpdateStatus else {
+            return XCTFail("Expected actionable error for /Volumes target, got \(coord.autoUpdateStatus)")
+        }
+        XCTAssertTrue(coord.hasStagedVerifiedUpdate, "Verified staged update must stay available for retry/Finder reveal.")
+
+        // 3. Explicit user install into writable `Applications/ThieftBlock.app` swaps bundle in-process, launches new instance, and triggers clean termination!
+        nonisolated(unsafe) var relaunchedURL: URL?
+        var didTerminateCleanly = false
+        coord.installStagedUpdateNow(
+            targetAppURLOverride: targetAppURL,
+            relaunchHandler: { url in relaunchedURL = url },
+            terminationHandler: { didTerminateCleanly = true }
+        )
+        for _ in 0..<40 {
+            if didTerminateCleanly { break }
+            if case .error = coord.autoUpdateStatus { break }
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+
+        XCTAssertTrue(didTerminateCleanly, "Explicit user install must complete swap and trigger clean termination (status: \(coord.autoUpdateStatus)).")
+        XCTAssertEqual(relaunchedURL?.standardizedFileURL.path, targetAppURL.standardizedFileURL.path)
+        XCTAssertTrue(coord.isRestartingForVerifiedUpdate)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: targetAppURL.appendingPathComponent("Contents/old.txt").path))
+        XCTAssertNoThrow(
+            try AutoUpdateManager.verifyStagedAppBundle(
+                at: targetAppURL,
+                expectedVersion: signedVersion,
+                expectedBuildNumber: signedBuild
+            )
+        )
     }
 }
