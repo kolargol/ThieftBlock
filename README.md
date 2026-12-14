@@ -5,63 +5,66 @@
 <h1 align="center">ThieftBlock</h1>
 
 <p align="center">
-  <strong>Native macOS menu-bar secrets &amp; credential vault guard against infostealers, rogue scripts, and supply-chain attacks.</strong>
+  <strong>macOS menu-bar process monitor and access gate for browser vaults, password managers, Keychain, and shell credentials.</strong>
 </p>
 
 <p align="center">
+  <img src="https://img.shields.io/badge/version-1.3.0-0A84FF?style=flat-square" alt="Version 1.3.0">
   <img src="https://img.shields.io/badge/platform-macOS%2014%2B%20(Universal)-0A84FF?style=flat-square" alt="macOS 14+ Universal">
   <img src="https://img.shields.io/badge/swift-6.0-FF7139?style=flat-square" alt="Swift 6">
-  <img src="https://img.shields.io/badge/mode-Menu%20Bar%20Tray%20Only-30D158?style=flat-square" alt="Menu Bar Tray Only">
+  <img src="https://img.shields.io/badge/mode-Menu%20Bar%20Only-30D158?style=flat-square" alt="Menu Bar Only">
   <img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" alt="MIT License">
 </p>
 
 ---
 
-**ThieftBlock** locks your browser logins, password manager vaults, macOS Keychain, and developer shell credentials (`~/.ssh`, `~/.aws`, `~/.s3cfg`, `~/.azure`, `~/.kube`, `~/.gnupg`, registry tokens) to the verified applications and CLI tools that actually own them. Any unauthorized process reaching for a protected secret is frozen in place (`SIGSTOP`), logged in a live forensic **Access Log** (with collapsible folder grouping and automatic 3-day / `N`-event retention), and held for your explicit **ALLOW** or **DENY & KILL** decision.
+**ThieftBlock** restricts access to browser credential stores, password manager containers, macOS Keychain, and shell/cloud credential files (`~/.ssh`, `~/.aws`, `~/.s3cfg`, `~/.azure`, `~/.kube`, `~/.gnupg`, registry tokens) to the verified applications and CLI binaries that own them. When an unauthorized user-space process attempts to read a protected path or socket, ThieftBlock suspends the process with POSIX `SIGSTOP`, records the event in the **Access Log**, and waits for an explicit **ALLOW** (`SIGCONT`) or **DENY & KILL** (`SIGKILL`) decision.
 
-## Interface Preview
+- **Download (signed Universal DMG):** https://saturn.onefellow.com/d/ThieftBlock-1.3.0-macOS.dmg
+- **Source repository:** https://github.com/kolargol/ThieftBlock
 
-### Control Center & Vault Management
+## Interface
+
+### Control Center
 <p align="center">
-  <img src="img/activity-log.jpg" alt="ThieftBlock Control Center — Protected Vaults & Access Log" width="880">
+  <img src="img/activity-log.jpg" alt="ThieftBlock Control Center — Access Log and Protected Vaults" width="880">
 </p>
 <p align="center">
-  <em>Dark-glass macOS Control Center with quick switching across <strong>Access Log</strong>, <strong>Protected Vaults</strong>, <strong>Identity &amp; Hardening</strong>, and <strong>Rules &amp; Engine</strong>—showing live detection status, verified Apple Team / Bundle IDs, custom secret rules, and per-vault enforcement modes.</em>
+  <em>Four-tab Control Center (<strong>Access Log</strong>, <strong>Protected Vaults</strong>, <strong>Identity &amp; Hardening</strong>, <strong>Rules &amp; Engine</strong>) showing per-vault modes, verified Team/Bundle IDs, grouped allowed reads, and event forensics.</em>
 </p>
 
-### Real-Time Critical Alert Popup (`SIGSTOP` Hold)
+### Critical Alert Popup (`SIGSTOP` Hold)
 <p align="center">
   <img src="img/popup.jpg" alt="ThieftBlock Critical Held Alert Popup" width="460">
 </p>
 <p align="center">
-  <em>Always-on-top floating notification triggered the instant an unauthorized process reaches for a protected secret or canary tripwire. Displays full process ancestry, PID, touched vault, threat class, and code-signing status while holding the process frozen for your <strong>ALLOW</strong> (Once / 5m / 1h / Always), <strong>DENY</strong> (Kill / Permanent Block), or <strong>DETAILS</strong> decision.</em>
+  <em>Floating alert displayed when an unauthorized process is suspended. Shows process ancestry, PID, target path, threat category, and code-signing status, with controls for <strong>ALLOW</strong> (Once / 5m / 1h / Always), <strong>DENY</strong> (Kill / Permanent Block), and <strong>DETAILS</strong>.</em>
 </p>
 
-## Key Features
+## Capabilities
 
-- **Tray-Only macOS Experience (`LSUIElement`)**: Lives strictly in the macOS menu bar with zero Dock clutter—includes a fast Tray Popover, a 4-tab **Control Center** (`Access Log`, `Protected Vaults`, `Identity & Hardening`, `Rules & Engine`) that opens centered in your active macOS Space, an always-on-top **Critical Alert Card**, automatic **English & Polish** localization (follows macOS language by default with live switching), configurable **Activity Log retention** (max 3 days or 200–2000 events), quit confirmation, and one-click **Autostart at macOS Login**.
-- **Focused Vault Coverage**:
-  - **Browsers**: Safari (including Safari Cryptex & AutoFill services), Firefox, and Google Chrome (plus Keychain `"Chrome Safe Storage"` extraction protection).
-  - **Password Managers, Notes, 2FA & Keychain**: 1Password, Proton Pass, macOS Keychain (`~/Library/Keychains`, `/Library/Keychains`), Apple Notes (`NoteStore.sqlite`), and macOS Messages & 2FA OTP Codes (`~/Library/Messages/chat.db`).
-  - **Shell, Cloud, Registry & DB Credentials**: `~/.ssh`, `~/.aws`, `~/.s3cfg` (S3cmd), `~/.terraform.d/credentials.tfrc.json`, `~/.azure`, `~/.kube`, `~/.config/gcloud`, `~/.gnupg` (including `private-keys-v1.d`), `~/.npmrc`, `~/.pypirc`, `~/.netrc`, `~/.git-credentials`, `~/.docker/config.json`, `~/.config/gh/hosts.yml`, `~/.cargo/credentials.toml`, `~/.gem/credentials`, `~/.composer/auth.json`, `~/.pgpass`, `~/.my.cnf`, shell command histories (`~/.zsh_history`, `~/.bash_history`), and custom `.env` / secret paths.
-- **Multi-Layer Low-CPU macOS Defense Engine (`~0.1%` Idle CPU)**:
-  - **Apple `EndpointSecurity.framework` (`ES_EVENT_TYPE_AUTH_OPEN`)**: Kernel pre-open hook ready when signed with Apple's managed ES entitlement.
-  - **XNU `kevent64(EVFILT_PROC, NOTE_FORK | NOTE_EXEC)` Shell & Script Interceptor**: Pre-emptively freezes (`<20 µs` `SIGSTOP`) unauthorized CLI readers (`cat ~/.ssh/id_ed25519`, `s3cmd ls`, `curl -F @~/.aws/credentials`), inline `-c`/`-e` interpreter payloads (`bash -c`, `python3 -c`, `node -e`), user script bodies (`./steal.sh`, `python3 exfil.py`), and symlink alias bypasses before a single byte is leaked.
-  - **APFS Nanosecond `st_atimespec` Sentinel**: Detects zero-fork in-shell builtin redirections (`read < ~/.ssh/id_rsa`) and string-obfuscated `<1ms` binaries reading discrete secret files (including nested subdirectories like `~/.gnupg/private-keys-v1.d`).
-  - **Syscall-Delta `libproc` (`PROC_PIDTASKALLINFO` + `PROC_PIDFDVNODEPATHINFO`) & `EVFILT_VNODE`**: Real-time open file-descriptor attribution with C-memory prefix filtering, SQLite/LevelDB deduplication, and full `KERN_PROCARGS2` ancestry inspection (`Terminal › zsh › npm › node`).
-  - **POSIX `SIGSTOP` Hold Gate**: Freezes unauthorized user processes immediately until you click **ALLOW** (Once / 5m / 1h / Always → `SIGCONT`) or **DENY & KILL** (`SIGKILL`), with one-click pasteable forensic reports.
-- **Heuristic Data-Leak, Obfuscation & Anti-Hijack Hardening**:
-  - **Obfuscation & Exfiltration Heuristics (`ExfiltrationHeuristicEngine`)**: De-obfuscates embedded Base64 payloads in memory before execution, blocks ClickFix/AMOS decode-to-shell loaders (`base64 -d | sh`, `exec(b64decode(...))`), intercepts automated credential-discovery crawls via macOS Spotlight (`mdfind`), `find`, and recursive `grep`/`rg`, and flags active network exfiltration sinks (`curl`, `nc`, Discord/Telegram/webhook drop endpoints).
-  - **Living-off-the-Land CLI Exporters & Vault Memory Protection**: Intercepts `security find-generic-password` / `dump-keychain` / `find-key` / `export`, GnuPG `gpg --export-secret*` private key exports, 1Password CLI (`op read` / `--reveal`), direct `git credential fill` / unparented `git-credential-osxkeychain get` token dumps, `osascript` `with hidden answer` fake password dialogs, supply-chain `ssh-add` / `pbpaste` scraping, and `lldb`/`gcore`/`frida` debugger attaches against running vault apps.
-  - **Cryptographic Identity & Runtime Env-Hijack Checks**: Validates Apple `Security.framework` signatures, Bundle IDs, and vendor Team IDs (`EQHXZ8M8AV`, `43AQ936H96`, `2BUA8C4S2C`, `2SB5Z68H26`) and detects weaponized environment hooks (`DYLD_INSERT_LIBRARIES`, `ELECTRON_RUN_AS_NODE` on Electron bundles, `SSLKEYLOGFILE`, and untrusted `/tmp` or `~/Downloads` hooks in `PYTHONPATH`, `NODE_OPTIONS --require`, `GIT_ASKPASS`, `SSH_ASKPASS`).
-  - **Canary Honeypot Tripwires**: Deploys decoy credentials (`~/.thieftblock-canary/aws_recovery_keys.ini`) with zero legitimate owners so directory-sweeping stealers trigger an instant `SIGSTOP` freeze.
-  - **Credential, SSH & Git Hook Hardening**: Enforces `0700`/`0600` POSIX permissions, optional BSD **`UF_IMMUTABLE` (`chflags uchg`)** file locks, hardlink alias (`st_nlink > 1`) checks, `~/.ssh/config` (`ProxyCommand`/`ForwardAgent`), `~/.ssh/authorized_keys` (`command=`), and `~/.gitconfig` (`credential.helper`/`hooksPath`/`fsmonitor`) audits, plus **`LaunchAgents` & shell/Git persistence monitoring**.
+- **Menu-Bar Application (`LSUIElement = true`)**: Runs without a Dock icon. Provides a Tray Popover, a 4-tab Control Center that opens centered in the active macOS Space while preserving user window dimensions, a floating Critical Alert Card synced with tray actions, English and Polish localization (defaults to macOS system language with live switching), quit confirmation, and `LaunchAgent` login autostart.
+- **Protected Vaults**:
+  - **Browsers**: Safari (including Cryptex and AutoFill helpers), Firefox, and Google Chrome (plus Keychain `"Chrome Safe Storage"` access).
+  - **Password Managers, Notes, Messages & Keychain**: 1Password, Proton Pass, macOS Keychain (`~/Library/Keychains`, `/Library/Keychains`), Apple Notes (`NoteStore.sqlite`), and macOS Messages (`~/Library/Messages/chat.db`).
+  - **Shell, Cloud, Registry & Database Credentials**: `~/.ssh` and active `SSH_AUTH_SOCK` UNIX domain sockets (`ssh-agent`, `gpg-agent --enable-ssh`, 1Password, Secretive), `~/.aws`, `~/.s3cfg`, `~/.terraform.d/credentials.tfrc.json`, `~/.azure`, `~/.kube`, `~/.config/gcloud`, `~/.gnupg` (including `private-keys-v1.d`), `~/.npmrc`, `~/.pypirc`, `~/.netrc`, `~/.git-credentials`, `~/.docker/config.json`, `~/.config/gh/hosts.yml`, `~/.cargo/credentials.toml`, `~/.gem/credentials`, `~/.composer/auth.json`, `~/.pgpass`, `~/.my.cnf`, shell history files (`~/.zsh_history`, `~/.bash_history`), and user-defined custom paths (e.g. `.env`).
+- **Detection & Enforcement Layers (`< 0.2%` Idle CPU)**:
+  - **Apple `EndpointSecurity` (`ES_EVENT_TYPE_AUTH_OPEN`)**: Pre-open kernel authorization hook when signed with Apple's managed EndpointSecurity entitlement; fails closed for unidentified actors in `Armed` and `Strict` modes.
+  - **XNU `kevent64(EVFILT_PROC, NOTE_FORK | NOTE_EXEC)`**: Inspects `fork`/`exec` events and sends `SIGSTOP` before short-lived CLI readers (`cat ~/.ssh/id_ed25519`, `s3cmd ls`, `curl -F @~/.aws/credentials`), inline interpreter arguments (`bash -c`, `python3 -c`, `node -e`), script files, or symlink aliases output file contents.
+  - **APFS Nanosecond `st_atimespec` Sentinel**: Detects shell-builtin redirections (`read < ~/.ssh/id_rsa`) and short-lived binaries reading discrete credential files without spawning a monitored child command.
+  - **`kqueue` (`EVFILT_VNODE` / `O_EVTONLY`) & Syscall-Delta `libproc`**: Monitors open file descriptors (`PROC_PIDFDVNODEPATHINFO`) and UNIX sockets (`PROC_PIDFDSOCKETINFO`) using per-PID syscall deltas to skip idle processes, with SQLite/LevelDB compaction deduplication and `KERN_PROCARGS2` ancestry reconstruction.
+  - **Activity Log Retention**: Retains events for up to 3 days or a configurable cap (`200`–`2000` events, default `500`), evicting oldest resolved entries while preserving currently held processes. Exported JSON logs redact inline passwords, private key blocks, and common API tokens.
+- **Heuristics & Local Hardening**:
+  - **Command & Payload Analysis (`ExfiltrationHeuristicEngine`)**: Decodes Base64 payloads in command arguments, detects decode-to-shell chains (`base64 -d | sh`, `exec(b64decode(...))`), flags credential-discovery scans (`mdfind`, `find`, recursive `grep`/`rg`), and catches CLI secret exporters (`security dump-keychain` / `find-generic-password`, `gpg --export-secret*`, `op read` / `--reveal`, `git credential fill`, `osascript` `with hidden answer` prompts, `ssh-add` / `pbpaste` scraping, and `lldb`/`gcore`/`frida` debugger attaches).
+  - **Code Signature & Environment Checks**: Validates live `Security.framework` code signatures, Apple platform provenance, vendor Team IDs (`EQHXZ8M8AV`, `43AQ936H96`, `2BUA8C4S2C`, `2SB5Z68H26`), and trusted CLI installation paths. Flags `DYLD_INSERT_LIBRARIES`, `ELECTRON_RUN_AS_NODE`, `SSLKEYLOGFILE`, and untrusted `/tmp` or `~/Downloads` hooks in `PYTHONPATH`, `NODE_OPTIONS`, `GIT_ASKPASS`, and `SSH_ASKPASS`.
+  - **Canary Decoy, File Locks & Persistence Watch**: Optional decoy file (`~/.thieftblock-canary/aws_recovery_keys.ini`) with zero allowed owners; symlink-safe (`O_SYMLINK`) `0700`/`0600` permission hardening and BSD `UF_IMMUTABLE` (`chflags uchg`) toggles; `~/.ssh/config`, `~/.ssh/authorized_keys`, and `~/.gitconfig` audits; and `LaunchAgents`/shell-profile SHA-256 baseline tracking with `NEW` / `MODIFIED` items sorted to the top.
 
 ## Installation & Permissions
 
-1. Download `ThieftBlock-<VERSION>-macOS.dmg` from **Releases** (or build locally below) and drag **ThieftBlock.app** to `/Applications`.
-2. Launch **ThieftBlock.app**—its shield icon appears in the top-right macOS Menu Bar.
-3. *(Recommended)* Grant **Full Disk Access** in **System Settings → Privacy & Security → Full Disk Access** so ThieftBlock can monitor TCC-protected vaults such as `~/Library/Safari`, `~/Library/Messages`, and `Apple Notes`.
+1. Download `ThieftBlock-<VERSION>-macOS.dmg` (or build locally) and copy **ThieftBlock.app** to `/Applications`.
+2. Launch **ThieftBlock.app** — the shield icon appears in the macOS menu bar.
+3. *(Recommended)* Enable **Full Disk Access** in **System Settings → Privacy & Security → Full Disk Access** to allow monitoring TCC-protected directories (`~/Library/Safari`, `~/Library/Messages`, `Apple Notes`). ThieftBlock re-checks Full Disk Access automatically when returning from System Settings.
+4. *(For in-place updates on macOS 13+)* If macOS prompts for **App Management** (`System Settings → Privacy & Security → App Management`), allow ThieftBlock to replace `/Applications/ThieftBlock.app`.
 
 ## Building & Testing from Source
 
@@ -69,111 +72,100 @@
 # Open in Xcode
 open ThieftBlock.xcodeproj
 
-# Run the full unit & live SIGSTOP interception test suite (59 tests)
+# Run the full XCTest suite (61 tests)
 xcodebuild -project ThieftBlock.xcodeproj -scheme ThieftBlock -destination 'platform=macOS' test
 ```
 
-## Code Signing, DMG Packaging & Notarization
+> Note: The `Debug` Xcode configuration uses bundle ID `pro.thieftblock.macos.debug` so local ad-hoc builds and test runs do not overwrite `/Applications/ThieftBlock.app` (`pro.thieftblock.macos`) in LaunchServices or TCC.
 
-The repository includes [`scripts/sign-and-package.sh`](scripts/sign-and-package.sh), configured to build a Universal (`arm64` + `x86_64`) Release binary with **Hardened Runtime**, sign with **Developer ID Application** (`Zbigniew Zolkiewski`, Team `74K56878JF`), and output `.dmg`, `.zip`, and `SHA256SUMS.txt` into `dist/`:
+## Code Signing, Packaging & Notarization
+
+[`scripts/sign-and-package.sh`](scripts/sign-and-package.sh) builds a Universal (`arm64` + `x86_64`) Release binary with Hardened Runtime, signs with `Developer ID Application` (`Zbigniew Zolkiewski`, Team `74K56878JF`) using an explicitly pinned canonical Designated Requirement (preserving TCC Full Disk Access across updates), generates `dist/thieftblock-latest.json` and `dist/SHA256SUMS.txt`, and updates download links in `site/`:
 
 ```bash
-# Build Universal Release, sign with Developer ID Application, and package DMG + ZIP + SHA256SUMS
+# Build Universal Release, sign with Developer ID Application, and package DMG + ZIP + manifest
 ./scripts/sign-and-package.sh
 
-# Sign and submit to Apple Notary Service + staple ticket
+# Sign, submit to Apple Notary Service, staple ticket, and generate manifest
 ./scripts/sign-and-package.sh --notarize --keychain-profile "THIEFTBLOCK_NOTARY"
+
+# Skip updating site/ download links during local test packaging
+./scripts/sign-and-package.sh --no-site-update
 
 # Sign with Apple Development certificate (local testing)
 ./scripts/sign-and-package.sh --development
 
-# Ad-hoc unsigned package (for CI or machines without Apple Developer certificates)
+# Ad-hoc package (CI or machines without Apple Developer certificates)
 ./scripts/sign-and-package.sh --adhoc
 ```
 
-### Setting Up an Apple Notary Keychain Profile (`notarytool`)
+### Configuring an Apple Notary Keychain Profile (`notarytool`)
 
-Before running `--notarize --keychain-profile "THIEFTBLOCK_NOTARY"` for the first time, create a stored credential profile in your macOS Keychain:
-
-1. **Generate an App-Specific Password**:
-   - Sign in to [https://account.apple.com](https://account.apple.com).
-   - Navigate to **Sign-In and Security → App-Specific Passwords**.
-   - Click **Generate an app-specific password**, name it (e.g. `ThieftBlock Notary`), and copy the `xxxx-xxxx-xxxx-xxxx` password. *(Regular Apple ID passwords are not accepted by `notarytool`.)*
-
-2. **Store the Profile in Keychain**:
+1. Generate an App-Specific Password at [https://account.apple.com](https://account.apple.com) under **Sign-In and Security → App-Specific Passwords**.
+2. Store credentials in Keychain:
    ```bash
    xcrun notarytool store-credentials "THIEFTBLOCK_NOTARY" \
      --apple-id "your-apple-id@email.com" \
      --team-id "74K56878JF"
    ```
-   Paste the `xxxx-xxxx-xxxx-xxxx` App-Specific Password when prompted. `notarytool` validates it with Apple and stores `"THIEFTBLOCK_NOTARY"` in your login Keychain.
-
-   *(Alternative using an App Store Connect API `.p8` key instead of an Apple ID password:)*
+   Or with an App Store Connect API `.p8` key:
    ```bash
    xcrun notarytool store-credentials "THIEFTBLOCK_NOTARY" \
      --key /path/to/AuthKey_XXXXXXXXXX.p8 \
      --key-id "XXXXXXXXXX" \
      --issuer "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
    ```
-
-3. **Build, Sign, Notarize & Staple**:
+3. Build, sign, notarize, and staple:
    ```bash
    ./scripts/sign-and-package.sh --notarize --keychain-profile "THIEFTBLOCK_NOTARY"
    ```
-   This signs the Universal `.app` and `.dmg`, submits the `.dmg` to Apple's Notary Service, waits for approval, and staples the ticket onto both `dist/ThieftBlock-<VERSION>-macOS.dmg` and `dist/ThieftBlock.app`.
 
-### Versioning & CI/CD Integration
+### Versioning & CI/CD
 
-`Info.plist` expands `$(MARKETING_VERSION)` and `$(CURRENT_PROJECT_VERSION)` directly from Xcode build settings, managed via `./scripts/bump-version.sh`:
-
-```bash
-./scripts/bump-version.sh --show                 # Show current version & build (e.g. 1.0.0 (build 1))
-./scripts/bump-version.sh patch                  # 1.0.0 -> 1.0.1 (and increments build number)
-./scripts/bump-version.sh minor                  # 1.0.0 -> 1.1.0 (and increments build number)
-./scripts/bump-version.sh major                  # 1.0.0 -> 2.0.0 (and increments build number)
-./scripts/bump-version.sh 1.2.0 --build 42       # Set explicit version and build number
-./scripts/bump-version.sh patch --commit --tag   # Bump, commit, and create annotated vX.Y.Z git tag
-```
-
-For ephemeral CI/CD builds (without modifying tracked files), pass `--version` / `--build-number` (or `APP_VERSION` / `BUILD_NUMBER` env vars) to `sign-and-package.sh`:
+`Info.plist` reads `$(MARKETING_VERSION)` and `$(CURRENT_PROJECT_VERSION)` from Xcode settings, managed with [`scripts/bump-version.sh`](scripts/bump-version.sh):
 
 ```bash
-./scripts/sign-and-package.sh --version 1.1.0 --build-number 104 --notarize --keychain-profile "THIEFTBLOCK_NOTARY"
+./scripts/bump-version.sh --show                 # Show current version and build
+./scripts/bump-version.sh patch                  # Increment patch and build number
+./scripts/bump-version.sh minor                  # Increment minor and build number
+./scripts/bump-version.sh major                  # Increment major and build number
+./scripts/bump-version.sh 1.3.0 --build 20       # Set explicit version and build
+./scripts/bump-version.sh patch --commit --tag   # Bump, commit, and create annotated vX.Y.Z tag
 ```
 
-In GitHub Actions (`.github/workflows/macos-ci.yml`), builds run exclusively when pushing a semantic version tag (`vX.Y.Z`, e.g. `git push origin v1.1.0`), automatically stamping the tag's version + `github.run_number` and publishing a GitHub Release with `.dmg`, `.zip`, `thieftblock-latest.json`, and `SHA256SUMS.txt`.
-
-### Automatic Updates (`https://saturn.onefellow.com/d/thieftblock-latest.json`)
-
-`./scripts/sign-and-package.sh` automatically generates `dist/thieftblock-latest.json` alongside `dist/ThieftBlock-<VERSION>-macOS.dmg` (computed **after** notarization & stapling so the SHA-256 and byte size match the final stapled `.dmg`):
-
+For ephemeral builds without modifying tracked files:
 ```bash
-# Publish a new release:
-./scripts/bump-version.sh patch
-./scripts/sign-and-package.sh --notarize --keychain-profile "THIEFTBLOCK_NOTARY" --release-notes "Security & monitoring improvements."
-# Upload both dist/ThieftBlock-<VERSION>-macOS.dmg and dist/thieftblock-latest.json to https://saturn.onefellow.com/d/
+./scripts/sign-and-package.sh --version 1.3.0 --build-number 20 --notarize --keychain-profile "THIEFTBLOCK_NOTARY"
 ```
 
-ThieftBlock checks `https://saturn.onefellow.com/d/thieftblock-latest.json` periodically (every 6 hours, or on demand via **Rules & Engine → Check Now** / menu bar **Check for Updates…**) and enforces 6 security gates before applying an update:
-1. **Pinned HTTPS Origin & Redirect Blocking**: Rejects plaintext HTTP and blocks HTTP redirects outside `saturn.onefellow.com`.
-2. **Strict Anti-Downgrade Gate**: Only installs versions strictly newer than the running semantic version / build number and compatible with the host macOS version.
-3. **Owner-Only `0700` Staging**: Stages inside `~/Library/Application Support/ThieftBlock/Updates/` (`0700`, verified via `lstat` against symlinks/group/world writes — never `/tmp`).
-4. **Pre-Mount SHA-256 & Size Verification**: Verifies exact `CryptoKit.SHA256` and `sizeBytes` on the downloaded `.dmg` before mounting read-only (`-readonly -nobrowse -noautoopen`) and copying `ThieftBlock.app` into private `0700` storage.
-5. **Cryptographic Apple Developer ID Pinning (`SecRequirement`)**: Enforces `anchor apple generic`, bundle ID `pro.thieftblock.macos`, Apple Developer ID Application OIDs, and Team ID **`74K56878JF`** (`kSecCSCheckAllArchitectures | kSecCSCheckNestedCode | kSecCSStrictValidate`), plus `Info.plist` anti-replay version matching.
-6. **Pending-Alert Safety & Atomic Rollback Swap**: Defers automatic restart while any suspicious process is held awaiting user review, then swaps atomically with automatic backup rollback.
+GitHub Actions (`.github/workflows/macos-ci.yml`) runs on semantic version tags (`vX.Y.Z`), runs the test suite, builds an ad-hoc verification package, and publishes release assets.
+
+### Signed Updates (`https://saturn.onefellow.com/d/thieftblock-latest.json`)
+
+ThieftBlock checks `https://saturn.onefellow.com/d/thieftblock-latest.json` every 6 hours (or manually via **Rules & Engine → Check Now** / menu bar **Check for Updates…**):
+
+1. **Pinned HTTPS Origin**: Rejects HTTP and cancels redirects outside `saturn.onefellow.com`.
+2. **Anti-Downgrade & OS Check**: Accepts only versions strictly newer than the running version/build and compatible with the host macOS version.
+3. **Owner-Only `0700` Staging**: Stages downloads under `~/Library/Application Support/ThieftBlock/Updates/` verified via `lstat` (non-symlink, owned by current UID, mode `0700`).
+4. **Pre-Mount Integrity Check**: Verifies exact `SHA-256` and `sizeBytes` before mounting the `.dmg` read-only (`-readonly -nobrowse -noautoopen`) and copying `ThieftBlock.app` into `0700` storage.
+5. **Developer ID Signature Pinning**: Verifies `SecStaticCodeCheckValidityWithErrors` (`kSecCSCheckAllArchitectures | kSecCSCheckNestedCode | kSecCSStrictValidate`) against `anchor apple generic`, bundle ID `pro.thieftblock.macos`, Developer ID Application OIDs, Team ID `74K56878JF`, and `Info.plist` version matching.
+6. **User-Confirmed In-Place Swap & Relaunch**: Verified updates stop at **Ready to Install** and never quit automatically. When the user clicks **Install & Restart**, ThieftBlock disarms monitoring, resolves Gatekeeper App Translocation if present, swaps the bundle atomically in-process with automatic rollback on failure, re-registers via `LSRegisterURL`, and launches the updated instance in a new `launchd` job before exiting.
 
 ## Project Layout
 
 ```text
 ThieftBlock/
-├── App/               # LSUIElement tray lifecycle, MenuBarController, FloatingAlertPanelController
-├── Assets.xcassets/   # macOS squircle AppIcon.appiconset (16pt–512pt @1x/@2x)
+├── App/               # LSUIElement lifecycle, MenuBarController, FloatingAlertPanelController
+├── Assets.xcassets/   # AppIcon.appiconset (16pt–512pt @1x/@2x)
 ├── Models/            # ProtectedVault, ProcessInfoRecord, AccessEvent, TrustRule, AppIdentityReport, Localization
 ├── Security/          # PolicyEngine, ExfiltrationHeuristicEngine, CommandPayloadAnalyzer, FileAccessMonitor,
 │                      # ProcessLifecycleMonitor, EndpointSecurityBridge, ProcessInterceptor, AutoUpdateManager
-└── Views/             # SwiftUI dark-glass TrayPopoverView, ControlCenterView, LiveAccessLogView, etc.
-ThieftBlockTests/      # XCTest suite covering policy, heuristics, SSH_AUTH_SOCK, SIGSTOP preemption & auto-update
-scripts/               # Developer ID code-signing, DMG/ZIP packaging, notarization, and bump-version.sh
+└── Views/             # SwiftUI TrayPopoverView, ControlCenterView, LiveAccessLogView, VaultsView,
+                       # HardeningAndIdentityView, RulesAndSettingsView, CriticalAlertCardView
+ThieftBlockTests/      # 61 XCTest unit and live SIGSTOP interception tests
+scripts/               # sign-and-package.sh (Developer ID signing, notarization, manifest, site sync), bump-version.sh
+site/                  # Static bilingual (EN/PL) single-page website (index.html, styles.css, app.js, assets/)
+docs/                  # Security review notes and icon assets
 ```
 
 ## License
