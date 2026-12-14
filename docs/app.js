@@ -15,7 +15,7 @@
       "hero.title": "Stop infostealers before they read a single secret.",
       "hero.subtitle":
         "On macOS, any rogue script, compromised npm package, or infostealer running under your user account can silently read your SSH keys, cloud credentials, browser cookies, and password vaults. ThieftBlock sits silently in your menu bar and freezes unauthorized readers with POSIX <code>SIGSTOP</code> before bytes leave disk.",
-      "hero.downloadCta": "Download for macOS (v1.3.0 DMG)",
+      "hero.downloadCta": "Download for macOS (v1.3.1 DMG)",
       "hero.githubCta": "View Source on GitHub",
       "hero.trustFree": "100% Free & Open Source (MIT)",
       "hero.trustSigned": "Apple Developer ID Signed",
@@ -108,13 +108,13 @@
       "cta.title": "Security you can inspect, audit, and own.",
       "cta.desc":
         "ThieftBlock is completely free of charge — no subscriptions, no accounts, no telemetry, and no closed-source black boxes. Download the signed Universal macOS installer or build it directly from source on GitHub.",
-      "cta.downloadBtn": "Download ThieftBlock-1.3.0-macOS.dmg",
+      "cta.downloadBtn": "Download ThieftBlock-1.3.1-macOS.dmg",
       "cta.sourceBtn": "github.com/kolargol/ThieftBlock",
       "cta.metaReqs": "Requires macOS 14.0+ (Sonoma / Sequoia / Tahoe) · Universal arm64 & x86_64",
       "cta.metaUpdate": "Signed & SHA-256 verified updates (always waits for your click)",
 
       "footer.copy": "Free & Open-Source macOS Secrets Guard (MIT License)",
-      "footer.download": "Download v1.3.0",
+      "footer.download": "Download v1.3.1",
       "footer.github": "GitHub",
       "footer.security": "Security Policy",
       "footer.license": "MIT License"
@@ -134,7 +134,7 @@
       "hero.title": "Zatrzymaj infostealery zanim odczytają choć jeden sekret.",
       "hero.subtitle":
         "Na macOS każdy złośliwy skrypt, skompromitowana paczka npm czy infostealer uruchomiony na Twoim koncie może po cichu odczytać klucze SSH, poświadczenia chmury, ciasteczka przeglądarek i sejfy haseł. ThieftBlock działa dyskretnie w pasku menu i natychmiast zamraża nieautoryzowane procesy sygnałem POSIX <code>SIGSTOP</code> zanim dane opuszczą dysk.",
-      "hero.downloadCta": "Pobierz dla macOS (v1.3.0 DMG)",
+      "hero.downloadCta": "Pobierz dla macOS (v1.3.1 DMG)",
       "hero.githubCta": "Zobacz kod na GitHub",
       "hero.trustFree": "100% darmowe i Open Source (MIT)",
       "hero.trustSigned": "Podpisane Apple Developer ID",
@@ -227,13 +227,13 @@
       "cta.title": "Bezpieczeństwo, które możesz sprawdzić, przejrzeć i kontrolować.",
       "cta.desc":
         "ThieftBlock jest całkowicie darmowy — bez abonamentów, bez kont, bez telemetrii i bez zamkniętego kodu. Pobierz podpisany uniwersalny instalator macOS lub zbuduj aplikację samodzielnie ze źródeł na GitHub.",
-      "cta.downloadBtn": "Pobierz ThieftBlock-1.3.0-macOS.dmg",
+      "cta.downloadBtn": "Pobierz ThieftBlock-1.3.1-macOS.dmg",
       "cta.sourceBtn": "github.com/kolargol/ThieftBlock",
       "cta.metaReqs": "Wymaga macOS 14.0+ (Sonoma / Sequoia / Tahoe) · Uniwersalny arm64 i x86_64",
       "cta.metaUpdate": "Podpisane aktualizacje z weryfikacją SHA-256 (zawsze czekają na Twoje kliknięcie)",
 
       "footer.copy": "Darmowy i otwartoźródłowy strażnik sekretów macOS (Licencja MIT)",
-      "footer.download": "Pobierz v1.3.0",
+      "footer.download": "Pobierz v1.3.1",
       "footer.github": "GitHub",
       "footer.security": "Polityka bezpieczeństwa",
       "footer.license": "Licencja MIT"
