@@ -123,6 +123,12 @@ final class CredentialHardenerTests: XCTestCase {
         let rescanned = hardener.scanPersistenceEntries(homeDirectory: tempHome.path, baselineHashes: baseline)
         let changedInTempHome = rescanned.filter { $0.path.hasPrefix(tempHome.path) && $0.isNewlyAddedOrChanged }
         XCTAssertEqual(changedInTempHome.count, 2, "Both modified .zshrc and newly added LaunchAgent must be flagged.")
+        XCTAssertTrue(
+            rescanned.first?.isNewlyAddedOrChanged == true,
+            "Modified/new persistence entries must always sort to the top so they are never hidden behind unchanged LaunchAgents."
+        )
+        XCTAssertEqual(changedInTempHome.first(where: { $0.path == rogueAgent.path })?.isNewlyAdded, true)
+        XCTAssertEqual(changedInTempHome.first(where: { $0.path == zshrc.path })?.isNewlyAdded, false)
     }
 
     func testHardenPermissionsNeverFollowsSymlinkOutsideVaultAndPreservesOwnerExecBit() throws {

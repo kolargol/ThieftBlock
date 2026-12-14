@@ -241,11 +241,18 @@ if [[ -d "${STAGE_APP}/Contents/Frameworks" ]]; then
   done < <(find "${STAGE_APP}/Contents/Frameworks" \( -name "*.dylib" -o -name "*.framework" \) -print0)
 fi
 
-if ! /usr/bin/codesign "${CODESIGN_ARGS[@]}" --entitlements "${ENTITLEMENTS}" "${STAGE_APP}"; then
+# Pin an explicit, canonical Designated Requirement on Developer ID builds so macOS `tccd`
+# preserves Full Disk Access (`SystemPolicyAllFiles`) across app updates and certificate renewals.
+APP_DESIGNATED_REQ_ARGS=()
+if [[ "${SIGN_MODE}" == "developer-id" && "${SIGN_IDENTITY}" != "-" ]]; then
+  APP_DESIGNATED_REQ_ARGS=(--requirements "=designated => identifier \"pro.thieftblock.macos\" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = \"${TEAM_ID}\"")
+fi
+
+if ! /usr/bin/codesign "${CODESIGN_ARGS[@]}" ${APP_DESIGNATED_REQ_ARGS[@]+"${APP_DESIGNATED_REQ_ARGS[@]}"} --entitlements "${ENTITLEMENTS}" "${STAGE_APP}"; then
   if [[ "${USE_TIMESTAMP}" -eq 1 && "${SIGN_IDENTITY}" != "-" ]]; then
     echo "    Warning: RFC-3161 timestamp server unreachable; signing with --timestamp=none..."
     CODESIGN_ARGS=(--force --sign "${SIGN_IDENTITY}" --options runtime --timestamp=none)
-    /usr/bin/codesign "${CODESIGN_ARGS[@]}" --entitlements "${ENTITLEMENTS}" "${STAGE_APP}"
+    /usr/bin/codesign "${CODESIGN_ARGS[@]}" ${APP_DESIGNATED_REQ_ARGS[@]+"${APP_DESIGNATED_REQ_ARGS[@]}"} --entitlements "${ENTITLEMENTS}" "${STAGE_APP}"
   else
     exit 1
   fi

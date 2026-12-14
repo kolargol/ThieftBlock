@@ -91,16 +91,23 @@ public final class AutoStartManager: @unchecked Sendable {
     }
 
     /// Keeps the LaunchAgent `ProgramArguments` path synchronized if the user moves `ThieftBlock.app` (e.g. to `/Applications`).
+    /// Returns `true` when the plist was updated on disk so Persistence Watch can synchronize its baseline hash.
+    @discardableResult
     public func refreshExecutablePathIfNeeded(
         executablePath: String? = Bundle.main.executablePath,
         homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
-    ) {
+    ) -> Bool {
         guard isEnabled(homeDirectory: homeDirectory),
               let currentExec = executablePath,
               !currentExec.isEmpty,
               registeredExecutablePath(homeDirectory: homeDirectory) != currentExec else {
-            return
+            return false
         }
-        try? setEnabled(true, executablePath: currentExec, homeDirectory: homeDirectory)
+        do {
+            try setEnabled(true, executablePath: currentExec, homeDirectory: homeDirectory)
+            return true
+        } catch {
+            return false
+        }
     }
 }

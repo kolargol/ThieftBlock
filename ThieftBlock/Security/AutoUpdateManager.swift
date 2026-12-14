@@ -960,7 +960,16 @@ public final class AutoUpdateManager: @unchecked Sendable {
             throw error
         }
 
-        // Step 3: In-process atomic APFS rename (`target -> backup`, `new -> target`) with automatic rollback on error.
+        // Step 3: Disarm active monitors & close TCC-watched O_EVTONLY FDs BEFORE mutating `targetStandardURL` on disk.
+        // This prevents the running old process (CDHash_1) from triggering TCC checks while on-disk static code holds CDHash_2
+        // (`errSecCSStaticCodeChanged` / `-67061`, which can invalidate `tccd`'s Full Disk Access session cache).
+        if let prepareForRelaunch {
+            await MainActor.run {
+                prepareForRelaunch()
+            }
+        }
+
+        // Step 4: In-process atomic APFS rename (`target -> backup`, `new -> target`) with automatic rollback on error.
         // Unlike Windows, macOS/APFS allows renaming the running `.app` directory bundle while its Mach-O vnode stays mapped,
         // preventing silent post-exit failures on macOS Tahoe.
         let hadExistingTarget = fm.fileExists(atPath: targetStandardURL.path)
@@ -984,7 +993,7 @@ public final class AutoUpdateManager: @unchecked Sendable {
             throw Self.classifyBundleWriteError(error, targetPath: targetStandardURL.path, parentDir: parentDirURL.path)
         }
 
-        // Step 4: Clean up backup & staging session directory now that `targetStandardURL` holds the verified update
+        // Step 5: Clean up backup & staging session directory now that `targetStandardURL` holds the verified update
         try? fm.removeItem(at: adjacentBackupAppURL)
         Self.stripQuarantineRecursively(atPath: targetStandardURL.path)
         let sessionDirURL = stagedAppURL.deletingLastPathComponent().deletingLastPathComponent()
@@ -992,15 +1001,8 @@ public final class AutoUpdateManager: @unchecked Sendable {
             try? fm.removeItem(at: sessionDirURL)
         }
 
-        // Step 5: Refresh LaunchServices registration so macOS Tahoe immediately sees the new CFBundleVersion
+        // Step 6: Refresh LaunchServices registration so macOS Tahoe immediately sees the new CFBundleVersion
         _ = LSRegisterURL(targetStandardURL as CFURL, true)
-
-        // Step 6: Disarm active monitors & release O_EVTONLY FDs BEFORE spawning the replacement instance
-        if let prepareForRelaunch {
-            await MainActor.run {
-                prepareForRelaunch()
-            }
-        }
 
         // Step 7: Launch the updated `.app` in a fresh independent launchd / runningboardd application job
         if let relaunchHandler {

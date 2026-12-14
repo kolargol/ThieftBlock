@@ -377,7 +377,16 @@ public final class CredentialHardener: @unchecked Sendable {
             }
         }
 
-        return entries
+        // Always surface modified / newly added entries at the very top so they are never hidden below unchanged LaunchAgents
+        return entries.sorted { lhs, rhs in
+            if lhs.isNewlyAddedOrChanged != rhs.isNewlyAddedOrChanged {
+                return lhs.isNewlyAddedOrChanged && !rhs.isNewlyAddedOrChanged
+            }
+            if lhs.isNewlyAddedOrChanged && lhs.modifiedAt != rhs.modifiedAt {
+                return lhs.modifiedAt > rhs.modifiedAt
+            }
+            return lhs.path < rhs.path
+        }
     }
 
     private func buildPersistenceEntry(
@@ -389,12 +398,16 @@ public final class CredentialHardener: @unchecked Sendable {
         let attrs = try? FileManager.default.attributesOfItem(atPath: path)
         let mtime = (attrs?[.modificationDate] as? Date) ?? Date()
         let changed: Bool
+        let newlyAdded: Bool
         if baseline.isEmpty {
             changed = false
+            newlyAdded = false
         } else if let oldHash = baseline[path] {
             changed = (oldHash != hash)
+            newlyAdded = false
         } else {
             changed = true
+            newlyAdded = true
         }
         return PersistenceWatchEntry(
             id: path,
@@ -402,7 +415,8 @@ public final class CredentialHardener: @unchecked Sendable {
             path: path,
             sha256: hash,
             modifiedAt: mtime,
-            isNewlyAddedOrChanged: changed
+            isNewlyAddedOrChanged: changed,
+            isNewlyAdded: newlyAdded
         )
     }
 }

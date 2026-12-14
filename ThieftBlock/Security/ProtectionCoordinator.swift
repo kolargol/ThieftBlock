@@ -163,6 +163,7 @@ public final class ProtectionCoordinator: ObservableObject {
     private var autoUpdateTimer: DispatchSourceTimer?
     private var logRetentionTimer: DispatchSourceTimer?
     private var wakeObserver: NSObjectProtocol?
+    private var appActiveObserver: NSObjectProtocol?
     private var isUpdateCheckInFlight: Bool = false
     private let allowBackgroundUpdateSchedule: Bool
 
@@ -220,7 +221,14 @@ public final class ProtectionCoordinator: ObservableObject {
 
         loadConfigurationIfPresent()
         LocalizationManager.shared.setPreference(self.appLanguage)
-        autoStartManager.refreshExecutablePathIfNeeded(homeDirectory: homeDirectory)
+        if autoStartManager.refreshExecutablePathIfNeeded(homeDirectory: homeDirectory),
+           !persistenceBaselineHashes.isEmpty {
+            let plistPath = autoStartManager.launchAgentPlistURL(homeDirectory: homeDirectory).path
+            if let hash = CodeSignatureInspector.sha256Hex(forFileAt: plistPath) {
+                persistenceBaselineHashes[plistPath] = hash
+                persistConfiguration()
+            }
+        }
         syncLaunchAtLoginState()
         syncCanaryState()
         syncSnapshot()
@@ -307,6 +315,10 @@ public final class ProtectionCoordinator: ObservableObject {
         if let obs = wakeObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
             wakeObserver = nil
+        }
+        if let activeObs = appActiveObserver {
+            NotificationCenter.default.removeObserver(activeObs)
+            appActiveObserver = nil
         }
         snapshotBox.clearOwnerLogCooldown()
         monitor.stop()
@@ -961,8 +973,43 @@ public final class ProtectionCoordinator: ObservableObject {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
             wakeObserver = nil
         }
+        if let activeObs = appActiveObserver {
+            NotificationCenter.default.removeObserver(activeObs)
+            appActiveObserver = nil
+        }
 
         guard allowBackgroundUpdateSchedule else { return }
+
+        // Delayed post-launch TCC Full Disk Access re-probe (handles `tccd` / `syspolicyd` evaluation delay right after an update)
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            guard let self else { return }
+            let fda = self.monitor.refreshFullDiskAccessStatus()
+            if fda != self.hasFullDiskAccess {
+                self.hasFullDiskAccess = fda
+                if fda && self.globalMode != .disabled {
+                    self.monitor.updateVaults(self.vaults, homeDirectory: self.homeDirectory, onDetection: self.makeDetectionCallback())
+                }
+            }
+        }
+
+        // Live Full Disk Access sync whenever user switches back from System Settings -> Privacy & Security
+        self.appActiveObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let fda = self.monitor.refreshFullDiskAccessStatus()
+                if fda != self.hasFullDiskAccess {
+                    self.hasFullDiskAccess = fda
+                    if fda && self.globalMode != .disabled {
+                        self.monitor.updateVaults(self.vaults, homeDirectory: self.homeDirectory, onDetection: self.makeDetectionCallback())
+                    }
+                }
+            }
+        }
 
         // Coalesced 30-minute housekeeping sweep + wake-from-sleep sweep (zero idle CPU overhead)
         let timer = DispatchSource.makeTimerSource(queue: .main)
@@ -1419,6 +1466,7 @@ public final class ProtectionCoordinator: ObservableObject {
         relaunchHandler: (@Sendable (URL) async throws -> Void)? = nil,
         terminationHandler: (@MainActor () -> Void)? = nil
     ) async {
+        let wasMonitoringBeforeInstall = (globalMode != .disabled)
         self.lastAutoUpdateError = nil
         self.autoUpdateStatus = .installing(version: manifest.version)
 
@@ -1446,6 +1494,10 @@ public final class ProtectionCoordinator: ObservableObject {
             )
         } catch {
             self.isRestartingForVerifiedUpdate = false
+            if wasMonitoringBeforeInstall && self.allowBackgroundUpdateSchedule {
+                self.startMonitoring()
+                self.configurePeriodicAutoUpdateTimer()
+            }
             let typedErr = error as? AutoUpdateError
             self.lastAutoUpdateError = typedErr
             let msg = typedErr?.localizedMessage(lang: L10n.current) ?? error.localizedDescription

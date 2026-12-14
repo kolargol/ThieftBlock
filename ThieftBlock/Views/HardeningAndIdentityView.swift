@@ -4,6 +4,7 @@ public struct HardeningAndIdentityView: View {
     @ObservedObject var coordinator: ProtectionCoordinator
     @ObservedObject private var l10n = LocalizationManager.shared
     @State private var lastHardenedCount: Int?
+    @State private var showAllPersistenceEntries = false
 
     public init(coordinator: ProtectionCoordinator) {
         self.coordinator = coordinator
@@ -317,10 +318,21 @@ public struct HardeningAndIdentityView: View {
     }
 
     private func persistenceWatchCard(lang: ResolvedLanguage) -> some View {
-        let changedCount = coordinator.persistenceEntries.filter(\.isNewlyAddedOrChanged).count
+        let sortedEntries = coordinator.persistenceEntries.sorted { lhs, rhs in
+            if lhs.isNewlyAddedOrChanged != rhs.isNewlyAddedOrChanged {
+                return lhs.isNewlyAddedOrChanged && !rhs.isNewlyAddedOrChanged
+            }
+            if lhs.isNewlyAddedOrChanged && lhs.modifiedAt != rhs.modifiedAt {
+                return lhs.modifiedAt > rhs.modifiedAt
+            }
+            return lhs.path < rhs.path
+        }
+        let changedCount = sortedEntries.filter(\.isNewlyAddedOrChanged).count
+        let defaultLimit = max(10, changedCount)
+        let visibleEntries = showAllPersistenceEntries ? sortedEntries : Array(sortedEntries.prefix(defaultLimit))
 
         return VStack(alignment: .leading, spacing: 12) {
-            HStack {
+            HStack(spacing: 10) {
                 Label(
                     L10n.tr(
                         "AUTOSTART & PERSISTENCE WATCH (LAUNCHAGENTS & SHELL PROFILES)",
@@ -334,6 +346,24 @@ public struct HardeningAndIdentityView: View {
                     .foregroundStyle(TBTheme.textMuted)
                     .lineLimit(1)
                 Spacer()
+
+                if sortedEntries.count > defaultLimit {
+                    Button(
+                        showAllPersistenceEntries
+                            ? L10n.tr("Show Less", "Pokaż mniej", lang: lang)
+                            : L10n.tr("Show All (\(sortedEntries.count))", "Pokaż wszystkie (\(sortedEntries.count))", lang: lang)
+                    ) {
+                        withAnimation(.snappy(duration: 0.16)) {
+                            showAllPersistenceEntries.toggle()
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(TBTheme.accent)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                }
+
                 if changedCount > 0 {
                     let buttonTitle = lang == .polish
                         ? "Oznacz \(changedCount) \(L10n.polishPlural(changedCount, one: "zmianę", few: "zmiany", many: "zmian")) jako sprawdzone"
@@ -346,7 +376,7 @@ public struct HardeningAndIdentityView: View {
                     .controlSize(.small)
                     .fixedSize(horizontal: true, vertical: false)
                 } else {
-                    let total = coordinator.persistenceEntries.count
+                    let total = sortedEntries.count
                     let statusText = lang == .polish
                         ? "\(total) \(L10n.polishPlural(total, one: "wpis zgodny", few: "wpisy zgodne", many: "wpisów zgodnych")) z bazą"
                         : "\(total) entries match baseline"
@@ -358,7 +388,7 @@ public struct HardeningAndIdentityView: View {
                 }
             }
 
-            ForEach(coordinator.persistenceEntries.prefix(10)) { entry in
+            ForEach(visibleEntries) { entry in
                 HStack(spacing: 10) {
                     Image(systemName: entry.isNewlyAddedOrChanged ? "exclamationmark.triangle.fill" : "checkmark.circle")
                         .foregroundStyle(entry.isNewlyAddedOrChanged ? TBTheme.warning : TBTheme.good)
@@ -370,29 +400,36 @@ public struct HardeningAndIdentityView: View {
                         .lineLimit(1)
                         .frame(width: 175, alignment: .leading)
 
-                    Text(entry.path)
+                    Text((entry.path as NSString).abbreviatingWithTildeInPath)
                         .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(TBTheme.textPrimary)
+                        .foregroundStyle(entry.isNewlyAddedOrChanged ? TBTheme.warning : TBTheme.textPrimary)
                         .lineLimit(1)
                         .truncationMode(.middle)
-
-                    Spacer()
+                        .frame(maxWidth: .infinity, alignment: .leading)
 
                     Text(
                         entry.isNewlyAddedOrChanged
-                            ? L10n.tr("MODIFIED", "ZMIENIONO", lang: lang)
+                            ? (entry.isNewlyAdded
+                                ? L10n.tr("NEW", "NOWY", lang: lang)
+                                : L10n.tr("MODIFIED", "ZMIENIONO", lang: lang))
                             : L10n.tr("CLEAR", "OK", lang: lang)
                     )
                         .font(.system(size: 10, weight: .bold, design: .monospaced))
                         .foregroundStyle(entry.isNewlyAddedOrChanged ? TBTheme.warning : TBTheme.good)
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
+                        .layoutPriority(1)
                 }
-                .padding(.vertical, 3)
+                .padding(.vertical, 4)
+                .padding(.horizontal, 6)
+                .background(
+                    entry.isNewlyAddedOrChanged ? TBTheme.warning.opacity(0.08) : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 6)
+                )
             }
         }
         .padding(18)
-        .tbGlassCard(cornerRadius: 14)
+        .tbGlassCard(cornerRadius: 14, borderTint: changedCount > 0 ? TBTheme.warning.opacity(0.45) : TBTheme.glassBorder)
     }
 
     private func healthColor(_ health: IdentityHealth) -> Color {

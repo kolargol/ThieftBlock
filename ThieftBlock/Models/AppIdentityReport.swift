@@ -90,6 +90,7 @@ public struct PersistenceWatchEntry: Codable, Identifiable, Equatable, Sendable 
     public var sha256: String
     public var modifiedAt: Date
     public var isNewlyAddedOrChanged: Bool
+    public var isNewlyAdded: Bool
 
     public init(
         id: String,
@@ -97,7 +98,8 @@ public struct PersistenceWatchEntry: Codable, Identifiable, Equatable, Sendable 
         path: String,
         sha256: String,
         modifiedAt: Date,
-        isNewlyAddedOrChanged: Bool = false
+        isNewlyAddedOrChanged: Bool = false,
+        isNewlyAdded: Bool = false
     ) {
         self.id = id
         self.locationType = locationType
@@ -105,5 +107,6 @@ public struct PersistenceWatchEntry: Codable, Identifiable, Equatable, Sendable 
         self.sha256 = sha256
         self.modifiedAt = modifiedAt
         self.isNewlyAddedOrChanged = isNewlyAddedOrChanged
+        self.isNewlyAdded = isNewlyAdded
     }
 }
