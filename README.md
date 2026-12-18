@@ -5,7 +5,7 @@
 <h1 align="center">ThieftBlock</h1>
 
 <p align="center">
-  <strong>macOS menu-bar process monitor and access gate for browser vaults, password managers, Keychain, and shell credentials.</strong>
+  <strong>macOS menu-bar monitor for browser vaults, password managers, Keychain, and shell credentials.</strong>
 </p>
 
 <p align="center">
@@ -18,7 +18,9 @@
 
 ---
 
-**ThieftBlock** restricts access to browser credential stores, password manager containers, macOS Keychain, and shell/cloud credential files (`~/.ssh`, `~/.aws`, `~/.s3cfg`, `~/.azure`, `~/.kube`, `~/.gnupg`, registry tokens) to the verified applications and CLI binaries that own them. When an unauthorized user-space process attempts to read a protected path or socket, ThieftBlock suspends the process with POSIX `SIGSTOP`, records the event in the **Access Log**, and waits for an explicit **ALLOW** (`SIGCONT`) or **DENY & KILL** (`SIGKILL`) decision.
+**ThieftBlock** watches for processes accessing protected credentials and checks them against vault owners and your trust rules. In **Armed** mode it attempts to suspend unauthorized processes with `SIGSTOP`. For a held process, choose **ALLOW** (`SIGCONT`) or **DENY & KILL** (`SIGKILL`) in the alert or **Access Log**.
+
+**Protection is best effort.** The shipped app runs in user space. A process can read data before suspension or between scans. Full Disk Access improves visibility but does not enable kernel authorization. A privileged EndpointSecurity extension is [planned, not shipped](SECURITY.md#planned-endpointsecurity-system-extension).
 
 - **Download (signed Universal DMG):** https://saturn.onefellow.com/d/ThieftBlock-1.3.0-macOS.dmg
 - **Source repository:** https://github.com/kolargol/ThieftBlock
@@ -48,11 +50,10 @@
   - **Browsers**: Safari (including Cryptex and AutoFill helpers), Firefox, and Google Chrome (plus Keychain `"Chrome Safe Storage"` access).
   - **Password Managers, Notes, Messages & Keychain**: 1Password, Proton Pass, macOS Keychain (`~/Library/Keychains`, `/Library/Keychains`), Apple Notes (`NoteStore.sqlite`), and macOS Messages (`~/Library/Messages/chat.db`).
   - **Shell, Cloud, Registry & Database Credentials**: `~/.ssh` and active `SSH_AUTH_SOCK` UNIX domain sockets (`ssh-agent`, `gpg-agent --enable-ssh`, 1Password, Secretive), `~/.aws`, `~/.s3cfg`, `~/.terraform.d/credentials.tfrc.json`, `~/.azure`, `~/.kube`, `~/.config/gcloud`, `~/.gnupg` (including `private-keys-v1.d`), `~/.npmrc`, `~/.pypirc`, `~/.netrc`, `~/.git-credentials`, `~/.docker/config.json`, `~/.config/gh/hosts.yml`, `~/.cargo/credentials.toml`, `~/.gem/credentials`, `~/.composer/auth.json`, `~/.pgpass`, `~/.my.cnf`, shell history files (`~/.zsh_history`, `~/.bash_history`), and user-defined custom paths (e.g. `.env`).
-- **Detection & Enforcement Layers (`< 0.2%` Idle CPU)**:
-  - **Apple `EndpointSecurity` (`ES_EVENT_TYPE_AUTH_OPEN`)**: Pre-open kernel authorization hook when signed with Apple's managed EndpointSecurity entitlement; fails closed for unidentified actors in `Armed` and `Strict` modes.
-  - **XNU `kevent64(EVFILT_PROC, NOTE_FORK | NOTE_EXEC)`**: Inspects `fork`/`exec` events and sends `SIGSTOP` before short-lived CLI readers (`cat ~/.ssh/id_ed25519`, `s3cmd ls`, `curl -F @~/.aws/credentials`), inline interpreter arguments (`bash -c`, `python3 -c`, `node -e`), script files, or symlink aliases output file contents.
-  - **APFS Nanosecond `st_atimespec` Sentinel**: Detects shell-builtin redirections (`read < ~/.ssh/id_rsa`) and short-lived binaries reading discrete credential files without spawning a monitored child command.
-  - **`kqueue` (`EVFILT_VNODE` / `O_EVTONLY`) & Syscall-Delta `libproc`**: Monitors open file descriptors (`PROC_PIDFDVNODEPATHINFO`) and UNIX sockets (`PROC_PIDFDSOCKETINFO`) using per-PID syscall deltas to skip idle processes, with SQLite/LevelDB compaction deduplication and `KERN_PROCARGS2` ancestry reconstruction.
+- **Detection & Enforcement Layers**:
+  - **Process events (`EVFILT_PROC`)**: On fork and exec notifications, the monitor checks arguments, scripts and symlinks for protected paths. It can request an early hold for commands such as `cat ~/.ssh/id_ed25519`, but the kernel does not wait for that decision.
+  - **Open descriptors (`libproc`)**: Periodic scans check open files and UNIX sockets, skipping idle processes. VNode notifications (`EVFILT_VNODE`) trigger additional scans on changes such as writes or renames. They do **not** report reads.
+  - **APFS access times**: A timestamp change on a tracked file may indicate a past read. It does not identify the reader, so this signal alone does not trigger suspension or termination.
   - **Activity Log Retention**: Retains events for up to 3 days or a configurable cap (`200`–`2000` events, default `500`), evicting oldest resolved entries while preserving currently held processes. Exported JSON logs redact inline passwords, private key blocks, and common API tokens.
 - **Heuristics & Local Hardening**:
   - **Command & Payload Analysis (`ExfiltrationHeuristicEngine`)**: Decodes Base64 payloads in command arguments, detects decode-to-shell chains (`base64 -d | sh`, `exec(b64decode(...))`), flags credential-discovery scans (`mdfind`, `find`, recursive `grep`/`rg`), and catches CLI secret exporters (`security dump-keychain` / `find-generic-password`, `gpg --export-secret*`, `op read` / `--reveal`, `git credential fill`, `osascript` `with hidden answer` prompts, `ssh-add` / `pbpaste` scraping, and `lldb`/`gcore`/`frida` debugger attaches).

@@ -14,10 +14,8 @@ public enum EndpointSecurityStatus: Equatable, Sendable {
         switch self {
         case .activeKernelAuth:
             return "EndpointSecurity Kernel Auth Active"
-        case .entitlementNotPresent:
-            return "User-Space VNode + libproc Guard Active (ES Entitlement Optional)"
-        case .rootPrivilegesRequired:
-            return "User-Space Guard Active (Run Daemon as Root for ES Auth)"
+        case .entitlementNotPresent, .rootPrivilegesRequired:
+            return "User-space monitoring only. No privileged EndpointSecurity extension."
         case .fullDiskAccessRequired:
             return "Full Disk Access Needed for ES Client"
         case .disabled:
@@ -32,10 +30,8 @@ public enum EndpointSecurityStatus: Equatable, Sendable {
         switch self {
         case .activeKernelAuth:
             return "Autoryzacja jądra EndpointSecurity aktywna"
-        case .entitlementNotPresent:
-            return "Ochrona VNode + libproc aktywna (uprawnienie ES opcjonalne)"
-        case .rootPrivilegesRequired:
-            return "Ochrona przestrzeni użytkownika aktywna (ES Auth wymaga root)"
+        case .entitlementNotPresent, .rootPrivilegesRequired:
+            return "Tylko nadzór w przestrzeni użytkownika. Brak uprzywilejowanego rozszerzenia EndpointSecurity."
         case .fullDiskAccessRequired:
             return "Klient ES wymaga Pełnego dostępu do dysku"
         case .disabled:
@@ -50,11 +46,8 @@ public enum EndpointSecurityStatus: Equatable, Sendable {
     }
 }
 
-/// Integrates directly with macOS `EndpointSecurity.framework` (`ES_EVENT_TYPE_AUTH_OPEN`).
-/// When signed with Apple's `com.apple.developer.endpoint-security.client` entitlement and run as root,
-/// this intercepts and denies unauthorized `open()` syscalls in-kernel before a file descriptor is returned.
-/// When running as a standard user tray app without Apple's restricted kernel entitlement, it cleanly reports
-/// status so `FileAccessMonitor` runs its user-space VNode/FSEvents + `libproc` + `SIGSTOP` engine.
+/// Prototype only. The shipped menu-bar app lacks the entitlement and privileges for `AUTH_OPEN`.
+/// Synchronous actor inspection must move off the authorization path before privileged deployment.
 public final class EndpointSecurityBridge: @unchecked Sendable {
     public typealias AuthOpenHandler = @Sendable (_ auditToken: audit_token_t, _ path: String) -> Bool
 

@@ -9,11 +9,11 @@
 
 ## Threat Model & Scope
 
-ThieftBlock is a local file-, socket-, and process-level credential monitor and access gate for macOS.
+ThieftBlock is a user-space credential monitor for macOS. The shipped app has neither the managed `com.apple.developer.endpoint-security.client` entitlement nor a privileged system extension. It cannot deny an open before the kernel returns a file descriptor. The in-process EndpointSecurity bridge is a prototype, not a fail-closed protection layer.
 
 ### What ThieftBlock Defends Against
 - **User-space credential harvesters and rogue scripts**: Detects and suspends (`SIGSTOP`) unauthorized binaries, scripts, package-manager hooks (`npm`/`pip`/`brew`/`cargo`), and CLI agents attempting to read browser stores (Safari, Chrome, Firefox), password manager vaults (1Password, Proton Pass), macOS Keychain, Apple Notes, Messages (`chat.db`), or shell/cloud credentials (`~/.ssh`, `SSH_AUTH_SOCK`, `~/.aws`, `~/.s3cfg`, `~/.azure`, `~/.kube`, `~/.gnupg`, `~/.npmrc`, `~/.netrc`, `~/.git-credentials`, custom paths).
-- **Short-lived CLI reads & obfuscated payloads**: Uses XNU `EVFILT_PROC` (`NOTE_FORK | NOTE_EXEC`) pre-exec freezing, APFS `st_atimespec` tracking, script-body inspection, symlink/hardlink checks, and Base64 payload decoding to catch commands such as `cat ~/.ssh/id_ed25519`, `security dump-keychain`, `security find-generic-password`, `gpg --export-secret*`, `op read`, `git credential fill`, and `osascript` hidden-answer password prompts.
+- **Short-lived CLI reads & obfuscated payloads**: On `EVFILT_PROC` fork and exec notifications, the monitor checks command arguments, script bodies, symlink targets and Base64 payloads. It can request an early hold for commands such as `cat ~/.ssh/id_ed25519` or `security find-generic-password`.
 - **Process impersonation & runtime injection**: Verifies live `Security.framework` code signatures (`SecCodeCopyGuestWithAttributes`), Apple platform binary provenance, vendor Team IDs, and trusted CLI installation directories. Flags `DYLD_INSERT_LIBRARIES`, `ELECTRON_RUN_AS_NODE`, `--remote-debugging-port`, `SSLKEYLOGFILE`, untrusted `PYTHONPATH`/`NODE_OPTIONS`/`GIT_ASKPASS`/`SSH_ASKPASS` hooks, and debugger attaches (`lldb`, `gcore`, `frida`).
 - **Update supply-chain tampering**: Enforces HTTPS host pinning (`saturn.onefellow.com`), redirect blocking, strict semantic-version/build anti-downgrade checks, `0700` `lstat`-verified staging, pre-mount SHA-256 and byte-size checks, strict `SecRequirement` Developer ID Team `74K56878JF` verification (`kSecCSCheckAllArchitectures | kSecCSCheckNestedCode | kSecCSStrictValidate`), `Info.plist` anti-replay matching, and explicit user confirmation before installation.
 
@@ -24,16 +24,25 @@ ThieftBlock is a local file-, socket-, and process-level credential monitor and 
 - While a decision is pending, a watchdog checks held processes about every 250 ms. If the original process is running or sleeping again, it rechecks birth time and executable safety before sending `SIGKILL` and alerting. This cannot prevent activity between checks or protect a stopped or killed monitor.
 - `~/Library/Application Support/ThieftBlock/Config/` is a vault separate from update staging. On first use, the app trusts an existing legacy `config.json` in the parent directory once, migrates it, and stores a random HMAC-SHA256 key in the login Keychain. Subsequent launches verify the signed payload before applying any settings. Missing or invalid signed settings or an inaccessible key leave armed defaults and no user rules, with a Control Center warning and saving disabled. Restore the matching signed file and Keychain item, then restart. Integrity protection does not prevent rollback to an older authenticated file or an attack with access to the key.
 - **Trust rule pinning**: User allow/deny rules bind executable path, bundle ID, and Team ID; `Allow Once` is restricted to the specific held PID or a single-use 30-second window.
-- **EndpointSecurity fail-closed policy**: When running with Apple's `EndpointSecurity` entitlement, protected opens from unidentified or already-exited actors are denied in `Armed` and `Strict` modes.
 - **Signal safety**: Critical system PIDs (`PID <= 1`, `launchd`, `WindowServer`, `tccd`, `securityd`, `loginwindow`, etc.) are never signaled, and signal delivery outcomes are checked.
 - **Symlink-safe hardening**: Permission hardening (`0700`/`0600`) and BSD `UF_IMMUTABLE` (`chflags uchg`) operations open paths with `O_SYMLINK` and operate via `fstat`/`fchmod`/`fchflags` to avoid symlink-following attacks.
 - **Log export redaction**: `exportAccessLogJSON()` redacts inline password flags, private key blocks, and common API token formats (`AKIA...`, `ghp_...`, `sk-...`, `xox...`) from exported process arguments.
 
 ### Limitations (What ThieftBlock Cannot Stop Alone)
-- **Root or kernel-level malware**: A `root` process can bypass or terminate user-space monitoring unless ThieftBlock is deployed as a privileged `EndpointSecurity` daemon signed with Apple's managed `com.apple.developer.endpoint-security.client` entitlement.
-- **User-space `SIGSTOP` timing boundary**: Without the kernel `EndpointSecurity` entitlement, a compiled binary that opens, reads, and transmits a file faster than `EVFILT_PROC` delivery can still race user-space suspension; APFS `atime` and `VNode` layers provide detection in those cases rather than guaranteed pre-read prevention.
+- **Monitor tampering**: A process running as the same user can stop or kill the app, unload its LaunchAgent or resume a held process. Root and kernel-level attackers are outside the threat model.
+- **Timing**: Fork and exec notifications do not block execution. A fast reader may finish before `SIGSTOP`. Processes missed at launch may run until the next watcher resync (nominally 400 ms). A long-running process can open, read and close a file between descriptor scans (nominally 900 ms). Neither interval is a hard deadline.
+- **Read visibility**: `EVFILT_VNODE` reports file changes, not reads. It schedules extra scans. APFS access times may not change on every read and cannot establish which process read a file.
 - **Malicious browser extensions**: Extensions run inside the signed browser process tree and inherit the browser's authorized owner identity.
 - **Network exfiltration & phishing websites**: ThieftBlock monitors local credential access; it is not a network firewall or browser phishing filter.
+
+### Planned EndpointSecurity System Extension
+
+This design is future work. Do not run the menu-bar app as root. Adding an entitlement alone would still leave synchronous signature and ancestry inspection on the prototype's authorization path.
+
+1. **Deployment and isolation**: Obtain Apple's managed entitlement and ship a separately signed, privileged system extension. Require macOS activation approval and Full Disk Access. Keep UI and prompts in the unprivileged app. Authenticate XPC peers by audit token and signing requirement, validate policy updates and keep the last accepted policy in extension-owned storage.
+2. **Prepare decisions**: Use `NOTIFY_EXEC` to populate a bounded identity cache keyed by process generation (audit token), executable identity and policy version. Invalidate on exec, exit and policy changes. Perform expensive signature and ancestry checks outside authorization callbacks. Publish immutable snapshots of vault paths, modes and rules.
+3. **Authorize opens**: For `AUTH_OPEN`, match the target and requested flags against the snapshot. Respond exactly once with `es_respond_flags_result` before the message deadline, reserving a safety margin. Never wait for disk I/O, UI, XPC or signature inspection. For a protected path in Armed or Strict mode, deny unknown identities, cache misses and unresolved decisions; allow unrelated, disabled and watch-only opens. Do not cache temporary grants in the kernel. In Armed mode, prompt asynchronously after denial and let the user authorize a retry.
+4. **Failure and rollout**: Report missing permissions, subscription failures and disconnects as degraded user-space protection, never as kernel enforcement. Test cache invalidation, PID reuse, missing or truncated paths, recursion, app disconnects and extension restart. Measure callback latency against each deadline under load and verify short-lived and long-running readers with live tests before enabling enforcement. `AUTH_OPEN` alone does not revoke existing descriptors or prevent reads through inherited ones.
 
 ## Reporting a Vulnerability
 

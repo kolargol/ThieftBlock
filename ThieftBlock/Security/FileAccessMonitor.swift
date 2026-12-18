@@ -3,11 +3,8 @@ import Darwin
 import Foundation
 import OSLog
 
-/// Multi-layered macOS real-time secrets & vault access monitor:
-/// 1. Apple `EndpointSecurity` kernel pre-open authorization (`ES_EVENT_TYPE_AUTH_OPEN`) when entitled.
-/// 2. XNU `kevent64(EVFILT_PROC, NOTE_FORK | NOTE_EXEC)` real-time shell/script command & symlink interceptor + APFS nanosecond `atime` sentinel.
-/// 3. `kqueue` VNode watchers (`EVFILT_VNODE` via `DispatchSourceFileSystemObject` with `O_EVTONLY`) on vault directories & secret files.
-/// 4. High-efficiency `libproc` process FD table (`PROC_PIDFDVNODEPATHINFO`) + `KERN_PROCARGS2` CLI scraper scanner.
+/// User-space monitoring combines fork/exec notifications, APFS access-time hints and periodic `libproc` scans.
+/// VNode changes schedule additional scans; `EVFILT_VNODE` does not report reads.
 public final class FileAccessMonitor: @unchecked Sendable {
     public typealias DetectionCallback = @Sendable (
         _ actor: ProcessInfoRecord,
@@ -106,7 +103,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
             self.hasFullDiskAccess = Self.probeFullDiskAccess(homeDirectory: homeDirectory)
             self.updateWatchedPathsLocked(vaults: vaults, homeDirectory: homeDirectory, onDetection: onDetection)
 
-            // 1. Attempt EndpointSecurity kernel pre-open hook (generation-bound audit_token_t + fail-closed unknown actor policy)
+            // The shipped app cannot activate the prototype EndpointSecurity client.
             self.endpointSecurityStatus = self.esBridge.start { [weak self] auditToken, path in
                 guard let self else { return true }
                 guard self.matchesWatchedPrefix(path) else { return true }

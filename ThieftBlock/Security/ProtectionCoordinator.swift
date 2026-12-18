@@ -391,8 +391,7 @@ public final class ProtectionCoordinator: ObservableObject {
 
             let now = Date()
 
-            // A. Hot-path (<5 µs) vault-path target check FIRST so fast CLI readers (`cat ~/.ssh/id_ed25519`) freeze
-            //    with SIGSTOP before executing a single read()/write(stdout) syscall!
+            // Check vault targets first to minimize the race between exec and SIGSTOP.
             for path in matchedVaultPaths {
                 guard let vault = engine.matchingVault(
                     forPath: path,

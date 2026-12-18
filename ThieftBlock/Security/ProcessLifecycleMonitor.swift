@@ -4,12 +4,10 @@ import Foundation
 /// Real-time XNU `kevent64(EVFILT_PROC, NOTE_FORK | NOTE_EXEC | NOTE_EXIT)` process-tree monitor
 /// paired with an APFS nanosecond `st_atimespec` sentinel for discrete credential files.
 ///
-/// Catches sub-millisecond CLI commands (`cat ~/.ssh/key`, `cd ~/.ssh && cat key`), shell/Python/Node scripts
-/// (`./steal.sh`, `python3 -c ...`), symlink aliases (`cat /tmp/link_to_key`), and zero-fork shell redirections
-/// (`read < ~/.ssh/key`) or string-obfuscated binaries.
+/// Notifications race the target process. Access-time changes can suggest a past read, not identify its actor.
 public final class ProcessLifecycleMonitor: @unchecked Sendable {
     /// Ultra-fast (<30 µs) synchronous pre-check invoked BEFORE `SecStaticCodeCheckValidity` or ancestry walking.
-    /// Returning `true` immediately freezes `pid` with `SIGSTOP` so fast CLI readers (`cat`) cannot output a single byte.
+    /// Returning `true` requests `SIGSTOP`; a fast reader may already have produced output.
     public typealias PreExecFreezeCheck = @Sendable (
         _ pid: Int32,
         _ executablePath: String,
@@ -391,7 +389,7 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         // Hot-core fork->execve micro-handoff:
         // When an interactive shell (zsh/bash/sh) calls fork(), the child executes post-fork setup for ~40-120 µs
         // and then calls execve("/bin/cat", ...). Polling proc_pidpath every 12 µs on our already-awake .userInteractive
-        // thread catches the new executable inside _dyld_start (<15 µs after execve) BEFORE main()/open()/write(stdout)!
+        // thread can catch the new executable during dyld startup, but does not block exec.
         // Skip spin-polling for GUI app bundles / system XPC daemons, which rely on NOTE_EXEC with zero CPU spin.
         let needsShellForkHandoff = isForkEvent && (
             ProcessInterceptor.isInteractiveShellSession(executablePath: fastExecPath, arguments: fastArgs)

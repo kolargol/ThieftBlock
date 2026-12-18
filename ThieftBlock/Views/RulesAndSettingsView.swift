@@ -21,8 +21,8 @@ public struct RulesAndSettingsView: View {
                         .lineLimit(1)
                     Text(
                         L10n.tr(
-                            "Manage trust exceptions, macOS EndpointSecurity / VNode / libproc hooks, language, and tray startup behavior",
-                            "Zarządzaj wyjątkami zaufania, modułami EndpointSecurity / VNode / libproc, językiem interfejsu i autostartem",
+                            "Review protection status and manage trust exceptions, language, and login startup",
+                            "Sprawdź stan ochrony i zarządzaj wyjątkami zaufania, językiem interfejsu i autostartem",
                             lang: lang
                         )
                     )
@@ -62,8 +62,8 @@ public struct RulesAndSettingsView: View {
                 detail: coordinator.endpointSecurityStatus.localizedDisplayTitle(lang: lang),
                 badge: coordinator.endpointSecurityStatus.isKernelBlockingActive
                     ? L10n.tr("KERNEL PRE-OPEN", "BLOKADA JĄDRA", lang: lang)
-                    : L10n.tr("READY", "GOTOWY", lang: lang),
-                tint: coordinator.endpointSecurityStatus.isKernelBlockingActive ? TBTheme.good : TBTheme.accent
+                    : L10n.tr("INACTIVE", "NIEAKTYWNE", lang: lang),
+                tint: coordinator.endpointSecurityStatus.isKernelBlockingActive ? TBTheme.good : TBTheme.textMuted
             )
             Divider().overlay(TBTheme.hairline)
 
@@ -75,8 +75,8 @@ public struct RulesAndSettingsView: View {
                     lang: lang
                 ),
                 detail: L10n.tr(
-                    "Intercepts sub-millisecond shell commands (cat ~/.ssh/key), scripts, symlinks & builtin redirections",
-                    "Przechwytuje submilisekundowe polecenia powłoki (cat ~/.ssh/key), skrypty, dowiązania i przekierowania",
+                    "Checks commands and scripts on fork/exec. Fast reads may finish before suspension.",
+                    "Sprawdza polecenia i skrypty przy fork/exec. Odczyt może zakończyć się przed wstrzymaniem.",
                     lang: lang
                 ),
                 badge: activeOrPausedBadge,
@@ -92,8 +92,8 @@ public struct RulesAndSettingsView: View {
                     lang: lang
                 ),
                 detail: L10n.tr(
-                    "Real-time EVFILT_VNODE watchers + proc_pidfdinfo vnode attribution + security/osascript CLI guard",
-                    "Czujki EVFILT_VNODE w czasie rzeczywistym + atrybucja proc_pidfdinfo + strażnik CLI security/osascript/ssh",
+                    "Scans open files and sockets. VNode changes trigger extra scans, not read notifications.",
+                    "Skanuje otwarte pliki i gniazda. Zmiany VNode wyzwalają dodatkowe skany, nie zgłaszają odczytów.",
                     lang: lang
                 ),
                 badge: activeOrPausedBadge,
@@ -109,12 +109,12 @@ public struct RulesAndSettingsView: View {
                     lang: lang
                 ),
                 detail: L10n.tr(
-                    "Freezes unauthorized user processes immediately on detection until you click ALLOW or DENY",
-                    "Natychmiast zamraża nieautoryzowane procesy po wykryciu do czasu kliknięcia ZEZWÓL lub ODRZUĆ",
+                    "In Armed mode, attempts to hold unauthorized processes for your decision",
+                    "W trybie uzbrojonym próbuje wstrzymać nieautoryzowane procesy do czasu Twojej decyzji",
                     lang: lang
                 ),
-                badge: L10n.tr("ARMED", "UZBROJONY", lang: lang),
-                tint: TBTheme.good
+                badge: coordinator.globalMode.localizedShortLabel(lang: lang).uppercased(),
+                tint: coordinator.globalMode == .disabled ? TBTheme.textMuted : TBTheme.good
             )
             Divider().overlay(TBTheme.hairline)
 
