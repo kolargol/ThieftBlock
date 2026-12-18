@@ -34,7 +34,8 @@ public final class FileAccessMonitor: @unchecked Sendable {
         _ operation: String,
         _ layer: String,
         _ isPreAuthorizedKernelCall: Bool,
-        _ payloadMatch: PayloadTargetMatch?
+        _ payloadMatch: PayloadTargetMatch?,
+        _ initialScan: Bool
     ) -> Bool
 
     private static let logger = Logger(subsystem: "pro.thieftblock.macos", category: "kernel-authorization")
@@ -142,7 +143,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
                     Self.logger.error("Protected open from unidentified PID \(pid): allowed=\(allow)")
                     return allow
                 }
-                return onDetection(actor, path, "opens", "EndpointSecurity", true, nil)
+                return onDetection(actor, path, "opens", "EndpointSecurity", true, nil, false)
             }
 
             // 2. Start real-time XNU EVFILT_PROC fork/exec interceptor & APFS nanosecond atime sentinel
@@ -159,15 +160,16 @@ public final class FileAccessMonitor: @unchecked Sendable {
                                 match.isScriptBodyMatch ? "scripts" : "reads",
                                 "EVFILT_PROC/Exec",
                                 false,
-                                match
+                                match,
+                                false
                             )
                         } else {
                             self?.markCLIEvaluated(actor.pid)
-                            return onDetection(actor, actor.executablePath, "executes", "CLI Guard", false, nil)
+                            return onDetection(actor, actor.executablePath, "executes", "CLI Guard", false, nil, false)
                         }
                     },
                     onAtimeSecretRead: { actor, touchedPath in
-                        _ = onDetection(actor, touchedPath, "reads", "APFS Atime Sentinel", false, nil)
+                        _ = onDetection(actor, touchedPath, "reads", "APFS Atime Sentinel", false, nil, false)
                     }
                 )
             }
@@ -409,6 +411,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
         let selfPID = getpid()
         let currentlyHeldPIDs = ProcessInterceptor.shared.currentlyHeldPIDs()
         let kernelBlocking = endpointSecurityStatus.isKernelBlockingActive
+        let initialScan = healthLock.withLock { health.lastScan == nil }
         let cPrefixes = watchedCPrefixes
         var currentScanOpenFiles: Set<String> = []
 
@@ -494,10 +497,11 @@ public final class FileAccessMonitor: @unchecked Sendable {
                         _ = onDetection(
                             actor,
                             normPath,
-                            isAgentSock ? "connects" : "reads",
+                            isAgentSock ? "connects" : "open file observed",
                             isAgentSock ? "UNIX Socket/libproc" : "VNode/libproc",
                             false,
-                            nil
+                            nil,
+                            initialScan
                         )
                     }
                 }
@@ -520,7 +524,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
                         inspectedActor = processInspector.inspectProcess(pid: pid)
                     }
                     if let actor = inspectedActor {
-                        _ = onDetection(actor, execPath, "executes", "CLI Guard", false, nil)
+                        _ = onDetection(actor, execPath, "executes", "CLI Guard", false, nil, false)
                     }
                 }
             }
@@ -546,7 +550,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
 
     /// Collapses SQLite `-wal`, `-shm`, `-journal`, and `-lock` companion descriptors onto the primary database path
     /// so a single SQLite connection produces one clean log entry instead of four redundant sidecar entries.
-    public static func canonicalizeSQLiteSidecar(_ path: String) -> String {
+    public static func canonicalizeSQLiteSidecar(_ path: String, forDisplay: Bool = false) -> String {
         if path.hasSuffix("-journal") {
             return String(path.dropLast("-journal".count))
         }
@@ -557,6 +561,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
             if base.hasSuffix(".db")
                 || base.hasSuffix(".sqlite")
                 || base.hasSuffix(".sqlite3")
+                || (forDisplay && base.hasSuffix(".storedata"))
                 || base.contains(".keychain")
                 || Self.extensionlessChromiumDBs.contains(baseName) {
                 return base

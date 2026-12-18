@@ -41,6 +41,8 @@ Closing a floating alert does not resume or terminate a held process. Use **Pend
 
 **Recent activity** shows up to five distinct groups in the popover. Each row shows the latest occurrence and opens that event in **Activity**. Different outcomes stay separate.
 
+**Open at first scan** means a file was open when monitoring started or the watched paths were refreshed. It does not establish when the file was opened or whether its contents were read. Routine owner observations from that scan remain in Activity but are omitted from Recent activity. Alerts are still evaluated normally. Activity groups SQLite companion files in the folder preview and shows friendly names for recognized, verified Apple services. Expand a group or inspect an event for the recorded paths and process details.
+
 ### Critical Alert Popup (`SIGSTOP` Hold)
 <p align="center">
   <img src="img/popup.jpg" alt="ThieftBlock Critical Held Alert Popup" width="460">

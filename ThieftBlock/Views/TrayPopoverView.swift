@@ -119,7 +119,7 @@ public struct TrayPopoverView: View {
                             .foregroundStyle(.secondary)
                             .frame(width: 20)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(event.readerUnconfirmed ? event.evidenceLabel(lang) : event.actor.effectiveDisplayName)
+                            Text(event.readerUnconfirmed ? event.evidenceLabel(lang) : event.backgroundServiceName(lang) ?? event.actor.effectiveDisplayName)
                                 .font(.body.weight(.medium))
                             Text(event.localizedVaultDisplayName(lang: lang))
                                 .font(.caption)

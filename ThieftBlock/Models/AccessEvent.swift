@@ -135,6 +135,7 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
     public var isProcessCurrentlyHeld: Bool
     public var resolutionNote: String?
     public var intervention: InterventionOutcome?
+    public var observedOnInitialScan: Bool?
 
     public init(
         id: UUID = UUID(),
@@ -152,7 +153,8 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
         detectionLayer: String = "macOS Guard",
         isProcessCurrentlyHeld: Bool = false,
         resolutionNote: String? = nil,
-        intervention: InterventionOutcome? = nil
+        intervention: InterventionOutcome? = nil,
+        observedOnInitialScan: Bool? = nil
     ) {
         self.id = id
         self.timestamp = timestamp
@@ -162,7 +164,8 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
         self.vaultCategory = vaultCategory
         self.touchedPath = touchedPath
         self.targetSummary = targetSummary ?? Self.summarizeTarget(vaultName: vaultName, path: touchedPath)
-        self.operation = operation
+        self.operation = detectionLayer == "VNode/libproc" && operation == "reads" ? "open file observed" : operation
+        self.observedOnInitialScan = observedOnInitialScan
         self.verdict = verdict
         self.initialVerdict = verdict
         self.threatKind = threatKind
@@ -176,7 +179,33 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
     var wasAlerted: Bool { (initialVerdict ?? verdict).isThreat }
     var readerUnconfirmed: Bool { detectionLayer == "APFS Atime Sentinel" }
 
+    var isRoutineInitialObservation: Bool {
+        observedOnInitialScan == true && threatKind == .ownerAccess && !wasAlerted
+            && AccessLogGrouping.isGroupableRoutineAllowedEvent(self)
+    }
+
+    func backgroundServiceName(_ lang: ResolvedLanguage) -> String? {
+        let signature = actor.codeSignature
+        guard signature.isSigned, signature.isValid, signature.isApplePlatformBinary, !signature.isAdHoc else { return nil }
+        switch signature.bundleID {
+        case "com.apple.accountsd": return L10n.tr("Apple Accounts Service", "Usługa kont Apple", lang: lang)
+        case "com.apple.Notes.IntentsExtension": return L10n.tr("Notes — Siri & Shortcuts", "Notatki — Siri i Skróty", lang: lang)
+        case "com.apple.Notes.WidgetExtension": return L10n.tr("Notes Widget", "Widżet Notatek", lang: lang)
+        case "com.apple.cloudd": return L10n.tr("iCloud Service", "Usługa iCloud", lang: lang)
+        case "com.apple.bird": return "iCloud Drive"
+        case "com.apple.suggestd": return L10n.tr("Siri Suggestions", "Sugestie Siri", lang: lang)
+        case "com.apple.securityd": return L10n.tr("Keychain Service", "Usługa pęku kluczy", lang: lang)
+        case "com.apple.SafariBookmarksSyncAgent": return L10n.tr("Safari Bookmark Sync", "Synchronizacja zakładek Safari", lang: lang)
+        default: return nil
+        }
+    }
+
     func evidenceLabel(_ lang: ResolvedLanguage) -> String {
+        if observedOnInitialScan == true {
+            return detectionLayer == "UNIX Socket/libproc"
+                ? L10n.tr("Socket at first scan", "Gniazdo przy pierwszym skanie", lang: lang)
+                : L10n.tr("Open at first scan", "Otwarty przy pierwszym skanie", lang: lang)
+        }
         switch detectionLayer {
         case "APFS Atime Sentinel": return L10n.tr("Access time changed; reader unknown", "Zmiana czasu dostępu; czytelnik nieznany", lang: lang)
         case "CLI Guard", "EVFILT_PROC/Exec": return L10n.tr("Command intent", "Zamiar polecenia", lang: lang)
@@ -229,7 +258,7 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
             return L10n.tr("\(caller) requested a Keychain lookup via security: \(service)",
                            "\(caller) żąda wyszukania w Pęku kluczy przez security: \(service)", lang: lang)
         }
-        return "\(actor.effectiveDisplayName) · \(target) — \(statusLabel(lang))"
+        return "\(backgroundServiceName(lang) ?? actor.effectiveDisplayName) · \(target) — \(statusLabel(lang))"
     }
 
     var redactedCommandLine: String {
@@ -378,6 +407,9 @@ public struct AllowedAccessGroup: Identifiable, Equatable, Sendable {
     }
 
     public func localizedActorTitle(lang: ResolvedLanguage = L10n.current) -> String {
+        if distinctProcessNames.count == 1, let service = latestEvent.backgroundServiceName(lang) {
+            return service
+        }
         guard lang == .polish else { return actorTitle }
         if distinctProcessNames.count <= 1 {
             return primaryProcessName
@@ -392,6 +424,7 @@ public struct AllowedAccessGroup: Identifiable, Equatable, Sendable {
     }
 
     public func localizedActorSubtitle(lang: ResolvedLanguage = L10n.current) -> String {
+        if latestEvent.isRoutineInitialObservation { return latestEvent.evidenceLabel(lang) }
         guard lang == .polish else { return actorSubtitle }
         let sig = latestEvent.actor.codeSignature.localizedStatusBadge(lang: lang)
         let noun = L10n.polishPlural(events.count, one: "dozwolony dostęp", few: "dozwolone dostępy", many: "dozwolonych dostępów")
@@ -402,7 +435,8 @@ public struct AllowedAccessGroup: Identifiable, Equatable, Sendable {
         var seen = Set<String>()
         var names: [String] = []
         for ev in events {
-            let name = ProcessInspector.fastLastPathComponent(ev.touchedPath)
+            let path = FileAccessMonitor.canonicalizeSQLiteSidecar(ev.touchedPath, forDisplay: true)
+            let name = ProcessInspector.fastLastPathComponent(path)
             let label = name.isEmpty ? ev.vaultName : name
             if seen.insert(label).inserted {
                 names.append(label)
@@ -470,7 +504,7 @@ public enum AccessLogGrouping {
 
         var seen = Set<Key>()
         var recent: [AccessEvent] = []
-        for event in events where !event.isProcessCurrentlyHeld {
+        for event in events where !event.isProcessCurrentlyHeld && !event.isRoutineInitialObservation {
             let actor = isGroupableRoutineAllowedEvent(event) ? folderKey(for: event) : event.actor.executablePath
             let key = Key(actor: actor, vault: event.vaultID, operation: event.operation,
                           threat: event.threatKind, verdict: event.verdict, intervention: event.intervention,
@@ -558,6 +592,9 @@ public enum AccessLogGrouping {
     }
 
     private static func folderKey(for event: AccessEvent) -> String {
+        if event.isRoutineInitialObservation {
+            return "initial:\(event.actor.executablePath)|\(event.vaultID)"
+        }
         // For verified owner accesses (e.g. Safari + SafariBookmarksSyncAgent, or Proton Pass + Proton Pass Helper),
         // group under the application vault so an app + its own signed helpers collapse into one clean folder row.
         // For user trust-rule allowed CLI tools, group by (processName + vaultID).

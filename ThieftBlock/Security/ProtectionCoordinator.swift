@@ -56,9 +56,9 @@ private final class SynchronizedSnapshotBox: @unchecked Sendable {
         lock.unlock()
     }
 
-    func shouldSuppressVerifiedOwnerLog(executablePath: String, touchedPath: String, now: Date = Date()) -> Bool {
+    func shouldSuppressVerifiedOwnerLog(executablePath: String, touchedPath: String, initialScan: Bool, now: Date = Date()) -> Bool {
         let cooldownPath = FileAccessMonitor.normalizedAllowedCooldownPath(touchedPath)
-        let cooldownKey = "\(executablePath)|\(cooldownPath)"
+        let cooldownKey = "\(initialScan)|\(executablePath)|\(cooldownPath)"
         lock.lock()
         defer { lock.unlock() }
         if verifiedOwnerLogCooldown.count > 512 {
@@ -516,7 +516,7 @@ public final class ProtectionCoordinator: ObservableObject {
         let procInterceptor = self.interceptor
         let box = self.snapshotBox
 
-        return { [weak self] actor, touchedPath, operation, layer, isKernelPreOpen, payloadMatch in
+        return { [weak self] actor, touchedPath, operation, layer, isKernelPreOpen, payloadMatch, initialScan in
             let snap = box.read()
             let decision: PolicyDecision?
             if layer == "CLI Guard" {
@@ -565,7 +565,8 @@ public final class ProtectionCoordinator: ObservableObject {
                resolvedDecision.matchedRuleID == nil,
                box.shouldSuppressVerifiedOwnerLog(
                    executablePath: actor.executablePath,
-                   touchedPath: resolvedDecision.touchedPath
+                   touchedPath: resolvedDecision.touchedPath,
+                   initialScan: initialScan
                ) {
                 return true
             }
@@ -624,7 +625,8 @@ public final class ProtectionCoordinator: ObservableObject {
                     : resolvedDecision.reason,
                 detectionLayer: layer,
                 isProcessCurrentlyHeld: intervention == .stopSent || intervention == .suspended,
-                intervention: intervention
+                intervention: intervention,
+                observedOnInitialScan: initialScan ? true : nil
             )
 
             Task { @MainActor [weak self] in
@@ -659,6 +661,7 @@ public final class ProtectionCoordinator: ObservableObject {
             let isDuplicateAllowed = accessLog.prefix(16).contains { existing in
                 existing.verdict == .allowed
                     && existing.resolutionNote == nil
+                    && existing.observedOnInitialScan == event.observedOnInitialScan
                     && existing.actor.pid == event.actor.pid
                     && existing.vaultID == event.vaultID
                     && abs(event.timestamp.timeIntervalSince(existing.timestamp)) < 3.0

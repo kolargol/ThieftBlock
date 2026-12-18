@@ -62,6 +62,7 @@ public struct LiveAccessLogView: View {
             guard !q.isEmpty else { return true }
             let lang = l10n.activeLanguage
             return entry.actor.processName.lowercased().contains(q)
+                || entry.backgroundServiceName(lang)?.lowercased().contains(q) == true
                 || entry.actor.displayChain.lowercased().contains(q)
                 || entry.vaultName.lowercased().contains(q)
                 || entry.localizedVaultDisplayName(lang: lang).lowercased().contains(q)
@@ -406,7 +407,7 @@ public struct LiveAccessLogView: View {
                             .lineLimit(1)
                         Text(group.localizedActorSubtitle(lang: l10n.activeLanguage))
                             .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(TBTheme.textMuted)
+                            .foregroundStyle(group.latestEvent.isRoutineInitialObservation ? TBTheme.accent : TBTheme.textMuted)
                             .lineLimit(1)
                     }
                 }
@@ -511,7 +512,7 @@ public struct LiveAccessLogView: View {
             // Tree branch indicator
             HStack(spacing: 6) {
                 Rectangle()
-                    .fill(TBTheme.good.opacity(0.32))
+                    .fill(TBTheme.hairline)
                     .frame(width: 2, height: 22)
                     .padding(.leading, 18)
 
@@ -519,7 +520,7 @@ public struct LiveAccessLogView: View {
                     .font(.system(size: 10.5, design: .monospaced))
                     .foregroundStyle(TBTheme.textMuted)
 
-                Text(event.actor.processName)
+                Text(event.backgroundServiceName(l10n.activeLanguage) ?? event.actor.processName)
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(TBTheme.textSecondary)
                     .lineLimit(1)
@@ -543,9 +544,9 @@ public struct LiveAccessLogView: View {
 
             Spacer(minLength: 8)
 
-            Text(event.detectionLayer)
+            Text(event.evidenceLabel(l10n.activeLanguage))
                 .font(.system(size: 10, design: .monospaced))
-                .foregroundStyle(TBTheme.textMuted)
+                .foregroundStyle(event.isRoutineInitialObservation ? TBTheme.accent : TBTheme.textMuted)
                 .lineLimit(1)
         }
         .padding(.horizontal, 16)
@@ -567,7 +568,7 @@ public struct LiveAccessLogView: View {
                     .frame(width: 20)
 
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(event.actor.displayChain)
+                    Text(event.backgroundServiceName(l10n.activeLanguage) ?? event.actor.displayChain)
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(TBTheme.textPrimary)
                         .lineLimit(1)
@@ -582,7 +583,7 @@ public struct LiveAccessLogView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(event.evidenceLabel(l10n.activeLanguage))
                     .font(.caption)
-                    .foregroundStyle(TBTheme.textSecondary)
+                    .foregroundStyle(event.isRoutineInitialObservation ? TBTheme.accent : TBTheme.textSecondary)
                     .lineLimit(1)
                     .truncationMode(.tail)
                 Text(event.localizedTargetSummary(lang: l10n.activeLanguage))
@@ -740,6 +741,9 @@ public struct LiveAccessLogView: View {
 
                 Divider().overlay(TBTheme.hairline)
 
+                if let service = event.backgroundServiceName(lang) {
+                    inspectorField(L10n.tr("BACKGROUND SERVICE", "USŁUGA W TLE", lang: lang), service)
+                }
                 inspectorField(L10n.tr("PROCESS", "PROCES", lang: lang), "\(event.actor.processName) (PID \(event.actor.pid), PPID \(event.actor.ppid))")
                 inspectorField(L10n.tr("EXECUTABLE", "PLIK WYKONYWALNY", lang: lang), event.actor.executablePath)
                 inspectorField(L10n.tr("PROCESS TREE", "DRZEWO PROCESÓW", lang: lang), event.actor.displayChain)

@@ -171,7 +171,7 @@ final class ProtectionCoordinatorTests: XCTestCase {
         let actor = ProcessInfoRecord(pid: 999_997, executablePath: "/tmp/test-reader", processName: "test-reader")
         let detect = coordinator.makeDetectionCallback()
         let path = tempRoot.appendingPathComponent(".ssh/id_ed25519").path
-        XCTAssertFalse(detect(actor, path, "reads", "APFS Atime Sentinel", false, nil))
+        XCTAssertFalse(detect(actor, path, "reads", "APFS Atime Sentinel", false, nil, false))
         await Task.yield()
         let hint = try XCTUnwrap(coordinator.accessLog.first)
         XCTAssertEqual(hint.intervention, .alertOnly)
@@ -181,17 +181,18 @@ final class ProtectionCoordinatorTests: XCTestCase {
         coordinator.allowEvent(hint, duration: .forever)
         coordinator.denyAndKillEvent(hint, createPermanentBlockRule: true)
         XCTAssertTrue(coordinator.trustRules.isEmpty)
-        XCTAssertFalse(detect(actor, path, "reads", "VNode/libproc", false, nil))
+        XCTAssertFalse(detect(actor, path, "reads", "VNode/libproc", false, nil, true))
         await Task.yield()
         XCTAssertEqual(coordinator.accessLog.first?.intervention, .exited)
+        XCTAssertEqual(AccessLogGrouping.recentActivity(events: coordinator.accessLog).first?.id, coordinator.accessLog.first?.id)
         XCTAssertTrue(coordinator.pendingHeldEvents.isEmpty)
         XCTAssertEqual(coordinator.alertsTodayCount, 2)
         coordinator.trustRules = [TrustRule(executablePath: actor.executablePath, processName: actor.processName,
                                             action: .allow, remainingUses: 1)]
-        XCTAssertTrue(detect(actor, path, "reads", "APFS Atime Sentinel", false, nil))
+        XCTAssertTrue(detect(actor, path, "reads", "APFS Atime Sentinel", false, nil, false))
         await Task.yield()
         XCTAssertEqual(coordinator.trustRules.first?.remainingUses, 1)
-        XCTAssertTrue(detect(actor, path, "reads", "VNode/libproc", false, nil))
+        XCTAssertTrue(detect(actor, path, "reads", "VNode/libproc", false, nil, false))
         await Task.yield()
         XCTAssertTrue(coordinator.trustRules.isEmpty)
     }
@@ -507,6 +508,46 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertEqual(alertFireCount, 1, "An already-held PID+vault must never fire repeated alert popups.")
         XCTAssertEqual(coordinator.accessLog.count, 1)
         XCTAssertEqual(coordinator.pendingHeldEvents.count, 1)
+    }
+
+    func testInitialNotesDescriptorsStayInActivityWithoutHidingLaterOpens() async throws {
+        let coordinator = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: tempRoot.appendingPathComponent("settings"),
+                                                autoStartMonitoring: false)
+        let actor = ProcessInfoRecord(
+            pid: 999_996, executablePath: "/System/Library/Frameworks/Accounts.framework/Versions/A/Support/accountsd",
+            processName: "accountsd",
+            codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, isApplePlatformBinary: true,
+                                                bundleID: "com.apple.accountsd")
+        )
+        let detect = coordinator.makeDetectionCallback()
+        let path = tempRoot.appendingPathComponent("Library/Group Containers/group.com.apple.notes/NotesV7.storedata").path
+        for suffix in ["", "-wal", "-shm"] {
+            XCTAssertTrue(detect(actor, path + suffix, "reads", "VNode/libproc", false, nil, true))
+        }
+        await Task.yield()
+        let initial = coordinator.accessLog
+        XCTAssertEqual(initial.count, 3)
+        XCTAssertTrue(AccessLogGrouping.recentActivity(events: initial).isEmpty)
+        guard case .allowedFolder(let group) = AccessLogGrouping.group(events: initial).first else {
+            return XCTFail("Expected one expandable Notes group")
+        }
+        XCTAssertEqual(group.distinctFileNames, ["NotesV7.storedata"])
+        XCTAssertEqual(group.localizedActorTitle(lang: .english), "Apple Accounts Service")
+        XCTAssertEqual(group.localizedActorSubtitle(lang: .english), "Open at first scan")
+        let event = try XCTUnwrap(initial.first)
+        XCTAssertEqual(event.operation, "open file observed")
+        XCTAssertTrue(event.formattedForensicReport().contains("accountsd"))
+        XCTAssertTrue(try XCTUnwrap(event.singleEventJSONString()).contains("observedOnInitialScan"))
+        var unverified = event
+        unverified.actor.codeSignature.isValid = false
+        XCTAssertNil(unverified.backgroundServiceName(.english))
+
+        XCTAssertTrue(detect(actor, path, "open file observed", "VNode/libproc", false, nil, false))
+        await Task.yield()
+        let recent = AccessLogGrouping.recentActivity(events: coordinator.accessLog)
+        XCTAssertEqual(recent.count, 1)
+        XCTAssertEqual(recent.first?.evidenceLabel(.english), "Open file observed")
+        XCTAssertEqual(coordinator.accessLog.count, 4)
     }
 
     func testAllowedAccessFolderGroupingCollapsesAppFloodWithoutHidingThreats() {
