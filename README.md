@@ -45,6 +45,10 @@
 
 For recognized shells and interpreters, **Always Trust** is unavailable because it would cover every script run by that executable. Prefer **Allow Once**. A timed approval can also cover other scripts during its lifetime. Existing permanent interpreter approvals are inactive and can be removed in **Rules & Engine**.
 
+For direct password lookups with `/usr/bin/security`, Apple's signature identifies the tool, not the app requesting the lookup. **Allow Once** resumes the held request. Timed approvals apply only to the same parent process instance, vault and exact command arguments. Restarting the caller or ThieftBlock requires fresh approval. Without a verifiable parent, only the currently held request can be approved. Existing tool-wide approvals do not authorize these lookups.
+
+In **Your vault**, click **View alert** to open the most recent retained alert in **Access Log**, including the requesting process, evidence and outcome.
+
 ## Capabilities
 
 - **Menu-Bar Application (`LSUIElement = true`)**: Runs without a Dock icon. Provides a Tray Popover, a 4-tab Control Center that opens centered in the active macOS Space while preserving user window dimensions, a floating Critical Alert Card synced with tray actions, English and Polish localization (defaults to macOS system language with live switching), quit confirmation, and `LaunchAgent` login autostart.

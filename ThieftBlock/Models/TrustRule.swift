@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 public enum RuleAction: String, Codable, CaseIterable, Sendable {
@@ -41,6 +42,18 @@ public enum RuleDuration: String, Codable, CaseIterable, Identifiable, Sendable 
     }
 }
 
+struct KeychainLookupScope: Codable, Equatable, Sendable {
+    let caller: AncestorProcess
+    let argumentsDigest: Data
+
+    init?(_ actor: ProcessInfoRecord) {
+        guard let caller = actor.keychainCaller else { return nil }
+        self.caller = caller
+        // argv cannot contain NUL. Preserve argument boundaries without storing account names in rules.
+        argumentsDigest = Data(SHA256.hash(data: Data(actor.arguments.joined(separator: "\0").utf8)))
+    }
+}
+
 public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
     public var id: UUID
     public var executablePath: String
@@ -63,6 +76,7 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
     /// Optional code-identity pin (`CodeSignatureSummary.cdHash`). When set, an Allow rule only matches that exact binary,
     /// so replacing an approved unsigned/ad-hoc CLI in a user-writable directory invalidates the approval.
     public var executableCDHash: String?
+    var keychainLookup: KeychainLookupScope?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -80,6 +94,7 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
         case allowedSuspiciousFlags
         case note
         case executableCDHash
+        case keychainLookup
     }
 
     public init(
@@ -133,6 +148,7 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
         self.allowedSuspiciousFlags = try c.decodeIfPresent(Set<String>.self, forKey: .allowedSuspiciousFlags) ?? []
         self.note = try c.decodeIfPresent(String.self, forKey: .note)
         self.executableCDHash = try c.decodeIfPresent(String.self, forKey: .executableCDHash)
+        self.keychainLookup = try c.decodeIfPresent(KeychainLookupScope.self, forKey: .keychainLookup)
     }
 
     private var isPermanentAllow: Bool {
@@ -165,6 +181,14 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
         }
         if let scopedVault = vaultID, scopedVault != targetVaultID {
             return false
+        }
+        if action == .allow {
+            if let keychainLookup {
+                guard keychainLookup == KeychainLookupScope(actor) else { return false }
+            } else if actor.isKeychainPasswordLookup && allowedPID == nil {
+                // A legacy grant for the shared Apple CLI says nothing about its caller.
+                return false
+            }
         }
         if action == .allow && !permitsSuspiciousFlags(actor.suspiciousFlags) {
             return false

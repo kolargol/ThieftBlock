@@ -53,6 +53,63 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: legacy.appendingPathComponent("Config/config.json").path))
     }
 
+    func testKeychainApprovalMatchesOnlySameCallerInstanceAndExactLookup() throws {
+        let storage = tempRoot.appendingPathComponent("keychain-settings")
+        let coordinator = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: storage, autoStartMonitoring: false)
+        let engine = PolicyEngine()
+        let parent = AncestorProcess(pid: 900, name: "plugin", executablePath: "/Applications/Plugin",
+                                     startTimeMicroseconds: 100)
+        let actor = ProcessInfoRecord(pid: 999_991, ppid: parent.pid, executablePath: "/usr/bin/security",
+                                      arguments: ["security", "find-generic-password", "-s", "test-service", "-wa", "account"],
+                                      ancestry: [parent], codeSignature: CodeSignatureSummary(isSigned: true, isValid: true,
+                                                                                             isApplePlatformBinary: true, bundleID: "com.apple.security"))
+        func verdict(_ candidate: ProcessInfoRecord, now: Date = Date()) -> AccessVerdict? {
+            engine.evaluateCommandLineThreat(actor: candidate, vaults: coordinator.vaults,
+                                             rules: coordinator.trustRules, now: now)?.verdict
+        }
+        coordinator.trustRules = [TrustRule(executablePath: actor.executablePath, processName: "security", action: .allow)]
+        XCTAssertEqual(verdict(actor), .held, "A legacy tool-wide approval must not authorize a password lookup")
+        coordinator.trustRules = []
+        var event = AccessEvent(actor: actor, vaultID: "pm.keychain", vaultName: "Keychain", vaultCategory: .passwordManager,
+                                touchedPath: "Keychain query", verdict: .held, threatKind: .keychainCLIDump,
+                                reason: "Test", detectionLayer: "CLI Guard", isProcessCurrentlyHeld: true)
+        XCTAssertTrue(event.alertHeadline.contains("plugin"))
+        XCTAssertTrue(event.alertHeadline.contains("test-service"))
+        coordinator.ingestDetectedEvent(event)
+        coordinator.allowEvent(event, duration: .forever)
+        XCTAssertTrue(coordinator.trustRules.isEmpty)
+        coordinator.allowEvent(event, duration: .fiveMinutes)
+        var repeatActor = actor
+        repeatActor.pid += 1
+        XCTAssertEqual(verdict(repeatActor), .allowed)
+        XCTAssertEqual(verdict(repeatActor, now: Date().addingTimeInterval(301)), .held)
+        var changed = repeatActor
+        changed.arguments[5] = "other-account"
+        XCTAssertEqual(verdict(changed), .held)
+        changed = repeatActor
+        changed.arguments[3] = "other-service"
+        XCTAssertEqual(verdict(changed), .held)
+        coordinator.allowEvent(AccessEvent(actor: changed, vaultID: "pm.keychain", vaultName: "Keychain",
+                                           vaultCategory: .passwordManager, touchedPath: "Keychain query",
+                                           verdict: .held, threatKind: .keychainCLIDump, reason: "Test"), duration: .fiveMinutes)
+        XCTAssertEqual(verdict(repeatActor), .allowed, "Separate lookups must not replace each other's approvals")
+        changed = repeatActor
+        changed.ancestry[0].startTimeMicroseconds = 101
+        XCTAssertEqual(verdict(changed), .held)
+        changed = repeatActor
+        changed.ppid += 1
+        changed.ancestry[0].pid = changed.ppid
+        XCTAssertEqual(verdict(changed), .held)
+        changed = repeatActor
+        changed.ancestry = []
+        XCTAssertEqual(verdict(changed), .held)
+        event.actor = changed
+        coordinator.allowEvent(event, duration: .oneHour)
+        XCTAssertEqual(coordinator.trustRules.count, 2)
+        let reloaded = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: storage, autoStartMonitoring: false)
+        XCTAssertTrue(reloaded.trustRules.isEmpty)
+    }
+
     func testTimestampAlertsDoNotAuthorizeActionsOrReportSuspension() async throws {
         let coordinator = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: tempRoot.appendingPathComponent("settings"),
                                                 autoStartMonitoring: false)
@@ -572,7 +629,10 @@ final class ProtectionCoordinatorTests: XCTestCase {
         coordinator.ingestDetectedEvent(s3Event)
 
         // Clicking DETAILS on the alert popup switches tab to .accessLog and focuses the exact triggering event ID
-        coordinator.focusEventInAccessLog(s3Event.id)
+        let highlighted = coordinator.latestVaultAlert
+        XCTAssertEqual(highlighted?.vaultID, s3Event.vaultID)
+        guard let highlighted else { return XCTFail("Missing vault alert") }
+        coordinator.focusEventInAccessLog(highlighted.id)
         XCTAssertEqual(coordinator.selectedTab, .accessLog)
         XCTAssertEqual(coordinator.focusedEventID, s3Event.id)
 
@@ -584,6 +644,10 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertTrue(report.contains("/Users/test/.s3cfg"))
         XCTAssertTrue(report.contains("/opt/homebrew/bin/s3cmd ls"))
         XCTAssertNotNil(s3Event.singleEventJSONString())
+        coordinator.allowEvent(s3Event, duration: .once)
+        XCTAssertEqual(coordinator.latestVaultAlert?.id, s3Event.id)
+        coordinator.clearAccessLog()
+        XCTAssertNil(coordinator.latestVaultAlert)
     }
 
     func testZeroAllocationPathAndSyscallDeltaFastFilterPrimitives() throws {

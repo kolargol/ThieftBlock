@@ -150,25 +150,34 @@ public struct CriticalAlertCardView: View {
 
             // Action Buttons Row (matches antitheft.pro macOS Held Controls: ALLOW ▾ / DENY ▾ / DETAILS)
             let localizedVault = event.localizedVaultDisplayName(lang: lang)
+            let lookup = event.actor.isKeychainPasswordLookup
+            let repeatAllowed = !lookup || event.actor.keychainCaller != nil
+            let scope = lookup ? L10n.tr("same caller & lookup", "ten sam proces i zapytanie", lang: lang) : localizedVault
             HStack(spacing: 8) {
                 Menu {
                     if event.isProcessCurrentlyHeld {
                         Button(L10n.tr("Allow Once (Resume PID \(event.actor.pid))", "Zezwól raz (wznów PID \(event.actor.pid))", lang: lang)) {
                             onAllow(.once, false)
                         }
-                    } else {
+                    } else if repeatAllowed {
                         Button(L10n.tr("Allow Next Run Once (30s)", "Zezwól na kolejne uruchomienie (30 s)", lang: lang)) {
                             onAllow(.once, false)
                         }
                     }
-                    Button(L10n.tr("Allow for 5 Minutes (\(localizedVault))", "Zezwól na 5 minut (\(localizedVault))", lang: lang)) {
-                        onAllow(.fiveMinutes, false)
-                    }
-                    Button(L10n.tr("Allow for 1 Hour (\(localizedVault))", "Zezwól na 1 godzinę (\(localizedVault))", lang: lang)) {
-                        onAllow(.oneHour, false)
+                    if repeatAllowed {
+                        Button(L10n.tr("Allow for 5 Minutes (\(scope))", "Zezwól na 5 minut (\(scope))", lang: lang)) {
+                            onAllow(.fiveMinutes, false)
+                        }
+                        Button(L10n.tr("Allow for 1 Hour (\(scope))", "Zezwól na 1 godzinę (\(scope))", lang: lang)) {
+                            onAllow(.oneHour, false)
+                        }
                     }
                     Divider()
-                    if event.actor.isScriptRunner {
+                    if lookup {
+                        Text(repeatAllowed
+                             ? L10n.tr("A restarted caller needs new approval", "Po restarcie procesu wymagana jest nowa zgoda", lang: lang)
+                             : L10n.tr("Caller unknown: repeat approval unavailable", "Nieznany proces: brak zgody na kolejne próby", lang: lang))
+                    } else if event.actor.isScriptRunner {
                         Text(L10n.tr("Always Trust unavailable: it would cover every script",
                                      "Stałe zaufanie niedostępne: objęłoby wszystkie skrypty", lang: lang))
                     } else {

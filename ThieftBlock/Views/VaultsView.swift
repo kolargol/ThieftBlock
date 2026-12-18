@@ -30,6 +30,7 @@ public struct VaultsView: View {
 
     public var body: some View {
         let lang = l10n.activeLanguage
+        let alert = coordinator.latestVaultAlert
         return VStack(alignment: .leading, spacing: 18) {
             // Header (matches antitheft.pro "Your vault")
             HStack(spacing: 14) {
@@ -94,7 +95,7 @@ public struct VaultsView: View {
                         if !items.isEmpty {
                             groupHeader(title: category.localizedTitle(lang: lang), symbol: category.symbolName, count: items.count)
                             ForEach(items) { vault in
-                                vaultRow(vault)
+                                vaultRow(vault, alert: alert?.vaultID == vault.id ? alert : nil)
                             }
                         }
                     }
@@ -141,12 +142,12 @@ public struct VaultsView: View {
         .padding(.bottom, 6)
     }
 
-    private func vaultRow(_ vault: ProtectedVault) -> some View {
+    private func vaultRow(_ vault: ProtectedVault, alert: AccessEvent?) -> some View {
         let lang = l10n.activeLanguage
         let accent = TBTheme.color(fromHex: vault.accentHex)
         let installed = vault.isInstalled(homeDirectory: coordinator.homeDirectory)
         let existingCount = vault.existingPaths(homeDirectory: coordinator.homeDirectory).count
-        let isRecentlyHit = (coordinator.lastHighlightedVaultID == vault.id)
+        let isRecentlyHit = alert != nil
         let detectedBadgeText: String = {
             guard installed else {
                 return L10n.tr("Pre-guarded", "Prewencyjnie", lang: lang)
@@ -190,15 +191,22 @@ public struct VaultsView: View {
                         .padding(.vertical, 2)
                         .background((installed ? TBTheme.good : Color.white).opacity(0.09), in: Capsule())
 
-                    if isRecentlyHit {
-                        Text(L10n.tr("Attempt intercepted", "Przechwycono próbę", lang: lang))
-                            .font(.system(size: 10, weight: .bold, design: .monospaced))
-                            .foregroundStyle(TBTheme.warning)
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(TBTheme.warning.opacity(0.14), in: Capsule())
+                    if let alert {
+                        Button {
+                            coordinator.focusEventInAccessLog(alert.id)
+                        } label: {
+                            Label(L10n.tr("View alert", "Zobacz alert", lang: lang), systemImage: "arrow.up.right")
+                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                .foregroundStyle(TBTheme.warning)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 3)
+                                .background(TBTheme.warning.opacity(0.14), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .help(alert.localizedAlertHeadline(lang: lang))
+                        .accessibilityHint(alert.localizedAlertHeadline(lang: lang))
                     }
                 }
 

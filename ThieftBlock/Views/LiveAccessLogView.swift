@@ -841,12 +841,15 @@ public struct LiveAccessLogView: View {
                         Button {
                             coordinator.allowEvent(event, duration: .fiveMinutes)
                         } label: {
-                            Label(L10n.tr("Allow 5m & Resume", "Zezwól na 5 min i wznów", lang: lang), systemImage: "clock.badge.checkmark")
+                            Label(event.actor.isKeychainPasswordLookup
+                                  ? L10n.tr("Allow 5m · Same caller & lookup", "Zezwól 5 min · Ten sam proces i zapytanie", lang: lang)
+                                  : L10n.tr("Allow 5m & Resume", "Zezwól na 5 min i wznów", lang: lang), systemImage: "clock.badge.checkmark")
                                 .font(.system(size: 11, weight: .semibold, design: .monospaced))
                                 .lineLimit(1)
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.bordered)
+                        .disabled(event.actor.isKeychainPasswordLookup && event.actor.keychainCaller == nil)
 
                         Button {
                             coordinator.denyAndKillEvent(event, createPermanentBlockRule: false)

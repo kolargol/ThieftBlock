@@ -223,6 +223,12 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
     public func localizedAlertHeadline(lang: ResolvedLanguage = L10n.current) -> String {
         let target = localizedTargetSummary(lang: lang)
         if readerUnconfirmed { return "\(evidenceLabel(lang)): \(target)" }
+        if actor.isKeychainPasswordLookup {
+            let caller = actor.keychainCaller?.name ?? L10n.tr("Unknown caller", "Nieznany proces", lang: lang)
+            let service = actor.keychainService ?? localizedVaultDisplayName(lang: lang)
+            return L10n.tr("\(caller) requested a Keychain lookup via security: \(service)",
+                           "\(caller) żąda wyszukania w Pęku kluczy przez security: \(service)", lang: lang)
+        }
         return "\(actor.effectiveDisplayName) · \(target) — \(statusLabel(lang))"
     }
 

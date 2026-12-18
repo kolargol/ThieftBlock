@@ -572,7 +572,7 @@ public struct RulesAndSettingsView: View {
                                 .font(.system(size: 12.5, weight: .semibold))
                                 .foregroundStyle(TBTheme.textPrimary)
                                 .lineLimit(1)
-                            Text(rule.executablePath)
+                            Text(rule.keychainLookup.map { "\($0.caller.name) (PID \($0.caller.pid)) → \(rule.executablePath)" } ?? rule.executablePath)
                                 .font(.system(size: 10.5, design: .monospaced))
                                 .foregroundStyle(TBTheme.textSecondary)
                                 .lineLimit(1)

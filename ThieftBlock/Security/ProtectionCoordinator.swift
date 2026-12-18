@@ -162,7 +162,7 @@ public final class ProtectionCoordinator: ObservableObject {
     @Published public private(set) var endpointSecurityStatus: EndpointSecurityStatus = .disabled
     @Published public private(set) var hasFullDiskAccess: Bool = false
     @Published public private(set) var isCanaryDeployed: Bool = false
-    @Published public private(set) var lastHighlightedVaultID: String?
+    var latestVaultAlert: AccessEvent? { accessLog.first(where: \.wasAlerted) }
     @Published public private(set) var configurationError: String?
     @Published public private(set) var canaryStatus: String?
 
@@ -670,7 +670,6 @@ public final class ProtectionCoordinator: ObservableObject {
         pruneAccessLog()
 
         if event.verdict == .held || event.verdict == .stopped {
-            lastHighlightedVaultID = event.vaultID
             if event.isProcessCurrentlyHeld {
                 pendingHeldEvents.removeAll { $0.actor.pid == event.actor.pid && $0.vaultID == event.vaultID }
                 pendingHeldEvents.insert(event, at: 0)
@@ -753,6 +752,14 @@ public final class ProtectionCoordinator: ObservableObject {
         }
         let now = Date()
         let isResumingFrozenPID = event.isProcessCurrentlyHeld || interceptor.currentlyHeldPIDs().contains(event.actor.pid)
+        let lookup = KeychainLookupScope(event.actor)
+        if event.actor.isKeychainPasswordLookup {
+            guard duration != .forever, !applyToAllVaults,
+                  lookup != nil || (duration == .once && event.isProcessCurrentlyHeld) else {
+                NSLog("Rejected unscoped Keychain lookup approval for PID %d", event.actor.pid)
+                return
+            }
+        }
 
         // Suppress duplicate APFS atime notification when the resumed process finishes reading the file
         monitor.recordAllowedPathAccess(event.touchedPath)
@@ -769,6 +776,7 @@ public final class ProtectionCoordinator: ObservableObject {
         if duration != .once {
             for existing in trustRules where existing.action == .allow
                 && existing.allowedPID == nil
+                && existing.keychainLookup == lookup
                 && existing.executablePath == event.actor.executablePath
                 && (applyToAllVaults || existing.vaultID == targetVaultScope) {
                 approvedFlags.formUnion(existing.allowedSuspiciousFlags)
@@ -776,6 +784,7 @@ public final class ProtectionCoordinator: ObservableObject {
             trustRules.removeAll { existing in
                 existing.action == .allow
                     && existing.allowedPID == nil
+                    && existing.keychainLookup == lookup
                     && existing.executablePath == event.actor.executablePath
                     && (applyToAllVaults || existing.vaultID == targetVaultScope)
             }
@@ -787,7 +796,7 @@ public final class ProtectionCoordinator: ObservableObject {
             ? actorSig.cdHash
             : nil
 
-        let rule = TrustRule(
+        var rule = TrustRule(
             executablePath: event.actor.executablePath,
             processName: event.actor.processName,
             bundleID: event.actor.codeSignature.bundleID,
@@ -803,6 +812,7 @@ public final class ProtectionCoordinator: ObservableObject {
             note: "Approved from alert (\(duration.rawValue))",
             executableCDHash: codeIdentityPin
         )
+        rule.keychainLookup = lookup
         trustRules.insert(rule, at: 0)
 
         let resumeOutcome = isResumingFrozenPID ? interceptor.resumeProcess(pid: event.actor.pid) : nil
@@ -1710,7 +1720,7 @@ public final class ProtectionCoordinator: ObservableObject {
         let payload = PersistedConfig(
             globalMode: globalMode,
             vaults: vaults,
-            trustRules: trustRules.filter { !$0.isExpired() && $0.allowedPID == nil },
+            trustRules: trustRules.filter { !$0.isExpired() && $0.allowedPID == nil && $0.keychainLookup == nil },
             persistenceBaselineHashes: persistenceBaselineHashes,
             baselineInitialized: baselineInitialized,
             confirmBeforeQuit: confirmBeforeQuit,

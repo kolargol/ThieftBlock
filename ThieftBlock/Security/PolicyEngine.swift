@@ -615,7 +615,9 @@ public final class PolicyEngine: @unchecked Sendable {
                     operation: "extracts",
                     verdict: Self.unauthorizedVerdict(for: effectiveMode),
                     threatKind: .keychainCLIDump,
-                    reason: "\(actor.displayChain) invoked `security \(sub)` to extract secrets from \(vault.name)."
+                    reason: actor.isKeychainPasswordLookup
+                        ? "\(actor.displayChain) requested a Keychain lookup using `security \(sub)`. The Apple signature identifies the tool, not the requesting app."
+                        : "\(actor.displayChain) invoked `security \(sub)` to extract secrets from \(vault.name)."
                 )
             }
         }

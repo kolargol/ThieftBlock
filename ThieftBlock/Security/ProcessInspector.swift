@@ -962,7 +962,9 @@ public final class ProcessInspector: @unchecked Sendable {
                     resolvedScript = firstScript
                 }
             }
-            chain.insert(AncestorProcess(pid: current, name: name, executablePath: path, scriptPath: resolvedScript), at: 0)
+            let start = bsd.pbi_start_tvsec * 1_000_000 + bsd.pbi_start_tvusec
+            chain.insert(AncestorProcess(pid: current, name: name, executablePath: path, scriptPath: resolvedScript,
+                                         startTimeMicroseconds: start), at: 0)
             current = Int32(bsd.pbi_ppid)
         }
         return chain

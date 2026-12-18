@@ -5,14 +5,17 @@ public struct AncestorProcess: Codable, Equatable, Sendable, Identifiable {
     public var name: String
     public var executablePath: String
     public var scriptPath: String?
+    public var startTimeMicroseconds: UInt64?
 
     public var id: String { "\(pid):\(name)" }
 
-    public init(pid: Int32, name: String, executablePath: String, scriptPath: String? = nil) {
+    public init(pid: Int32, name: String, executablePath: String, scriptPath: String? = nil,
+                startTimeMicroseconds: UInt64? = nil) {
         self.pid = pid
         self.name = name
         self.executablePath = executablePath
         self.scriptPath = scriptPath
+        self.startTimeMicroseconds = startTimeMicroseconds
     }
 }
 
@@ -88,6 +91,25 @@ public struct ProcessInfoRecord: Codable, Equatable, Sendable {
     public var codeSignature: CodeSignatureSummary
     public var supplyChainManager: String?
     public var sshAuthSockPath: String?
+
+    var isKeychainPasswordLookup: Bool {
+        executablePath == "/usr/bin/security" && arguments.contains {
+            $0 == "find-generic-password" || $0 == "find-internet-password"
+        }
+    }
+
+    var keychainCaller: AncestorProcess? {
+        guard isKeychainPasswordLookup, ppid > 1, let caller = ancestry.last,
+              caller.pid == ppid, caller.executablePath.hasPrefix("/"),
+              let start = caller.startTimeMicroseconds, start > 0 else { return nil }
+        return caller
+    }
+
+    var keychainService: String? {
+        guard isKeychainPasswordLookup, let index = arguments.firstIndex(of: "-s"),
+              index + 1 < arguments.count else { return nil }
+        return arguments[index + 1]
+    }
 
     public init(
         pid: Int32,
