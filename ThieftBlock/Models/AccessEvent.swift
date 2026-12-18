@@ -455,6 +455,33 @@ public enum AccessLogDisplayItem: Identifiable, Equatable, Sendable {
 }
 
 public enum AccessLogGrouping {
+    /// The log is newest first. Skip repeats before applying the popover's five-row limit.
+    static func recentActivity(events: [AccessEvent]) -> [AccessEvent] {
+        struct Key: Hashable {
+            let actor: String
+            let vault: String
+            let operation: String
+            let threat: ThreatKind
+            let verdict: AccessVerdict
+            let intervention: InterventionOutcome?
+            let service: String?
+            let caller: String?
+        }
+
+        var seen = Set<Key>()
+        var recent: [AccessEvent] = []
+        for event in events where !event.isProcessCurrentlyHeld {
+            let actor = isGroupableRoutineAllowedEvent(event) ? folderKey(for: event) : event.actor.executablePath
+            let key = Key(actor: actor, vault: event.vaultID, operation: event.operation,
+                          threat: event.threatKind, verdict: event.verdict, intervention: event.intervention,
+                          service: event.actor.keychainService, caller: event.actor.keychainCaller?.executablePath)
+            guard seen.insert(key).inserted else { continue }
+            recent.append(event)
+            if recent.count == 5 { break }
+        }
+        return recent
+    }
+
     /// Groups repetitive routine `allowed` accesses into collapsible folder rows per application/vault
     /// within each non-threat span, while NEVER hiding or reordering `.held`, `.stopped`, `.watched`,
     /// or user-resolved (`resolutionNote != nil`) security events.

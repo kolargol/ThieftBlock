@@ -44,7 +44,7 @@ public struct TrayPopoverView: View {
         let lang = l10n.activeLanguage
         let pending = coordinator.pendingHeldEvents
         let selectedPending = pending.first(where: { $0.id == selectedPendingID }) ?? pending.first
-        let recent = coordinator.accessLog.lazy.filter { !$0.isProcessCurrentlyHeld }.prefix(3)
+        let recent = AccessLogGrouping.recentActivity(events: coordinator.accessLog)
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Label("ThieftBlock", systemImage: coordinator.globalMode == .disabled ? "shield.slash" : "shield")
@@ -110,7 +110,7 @@ public struct TrayPopoverView: View {
                 Text(L10n.tr("No recent activity", "Brak ostatniej aktywności", lang: lang))
                     .foregroundStyle(.secondary)
             }
-            ForEach(Array(recent)) { event in
+            ForEach(recent) { event in
                 Button {
                     open(event)
                 } label: {
@@ -127,7 +127,14 @@ public struct TrayPopoverView: View {
                         }
                         .lineLimit(1)
                         Spacer(minLength: 4)
-                        VerdictChip(verdict: event.verdict, intervention: event.intervention)
+                        VStack(alignment: .trailing, spacing: 2) {
+                            VerdictChip(verdict: event.verdict, intervention: event.intervention)
+                            Text(event.timestamp.formatted(date: Calendar.current.isDateInToday(event.timestamp) ? .omitted : .numeric,
+                                                           time: .standard))
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .fixedSize()
+                        }
                         Image(systemName: "chevron.right").foregroundStyle(.secondary)
                     }
                     .contentShape(Rectangle())
@@ -148,7 +155,9 @@ public struct TrayPopoverView: View {
                 Button(L10n.tr("Settings…", "Ustawienia…", lang: lang)) { onOpenControlCenter(.settings) }
                     .keyboardShortcut(",")
                 Spacer()
-                Button(L10n.tr("Quit", "Zakończ", lang: lang), action: onQuit)
+                Button(L10n.tr("Quit", "Zakończ", lang: lang), role: .destructive, action: onQuit)
+                    .buttonStyle(.borderedProminent)
+                    .tint(TBTheme.critical)
                     .keyboardShortcut("q")
             }
         }

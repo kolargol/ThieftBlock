@@ -182,7 +182,17 @@ final class LocalizationTests: XCTestCase {
             }
         }
 
-        // Compact popover with a pending decision.
+        // Compact popover with a pending decision and all five recent rows.
+        for index in 0..<5 {
+            let event = AccessEvent(
+                timestamp: Date().addingTimeInterval(-Double(index) * 24 * 3600 / 2),
+                actor: sampleHeldEvent.actor, vaultID: "fixture.\(index)", vaultName: "Keychain",
+                vaultCategory: .passwordManager, touchedPath: sampleHeldEvent.touchedPath,
+                verdict: .allowed, threatKind: .ownerAccess, reason: "Test"
+            )
+            coordinator.ingestDetectedEvent(event)
+        }
+        XCTAssertEqual(AccessLogGrouping.recentActivity(events: coordinator.accessLog).count, 5)
         let popoverHosting = NSHostingView(
             rootView: TrayPopoverView(
                 coordinator: coordinator,

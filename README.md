@@ -39,6 +39,8 @@ Click the menu-bar shield to review pending decisions and recent activity. Click
 
 Closing a floating alert does not resume or terminate a held process. Use **Pending decisions** in the menu-bar popover or **Activity** to select the process by PID, then allow or deny it. Clearing activity keeps unresolved holds.
 
+**Recent activity** shows up to five distinct groups in the popover. Each row shows the latest occurrence and opens that event in **Activity**. Different outcomes stay separate.
+
 ### Critical Alert Popup (`SIGSTOP` Hold)
 <p align="center">
   <img src="img/popup.jpg" alt="ThieftBlock Critical Held Alert Popup" width="460">

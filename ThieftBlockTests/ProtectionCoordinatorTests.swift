@@ -652,6 +652,22 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertEqual(reopened.origin.y, round(visibleScreen.midY - 860 / 2.0))
     }
 
+    func testRecentActivityKeepsLatestDistinctOutcomesAndSkipsPendingHolds() {
+        let now = Date()
+        func event(_ age: Int, vault: String, verdict: AccessVerdict = .allowed) -> AccessEvent {
+            AccessEvent(timestamp: now.addingTimeInterval(-Double(age)),
+                        actor: ProcessInfoRecord(pid: Int32(9000 + age), executablePath: "/bin/tool"),
+                        vaultID: vault, vaultName: vault, vaultCategory: .shellCredential,
+                        touchedPath: "/fixture/\(vault)", verdict: verdict, threatKind: .ownerAccess,
+                        reason: "Test", isProcessCurrentlyHeld: verdict == .held)
+        }
+        let feed = [event(0, vault: "ssh", verdict: .held), event(1, vault: "ssh"),
+                    event(2, vault: "aws"), event(3, vault: "ssh"), event(4, vault: "aws"),
+                    event(5, vault: "ssh", verdict: .stopped), event(6, vault: "git"),
+                    event(7, vault: "docker"), event(8, vault: "cloud")]
+        XCTAssertEqual(AccessLogGrouping.recentActivity(events: feed), [feed[1], feed[2], feed[5], feed[6], feed[7]])
+    }
+
     func testAlertDetailsFocusNavigationAndForensicClipboardFormatting() {
         let storageDir = tempRoot.appendingPathComponent("focus-storage", isDirectory: true)
         let coordinator = ProtectionCoordinator(
