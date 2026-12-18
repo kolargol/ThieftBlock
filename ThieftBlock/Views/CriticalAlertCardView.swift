@@ -74,7 +74,7 @@ public struct CriticalAlertCardView: View {
 
             // Main Body
             VStack(alignment: .leading, spacing: 14) {
-                Text(event.localizedAlertHeadline(lang: lang))
+                Text(event.resolutionNote ?? event.localizedAlertHeadline(lang: lang))
                     .font(.system(size: 16.5, weight: .bold))
                     .foregroundStyle(TBTheme.textPrimary)
                     .lineLimit(3)

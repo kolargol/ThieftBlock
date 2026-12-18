@@ -1,8 +1,18 @@
 import Foundation
 
 public enum VaultCatalog {
-    public static func defaultVaults() -> [ProtectedVault] {
+    public static func defaultVaults(configurationDirectory: String = "~/Library/Application Support/ThieftBlock/Config") -> [ProtectedVault] {
         [
+            ProtectedVault(
+                id: "pm.thieftblock",
+                name: "ThieftBlock",
+                vendor: "ThieftBlock",
+                category: .passwordManager,
+                iconSymbol: "lock.shield.fill",
+                accentHex: "#0A84FF",
+                monitoredPaths: [configurationDirectory],
+                ownerMatcher: OwnerMatcher()
+            ),
             // MARK: - Browsers (Safari, Firefox, Chrome)
             ProtectedVault(
                 id: "browser.safari",

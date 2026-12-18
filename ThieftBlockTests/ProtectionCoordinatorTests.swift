@@ -18,6 +18,77 @@ final class ProtectionCoordinatorTests: XCTestCase {
         try super.tearDownWithError()
     }
 
+    func testTamperedSettingsAndLegacyDowngradeAreRejected() throws {
+        let storage = tempRoot.appendingPathComponent("settings")
+        func load() -> ProtectionCoordinator {
+            ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: storage, autoStartMonitoring: false)
+        }
+        let first = load()
+        first.globalMode = .disabled
+        XCTAssertNil(first.configurationError)
+        XCTAssertEqual(load().globalMode, .disabled)
+        let url = storage.appendingPathComponent("Config/config.json")
+        let signed = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: String])
+        var payload = try XCTUnwrap(Data(base64Encoded: try XCTUnwrap(signed["payload"])))
+        payload.append(0x20) // Still valid JSON, but no longer authenticated.
+        var edited = signed
+        edited["payload"] = payload.base64EncodedString()
+        let tampered = try JSONEncoder().encode(edited)
+        try tampered.write(to: url)
+        let rejected = load()
+        XCTAssertEqual(rejected.globalMode, .armedHold)
+        XCTAssertNotNil(rejected.configurationError)
+        rejected.confirmBeforeQuit = false
+        XCTAssertEqual(try Data(contentsOf: url), tampered)
+        try FileManager.default.removeItem(at: url)
+        try payload.write(to: storage.appendingPathComponent("config.json"))
+        XCTAssertEqual(load().globalMode, .armedHold)
+
+        let legacy = tempRoot.appendingPathComponent("legacy")
+        try FileManager.default.createDirectory(at: legacy, withIntermediateDirectories: true)
+        try payload.write(to: legacy.appendingPathComponent("config.json"))
+        let migrated = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: legacy, autoStartMonitoring: false)
+        XCTAssertEqual(migrated.globalMode, .disabled)
+        XCTAssertNil(migrated.configurationError)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: legacy.appendingPathComponent("Config/config.json").path))
+    }
+
+    func testWatchdogTerminatesOnlyUnapprovedResumeAndAlerts() async throws {
+        let interceptor = ProcessInterceptor()
+        let coordinator = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: tempRoot.appendingPathComponent("settings"),
+                                                interceptor: interceptor, autoStartMonitoring: false)
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        child.arguments = ["30"]
+        try child.run()
+        let pid = child.processIdentifier
+        defer {
+            if child.isRunning { _ = kill(pid, SIGKILL) }
+            coordinator.stopMonitoring()
+        }
+        XCTAssertEqual(interceptor.holdProcess(pid: pid), .held)
+        let event = AccessEvent(actor: ProcessInfoRecord(pid: pid, executablePath: "/bin/sleep", processName: "sleep"),
+                                vaultID: "shell.ssh", vaultName: "SSH", vaultCategory: .shellCredential,
+                                touchedPath: "~/.ssh", verdict: .held, threatKind: .unauthorizedVaultAccess,
+                                reason: "Test", isProcessCurrentlyHeld: true)
+        coordinator.ingestDetectedEvent(event)
+        var alert: AccessEvent?
+        coordinator.onCriticalAlert = { alert = $0 }
+        try await Task.sleep(nanoseconds: 350_000_000)
+        XCTAssertTrue(interceptor.isProcessSuspended(pid: pid))
+        XCTAssertNil(alert)
+        XCTAssertEqual(kill(pid, SIGCONT), 0)
+        for _ in 0..<30 where child.isRunning || alert == nil {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        guard !child.isRunning else { return XCTFail("Watchdog did not terminate resumed child") }
+        XCTAssertEqual(child.terminationStatus, SIGKILL)
+        XCTAssertEqual(alert?.verdict, .stopped)
+        XCTAssertFalse(try XCTUnwrap(alert).isProcessCurrentlyHeld)
+        XCTAssertTrue(coordinator.pendingHeldEvents.isEmpty)
+        XCTAssertTrue(interceptor.currentlyHeldPIDs().isEmpty)
+    }
+
     func testHeldEventIngestionAllowAndDenyWorkflowAndPersistence() {
         let storageDir = tempRoot.appendingPathComponent("storage", isDirectory: true)
         let coordinator = ProtectionCoordinator(

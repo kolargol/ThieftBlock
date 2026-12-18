@@ -1,12 +1,28 @@
 import AppKit
 import Combine
+import CryptoKit
 import Foundation
+import Security
 
 private struct PolicySnapshot: Sendable {
-    var vaults: [ProtectedVault]
+    let vaults: [ProtectedVault]
     var rules: [TrustRule]
-    var globalMode: VaultProtectionMode
-    var homeDirectory: String
+    let globalMode: VaultProtectionMode
+    let homeDirectory: String
+    let normalizedPrefixes: [[String]]
+
+    init(vaults: [ProtectedVault], rules: [TrustRule], globalMode: VaultProtectionMode, homeDirectory: String) {
+        self.vaults = vaults
+        self.rules = rules
+        self.globalMode = globalMode
+        self.homeDirectory = homeDirectory
+        // Avoid normalizing the entire catalog between exec notification and SIGSTOP.
+        normalizedPrefixes = vaults.map { vault in
+            vault.resolvedPaths(homeDirectory: homeDirectory).map {
+                PolicyEngine.normalizePath($0, homeDirectory: homeDirectory)
+            }
+        }
+    }
 }
 
 private final class SynchronizedSnapshotBox: @unchecked Sendable {
@@ -146,6 +162,7 @@ public final class ProtectionCoordinator: ObservableObject {
     @Published public private(set) var hasFullDiskAccess: Bool = false
     @Published public private(set) var isCanaryDeployed: Bool = false
     @Published public private(set) var lastHighlightedVaultID: String?
+    @Published public private(set) var configurationError: String?
 
     public var onCriticalAlert: ((AccessEvent) -> Void)?
 
@@ -162,6 +179,8 @@ public final class ProtectionCoordinator: ObservableObject {
     private var selfTestProcesses: [Int32: Process] = [:]
     private var autoUpdateTimer: DispatchSourceTimer?
     private var logRetentionTimer: DispatchSourceTimer?
+    private var holdTimer: DispatchSourceTimer?
+    private var configurationKey: SymmetricKey?
     private var wakeObserver: NSObjectProtocol?
     private var appActiveObserver: NSObjectProtocol?
     private var isUpdateCheckInFlight: Bool = false
@@ -202,7 +221,7 @@ public final class ProtectionCoordinator: ObservableObject {
         self.allowBackgroundUpdateSchedule = autoStartMonitoring
             && ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil
 
-        let initialVaults = VaultCatalog.defaultVaults()
+        let initialVaults = VaultCatalog.defaultVaults(configurationDirectory: self.storageDirectory.appendingPathComponent("Config").path)
         self.globalMode = .armedHold
         self.vaults = initialVaults
         self.trustRules = []
@@ -308,6 +327,8 @@ public final class ProtectionCoordinator: ObservableObject {
     }
 
     public func stopMonitoring() {
+        holdTimer?.cancel()
+        holdTimer = nil
         autoUpdateTimer?.cancel()
         autoUpdateTimer = nil
         logRetentionTimer?.cancel()
@@ -376,7 +397,8 @@ public final class ProtectionCoordinator: ObservableObject {
                 guard let vault = engine.matchingVault(
                     forPath: path,
                     in: snap.vaults,
-                    homeDirectory: snap.homeDirectory
+                    homeDirectory: snap.homeDirectory,
+                    normalizedPrefixes: snap.normalizedPrefixes
                 ) else {
                     continue
                 }
@@ -678,8 +700,55 @@ public final class ProtectionCoordinator: ObservableObject {
             if event.isProcessCurrentlyHeld {
                 pendingHeldEvents.removeAll { $0.actor.pid == event.actor.pid && $0.vaultID == event.vaultID }
                 pendingHeldEvents.insert(event, at: 0)
+                startHoldWatchdog()
             }
             onCriticalAlert?(event)
+        }
+    }
+
+    private func startHoldWatchdog() {
+        guard holdTimer == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + .milliseconds(250), repeating: .milliseconds(250))
+        timer.setEventHandler { [weak self] in
+            self?.checkHeldProcesses()
+        }
+        holdTimer = timer
+        timer.resume()
+    }
+
+    private func checkHeldProcesses() {
+        var checked = Set<Int32>()
+        for event in accessLog where event.isProcessCurrentlyHeld {
+            let pid = event.actor.pid
+            guard checked.insert(pid).inserted else { continue }
+            let outcome = interceptor.checkHold(pid: pid)
+            let note: String
+            switch outcome {
+            case .held:
+                continue
+            case .stopped:
+                note = L10n.tr("Resumed without approval; terminated by watchdog.",
+                               "Wznowiono bez zgody; proces zakończony przez strażnika.")
+            case .permissionDenied(let code):
+                note = L10n.tr("Watchdog could not verify or enforce hold (\(code)).",
+                               "Strażnik nie mógł sprawdzić lub wymusić wstrzymania (\(code)).")
+                guard event.resolutionNote != note,
+                      let index = accessLog.firstIndex(where: { $0.id == event.id }) else { continue }
+                accessLog[index].resolutionNote = note
+                onCriticalAlert?(accessLog[index])
+                continue
+            case .processAlreadyExited, .targetProcessRecycled, .resumed:
+                note = L10n.tr("Original process no longer held.", "Pierwotny proces nie jest już wstrzymany.")
+            }
+            updateEventState(eventID: event.id, pid: pid, newVerdict: outcome == .stopped ? .stopped : .watched, note: note)
+            if outcome == .stopped, let updated = accessLog.first(where: { $0.id == event.id }) {
+                onCriticalAlert?(updated)
+            }
+        }
+        if !accessLog.contains(where: \.isProcessCurrentlyHeld) {
+            holdTimer?.cancel()
+            holdTimer = nil
         }
     }
 
@@ -826,11 +895,13 @@ public final class ProtectionCoordinator: ObservableObject {
             createdDenyRule = rule
         }
 
-        _ = interceptor.terminateProcess(
-            pid: event.actor.pid,
-            processName: event.actor.processName,
-            executablePath: event.actor.executablePath
-        )
+        if event.verdict != .stopped {
+            _ = interceptor.terminateProcess(
+                pid: event.actor.pid,
+                processName: event.actor.processName,
+                executablePath: event.actor.executablePath
+            )
+        }
         selfTestProcesses.removeValue(forKey: event.actor.pid)
 
         updateEventState(
@@ -1553,14 +1624,54 @@ public final class ProtectionCoordinator: ObservableObject {
     }
 
     private var configFileURL: URL {
-        storageDirectory.appendingPathComponent("config.json")
+        storageDirectory.appendingPathComponent("Config/config.json")
+    }
+
+    private struct SignedConfiguration: Codable {
+        let payload: Data
+        let mac: Data
+    }
+
+    #if DEBUG
+    private static var temporaryTestKeys: [String: SymmetricKey] = [:]
+    #endif
+
+    private func loadKey() throws -> (key: SymmetricKey, created: Bool) {
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil,
+           storageDirectory.path.hasPrefix(FileManager.default.temporaryDirectory.path + "/") {
+            if let key = Self.temporaryTestKeys[storageDirectory.path] { return (key, false) }
+            let key = SymmetricKey(size: .bits256)
+            Self.temporaryTestKeys[storageDirectory.path] = key
+            return (key, true)
+        }
+        #endif
+        let identity: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "pro.thieftblock.macos.config-hmac",
+            kSecAttrAccount as String: storageDirectory.path
+        ]
+        var query = identity
+        query[kSecReturnData as String] = true
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecSuccess {
+            guard let data = result as? Data, data.count == 32 else { throw CocoaError(.fileReadCorruptFile) }
+            return (SymmetricKey(data: data), false)
+        }
+        guard status == errSecItemNotFound else { throw NSError(domain: NSOSStatusErrorDomain, code: Int(status)) }
+        guard !FileManager.default.fileExists(atPath: configFileURL.path) else { throw CocoaError(.fileReadNoPermission) }
+        let key = SymmetricKey(size: .bits256)
+        var item = identity
+        item[kSecValueData as String] = key.withUnsafeBytes { Data($0) }
+        item[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        let added = SecItemAdd(item as CFDictionary, nil)
+        guard added == errSecSuccess else { throw NSError(domain: NSOSStatusErrorDomain, code: Int(added)) }
+        return (key, true)
     }
 
     private func persistConfiguration() {
-        let fm = FileManager.default
-        if !fm.fileExists(atPath: storageDirectory.path) {
-            try? fm.createDirectory(at: storageDirectory, withIntermediateDirectories: true)
-        }
+        guard let key = configurationKey else { return }
         let payload = PersistedConfig(
             globalMode: globalMode,
             vaults: vaults,
@@ -1571,19 +1682,67 @@ public final class ProtectionCoordinator: ObservableObject {
             appLanguage: appLanguage,
             maxAccessLogEvents: maxAccessLogEvents
         )
-        if let data = try? JSONEncoder().encode(payload) {
-            try? data.write(to: configFileURL, options: .atomic)
+        do {
+            let data = try JSONEncoder().encode(payload)
+            let signed = SignedConfiguration(payload: data, mac: Data(HMAC<SHA256>.authenticationCode(for: data, using: key)))
+            try JSONEncoder().encode(signed).write(to: configFileURL, options: .atomic)
+            configurationError = nil
+        } catch {
+            reportConfigurationError(L10n.tr("Cannot save configuration: ", "Nie można zapisać konfiguracji: ") + error.localizedDescription)
         }
     }
 
     private func loadConfigurationIfPresent() {
-        guard let data = try? Data(contentsOf: configFileURL),
-              let decoded = try? JSONDecoder().decode(PersistedConfig.self, from: data) else {
-            return
+        do {
+            let directory = configFileURL.deletingLastPathComponent()
+            let fm = FileManager.default
+            try fm.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            for url in [storageDirectory, directory] {
+                let attributes = try fm.attributesOfItem(atPath: url.path)
+                guard attributes[.type] as? FileAttributeType == .typeDirectory,
+                      attributes[.ownerAccountID] as? UInt32 == getuid() else { throw CocoaError(.fileReadNoPermission) }
+            }
+            let (key, created) = try loadKey()
+            let legacy = storageDirectory.appendingPathComponent("config.json")
+            if created {
+                let migrating = fm.fileExists(atPath: legacy.path)
+                if migrating {
+                    guard try fm.attributesOfItem(atPath: legacy.path)[.type] as? FileAttributeType == .typeRegular else {
+                        throw CocoaError(.fileReadNoPermission)
+                    }
+                    try applyConfiguration(Data(contentsOf: legacy))
+                }
+                configurationKey = key
+                persistConfiguration()
+                if configurationError == nil, migrating {
+                    try fm.removeItem(at: legacy)
+                }
+            } else {
+                guard try fm.attributesOfItem(atPath: configFileURL.path)[.type] as? FileAttributeType == .typeRegular else {
+                    throw CocoaError(.fileReadNoPermission)
+                }
+                let signed = try JSONDecoder().decode(SignedConfiguration.self, from: Data(contentsOf: configFileURL))
+                guard HMAC<SHA256>.isValidAuthenticationCode(signed.mac, authenticating: signed.payload, using: key) else {
+                    throw CocoaError(.fileReadCorruptFile)
+                }
+                try applyConfiguration(signed.payload)
+                configurationKey = key
+            }
+        } catch {
+            reportConfigurationError(L10n.tr("Configuration error: ", "Błąd konfiguracji: ") + error.localizedDescription)
         }
+    }
+
+    private func reportConfigurationError(_ message: String) {
+        configurationError = message
+        NSLog("%@", message)
+    }
+
+    private func applyConfiguration(_ data: Data) throws {
+        let decoded = try JSONDecoder().decode(PersistedConfig.self, from: data)
         self.globalMode = decoded.globalMode
         // Merge catalog defaults with persisted modes/custom vaults so newly added built-in vaults are always present
-        var merged = VaultCatalog.defaultVaults()
+        var merged = vaults
         for idx in merged.indices {
             if let saved = decoded.vaults.first(where: { $0.id == merged[idx].id }) {
                 merged[idx].mode = saved.mode

@@ -62,6 +62,11 @@ public struct ControlCenterView: View {
             VStack(spacing: 0) {
                 // Top Navigation Bar (.aw-bar)
                 topBar
+                if let error = coordinator.configurationError {
+                    Label(error, systemImage: "exclamationmark.shield.fill")
+                        .foregroundStyle(TBTheme.critical)
+                        .padding(8)
+                }
                 Divider().overlay(TBTheme.hairline)
 
                 // Active Screen (fills window frame uniformly without triggering intrinsic window resize)

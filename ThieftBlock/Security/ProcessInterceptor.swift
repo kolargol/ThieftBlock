@@ -19,6 +19,7 @@ public final class ProcessInterceptor: @unchecked Sendable {
         let startSec: UInt64
         let startUsec: UInt64
         let executablePath: String
+        let recordedAt = DispatchTime.now()
     }
 
     private let lock = NSLock()
@@ -147,10 +148,14 @@ public final class ProcessInterceptor: @unchecked Sendable {
         guard isSafeToSignal(pid: pid, processName: processName, executablePath: executablePath) else {
             return .permissionDenied(EPERM)
         }
+        // Keep identity lookup after SIGSTOP: even one extra proc call can lose the exec race.
         if kill(pid, SIGSTOP) == 0 {
-            let stamp = Self.queryBirthIdentity(for: pid, fallbackPath: executablePath ?? "")
+            guard let stamp = Self.queryBirthIdentity(for: pid, fallbackPath: executablePath ?? ""), stamp.startSec > 0 else {
+                if kill(pid, SIGCONT) == -1 && errno == ESRCH { return .processAlreadyExited }
+                return .permissionDenied(EPERM)
+            }
             lock.lock()
-            heldProcesses[pid] = stamp ?? HeldProcessIdentity(startSec: 0, startUsec: 0, executablePath: executablePath ?? "")
+            heldProcesses[pid] = stamp
             lock.unlock()
             return .held
         }
@@ -169,13 +174,12 @@ public final class ProcessInterceptor: @unchecked Sendable {
         let recorded = heldProcesses.removeValue(forKey: pid)
         lock.unlock()
 
-        if let expected = recorded, expected.startSec > 0 {
-            guard let current = Self.queryBirthIdentity(for: pid, fallbackPath: expected.executablePath) else {
-                return .processAlreadyExited
-            }
-            guard current.startSec == expected.startSec && current.startUsec == expected.startUsec else {
-                return .targetProcessRecycled
-            }
+        guard let expected = recorded else { return .processAlreadyExited }
+        guard let current = Self.queryBirthIdentity(for: pid, fallbackPath: expected.executablePath) else {
+            return .processAlreadyExited
+        }
+        guard current.startSec == expected.startSec && current.startUsec == expected.startUsec else {
+            return .targetProcessRecycled
         }
 
         if kill(pid, SIGCONT) == 0 {
@@ -197,22 +201,56 @@ public final class ProcessInterceptor: @unchecked Sendable {
         executablePath: String? = nil
     ) -> InterceptOutcome {
         lock.lock()
-        let recorded = heldProcesses.removeValue(forKey: pid)
-        lock.unlock()
+        defer { lock.unlock() }
+        return terminateLocked(pid: pid, processName: processName, executablePath: executablePath)
+    }
+
+    /// Serialize the status check and decision with approval, shutdown and replacement holds.
+    func checkHold(pid: Int32) -> InterceptOutcome {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let expected = heldProcesses[pid] else { return .processAlreadyExited }
+        // A timer already running for another hold can fire before the new SIGSTOP is delivered.
+        guard DispatchTime.now() >= expected.recordedAt + .milliseconds(100) else { return .held }
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else {
+            if errno != ESRCH { return .permissionDenied(errno) }
+            heldProcesses.removeValue(forKey: pid)
+            return .processAlreadyExited
+        }
+        guard expected.startSec == info.pbi_start_tvsec, expected.startUsec == info.pbi_start_tvusec else {
+            heldProcesses.removeValue(forKey: pid)
+            return .targetProcessRecycled
+        }
+        if info.pbi_status == 5 { // SZOMB
+            heldProcesses.removeValue(forKey: pid)
+            return .processAlreadyExited
+        }
+        guard info.pbi_status == 2 || info.pbi_status == 3 else { return .held } // SRUN or SSLEEP
+        return terminateLocked(pid: pid, processName: "", executablePath: expected.executablePath)
+    }
+
+    private func terminateLocked(pid: Int32, processName: String, executablePath: String?) -> InterceptOutcome {
+        let recorded = heldProcesses[pid]
 
         guard pid > 1, pid != getpid() else {
             return .permissionDenied(EPERM)
         }
 
         guard let live = Self.queryBirthIdentity(for: pid, fallbackPath: "") else {
+            if kill(pid, 0) == 0 || errno != ESRCH { return .permissionDenied(EPERM) }
+            heldProcesses.removeValue(forKey: pid)
             return .processAlreadyExited
         }
+        if recorded != nil && live.executablePath.isEmpty { return .permissionDenied(EPERM) }
         if !live.executablePath.isEmpty && Self.isProtectedSystemExecutable(live.executablePath) {
             return .permissionDenied(EPERM)
         }
 
         if let expected = recorded, expected.startSec > 0 {
             guard live.startSec == expected.startSec && live.startUsec == expected.startUsec else {
+                heldProcesses.removeValue(forKey: pid)
                 return .targetProcessRecycled
             }
         } else if let expectedPath = executablePath, !expectedPath.isEmpty, !live.executablePath.isEmpty {
@@ -224,10 +262,12 @@ public final class ProcessInterceptor: @unchecked Sendable {
         }
 
         if kill(pid, SIGKILL) == 0 {
+            heldProcesses.removeValue(forKey: pid)
             return .stopped
         }
         let err = errno
         if err == ESRCH {
+            heldProcesses.removeValue(forKey: pid)
             return .processAlreadyExited
         }
         return .permissionDenied(err)
@@ -261,8 +301,6 @@ public final class ProcessInterceptor: @unchecked Sendable {
                let current = Self.queryBirthIdentity(for: pid, fallbackPath: expected.executablePath),
                current.startSec == expected.startSec,
                current.startUsec == expected.startUsec {
-                _ = kill(pid, SIGCONT)
-            } else if expected.startSec == 0 {
                 _ = kill(pid, SIGCONT)
             }
         }

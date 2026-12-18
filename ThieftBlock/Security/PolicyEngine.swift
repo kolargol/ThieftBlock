@@ -38,6 +38,15 @@ public final class PolicyEngine: @unchecked Sendable {
         in vaults: [ProtectedVault],
         homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
     ) -> ProtectedVault? {
+        matchingVault(forPath: rawPath, in: vaults, homeDirectory: homeDirectory, normalizedPrefixes: nil)
+    }
+
+    func matchingVault(
+        forPath rawPath: String,
+        in vaults: [ProtectedVault],
+        homeDirectory: String,
+        normalizedPrefixes: [[String]]?
+    ) -> ProtectedVault? {
         let normalized = Self.normalizePath(rawPath, homeDirectory: homeDirectory)
         guard !normalized.isEmpty else { return nil }
         if Self.isNonSecretRuntimeCachePath(normalized) {
@@ -56,9 +65,11 @@ public final class PolicyEngine: @unchecked Sendable {
         // Prefer most specific path match (longest prefix), with canary traps prioritized.
         var bestMatch: (vault: ProtectedVault, length: Int)?
 
-        for vault in vaults where vault.mode != .disabled {
-            for candidate in vault.resolvedPaths(homeDirectory: homeDirectory) {
-                let normCandidate = Self.normalizePath(candidate, homeDirectory: homeDirectory)
+        for (index, vault) in vaults.enumerated() where vault.mode != .disabled {
+            let prefixes = normalizedPrefixes?[index] ?? vault.resolvedPaths(homeDirectory: homeDirectory).map {
+                Self.normalizePath($0, homeDirectory: homeDirectory)
+            }
+            for normCandidate in prefixes {
                 if Self.pathMatchesVaultPrefix(normalized, vaultPrefix: normCandidate) {
                     let score = normCandidate.count + (vault.category == .canaryTrap ? 10_000 : 0)
                     if bestMatch == nil || score > bestMatch!.length {
