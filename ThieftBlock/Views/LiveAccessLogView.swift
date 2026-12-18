@@ -838,6 +838,19 @@ public struct LiveAccessLogView: View {
                         .buttonStyle(.borderedProminent)
                         .tint(TBTheme.accent)
 
+                        if let caller = event.actor.keychainCaller, event.detectionLayer == "CLI Guard" {
+                            Button {
+                                coordinator.allowEvent(event, duration: .session)
+                            } label: {
+                                Label(L10n.tr("Allow for This Session", "Zezwól na tę sesję", lang: lang),
+                                      systemImage: "clock")
+                                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.bordered)
+                            .help(L10n.tr("Same lookup until \(caller.name) exits",
+                                          "To samo zapytanie do zakończenia procesu \(caller.name)", lang: lang))
+                        }
                         Button {
                             coordinator.allowEvent(event, duration: .fiveMinutes)
                         } label: {

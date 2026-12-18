@@ -111,6 +111,10 @@ public final class ProtectionCoordinator: ObservableObject {
     }
     @Published public var trustRules: [TrustRule] {
         didSet {
+            for (id, source) in sessionExitSources where !trustRules.contains(where: { $0.id == id }) {
+                source.cancel()
+                sessionExitSources.removeValue(forKey: id)
+            }
             syncSnapshot()
             persistConfiguration()
         }
@@ -183,6 +187,7 @@ public final class ProtectionCoordinator: ObservableObject {
     private var autoUpdateTimer: DispatchSourceTimer?
     private var logRetentionTimer: DispatchSourceTimer?
     private var holdTimer: DispatchSourceTimer?
+    private var sessionExitSources: [UUID: DispatchSourceProcess] = [:]
     private var configurationKey: SymmetricKey?
     private var wakeObserver: NSObjectProtocol?
     private var appActiveObserver: NSObjectProtocol?
@@ -737,6 +742,34 @@ public final class ProtectionCoordinator: ObservableObject {
 
     // MARK: - Alert & Held Process Resolution
 
+    func recentLookupCount(for event: AccessEvent, now: Date = Date()) -> Int {
+        guard let lookup = KeychainLookupScope(event.actor) else { return 0 }
+        let cutoff = now.addingTimeInterval(-60)
+        return accessLog.reduce(into: 0) { count, entry in
+            guard entry.timestamp > cutoff, entry.timestamp <= now,
+                  entry.vaultID == event.vaultID, entry.detectionLayer == "CLI Guard",
+                  entry.actor.ppid == event.actor.ppid, KeychainLookupScope(entry.actor) == lookup else { return }
+            count += 1
+        }
+    }
+
+    private func watchSessionExit(ruleID: UUID, caller: AncestorProcess) {
+        let source = DispatchSource.makeProcessSource(identifier: caller.pid, eventMask: .exit, queue: .main)
+        source.setEventHandler { [weak self] in
+            self?.removeTrustRule(id: ruleID)
+        }
+        // The caller may have exited while the prompt was open or before registration completed.
+        source.setRegistrationHandler { [weak self] in
+            guard let stamp = ProcessInspector.queryActivityStamp(for: caller.pid),
+                  stamp.startSec * 1_000_000 + stamp.startUsec == caller.startTimeMicroseconds else {
+                self?.removeTrustRule(id: ruleID)
+                return
+            }
+        }
+        sessionExitSources[ruleID] = source
+        source.resume()
+    }
+
     public func allowEvent(
         _ event: AccessEvent,
         duration: RuleDuration,
@@ -753,6 +786,10 @@ public final class ProtectionCoordinator: ObservableObject {
         let now = Date()
         let isResumingFrozenPID = event.isProcessCurrentlyHeld || interceptor.currentlyHeldPIDs().contains(event.actor.pid)
         let lookup = KeychainLookupScope(event.actor)
+        guard duration != .session || (lookup != nil && event.detectionLayer == "CLI Guard") else {
+            NSLog("Rejected session approval without an identified Keychain caller")
+            return
+        }
         if event.actor.isKeychainPasswordLookup {
             guard duration != .forever, !applyToAllVaults,
                   lookup != nil || (duration == .once && event.isProcessCurrentlyHeld) else {
@@ -814,6 +851,9 @@ public final class ProtectionCoordinator: ObservableObject {
         )
         rule.keychainLookup = lookup
         trustRules.insert(rule, at: 0)
+        if duration == .session, let lookup {
+            watchSessionExit(ruleID: rule.id, caller: lookup.caller)
+        }
 
         let resumeOutcome = isResumingFrozenPID ? interceptor.resumeProcess(pid: event.actor.pid) : nil
 

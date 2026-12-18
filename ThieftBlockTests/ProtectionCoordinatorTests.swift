@@ -110,6 +110,61 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertTrue(reloaded.trustRules.isEmpty)
     }
 
+    func testKeychainSessionCountsMatchingRequestsAndEndsOnCallerExit() async throws {
+        let storage = tempRoot.appendingPathComponent("session-settings")
+        let coordinator = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: storage, autoStartMonitoring: false)
+        let caller = Process()
+        caller.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        caller.arguments = ["30"]
+        try caller.run()
+        defer {
+            if caller.isRunning { caller.terminate() }
+            coordinator.stopMonitoring()
+        }
+        let pid = caller.processIdentifier
+        let stamp = try XCTUnwrap(ProcessInspector.queryActivityStamp(for: pid))
+        let parent = AncestorProcess(pid: pid, name: "sleep", executablePath: "/bin/sleep",
+                                     startTimeMicroseconds: stamp.startSec * 1_000_000 + stamp.startUsec)
+        let now = Date()
+        func request(_ child: Int32, age: TimeInterval = 0, account: String = "test") -> AccessEvent {
+            let actor = ProcessInfoRecord(pid: child, ppid: pid, executablePath: "/usr/bin/security",
+                                          arguments: ["security", "find-generic-password", "-s", "fixture", "-wa", account],
+                                          ancestry: [parent])
+            return AccessEvent(timestamp: now.addingTimeInterval(-age), actor: actor, vaultID: "pm.keychain",
+                               vaultName: "Keychain", vaultCategory: .passwordManager, touchedPath: "Keychain query",
+                               verdict: .held, threatKind: .keychainCLIDump, reason: "Test", detectionLayer: "CLI Guard")
+        }
+        let event = request(999_991)
+        var restarted = request(999_992)
+        restarted.actor.ancestry[0].startTimeMicroseconds = 1
+        let other = request(999_993, account: "different")
+        for entry in [request(999_994, age: 61), request(999_995, age: 59), restarted, other, event] {
+            coordinator.ingestDetectedEvent(entry)
+        }
+        XCTAssertEqual(coordinator.recentLookupCount(for: event, now: now), 2)
+        var unknown = event
+        unknown.actor.ancestry = []
+        coordinator.allowEvent(unknown, duration: .session)
+        coordinator.allowEvent(event, duration: .session, applyToAllVaults: true)
+        XCTAssertTrue(coordinator.trustRules.isEmpty)
+        coordinator.allowEvent(event, duration: .session)
+        let rule = try XCTUnwrap(coordinator.trustRules.first)
+        XCTAssertTrue(rule.matches(actor: request(999_996).actor, targetVaultID: event.vaultID,
+                                   now: now.addingTimeInterval(7200)))
+        XCTAssertFalse(rule.matches(actor: restarted.actor, targetVaultID: event.vaultID))
+        XCTAssertFalse(rule.matches(actor: other.actor, targetVaultID: event.vaultID))
+        XCTAssertFalse(rule.matches(actor: event.actor, targetVaultID: "browser.chrome"))
+        let reloaded = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: storage, autoStartMonitoring: false)
+        XCTAssertTrue(reloaded.trustRules.isEmpty)
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(coordinator.trustRules.count, 1)
+        caller.terminate()
+        for _ in 0..<40 where !coordinator.trustRules.isEmpty {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertTrue(coordinator.trustRules.isEmpty)
+    }
+
     func testTimestampAlertsDoNotAuthorizeActionsOrReportSuspension() async throws {
         let coordinator = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: tempRoot.appendingPathComponent("settings"),
                                                 autoStartMonitoring: false)

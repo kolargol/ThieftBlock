@@ -16,6 +16,7 @@ public enum RuleAction: String, Codable, CaseIterable, Sendable {
 
 public enum RuleDuration: String, Codable, CaseIterable, Identifiable, Sendable {
     case once = "Allow Once"
+    case session = "This Session"
     case fiveMinutes = "5 Minutes"
     case oneHour = "1 Hour"
     case forever = "Always"
@@ -26,6 +27,7 @@ public enum RuleDuration: String, Codable, CaseIterable, Identifiable, Sendable 
         guard lang == .polish else { return rawValue }
         switch self {
         case .once: return "Zezwól raz"
+        case .session: return "Ta sesja"
         case .fiveMinutes: return "5 minut"
         case .oneHour: return "1 godzina"
         case .forever: return "Zawsze"
@@ -37,7 +39,7 @@ public enum RuleDuration: String, Codable, CaseIterable, Identifiable, Sendable 
         case .once: return now.addingTimeInterval(60)
         case .fiveMinutes: return now.addingTimeInterval(5 * 60)
         case .oneHour: return now.addingTimeInterval(60 * 60)
-        case .forever: return nil
+        case .session, .forever: return nil
         }
     }
 }
@@ -152,7 +154,7 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
     }
 
     private var isPermanentAllow: Bool {
-        action == .allow && expiresAt == nil && remainingUses == nil && allowedPID == nil
+        action == .allow && expiresAt == nil && remainingUses == nil && allowedPID == nil && keychainLookup == nil
     }
 
     var isBlockedInterpreterAllow: Bool {

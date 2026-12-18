@@ -82,6 +82,7 @@ public final class FloatingAlertPanelController {
 
         let card = CriticalAlertCardView(
             event: event,
+            recentLookupCount: coordinator.recentLookupCount(for: event),
             onAllow: { [weak self, weak coordinator] duration, allVaults in
                 coordinator?.allowEvent(event, duration: duration, applyToAllVaults: allVaults)
                 self?.closeOrShowNext()

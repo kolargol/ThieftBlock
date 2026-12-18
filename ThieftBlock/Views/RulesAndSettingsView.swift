@@ -584,6 +584,10 @@ public struct RulesAndSettingsView: View {
                             Text(L10n.tr("Inactive: interpreter", "Nieaktywna: interpreter", lang: lang))
                                 .font(.system(size: 10.5, design: .monospaced))
                                 .foregroundStyle(TBTheme.warning)
+                        } else if rule.keychainLookup != nil && rule.expiresAt == nil {
+                            Text(RuleDuration.session.localizedTitle(lang: lang))
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(TBTheme.textSecondary)
                         } else if let exp = rule.expiresAt {
                             Text(
                                 L10n.tr(

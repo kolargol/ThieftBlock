@@ -2,6 +2,7 @@ import SwiftUI
 
 public struct CriticalAlertCardView: View {
     public let event: AccessEvent
+    private let recentLookupCount: Int
     public let onAllow: (RuleDuration, Bool) -> Void
     public let onDenyKill: (Bool) -> Void
     public let onViewDetails: () -> Void
@@ -10,12 +11,14 @@ public struct CriticalAlertCardView: View {
 
     public init(
         event: AccessEvent,
+        recentLookupCount: Int = 0,
         onAllow: @escaping (RuleDuration, Bool) -> Void,
         onDenyKill: @escaping (Bool) -> Void,
         onViewDetails: @escaping () -> Void,
         onDismiss: @escaping () -> Void
     ) {
         self.event = event
+        self.recentLookupCount = recentLookupCount
         self.onAllow = onAllow
         self.onDenyKill = onDenyKill
         self.onViewDetails = onViewDetails
@@ -78,6 +81,14 @@ public struct CriticalAlertCardView: View {
                     .truncationMode(.tail)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
+
+                if recentLookupCount > 1 {
+                    Text(L10n.tr("Same lookup from this caller in the last minute: \(recentLookupCount)",
+                                 "Identyczne zapytania tego procesu w ostatniej minucie: \(recentLookupCount)", lang: lang))
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(TBTheme.warning)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
 
                 // Actor Card
                 HStack(spacing: 12) {
@@ -162,6 +173,12 @@ public struct CriticalAlertCardView: View {
                     } else if repeatAllowed {
                         Button(L10n.tr("Allow Next Run Once (30s)", "Zezwól na kolejne uruchomienie (30 s)", lang: lang)) {
                             onAllow(.once, false)
+                        }
+                    }
+                    if let caller = event.actor.keychainCaller, event.detectionLayer == "CLI Guard" {
+                        Button(L10n.tr("Allow for This Session (until \(caller.name) exits)",
+                                       "Zezwól na tę sesję (do zakończenia procesu \(caller.name))", lang: lang)) {
+                            onAllow(.session, false)
                         }
                     }
                     if repeatAllowed {
