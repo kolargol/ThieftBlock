@@ -53,6 +53,70 @@ final class VaultCatalogTests: XCTestCase {
         )
     }
 
+    func testProfileAccessRequiresMatchingVendorAndBundle() throws {
+        let home = "/Users/alice"
+        let engine = PolicyEngine()
+        let vaults = VaultCatalog.defaultVaults()
+        let profiles = [
+            ("browser.brave", "BraveSoftware/Brave-Browser/Profile 2/Login Data", "com.brave.Browser", "KL8N8XSYF4"),
+            ("browser.edge", "Microsoft Edge/Default/Network/Cookies", "com.microsoft.edgemac.helper", "UBF8T346G9"),
+            ("browser.arc", "Arc/User Data/Default/Login Data", "company.thebrowser.Browser", "S6N382Y83G"),
+            ("browser.opera", "com.operasoftware.Opera/Cookies", "com.operasoftware.Opera", "A2P9LX4JPN"),
+            ("browser.vivaldi", "Vivaldi/Profile 1/Login Data", "com.vivaldi.Vivaldi", "4XF3XNRN6Y"),
+            ("pm.telegram", "Telegram Desktop/tdata/key_datas", "org.telegram.desktop", "6N38VWS5BX"),
+            ("pm.discord", "discord/Local Storage/leveldb/000123.ldb", "com.hnc.Discord", "53Q6R32WPB")
+        ]
+        for (id, relative, bundle, team) in profiles {
+            let path = "\(home)/Library/Application Support/\(relative)"
+            func check(_ bundleID: String, _ teamID: String) -> PolicyDecision? {
+                let actor = ProcessInfoRecord(
+                    pid: 412, executablePath: "/Applications/Client.app/Contents/MacOS/Client", processName: "Client",
+                    codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, bundleID: bundleID, teamID: teamID)
+                )
+                return engine.evaluateFileAccess(actor: actor, touchedPath: path, vaults: vaults, rules: [], homeDirectory: home)
+            }
+            let owner = try XCTUnwrap(check(bundle, team), id)
+            XCTAssertEqual(owner.vault.id, id)
+            XCTAssertEqual(owner.verdict, .allowed, id)
+            XCTAssertEqual(check(bundle, "OTHERTEAM")?.verdict, .held, id)
+            XCTAssertEqual(check("org.example.unrelated", team)?.verdict, .held, id)
+        }
+        let lite = "\(home)/Library/Containers/org.telegram.desktop/Data/Library/Application Support/Telegram Desktop/tdata/key_datas"
+        XCTAssertEqual(engine.matchingVault(forPath: lite, in: vaults, homeDirectory: home)?.id, "pm.telegram")
+        XCTAssertNil(engine.matchingVault(forPath: "\(home)/Library/Application Support/discord/logs/debug.log", in: vaults, homeDirectory: home))
+    }
+
+    func testWalletDataRequiresExplicitApprovalAndExcludesBlockchain() {
+        let home = "/Users/alice"
+        let engine = PolicyEngine()
+        let vaults = VaultCatalog.defaultVaults()
+        let support = "\(home)/Library/Application Support"
+        for (name, path) in [
+            ("Bitcoin", "\(support)/Bitcoin/wallets/personal/wallet.dat"),
+            ("Bitcoin", "\(support)/Bitcoin/wallet.dat"),
+            ("Electrum", "\(home)/.electrum/wallets/default_wallet"),
+            ("Exodus", "\(support)/Exodus/exodus.wallet/seed.seco"),
+            ("Exodus", "\(support)/Exodus/backups/wallet/backup")
+        ] {
+            let actor = ProcessInfoRecord(pid: 413, executablePath: "/tmp/\(name)", processName: name)
+            let decision = engine.evaluateFileAccess(actor: actor, touchedPath: path, vaults: vaults, rules: [], homeDirectory: home)
+            XCTAssertEqual(decision?.vault.id, "wallet." + name.lowercased(), path)
+            XCTAssertEqual(decision?.verdict, .held, path)
+        }
+        XCTAssertNil(engine.matchingVault(forPath: "\(support)/Bitcoin/blocks/blk00000.dat", in: vaults, homeDirectory: home))
+    }
+
+    func testInlineScriptRecognizesProfileRootsContainingSpaces() {
+        let home = "/Users/alice"
+        let prefixes = VaultCatalog.defaultVaults().flatMap { $0.resolvedPaths(homeDirectory: home) }
+        let relative = "Library/Application Support/Arc/User Data/Default/Cookies"
+        let matches = CommandPayloadAnalyzer.extractTargetedVaultPaths(
+            processName: "bash", arguments: ["bash", "-c", "cat \"$HOME/\(relative)\""],
+            cwd: home, watchedPrefixes: prefixes, homeDirectory: home
+        )
+        XCTAssertTrue(matches.contains { $0.isScriptBodyMatch && $0.matchedPath == "\(home)/\(relative)" })
+    }
+
     func testAppBundleConfiguresTrayOnlyLSUIElement() {
         // Verify host app bundle has LSUIElement enabled so it operates strictly from the macOS menu bar tray
         let info = Bundle.main.infoDictionary

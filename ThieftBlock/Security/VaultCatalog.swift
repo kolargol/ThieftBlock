@@ -1,6 +1,20 @@
 import Foundation
 
 public enum VaultCatalog {
+    private static func chromiumBrowser(
+        id: String, name: String, vendor: String, color: String, profile: String,
+        bundleID: String, teamID: String, storageLabel: String
+    ) -> ProtectedVault {
+        ProtectedVault(
+            id: "browser." + id, name: name, vendor: vendor, category: .browser,
+            iconSymbol: "globe", accentHex: color,
+            monitoredPaths: ["~/Library/Application Support/" + profile],
+            appBundlePaths: ["/Applications/\(name).app", "~/Applications/\(name).app"],
+            ownerMatcher: OwnerMatcher(allowedBundleIDPrefixes: [bundleID], allowedTeamIDs: [teamID]),
+            keychainServiceLabels: [storageLabel]
+        )
+    }
+
     public static func defaultVaults(configurationDirectory: String = "~/Library/Application Support/ThieftBlock/Config") -> [ProtectedVault] {
         [
             ProtectedVault(
@@ -13,7 +27,7 @@ public enum VaultCatalog {
                 monitoredPaths: [configurationDirectory],
                 ownerMatcher: OwnerMatcher()
             ),
-            // MARK: - Browsers (Safari, Firefox, Chrome)
+            // MARK: - Browsers
             ProtectedVault(
                 id: "browser.safari",
                 name: "Safari",
@@ -122,6 +136,31 @@ public enum VaultCatalog {
                 ),
                 mode: .armedHold,
                 keychainServiceLabels: ["Chrome Safe Storage", "Chrome"]
+            ),
+            chromiumBrowser(
+                id: "brave", name: "Brave Browser", vendor: "Brave Software", color: "#FB542B",
+                profile: "BraveSoftware/Brave-Browser", bundleID: "com.brave.Browser",
+                teamID: "KL8N8XSYF4", storageLabel: "Brave Safe Storage"
+            ),
+            chromiumBrowser(
+                id: "edge", name: "Microsoft Edge", vendor: "Microsoft", color: "#0078D4",
+                profile: "Microsoft Edge", bundleID: "com.microsoft.edgemac",
+                teamID: "UBF8T346G9", storageLabel: "Microsoft Edge Safe Storage"
+            ),
+            chromiumBrowser(
+                id: "arc", name: "Arc", vendor: "The Browser Company", color: "#7655FF",
+                profile: "Arc/User Data", bundleID: "company.thebrowser.Browser",
+                teamID: "S6N382Y83G", storageLabel: "Arc Safe Storage"
+            ),
+            chromiumBrowser(
+                id: "opera", name: "Opera", vendor: "Opera Software", color: "#FF1B2D",
+                profile: "com.operasoftware.Opera", bundleID: "com.operasoftware.Opera",
+                teamID: "A2P9LX4JPN", storageLabel: "Opera Safe Storage"
+            ),
+            chromiumBrowser(
+                id: "vivaldi", name: "Vivaldi", vendor: "Vivaldi Technologies", color: "#EF3939",
+                profile: "Vivaldi", bundleID: "com.vivaldi.Vivaldi",
+                teamID: "4XF3XNRN6Y", storageLabel: "Vivaldi Safe Storage"
             ),
 
             // MARK: - Password Managers & macOS Keychain
@@ -309,6 +348,62 @@ public enum VaultCatalog {
                     requireValidCodeSignatureForApps: true
                 ),
                 mode: .armedHold
+            ),
+
+            // MARK: - Messaging sessions
+            ProtectedVault(
+                id: "pm.telegram", name: "Telegram Desktop", vendor: "Telegram", category: .passwordManager,
+                iconSymbol: "paperplane.fill", accentHex: "#229ED9",
+                monitoredPaths: [
+                    "~/Library/Application Support/Telegram Desktop/tdata",
+                    "~/Library/Containers/org.telegram.desktop/Data/Library/Application Support/Telegram Desktop/tdata"
+                ],
+                appBundlePaths: [
+                    "/Applications/Telegram Desktop.app", "~/Applications/Telegram Desktop.app",
+                    "/Applications/Telegram Lite.app", "~/Applications/Telegram Lite.app"
+                ],
+                ownerMatcher: OwnerMatcher(allowedBundleIDPrefixes: ["org.telegram.desktop"], allowedTeamIDs: ["6N38VWS5BX"])
+            ),
+            ProtectedVault(
+                id: "pm.discord", name: "Discord", vendor: "Discord Inc.", category: .passwordManager,
+                iconSymbol: "message.fill", accentHex: "#5865F2",
+                monitoredPaths: [
+                    "~/Library/Application Support/discord/Local Storage/leveldb",
+                    "~/Library/Application Support/discord/Session Storage",
+                    "~/Library/Application Support/discord/Local State"
+                ],
+                appBundlePaths: ["/Applications/Discord.app", "~/Applications/Discord.app"],
+                ownerMatcher: OwnerMatcher(allowedBundleIDPrefixes: ["com.hnc.Discord"], allowedTeamIDs: ["53Q6R32WPB"]),
+                keychainServiceLabels: ["Discord Safe Storage"]
+            ),
+
+            // MARK: - Wallets (explicit approval until both bundle and signing team are pinned)
+            ProtectedVault(
+                id: "wallet.bitcoin", name: "Bitcoin Core wallets", vendor: "Bitcoin Core", category: .passwordManager,
+                iconSymbol: "bitcoinsign.circle.fill", accentHex: "#F7931A",
+                monitoredPaths: [
+                    "~/Library/Application Support/Bitcoin/wallets",
+                    "~/Library/Application Support/Bitcoin/wallet.dat",
+                    "~/Library/Application Support/Bitcoin/wallet.dat-journal",
+                    "~/Library/Application Support/Bitcoin/database"
+                ],
+                ownerMatcher: OwnerMatcher()
+            ),
+            ProtectedVault(
+                id: "wallet.electrum", name: "Electrum wallets", vendor: "Electrum Technologies", category: .passwordManager,
+                iconSymbol: "wallet.pass.fill", accentHex: "#2876C4",
+                monitoredPaths: ["~/.electrum/wallets"],
+                ownerMatcher: OwnerMatcher()
+            ),
+            ProtectedVault(
+                id: "wallet.exodus", name: "Exodus wallet", vendor: "Exodus", category: .passwordManager,
+                iconSymbol: "wallet.pass.fill", accentHex: "#7655FF",
+                monitoredPaths: [
+                    "~/Library/Application Support/Exodus/exodus.wallet",
+                    "~/Library/Application Support/Exodus/Backups",
+                    "~/Library/Application Support/Exodus/backups"
+                ],
+                ownerMatcher: OwnerMatcher()
             ),
 
             // MARK: - Shell & Cloud Credentials

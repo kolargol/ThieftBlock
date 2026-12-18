@@ -186,6 +186,12 @@ public enum L10n {
             return "Notatki Apple"
         case "system.messages":
             return "Wiadomości macOS i kody 2FA"
+        case "wallet.bitcoin":
+            return "Portfele Bitcoin Core"
+        case "wallet.electrum":
+            return "Portfele Electrum"
+        case "wallet.exodus":
+            return "Portfel Exodus"
         case "shell.ssh":
             return "Klucze SSH (.ssh)"
         case "shell.aws":

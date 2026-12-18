@@ -271,6 +271,9 @@ public struct VaultsView: View {
         if !vault.ownerMatcher.allowedBundleIDPrefixes.isEmpty {
             return vault.ownerMatcher.allowedBundleIDPrefixes[0]
         }
+        if vault.ownerMatcher.allowedAppleProcessNames.isEmpty {
+            return L10n.tr("No automatic approval", "Brak automatycznej zgody", lang: lang)
+        }
         return L10n.tr("Signed owner only", "Tylko podpisany właściciel", lang: lang)
     }
 

@@ -948,8 +948,8 @@ public struct LiveAccessLogView: View {
                 .foregroundStyle(TBTheme.textPrimary)
             Text(
                 L10n.tr(
-                    "Monitoring Safari, Firefox, Chrome, 1Password, Proton Pass, macOS Keychain,\nand ~/.ssh, ~/.aws, ~/.s3cfg, ~/.azure, ~/.kube, ~/.gnupg, registry tokens in real time.",
-                    "Monitorowanie Safari, Firefox, Chrome, 1Password, Proton Pass, Pęku kluczy macOS\noraz ~/.ssh, ~/.aws, ~/.s3cfg, ~/.azure, ~/.kube, ~/.gnupg i tokenów w czasie rzeczywistym.",
+                    "Monitoring browser profiles, messaging sessions, wallets, password managers,\nmacOS Keychain, shell credentials and registry tokens.",
+                    "Monitorowanie profili przeglądarek, sesji komunikatorów, portfeli, menedżerów haseł,\nPęku kluczy macOS, poświadczeń powłoki i tokenów rejestrów.",
                     lang: lang
                 )
             )

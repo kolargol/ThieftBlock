@@ -16,7 +16,7 @@ public final class CredentialHardener: @unchecked Sendable {
         homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
     ) -> [AppIdentityReport] {
         let fm = FileManager.default
-        let appVaults = vaults.filter { $0.category == .browser || $0.category == .passwordManager }
+        let appVaults = vaults.filter { !$0.appBundlePaths.isEmpty && ($0.category == .browser || $0.category == .passwordManager) }
 
         return appVaults.map { vault in
             let resolvedBundles = vault.appBundlePaths.map { p in

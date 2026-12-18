@@ -381,10 +381,17 @@ public enum CommandPayloadAnalyzer {
             activeBody.append(decodedPayloads.joined(separator: "\n"))
         }
 
+        // Preserve spaces inside known profile paths such as "Application Support/Arc/User Data".
+        if activeBody.contains("Library/") || activeBody.contains(".electrum/") {
+            for variable in ["~/", "$HOME/", "${HOME}/"] where activeBody.contains(variable) {
+                activeBody = activeBody.replacingOccurrences(of: variable, with: homeDirectory + "/")
+            }
+        }
+
         // 1. Direct watched prefix substring match (e.g. `/Users/alice/.ssh/id_ed25519` or custom vault path)
         for prefix in watchedPrefixes {
             if let range = activeBody.range(of: prefix) {
-                let extracted = extractPathTokenStarting(at: range.lowerBound, in: activeBody)
+                let extracted = prefix + extractPathTokenStarting(at: range.upperBound, in: activeBody)
                 let norm = PolicyEngine.normalizePath(extracted, homeDirectory: homeDirectory)
                 if matchesAnyPrefix(norm, prefixes: watchedPrefixes), !hits.contains(norm) {
                     hits.append(norm)

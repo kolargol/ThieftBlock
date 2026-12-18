@@ -82,6 +82,8 @@ public final class PolicyEngine: @unchecked Sendable {
     }
 
     public static func pathMatchesVaultPrefix(_ normalizedPath: String, vaultPrefix: String) -> Bool {
+        // Reject unrelated profiles without allocating a slash-suffixed copy of every catalog path.
+        guard normalizedPath.hasPrefix(vaultPrefix) else { return false }
         if normalizedPath == vaultPrefix || normalizedPath.hasPrefix(vaultPrefix + "/") {
             return true
         }
