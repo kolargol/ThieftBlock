@@ -94,8 +94,16 @@ final class CredentialHardenerTests: XCTestCase {
         XCTAssertEqual(stat(canaryFile, &st), 0)
         XCTAssertEqual(st.st_mode & 0o777, 0o600)
 
-        hardener.removeCanaryTrap(homeDirectory: tempHome.path)
+        let other = tempHome.appendingPathComponent(".thieftblock-canary/notes.txt")
+        try Data("keep".utf8).write(to: other)
+        try hardener.removeCanaryTrap(homeDirectory: tempHome.path)
         XCTAssertFalse(FileManager.default.fileExists(atPath: canaryFile))
+        XCTAssertEqual(try Data(contentsOf: other), Data("keep".utf8))
+        let existing = URL(fileURLWithPath: canaryFile)
+        try Data("unrelated".utf8).write(to: existing)
+        XCTAssertThrowsError(try hardener.deployCanaryTrap(homeDirectory: tempHome.path))
+        XCTAssertThrowsError(try hardener.removeCanaryTrap(homeDirectory: tempHome.path))
+        XCTAssertEqual(try Data(contentsOf: existing), Data("unrelated".utf8))
     }
 
     func testPersistenceScannerDetectsNewAndModifiedLaunchAgentsAndShellProfiles() throws {
@@ -129,6 +137,11 @@ final class CredentialHardenerTests: XCTestCase {
         )
         XCTAssertEqual(changedInTempHome.first(where: { $0.path == rogueAgent.path })?.isNewlyAdded, true)
         XCTAssertEqual(changedInTempHome.first(where: { $0.path == zshrc.path })?.isNewlyAdded, false)
+        let emptyBaseline = hardener.scanPersistenceEntries(homeDirectory: tempHome.path, baselineHashes: [:])
+        XCTAssertTrue(emptyBaseline.contains { $0.path == zshrc.path && $0.isNewlyAdded })
+        try fm.removeItem(at: zshrc)
+        let afterRemoval = hardener.scanPersistenceEntries(homeDirectory: tempHome.path, baselineHashes: baseline)
+        XCTAssertTrue(afterRemoval.contains { $0.path == zshrc.path && $0.availability == .missing && $0.isNewlyAddedOrChanged })
     }
 
     func testHardenPermissionsNeverFollowsSymlinkOutsideVaultAndPreservesOwnerExecBit() throws {

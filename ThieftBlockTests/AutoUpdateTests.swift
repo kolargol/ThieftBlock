@@ -429,12 +429,12 @@ final class AutoUpdateTests: XCTestCase {
               let distPlistData = try? Data(contentsOf: distPlistURL),
               let distPlist = try? PropertyListSerialization.propertyList(from: distPlistData, format: nil) as? [String: Any],
               let signedVersion = distPlist["CFBundleShortVersionString"] as? String else {
-            return
+            throw XCTSkip("Signed distribution bundle unavailable")
         }
         let signedBuild = Int((distPlist["CFBundleVersion"] as? String) ?? "1") ?? 1
         let sig = CodeSignatureInspector.shared.inspect(executableOrBundlePath: distAppURL.path)
         guard sig.isValid, !sig.isAdHoc, sig.teamID == AutoUpdateSecurityPolicy.expectedTeamID else {
-            return
+            throw XCTSkip("Distribution bundle lacks the required signing identity")
         }
 
         // Package the genuine Developer ID–signed `.app` into a real temporary DMG served via MockUpdateURLProtocol
@@ -449,8 +449,7 @@ final class AutoUpdateTests: XCTestCase {
         try hdi.run()
         hdi.waitUntilExit()
         guard hdi.terminationStatus == 0, let dmgBytes = try? Data(contentsOf: builtDMGURL) else {
-            // `hdiutil create` may be restricted in headless CI sandboxes; skip DMG mount portion gracefully if unavailable
-            return
+            throw XCTSkip("Cannot create a test DMG")
         }
 
         let dmgSHA = SHA256.hash(data: dmgBytes).map { String(format: "%02x", $0) }.joined()
@@ -506,7 +505,7 @@ final class AutoUpdateTests: XCTestCase {
         guard case .readyToInstall(let stagedVer, _) = coord.autoUpdateStatus else {
             // If hdiutil attach is blocked inside restricted sandbox, skip mount assertion cleanly
             if case .error(let msg) = coord.autoUpdateStatus, msg.lowercased().contains("mount") {
-                return
+                throw XCTSkip(msg)
             }
             return XCTFail("Expected .readyToInstall waiting for user action, got \(coord.autoUpdateStatus)")
         }
@@ -532,7 +531,20 @@ final class AutoUpdateTests: XCTestCase {
         }
         XCTAssertTrue(coord.hasStagedVerifiedUpdate, "Verified staged update must stay available for retry/Finder reveal.")
 
-        // 3. Explicit user install into writable `Applications/ThieftBlock.app` swaps bundle in-process, launches new instance, and triggers clean termination!
+        coord.installStagedUpdateNow(
+            targetAppURLOverride: targetAppURL,
+            relaunchHandler: { _ in throw AutoUpdateError.relaunchFailed("Test launch failure") },
+            terminationHandler: { XCTFail("Failed launch must not terminate the current instance") }
+        )
+        for _ in 0..<40 {
+            if case .error = coord.autoUpdateStatus { break }
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        guard case .error = coord.autoUpdateStatus else { return XCTFail("Expected launch failure") }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: targetAppURL.appendingPathComponent("Contents/old.txt").path))
+        XCTAssertTrue(coord.hasStagedVerifiedUpdate)
+
+        // Retry from the same verified staging directory.
         nonisolated(unsafe) var relaunchedURL: URL?
         var didTerminateCleanly = false
         coord.installStagedUpdateNow(

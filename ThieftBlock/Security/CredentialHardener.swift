@@ -275,6 +275,17 @@ public final class CredentialHardener: @unchecked Sendable {
         (canaryDirectoryPath(homeDirectory: homeDirectory) as NSString).appendingPathComponent("aws_recovery_keys.ini")
     }
 
+    static func isManagedCanary(homeDirectory: String) -> Bool {
+        let file = canaryCredentialFilePath(homeDirectory: homeDirectory)
+        var info = stat()
+        guard lstat(canaryDirectoryPath(homeDirectory: homeDirectory), &info) == 0,
+              info.st_mode & S_IFMT == S_IFDIR, info.st_uid == getuid(),
+              lstat(file, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              info.st_uid == getuid(), info.st_size < 1024,
+              let text = try? String(contentsOfFile: file, encoding: .utf8) else { return false }
+        return text.range(of: #"\A# ThieftBlock Decoy Honeypot — DO NOT ACCESS\n# [^\n]+\n\[default\]\naws_access_key_id = AKIACANARY[A-F0-9]{16}\naws_secret_access_key = canary_trap_non_routable_[A-F0-9-]{36}\z"#, options: .regularExpression) != nil
+    }
+
     @discardableResult
     public func deployCanaryTrap(
         homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
@@ -284,35 +295,55 @@ public final class CredentialHardener: @unchecked Sendable {
         let fm = FileManager.default
 
         if !fm.fileExists(atPath: dir) {
-            try fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
+            try fm.createDirectory(atPath: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         }
-        _ = chmod(dir, mode_t(0o700))
+        var info = stat()
+        guard lstat(dir, &info) == 0, info.st_mode & S_IFMT == S_IFDIR, info.st_uid == getuid() else {
+            throw CocoaError(.fileWriteNoPermission)
+        }
+        if fm.fileExists(atPath: file) {
+            guard Self.isManagedCanary(homeDirectory: homeDirectory) else { throw CocoaError(.fileWriteFileExists) }
+            return Self.makeCanaryVault(homeDirectory: homeDirectory)
+        }
 
         // Prevent macOS Spotlight (`mdworker_shared`) from indexing the canary honeypot directory
         let neverIndexMarker = (dir as NSString).appendingPathComponent(".metadata_never_index")
         if !fm.fileExists(atPath: neverIndexMarker) {
-            _ = fm.createFile(atPath: neverIndexMarker, contents: Data())
+            try Data().write(to: URL(fileURLWithPath: neverIndexMarker), options: .withoutOverwriting)
         }
 
         let tokenSuffix = UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16)
         let decoyPayload = """
         # ThieftBlock Decoy Honeypot — DO NOT ACCESS
-        # Any process opening this file triggers an immediate infostealer alert and SIGSTOP hold.
+        # Monitored decoy; detection and intervention depend on protection mode.
         [default]
         aws_access_key_id = AKIACANARY\(tokenSuffix)
         aws_secret_access_key = canary_trap_non_routable_\(UUID().uuidString)
         """
-        try decoyPayload.write(toFile: file, atomically: true, encoding: .utf8)
-        _ = chmod(file, mode_t(0o600))
+        try Data(decoyPayload.utf8).write(to: URL(fileURLWithPath: file), options: .withoutOverwriting)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file)
 
         return Self.makeCanaryVault(homeDirectory: homeDirectory)
     }
 
     public func removeCanaryTrap(
         homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
-    ) {
+    ) throws {
         let dir = Self.canaryDirectoryPath(homeDirectory: homeDirectory)
-        try? FileManager.default.removeItem(atPath: dir)
+        guard Self.isManagedCanary(homeDirectory: homeDirectory) else { throw CocoaError(.fileReadCorruptFile) }
+        guard unlink(Self.canaryCredentialFilePath(homeDirectory: homeDirectory)) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        // Never recursively remove the directory or delete unrelated contents.
+        let marker = (dir as NSString).appendingPathComponent(".metadata_never_index")
+        var info = stat()
+        if lstat(marker, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size == 0,
+           unlink(marker) != 0 {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        if rmdir(dir) != 0 && errno != ENOTEMPTY {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
     }
 
     public static func makeCanaryVault(
@@ -335,7 +366,7 @@ public final class CredentialHardener: @unchecked Sendable {
 
     public func scanPersistenceEntries(
         homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path,
-        baselineHashes: [String: String] = [:]
+        baselineHashes: [String: String]? = nil
     ) -> [PersistenceWatchEntry] {
         let fm = FileManager.default
         var entries: [PersistenceWatchEntry] = []
@@ -377,7 +408,18 @@ public final class CredentialHardener: @unchecked Sendable {
             }
         }
 
-        // Always surface modified / newly added entries at the very top so they are never hidden below unchanged LaunchAgents
+        if let baselineHashes {
+            let seen = Set(entries.map(\.path))
+            for (path, hash) in baselineHashes where !seen.contains(path) {
+                var info = stat()
+                let missing = lstat(path, &info) != 0 && errno == ENOENT
+                var entry = PersistenceWatchEntry(id: path, locationType: "Baseline", path: path,
+                                                  sha256: hash, modifiedAt: .distantPast, isNewlyAddedOrChanged: true)
+                entry.availability = missing ? .missing : .unreadable
+                entries.append(entry)
+            }
+        }
+
         return entries.sorted { lhs, rhs in
             if lhs.isNewlyAddedOrChanged != rhs.isNewlyAddedOrChanged {
                 return lhs.isNewlyAddedOrChanged && !rhs.isNewlyAddedOrChanged
@@ -392,22 +434,19 @@ public final class CredentialHardener: @unchecked Sendable {
     private func buildPersistenceEntry(
         type: String,
         path: String,
-        baseline: [String: String]
+        baseline: [String: String]?
     ) -> PersistenceWatchEntry? {
         guard let hash = CodeSignatureInspector.sha256Hex(forFileAt: path) else { return nil }
         let attrs = try? FileManager.default.attributesOfItem(atPath: path)
         let mtime = (attrs?[.modificationDate] as? Date) ?? Date()
         let changed: Bool
         let newlyAdded: Bool
-        if baseline.isEmpty {
-            changed = false
-            newlyAdded = false
-        } else if let oldHash = baseline[path] {
+        if let oldHash = baseline?[path] {
             changed = (oldHash != hash)
             newlyAdded = false
         } else {
-            changed = true
-            newlyAdded = true
+            changed = baseline != nil
+            newlyAdded = baseline != nil
         }
         return PersistenceWatchEntry(
             id: path,

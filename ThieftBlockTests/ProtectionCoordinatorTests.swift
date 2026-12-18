@@ -74,6 +74,66 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertEqual(coordinator.accessLog.first?.intervention, .exited)
         XCTAssertTrue(coordinator.pendingHeldEvents.isEmpty)
         XCTAssertEqual(coordinator.alertsTodayCount, 2)
+        coordinator.trustRules = [TrustRule(executablePath: actor.executablePath, processName: actor.processName,
+                                            action: .allow, remainingUses: 1)]
+        XCTAssertTrue(detect(actor, path, "reads", "APFS Atime Sentinel", false, nil))
+        await Task.yield()
+        XCTAssertEqual(coordinator.trustRules.first?.remainingUses, 1)
+        XCTAssertTrue(detect(actor, path, "reads", "VNode/libproc", false, nil))
+        await Task.yield()
+        XCTAssertTrue(coordinator.trustRules.isEmpty)
+    }
+
+    func testSelfTestDeclinesPassiveModesBeforeDeployingDecoy() {
+        let coordinator = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: tempRoot.appendingPathComponent("settings"),
+                                                autoStartMonitoring: false)
+        defer { coordinator.stopMonitoring() }
+        for mode in [VaultProtectionMode.disabled, .watchOnly] {
+            coordinator.globalMode = mode
+            coordinator.runLiveProtectionSelfTest()
+            XCTAssertNotNil(coordinator.canaryStatus)
+            XCTAssertFalse(coordinator.isCanaryDeployed)
+        }
+    }
+
+    func testSelfTestTimesOutWhenMonitorIsNotRunning() async throws {
+        let coordinator = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: tempRoot.appendingPathComponent("settings"),
+                                                autoStartMonitoring: false)
+        defer { coordinator.stopMonitoring() }
+        coordinator.runLiveProtectionSelfTest()
+        XCTAssertNil(coordinator.canaryStatus)
+        for _ in 0..<65 where coordinator.canaryStatus == nil {
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        XCTAssertTrue(try XCTUnwrap(coordinator.canaryStatus).contains("5"))
+        coordinator.runLiveProtectionSelfTest()
+        XCTAssertNil(coordinator.canaryStatus, "The previous probe should no longer be pending")
+    }
+
+    func testWatcherReattachesAfterFileReplacement() async throws {
+        let file = tempRoot.appendingPathComponent("test-vault")
+        try Data().write(to: file)
+        let coordinator = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: tempRoot.appendingPathComponent("settings"),
+                                                autoStartMonitoring: false)
+        coordinator.addCustomVault(name: "Test", path: file.path, allowedExecutables: [])
+        coordinator.startMonitoring()
+        defer { coordinator.stopMonitoring() }
+        for _ in 0..<30 where coordinator.monitorSnapshot().watcherCount == 0 {
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        let initial = coordinator.monitorSnapshot().watcherCount
+        XCTAssertGreaterThan(initial, 0)
+        try FileManager.default.moveItem(at: file, to: tempRoot.appendingPathComponent("moved"))
+        for _ in 0..<30 where coordinator.monitorSnapshot().unavailableWatchers == 0 {
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        XCTAssertEqual(coordinator.monitorSnapshot().unavailableWatchers, 1)
+        try Data().write(to: file)
+        for _ in 0..<30 where coordinator.monitorSnapshot().unavailableWatchers != 0 {
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        XCTAssertEqual(coordinator.monitorSnapshot().unavailableWatchers, 0)
+        XCTAssertEqual(coordinator.monitorSnapshot().watcherCount, initial)
     }
 
     func testScannerHealthRequiresRecentCompletionAndWatcherCoverage() {
@@ -710,6 +770,8 @@ final class ProtectionCoordinatorTests: XCTestCase {
             arguments: [
                 "custom-tool",
                 "-p", "SuperSecretKeychainPassword123",
+                "--api-key=privateFixtureValue",
+                "Authorization: Bearer privateFixtureValue",
                 "--token=ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ123456",
                 "AWS_KEY=AKIAIOSFODNN7EXAMPLE"
             ]
@@ -748,6 +810,11 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertFalse(exportedText.contains("AKIAIOSFODNN7EXAMPLE"))
         XCTAssertTrue(exportedText.contains("<REDACTED>"))
         XCTAssertTrue(exportedText.contains("custom-tool"))
+        for text in [exportedText, try XCTUnwrap(ev1.singleEventJSONString()), ev1.formattedForensicReport(),
+                     ev1.formattedForensicReport(lang: .polish), ev1.redactedCommandLine] {
+            XCTAssertFalse(text.contains("privateFixtureValue"))
+            XCTAssertFalse(text.contains("SuperSecretKeychainPassword123"))
+        }
     }
 
     func testAccessLogRetentionEnforcesThreeDayAgeLimitAndMaxEventCapWhilePreservingHeldProcesses() {

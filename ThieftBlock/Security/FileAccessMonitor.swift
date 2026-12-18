@@ -57,8 +57,8 @@ public final class FileAccessMonitor: @unchecked Sendable {
         "QuotaManager", "History", "Favicons", "Shortcuts"
     ]
 
-    private var vnodeSources: [DispatchSourceFileSystemObject] = []
-    private var vnodeFDs: [Int32] = []
+    private var vnodeSources: [String: DispatchSourceFileSystemObject] = [:]
+    private var unavailablePaths: Set<String> = []
     private var scanTimer: DispatchSourceTimer?
     private var watchedPrefixes: [String] = []
     private var watchedCPrefixes: [[UInt8]] = []
@@ -179,7 +179,14 @@ public final class FileAccessMonitor: @unchecked Sendable {
             let timer = DispatchSource.makeTimerSource(queue: self.monitorQueue)
             timer.schedule(deadline: .now() + .milliseconds(200), repeating: .milliseconds(900), leeway: .milliseconds(180))
             timer.setEventHandler { [weak self] in
-                self?.performProcessScanLocked(onDetection: onDetection)
+                guard let self, self.isRunning else { return }
+                if !self.unavailablePaths.isEmpty && self.vnodeSources.count < 64 {
+                    for path in self.unavailablePaths.prefix(64 - self.vnodeSources.count) {
+                        self.attachVNodeWatcherLocked(path: path, onDetection: onDetection)
+                    }
+                    self.publishWatcherCounts()
+                }
+                self.performProcessScanLocked(onDetection: onDetection)
             }
             self.scanTimer = timer
             timer.resume()
@@ -224,11 +231,11 @@ public final class FileAccessMonitor: @unchecked Sendable {
         scanTimer?.cancel()
         scanTimer = nil
 
-        for src in vnodeSources {
+        for src in vnodeSources.values {
             src.cancel()
         }
         vnodeSources.removeAll()
-        vnodeFDs.removeAll()
+        unavailablePaths.removeAll()
 
         esBridge.stop()
         lifecycleMonitor.stop()
@@ -251,11 +258,11 @@ public final class FileAccessMonitor: @unchecked Sendable {
             health.lastScanInstant = nil
             health.scanFailed = false
         }
-        for src in vnodeSources {
+        for src in vnodeSources.values {
             src.cancel()
         }
         vnodeSources.removeAll()
-        vnodeFDs.removeAll()
+        unavailablePaths.removeAll()
 
         activeHomeDirectory = homeDirectory
         sshVaultEnabled = vaults.contains { $0.id == "shell.ssh" && $0.mode != .disabled }
@@ -300,36 +307,51 @@ public final class FileAccessMonitor: @unchecked Sendable {
         }
 
         watchedPrefixes = prefixes
-        healthLock.withLock { health.watcherCount = vnodeSources.count }
+        publishWatcherCounts()
         watchedCPrefixes = ProcessInspector.buildWatchedCPrefixes(from: prefixes)
         // Force a fresh FD & policy pass across all user PIDs whenever watched vaults or modes change
         pidStateCache.removeAll()
         activeOpenProcessFiles.removeAll()
     }
 
+    private func publishWatcherCounts() {
+        healthLock.withLock {
+            health.watcherCount = vnodeSources.count
+            health.unavailableWatchers = unavailablePaths.count
+        }
+    }
+
     private func attachVNodeWatcherLocked(path: String, onDetection: @escaping DetectionCallback) {
+        guard vnodeSources[path] == nil else { return }
         // Guard against opening too many FDs
         guard vnodeSources.count < 64 else {
-            healthLock.withLock { health.unavailableWatchers += 1 }
+            unavailablePaths.insert(path)
             return
         }
         let fd = open(path, O_EVTONLY)
         guard fd >= 0 else {
-            healthLock.withLock { health.unavailableWatchers += 1 }
+            unavailablePaths.insert(path)
             return
         }
 
-        let mask: DispatchSource.FileSystemEvent = [.write, .extend, .attrib, .rename, .delete, .link]
+        let mask: DispatchSource.FileSystemEvent = [.write, .extend, .attrib, .rename, .delete, .link, .revoke]
         let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: mask, queue: monitorQueue)
         source.setEventHandler { [weak self] in
+            guard let self, let current = self.vnodeSources[path], current.handle == UInt(fd) else { return }
+            if !current.data.isDisjoint(with: [.rename, .delete, .revoke]) {
+                current.cancel()
+                self.vnodeSources.removeValue(forKey: path)
+                self.attachVNodeWatcherLocked(path: path, onDetection: onDetection)
+                self.publishWatcherCounts()
+            }
             // Coalesce rapid bursts of SQLite/LevelDB writes so active browsers don't trigger 30 scans/sec
-            self?.scheduleCoalescedVNodeScanLocked(onDetection: onDetection)
+            self.scheduleCoalescedVNodeScanLocked(onDetection: onDetection)
         }
         source.setCancelHandler {
             close(fd)
         }
-        vnodeFDs.append(fd)
-        vnodeSources.append(source)
+        unavailablePaths.remove(path)
+        vnodeSources[path] = source
         source.resume()
     }
 

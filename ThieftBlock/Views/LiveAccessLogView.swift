@@ -431,7 +431,7 @@ public struct LiveAccessLogView: View {
 
         if !event.actor.arguments.isEmpty {
             Button {
-                copyToPasteboard(event.actor.commandLineDisplay, feedback: L10n.tr("Copied Command", "Skopiowano polecenie", lang: lang))
+                copyToPasteboard(event.redactedCommandLine, feedback: L10n.tr("Copied Command", "Skopiowano polecenie", lang: lang))
             } label: {
                 Label(L10n.tr("Copy Command Line", "Kopiuj wiersz poleceń", lang: lang), systemImage: "terminal")
             }
@@ -442,7 +442,7 @@ public struct LiveAccessLogView: View {
             Button {
                 copyToPasteboard(json, feedback: L10n.tr("Copied JSON", "Skopiowano JSON", lang: lang))
             } label: {
-                Label(L10n.tr("Copy Raw Event JSON", "Kopiuj surowe JSON zdarzenia", lang: lang), systemImage: "curlybraces")
+                Label(L10n.tr("Copy Event JSON", "Kopiuj JSON zdarzenia", lang: lang), systemImage: "curlybraces")
             }
         }
     }
@@ -770,7 +770,7 @@ public struct LiveAccessLogView: View {
                         }
                         if !event.actor.arguments.isEmpty {
                             Button(L10n.tr("Copy Command Line", "Kopiuj wiersz poleceń", lang: lang)) {
-                                copyToPasteboard(event.actor.commandLineDisplay, feedback: L10n.tr("Copied!", "Skopiowano!", lang: lang))
+                                copyToPasteboard(event.redactedCommandLine, feedback: L10n.tr("Copied!", "Skopiowano!", lang: lang))
                             }
                         }
                         Button(L10n.tr("Copy Executable Path", "Kopiuj ścieżkę pliku wyk.", lang: lang)) {
@@ -778,7 +778,7 @@ public struct LiveAccessLogView: View {
                         }
                         if let json = event.singleEventJSONString() {
                             Divider()
-                            Button(L10n.tr("Copy Raw Event JSON", "Kopiuj surowe JSON zdarzenia", lang: lang)) {
+                            Button(L10n.tr("Copy Event JSON", "Kopiuj JSON zdarzenia", lang: lang)) {
                                 copyToPasteboard(json, feedback: L10n.tr("Copied!", "Skopiowano!", lang: lang))
                             }
                         }
@@ -878,7 +878,7 @@ public struct LiveAccessLogView: View {
                 inspectorField(L10n.tr("EXECUTABLE", "PLIK WYKONYWALNY", lang: lang), event.actor.executablePath)
                 inspectorField(L10n.tr("PROCESS TREE", "DRZEWO PROCESÓW", lang: lang), event.actor.displayChain)
                 if !event.actor.arguments.isEmpty {
-                    inspectorField(L10n.tr("COMMAND LINE", "WIERSZ POLECEŃ", lang: lang), event.actor.commandLineDisplay)
+                    inspectorField(L10n.tr("COMMAND LINE", "WIERSZ POLECEŃ", lang: lang), event.redactedCommandLine)
                 }
                 inspectorField(L10n.tr("CODE SIGNATURE", "PODPIS KODU", lang: lang), event.actor.codeSignature.localizedStatusBadge(lang: lang))
                 if let bundle = event.actor.codeSignature.bundleID {

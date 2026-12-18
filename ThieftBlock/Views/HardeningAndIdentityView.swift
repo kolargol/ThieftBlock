@@ -93,8 +93,8 @@ public struct HardeningAndIdentityView: View {
                 }
                 Text(
                     L10n.tr(
-                        "Deploys realistic decoy credentials (`~/.thieftblock-canary/aws_recovery_keys.ini`). Because zero legitimate apps own this file, any infostealer or rogue agent enumerating secrets triggers an instant SIGSTOP freeze.",
-                        "Tworzy realistyczną przynętę z kluczami (`~/.thieftblock-canary/aws_recovery_keys.ini`). Żadna legalna aplikacja nie jest jej właścicielem, więc każdy infostealer lub obcy skrypt skanujący sekrety powoduje natychmiastowe zamrożenie SIGSTOP.",
+                        "Monitors decoy credentials in ~/.thieftblock-canary. Detection is best effort. Watch Only logs activity without stopping processes.",
+                        "Monitoruje przynętę w ~/.thieftblock-canary. Wykrycie nie jest gwarantowane. Tryb nadzoru tylko zapisuje zdarzenia.",
                         lang: lang
                     )
                 )
@@ -407,13 +407,7 @@ public struct HardeningAndIdentityView: View {
                         .truncationMode(.middle)
                         .frame(maxWidth: .infinity, alignment: .leading)
 
-                    Text(
-                        entry.isNewlyAddedOrChanged
-                            ? (entry.isNewlyAdded
-                                ? L10n.tr("NEW", "NOWY", lang: lang)
-                                : L10n.tr("MODIFIED", "ZMIENIONO", lang: lang))
-                            : L10n.tr("CLEAR", "OK", lang: lang)
-                    )
+                    Text(persistenceStatus(entry, lang: lang))
                         .font(.system(size: 10, weight: .bold, design: .monospaced))
                         .foregroundStyle(entry.isNewlyAddedOrChanged ? TBTheme.warning : TBTheme.good)
                         .lineLimit(1)
@@ -430,6 +424,17 @@ public struct HardeningAndIdentityView: View {
         }
         .padding(18)
         .tbGlassCard(cornerRadius: 14, borderTint: changedCount > 0 ? TBTheme.warning.opacity(0.45) : TBTheme.glassBorder)
+    }
+
+    private func persistenceStatus(_ entry: PersistenceWatchEntry, lang: ResolvedLanguage) -> String {
+        switch entry.availability {
+        case .missing: return L10n.tr("MISSING", "BRAK", lang: lang)
+        case .unreadable: return L10n.tr("UNREADABLE", "BRAK ODCZYTU", lang: lang)
+        case nil:
+            if entry.isNewlyAdded { return L10n.tr("NEW", "NOWY", lang: lang) }
+            if entry.isNewlyAddedOrChanged { return L10n.tr("MODIFIED", "ZMIENIONO", lang: lang) }
+            return L10n.tr("CLEAR", "OK", lang: lang)
+        }
     }
 
     private func healthColor(_ health: IdentityHealth) -> Color {

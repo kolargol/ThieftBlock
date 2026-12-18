@@ -164,6 +164,7 @@ public final class ProtectionCoordinator: ObservableObject {
     @Published public private(set) var isCanaryDeployed: Bool = false
     @Published public private(set) var lastHighlightedVaultID: String?
     @Published public private(set) var configurationError: String?
+    @Published public private(set) var canaryStatus: String?
 
     public var onCriticalAlert: ((AccessEvent) -> Void)?
 
@@ -177,6 +178,7 @@ public final class ProtectionCoordinator: ObservableObject {
     private let monitor: FileAccessMonitor
     private let snapshotBox: SynchronizedSnapshotBox
     private var persistenceBaselineHashes: [String: String] = [:]
+    private var baselineInitialized = false
     private var selfTestProcesses: [Int32: Process] = [:]
     private var autoUpdateTimer: DispatchSourceTimer?
     private var logRetentionTimer: DispatchSourceTimer?
@@ -192,6 +194,7 @@ public final class ProtectionCoordinator: ObservableObject {
         var vaults: [ProtectedVault]
         var trustRules: [TrustRule]
         var persistenceBaselineHashes: [String: String]
+        var baselineInitialized: Bool?
         var confirmBeforeQuit: Bool?
         var autoUpdateEnabled: Bool?
         var appLanguage: AppLanguage?
@@ -254,9 +257,7 @@ public final class ProtectionCoordinator: ObservableObject {
         syncSnapshot()
         refreshSecurityPosture()
 
-        if autoStartMonitoring {
-            startMonitoring()
-        }
+        if autoStartMonitoring { startMonitoring() }
         configurePeriodicAutoUpdateTimer()
         configureLogRetentionMaintenance()
     }
@@ -328,12 +329,9 @@ public final class ProtectionCoordinator: ObservableObject {
             self.endpointSecurityStatus = self.monitor.endpointSecurityStatus
             self.hasFullDiskAccess = self.monitor.hasFullDiskAccess
         }
-        configureLogRetentionMaintenance()
     }
 
     public func stopMonitoring() {
-        holdTimer?.cancel()
-        holdTimer = nil
         autoUpdateTimer?.cancel()
         autoUpdateTimer = nil
         logRetentionTimer?.cancel()
@@ -346,6 +344,12 @@ public final class ProtectionCoordinator: ObservableObject {
             NotificationCenter.default.removeObserver(activeObs)
             appActiveObserver = nil
         }
+        pauseProtection()
+    }
+
+    private func pauseProtection() {
+        holdTimer?.cancel()
+        holdTimer = nil
         snapshotBox.clearOwnerLogCooldown()
         monitor.stop()
         let outcomes = interceptor.resumeAllHeldProcesses()
@@ -542,7 +546,9 @@ public final class ProtectionCoordinator: ObservableObject {
                 return true
             }
 
-            if let matchedRuleID = resolvedDecision.matchedRuleID {
+            let isHeuristicAtimeOnly = (layer == "APFS Atime Sentinel")
+            let matchedRuleID = isHeuristicAtimeOnly ? nil : resolvedDecision.matchedRuleID
+            if let matchedRuleID {
                 box.consumeRuleUse(id: matchedRuleID)
             }
 
@@ -563,7 +569,6 @@ public final class ProtectionCoordinator: ObservableObject {
             var intervention: InterventionOutcome? = finalVerdict.isThreat ? .alertOnly : nil
             let isTopLevelInteractiveShell = ProcessInterceptor.isInteractiveShellSession(actor)
             // Post-hoc APFS atime heuristics lack direct causal FD/argv proof, so alert without signaling a bystander PID
-            let isHeuristicAtimeOnly = (layer == "APFS Atime Sentinel")
 
             if !isKernelPreOpen && !isTopLevelInteractiveShell && !isHeuristicAtimeOnly {
                 switch resolvedDecision.verdict {
@@ -617,7 +622,6 @@ public final class ProtectionCoordinator: ObservableObject {
                 intervention: intervention
             )
 
-            let matchedRuleID = resolvedDecision.matchedRuleID
             Task { @MainActor [weak self] in
                 self?.ingestDetectedEvent(event, matchedRuleID: matchedRuleID)
             }
@@ -960,7 +964,7 @@ public final class ProtectionCoordinator: ObservableObject {
     public func setGlobalProtectionMode(_ mode: VaultProtectionMode) {
         globalMode = mode
         if mode == .disabled {
-            stopMonitoring()
+            pauseProtection()
         } else {
             startMonitoring()
         }
@@ -1114,7 +1118,7 @@ public final class ProtectionCoordinator: ObservableObject {
     public func refreshSecurityPosture() {
         let currentVaults = self.vaults
         let home = self.homeDirectory
-        let baseline = self.persistenceBaselineHashes
+        let baseline = baselineInitialized ? persistenceBaselineHashes : nil
         let hardenerRef = self.hardener
         let monitorRef = self.monitor
 
@@ -1129,12 +1133,14 @@ public final class ProtectionCoordinator: ObservableObject {
                 self.hasFullDiskAccess = fda
                 self.identityReports = reports
                 self.credentialAuditItems = audits
-                if self.persistenceBaselineHashes.isEmpty {
+                guard baseline == (self.baselineInitialized ? self.persistenceBaselineHashes : nil) else { return }
+                if !self.baselineInitialized {
                     var initial: [String: String] = [:]
                     for entry in scanned {
                         initial[entry.path] = entry.sha256
                     }
                     self.persistenceBaselineHashes = initial
+                    self.baselineInitialized = true
                     self.persistConfiguration()
                 }
                 self.persistenceEntries = scanned
@@ -1156,27 +1162,31 @@ public final class ProtectionCoordinator: ObservableObject {
     }
 
     public func setCanaryTrapEnabled(_ enabled: Bool) {
-        if enabled {
-            if let canaryVault = try? hardener.deployCanaryTrap(homeDirectory: homeDirectory) {
+        canaryStatus = nil
+        do {
+            if enabled {
+                let canaryVault = try hardener.deployCanaryTrap(homeDirectory: homeDirectory)
                 if !vaults.contains(where: { $0.id == canaryVault.id }) {
                     vaults.append(canaryVault)
                 }
-                isCanaryDeployed = true
-                monitor.updateVaults(vaults, homeDirectory: homeDirectory, onDetection: makeDetectionCallback())
+            } else {
+                try hardener.removeCanaryTrap(homeDirectory: homeDirectory)
+                vaults.removeAll { $0.id == "canary.honeypot" }
             }
-        } else {
-            hardener.removeCanaryTrap(homeDirectory: homeDirectory)
-            vaults.removeAll { $0.id == "canary.honeypot" }
-            isCanaryDeployed = false
-            monitor.updateVaults(vaults, homeDirectory: homeDirectory, onDetection: makeDetectionCallback())
+        } catch {
+            canaryStatus = L10n.tr("Canary error: ", "Błąd przynęty: ") + error.localizedDescription
+            NSLog("%@", canaryStatus ?? error.localizedDescription)
         }
+        syncCanaryState()
+        monitor.updateVaults(vaults, homeDirectory: homeDirectory, onDetection: makeDetectionCallback())
     }
 
     public func acknowledgePersistenceChanges() {
         var updated: [String: String] = [:]
-        for entry in persistenceEntries {
+        for entry in persistenceEntries where entry.availability != .missing {
             updated[entry.path] = entry.sha256
         }
+        baselineInitialized = true
         persistenceBaselineHashes = updated
         persistConfiguration()
         persistenceEntries = hardener.scanPersistenceEntries(
@@ -1191,11 +1201,27 @@ public final class ProtectionCoordinator: ObservableObject {
     /// so the user can verify real-time detection, `SIGSTOP` process freezing, floating alert UI,
     /// and Allow (`SIGCONT`) / Deny (`SIGKILL`) handling end-to-end.
     public func runLiveProtectionSelfTest() {
+        let vaultMode = vaults.first { $0.id == "canary.honeypot" }?.mode ?? .armedHold
+        let mode = PolicyEngine.resolveEffectiveMode(globalMode: globalMode, vaultMode: vaultMode)
+        guard mode == .armedHold || mode == .strictStop else {
+            canaryStatus = L10n.tr("Self-test requires active Armed or Strict protection.",
+                                  "Autotest wymaga aktywnego trybu uzbrojonego lub ścisłego.")
+            return
+        }
+        guard selfTestProcesses.isEmpty else {
+            canaryStatus = L10n.tr("Self-test already running.", "Autotest już trwa.")
+            return
+        }
+        canaryStatus = nil
         if !isCanaryDeployed {
             setCanaryTrapEnabled(true)
         }
+        guard canaryStatus == nil, isCanaryDeployed else { return }
         let canaryFile = CredentialHardener.canaryCredentialFilePath(homeDirectory: homeDirectory)
-        guard FileManager.default.fileExists(atPath: canaryFile) else { return }
+        guard CredentialHardener.isManagedCanary(homeDirectory: homeDirectory) else {
+            canaryStatus = L10n.tr("Self-test: missing or unexpected decoy file.", "Autotest: brak lub nieprawidłowy plik przynęty.")
+            return
+        }
 
         let probe = Process()
         probe.executableURL = URL(fileURLWithPath: "/usr/bin/tail")
@@ -1205,9 +1231,28 @@ public final class ProtectionCoordinator: ObservableObject {
 
         do {
             try probe.run()
-            selfTestProcesses[probe.processIdentifier] = probe
+            let pid = probe.processIdentifier
+            selfTestProcesses[pid] = probe
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                guard let self, self.selfTestProcesses[pid] === probe else { return }
+                if probe.isRunning && self.pendingHeldEvents.contains(where: { $0.actor.pid == pid }) {
+                    self.canaryStatus = nil
+                    return
+                }
+                self.selfTestProcesses.removeValue(forKey: pid)
+                if probe.isRunning && kill(pid, SIGKILL) != 0 && errno != ESRCH {
+                    self.selfTestProcesses[pid] = probe
+                    self.canaryStatus = L10n.tr("Cannot stop the self-test process.", "Nie można zakończyć procesu autotestu.")
+                } else if !self.accessLog.contains(where: { $0.actor.pid == pid && $0.intervention == .killSent }) {
+                    self.canaryStatus = L10n.tr("Self-test: no intervention observed within 5 seconds.",
+                                                "Autotest: nie wykryto interwencji w ciągu 5 sekund.")
+                } else {
+                    self.canaryStatus = nil
+                }
+            }
         } catch {
-            return
+            canaryStatus = L10n.tr("Self-test failed: ", "Błąd autotestu: ") + error.localizedDescription
         }
     }
 
@@ -1252,7 +1297,7 @@ public final class ProtectionCoordinator: ObservableObject {
                 }
                 // Note: in `/usr/bin/security find-generic-password -w`, `-w` is a boolean flag when last or followed by `-s`
                 let next = redactedArgs[idx + 1]
-                if lower != "-w" && !next.hasPrefix("-") {
+                if lower != "-w" || !next.hasPrefix("-") {
                     redactedArgs[idx + 1] = "<REDACTED>"
                     idx += 2
                     continue
@@ -1261,14 +1306,16 @@ public final class ProtectionCoordinator: ObservableObject {
 
             if let eqIdx = arg.firstIndex(of: "=") {
                 let key = String(arg[..<eqIdx]).lowercased()
-                if key.contains("password") || key.contains("passphrase") || key.contains("token") || key.contains("secret") || key.contains("apikey") || key.contains("api_key") {
+                if secretValueFlags.contains(key) || key.contains("password") || key.contains("passphrase") || key.contains("token") || key.contains("secret") || key.contains("apikey") || key.contains("api_key") || key.contains("api-key") {
                     redactedArgs[idx] = String(arg[...eqIdx]) + "<REDACTED>"
                     idx += 1
                     continue
                 }
             }
 
-            if arg.contains("-----BEGIN ") && arg.contains("PRIVATE KEY-----") {
+            if lower.contains("bearer ") {
+                redactedArgs[idx] = "<REDACTED>"
+            } else if arg.contains("-----BEGIN ") && arg.contains("PRIVATE KEY-----") {
                 redactedArgs[idx] = "<REDACTED_PRIVATE_KEY>"
             } else if arg.range(of: #"(AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{16,})"#, options: .regularExpression) != nil {
                 redactedArgs[idx] = arg.replacingOccurrences(
@@ -1579,9 +1626,10 @@ public final class ProtectionCoordinator: ObservableObject {
             )
         } catch {
             self.isRestartingForVerifiedUpdate = false
-            if wasMonitoringBeforeInstall && self.allowBackgroundUpdateSchedule {
-                self.startMonitoring()
+            if self.allowBackgroundUpdateSchedule {
+                if wasMonitoringBeforeInstall { self.startMonitoring() }
                 self.configurePeriodicAutoUpdateTimer()
+                self.configureLogRetentionMaintenance()
             }
             let typedErr = error as? AutoUpdateError
             self.lastAutoUpdateError = typedErr
@@ -1593,8 +1641,7 @@ public final class ProtectionCoordinator: ObservableObject {
     // MARK: - Persistence Helpers
 
     private func syncCanaryState() {
-        let canaryFile = CredentialHardener.canaryCredentialFilePath(homeDirectory: homeDirectory)
-        isCanaryDeployed = FileManager.default.fileExists(atPath: canaryFile)
+        isCanaryDeployed = CredentialHardener.isManagedCanary(homeDirectory: homeDirectory)
         if isCanaryDeployed && !vaults.contains(where: { $0.id == "canary.honeypot" }) {
             vaults.append(CredentialHardener.makeCanaryVault(homeDirectory: homeDirectory))
         }
@@ -1665,6 +1712,7 @@ public final class ProtectionCoordinator: ObservableObject {
             vaults: vaults,
             trustRules: trustRules.filter { !$0.isExpired() && $0.allowedPID == nil },
             persistenceBaselineHashes: persistenceBaselineHashes,
+            baselineInitialized: baselineInitialized,
             confirmBeforeQuit: confirmBeforeQuit,
             autoUpdateEnabled: autoUpdateEnabled,
             appLanguage: appLanguage,
@@ -1744,6 +1792,7 @@ public final class ProtectionCoordinator: ObservableObject {
         self.vaults = merged
         self.trustRules = decoded.trustRules.filter { !$0.isExpired() }
         self.persistenceBaselineHashes = decoded.persistenceBaselineHashes
+        self.baselineInitialized = decoded.baselineInitialized ?? !decoded.persistenceBaselineHashes.isEmpty
         self.confirmBeforeQuit = decoded.confirmBeforeQuit ?? true
         self.autoUpdateEnabled = decoded.autoUpdateEnabled ?? true
         self.appLanguage = decoded.appLanguage ?? .system

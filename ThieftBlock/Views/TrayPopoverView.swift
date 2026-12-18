@@ -112,6 +112,9 @@ public struct TrayPopoverView: View {
             }
 
             // Urgent Held Process Banner (if any process is currently SIGSTOP'd)
+            if let status = coordinator.canaryStatus {
+                Text(status).font(.caption).foregroundStyle(TBTheme.warning)
+            }
             if let held = coordinator.pendingHeldEvents.first {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 6) {

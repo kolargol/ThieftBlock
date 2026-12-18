@@ -226,7 +226,10 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
         return "\(actor.effectiveDisplayName) · \(target) — \(statusLabel(lang))"
     }
 
-    /// Formats a clean, structured multi-line forensic report ready for pasting into notes, terminals, tickets, or chat.
+    var redactedCommandLine: String {
+        ProtectionCoordinator.redactExportedEventSecrets(self).actor.commandLineDisplay
+    }
+
     public func formattedForensicReport(lang: ResolvedLanguage = .english) -> String {
         let iso = ISO8601DateFormatter()
         if lang == .polish {
@@ -254,7 +257,7 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
                 "Drzewo procesów : \(actor.displayChain)"
             ])
             if !actor.arguments.isEmpty {
-                lines.append("Wiersz poleceń  : \(actor.commandLineDisplay)")
+                lines.append("Wiersz poleceń  : \(redactedCommandLine)")
             }
             lines.append("Podpis kodu     : \(actor.codeSignature.localizedStatusBadge(lang: .polish))")
             if let authority = actor.codeSignature.signingAuthority {
@@ -296,7 +299,7 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
             "Process Tree    : \(actor.displayChain)"
         ])
         if !actor.arguments.isEmpty {
-            lines.append("Command Line    : \(actor.commandLineDisplay)")
+            lines.append("Command Line    : \(redactedCommandLine)")
         }
         lines.append("Code Signature  : \(actor.codeSignature.statusBadge)")
         if let authority = actor.codeSignature.signingAuthority {
@@ -318,7 +321,7 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
-        guard let data = try? encoder.encode(self) else { return nil }
+        guard let data = try? encoder.encode(ProtectionCoordinator.redactExportedEventSecrets(self)) else { return nil }
         return String(data: data, encoding: .utf8)
     }
 

@@ -84,6 +84,8 @@ public struct CredentialAuditItem: Codable, Identifiable, Equatable, Sendable {
 }
 
 public struct PersistenceWatchEntry: Codable, Identifiable, Equatable, Sendable {
+    public enum Availability: String, Codable, Sendable { case missing, unreadable }
+    public var availability: Availability?
     public var id: String
     public var locationType: String
     public var path: String

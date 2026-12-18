@@ -233,6 +233,7 @@ public enum L10n {
         case "User LaunchAgent": return "LaunchAgent użytkownika"
         case "System LaunchAgent": return "LaunchAgent systemowy"
         case "Shell Profile": return "Profil powłoki"
+        case "Baseline": return "Baza odniesienia"
         default: return rawType
         }
     }

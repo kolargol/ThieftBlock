@@ -62,6 +62,11 @@ public struct ControlCenterView: View {
             VStack(spacing: 0) {
                 // Top Navigation Bar (.aw-bar)
                 topBar
+                if let status = coordinator.canaryStatus {
+                    Label(status, systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(TBTheme.warning)
+                        .padding(8)
+                }
                 if let error = coordinator.configurationError {
                     Label(error, systemImage: "exclamationmark.shield.fill")
                         .foregroundStyle(TBTheme.critical)

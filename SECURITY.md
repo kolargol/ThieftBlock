@@ -29,7 +29,7 @@ ThieftBlock is a user-space credential monitor for macOS. The shipped app has ne
 - **Application profiles**: Brave, Edge, Arc, Opera, Vivaldi, Discord and Telegram Desktop use bundle prefixes and vendor signing teams (see [Installomator package metadata](https://github.com/Installomator/Installomator/tree/main/fragments/labels)). Wallet data for Bitcoin Core, Electrum and Exodus has no implicit owner. Coverage is path-based and does not include every release channel, portable profile or custom wallet location.
 - **Signal safety**: Critical system PIDs (`PID <= 1`, `launchd`, `WindowServer`, `tccd`, `securityd`, `loginwindow`, etc.) are never signaled, and signal delivery outcomes are checked.
 - **Symlink-safe hardening**: Permission hardening (`0700`/`0600`) and BSD `UF_IMMUTABLE` (`chflags uchg`) operations open paths with `O_SYMLINK` and operate via `fstat`/`fchmod`/`fchflags` to avoid symlink-following attacks.
-- **Log export redaction**: `exportAccessLogJSON()` redacts inline password flags, private key blocks, and common API token formats (`AKIA...`, `ghp_...`, `sk-...`, `xox...`) from exported process arguments.
+- **Log export redaction**: Saved and copied JSON, forensic reports and copied command lines use the same argument filter for recognized password flags, bearer credentials, private key blocks and common API token formats. This is best effort, not a guarantee that arbitrary scripts, paths or free text contain no secrets. Review before sharing.
 
 ### Limitations (What ThieftBlock Cannot Stop Alone)
 - **Monitor tampering**: A process running as the same user can stop or kill the app, unload its LaunchAgent or resume a held process. Root and kernel-level attackers are outside the threat model.

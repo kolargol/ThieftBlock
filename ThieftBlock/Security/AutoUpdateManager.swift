@@ -112,6 +112,7 @@ public enum AutoUpdateError: LocalizedError, Equatable, Sendable {
     case installationWritePermissionDenied(String)
     case appManagementPermissionRequired(String)
     case relaunchFailed(String)
+    case rollbackFailed(String)
     case networkFailure(String)
 
     private static func compactDetail(_ raw: String, maxLength: Int = 140) -> String {
@@ -236,11 +237,14 @@ public enum AutoUpdateError: LocalizedError, Equatable, Sendable {
                 "macOS zablokował podmianę ThieftBlock.app. Zezwól ThieftBlock w Ustawienia systemowe → Prywatność i ochrona → Zarządzanie aplikacjami i kliknij Zainstaluj.",
                 lang: lang
             )
+        case .rollbackFailed(let path):
+            return L10n.tr("Update rollback failed. Recover the previous app from \(path).",
+                           "Nie udało się cofnąć aktualizacji. Przywróć poprzednią aplikację z \(path).", lang: lang)
         case .relaunchFailed(let detail):
             let d = Self.compactDetail(detail, maxLength: 100)
             return L10n.tr(
-                "Update installed, but automatic restart failed (\(d)). Please reopen ThieftBlock manually.",
-                "Zainstalowano aktualizację, lecz automatyczny restart nie powiódł się (\(d)). Uruchom ThieftBlock ręcznie.",
+                "The updated app could not start (\(d)). The staged update is available for retry.",
+                "Nie udało się uruchomić nowej wersji (\(d)). Możesz ponowić instalację.",
                 lang: lang
             )
         case .networkFailure(let detail):
@@ -924,13 +928,8 @@ public final class AutoUpdateManager: @unchecked Sendable {
         let parentDirURL = targetStandardURL.deletingLastPathComponent()
         let swapToken = UUID().uuidString.prefix(8)
         let adjacentTempAppURL = parentDirURL.appendingPathComponent(".ThieftBlock-update-\(swapToken).app", isDirectory: true)
-        let adjacentBackupAppURL = parentDirURL.appendingPathComponent(".ThieftBlock-backup-\(swapToken).app", isDirectory: true)
-
-        if fm.fileExists(atPath: adjacentTempAppURL.path) {
-            try? fm.removeItem(at: adjacentTempAppURL)
-        }
-        if fm.fileExists(atPath: adjacentBackupAppURL.path) {
-            try? fm.removeItem(at: adjacentBackupAppURL)
+        guard !fm.fileExists(atPath: adjacentTempAppURL.path) else {
+            throw CocoaError(.fileWriteFileExists)
         }
 
         // Bring app active before touching `/Applications` so macOS Tahoe `tccd` can present the native
@@ -969,49 +968,39 @@ public final class AutoUpdateManager: @unchecked Sendable {
             }
         }
 
-        // Step 4: In-process atomic APFS rename (`target -> backup`, `new -> target`) with automatic rollback on error.
-        // Unlike Windows, macOS/APFS allows renaming the running `.app` directory bundle while its Mach-O vnode stays mapped,
-        // preventing silent post-exit failures on macOS Tahoe.
+        // Exchange bundles on the target filesystem. The old app remains at the temporary path until launch succeeds.
         let hadExistingTarget = fm.fileExists(atPath: targetStandardURL.path)
-        if hadExistingTarget {
-            do {
-                try fm.moveItem(at: targetStandardURL, to: adjacentBackupAppURL)
-            } catch {
-                try? fm.removeItem(at: adjacentTempAppURL)
-                throw Self.classifyBundleWriteError(error, targetPath: targetStandardURL.path, parentDir: parentDirURL.path)
-            }
-        }
-
-        do {
-            try fm.moveItem(at: adjacentTempAppURL, to: targetStandardURL)
-        } catch {
-            // Immediate rollback so the existing app bundle is never lost
-            if hadExistingTarget && fm.fileExists(atPath: adjacentBackupAppURL.path) {
-                try? fm.moveItem(at: adjacentBackupAppURL, to: targetStandardURL)
-            }
+        let flags = UInt32(hadExistingTarget ? RENAME_SWAP : RENAME_EXCL)
+        if renamex_np(adjacentTempAppURL.path, targetStandardURL.path, flags) != 0 {
+            let error = NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
             try? fm.removeItem(at: adjacentTempAppURL)
             throw Self.classifyBundleWriteError(error, targetPath: targetStandardURL.path, parentDir: parentDirURL.path)
         }
 
-        // Step 5: Clean up backup & staging session directory now that `targetStandardURL` holds the verified update
-        try? fm.removeItem(at: adjacentBackupAppURL)
-        Self.stripQuarantineRecursively(atPath: targetStandardURL.path)
+        _ = LSRegisterURL(targetStandardURL as CFURL, true)
+        do {
+            if let relaunchHandler {
+                try await relaunchHandler(targetStandardURL)
+            } else {
+                try await Self.launchReplacementApplicationInstance(at: targetStandardURL)
+            }
+        } catch {
+            if hadExistingTarget {
+                guard renamex_np(adjacentTempAppURL.path, targetStandardURL.path, UInt32(RENAME_SWAP)) == 0 else {
+                    throw AutoUpdateError.rollbackFailed(adjacentTempAppURL.path)
+                }
+                _ = LSRegisterURL(targetStandardURL as CFURL, true)
+                try? fm.removeItem(at: adjacentTempAppURL)
+            }
+            throw error
+        }
+
+        if hadExistingTarget { try? fm.removeItem(at: adjacentTempAppURL) }
         let sessionDirURL = stagedAppURL.deletingLastPathComponent().deletingLastPathComponent()
         if sessionDirURL.lastPathComponent.hasPrefix("session-") {
             try? fm.removeItem(at: sessionDirURL)
         }
 
-        // Step 6: Refresh LaunchServices registration so macOS Tahoe immediately sees the new CFBundleVersion
-        _ = LSRegisterURL(targetStandardURL as CFURL, true)
-
-        // Step 7: Launch the updated `.app` in a fresh independent launchd / runningboardd application job
-        if let relaunchHandler {
-            try await relaunchHandler(targetStandardURL)
-        } else {
-            try await Self.launchReplacementApplicationInstance(at: targetStandardURL)
-        }
-
-        // Step 8: Terminate the old instance cleanly without quit-confirmation prompt
         await MainActor.run {
             triggerCleanTermination()
         }
