@@ -13,6 +13,50 @@ final class PolicyEngineTests: XCTestCase {
         vaults.append(CredentialHardener.makeCanaryVault(homeDirectory: home))
     }
 
+    func testVaultAliasesMatchAcrossPolicyAndCommandArguments() {
+        let snapshots = "/Volumes/com.apple.TimeMachine.localsnapshots"
+        let secret = "\(home)/.ssh/id_ed25519"
+        let roots = [
+            "/System/Volumes/Data",
+            "\(snapshots)/snapshot/Data",
+            "\(snapshots)/Backups.backupdb/Mac/2026-12-01-120000/Macintosh HD - Data",
+            "/System/Volumes/Data\(snapshots)/Backups.backupdb/Mac/2026-12-01-120000/Renamed"
+        ]
+        for root in roots {
+            let path = root + secret
+            let actor = ProcessInfoRecord(pid: 123, executablePath: "/bin/cat", processName: "cat", arguments: ["cat", path])
+            let decision = engine.evaluateFileAccess(actor: actor, touchedPath: path, vaults: vaults, rules: [], homeDirectory: home)
+            XCTAssertEqual(decision?.vault.id, "shell.ssh", path)
+            XCTAssertEqual(decision?.verdict, .held, path)
+            let matches = CommandPayloadAnalyzer.extractTargetedVaultPaths(
+                actor: actor, cwd: home, watchedPrefixes: ["\(home)/.ssh"], homeDirectory: home
+            )
+            XCTAssertEqual(matches.map(\.matchedPath), [secret], path)
+        }
+        XCTAssertEqual(engine.matchingVault(forPath: "/System/Volumes/Data/Library/Keychains/System.keychain",
+                                             in: vaults, homeDirectory: home)?.id, "pm.keychain")
+        for path in ["\(snapshots).copy/snapshot/Data\(secret)", "/Volumes/USB/Data\(secret)",
+                     "/System/Volumes/Database\(secret)", "\(snapshots)/snapshot/Data/Users/other/.ssh/id_ed25519"] {
+            XCTAssertNil(engine.matchingVault(forPath: path, in: vaults, homeDirectory: home), path)
+        }
+    }
+
+    func testSnapshotCommandsRespectModeAndIgnoreRoutineBackups() {
+        func check(_ arguments: [String], mode: VaultProtectionMode = .armedHold) -> AccessVerdict? {
+            let actor = ProcessInfoRecord(pid: 123, executablePath: "/usr/bin/" + arguments[0],
+                                          processName: arguments[0], arguments: arguments)
+            return engine.evaluateCommandLineThreat(actor: actor, vaults: vaults, rules: [], globalMode: mode)?.verdict
+        }
+        let mount = ["mount_apfs", "-s", "snapshot", "/dev/disk1s1", "/Volumes/Test"]
+        XCTAssertEqual(check(mount), .held)
+        XCTAssertEqual(check(mount, mode: .watchOnly), .watched)
+        XCTAssertNil(check(mount, mode: .disabled))
+        XCTAssertEqual(check(["tmutil", "restore", "/Volumes/com.apple.TimeMachine.localsnapshots/date/Data/Users", "/tmp/out"]), .held)
+        XCTAssertNil(check(["tmutil", "listlocalsnapshots", "/"]))
+        XCTAssertNil(check(["tmutil", "startbackup"]))
+        XCTAssertNil(check(["mount_apfs", "/dev/disk1s1", "/Volumes/Test"]))
+    }
+
     func testGenuineSignedBrowserAndPasswordManagerOwnersAreAllowed() {
         let chromeActor = ProcessInfoRecord(
             pid: 2100,

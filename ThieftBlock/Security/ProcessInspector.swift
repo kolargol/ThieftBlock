@@ -667,6 +667,12 @@ public final class ProcessInspector: @unchecked Sendable {
     public static func buildWatchedCPrefixes(from watchedPrefixes: [String]) -> [[UInt8]] {
         var result: [[UInt8]] = []
         result.reserveCapacity(watchedPrefixes.count + 4)
+        // Let the scanner normalize these aliases before its exact vault check.
+        // Snapshot mount names vary, so precomputing every vault/mount pair is not viable.
+        if !watchedPrefixes.isEmpty {
+            result.append(Array(PolicyEngine.dataVolumeRoot.utf8))
+            result.append(Array(PolicyEngine.localSnapshotsRoot.utf8))
+        }
         for prefix in watchedPrefixes where !prefix.isEmpty {
             result.append(Array(prefix.utf8))
             if prefix == "/var" || prefix.hasPrefix("/var/") || prefix == "/tmp" || prefix.hasPrefix("/tmp/") {

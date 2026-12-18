@@ -19,6 +19,8 @@ ThieftBlock is a local file-, socket-, and process-level credential monitor and 
 
 ### Security Invariants & Implementation Controls
 
+- Vault matching recognizes `/System/Volumes/Data/` firmlink paths and local Time Machine mounts under `/Volumes/com.apple.TimeMachine.localsnapshots/` (standard `Backups.backupdb` layouts or `Data` / `… - Data` volume names). The CLI guard also checks `mount_apfs -s` and `tmutil restore` from local snapshots as possible access to historical credentials. These checks do not identify arbitrary mounts, external backup layouts or copies by file identity.
+
 - While a decision is pending, a watchdog checks held processes about every 250 ms. If the original process is running or sleeping again, it rechecks birth time and executable safety before sending `SIGKILL` and alerting. This cannot prevent activity between checks or protect a stopped or killed monitor.
 - `~/Library/Application Support/ThieftBlock/Config/` is a vault separate from update staging. On first use, the app trusts an existing legacy `config.json` in the parent directory once, migrates it, and stores a random HMAC-SHA256 key in the login Keychain. Subsequent launches verify the signed payload before applying any settings. Missing or invalid signed settings or an inaccessible key leave armed defaults and no user rules, with a Control Center warning and saving disabled. Restore the matching signed file and Keychain item, then restart. Integrity protection does not prevent rollback to an older authenticated file or an attack with access to the key.
 - **Trust rule pinning**: User allow/deny rules bind executable path, bundle ID, and Team ID; `Allow Once` is restricted to the specific held PID or a single-use 30-second window.

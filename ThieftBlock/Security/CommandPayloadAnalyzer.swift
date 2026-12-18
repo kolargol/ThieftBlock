@@ -189,11 +189,11 @@ public enum CommandPayloadAnalyzer {
                     //    inspect the script body for embedded references to protected vaults!
                     //    Only inspect the primary script operand (or explicit `-f`/`-r`/`--require` module), never trailing data files (`python3 tool.py log.json`).
                     if canInspectAsInterpreterScriptFile,
-                       isInspectableUserScriptFile(atPath: resolved.canonicalPath) {
+                       isInspectableUserScriptFile(atPath: resolved.filePath) {
                         if !previousFlagAllowsScriptFile && !currentIsPreloadShortAttached {
                             inspectedPrimaryScriptOperand = true
                         }
-                        let scriptText = loadScriptFileHead(atPath: resolved.canonicalPath)
+                        let scriptText = loadScriptFileHead(atPath: resolved.filePath)
                         if !scriptText.isEmpty {
                             for scriptHit in scanCodeTextForVaultTargets(
                                 scriptText,
@@ -203,7 +203,7 @@ public enum CommandPayloadAnalyzer {
                                 record(
                                     PayloadTargetMatch(
                                         matchedPath: scriptHit,
-                                        rawArgument: resolved.canonicalPath,
+                                        rawArgument: resolved.filePath,
                                         isSymlinkAlias: false,
                                         isScriptBodyMatch: true
                                     )
@@ -280,7 +280,7 @@ public enum CommandPayloadAnalyzer {
         token: String,
         cwd: String?,
         homeDirectory: String
-    ) -> (canonicalPath: String, traversedSymlinkIntoVault: Bool)? {
+    ) -> (canonicalPath: String, filePath: String, traversedSymlinkIntoVault: Bool)? {
         var cleaned = token.trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
         guard !cleaned.isEmpty else { return nil }
 
@@ -323,15 +323,13 @@ public enum CommandPayloadAnalyzer {
 
         // Use C POSIX realpath() (<3 µs, zero Foundation URL resource-cache cold-start latency) when the path exists on disk
         var realBuf = [CChar](repeating: 0, count: Int(PATH_MAX))
-        let resolvedSymlink: String
+        // Read scripts from the actual mount, not the live counterpart used for policy matching.
         if Darwin.realpath(lexicalStd, &realBuf) != nil {
-            resolvedSymlink = PolicyEngine.normalizePath(String(cString: realBuf), homeDirectory: homeDirectory)
-        } else {
-            resolvedSymlink = lexicalNorm
+            let filePath = String(cString: realBuf)
+            let canonical = PolicyEngine.normalizePath(filePath, homeDirectory: homeDirectory)
+            return (canonical, filePath, lexicalNorm != canonical)
         }
-
-        let traversedSymlink = (lexicalNorm != resolvedSymlink)
-        return (resolvedSymlink, traversedSymlink)
+        return (lexicalNorm, lexicalStd, false)
     }
 
     /// Pure in-memory POSIX lexical path normalizer (resolves `.` and `..` segments without filesystem syscalls).

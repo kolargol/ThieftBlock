@@ -1474,12 +1474,41 @@ public final class PolicyEngine: @unchecked Sendable {
         }
     }
 
+    static let dataVolumeRoot = "/System/Volumes/Data"
+    static let localSnapshotsRoot = "/Volumes/com.apple.TimeMachine.localsnapshots"
+
+    // Match the data-side spelling of macOS firmlinks without resolving a live file
+    // (a snapshot may contain credentials that no longer exist on the live volume).
+    private static func vaultVolumePath(_ path: String) -> String {
+        var result = path
+        if result.hasPrefix(dataVolumeRoot + "/") {
+            result = String(result.dropFirst(dataVolumeRoot.count))
+        }
+        guard result.hasPrefix(localSnapshotsRoot + "/") else { return result }
+        let components = result.dropFirst(localSnapshotsRoot.count + 1).split(separator: "/")
+        // Backups.backupdb/<machine>/<date>/<volume>/... also supports renamed volumes.
+        let volumeIndex: Int
+        if components.first == "Backups.backupdb", components.count > 4 {
+            volumeIndex = 3
+        } else if let index = components.firstIndex(where: { $0 == "Data" || $0.hasSuffix(" - Data") }) {
+            volumeIndex = index
+        } else {
+            return result
+        }
+        let relative = components.dropFirst(volumeIndex + 1)
+        guard !relative.isEmpty, !relative.contains("..") else { return result }
+        return "/" + relative.joined(separator: "/")
+    }
+
     public static func normalizePath(_ rawPath: String, homeDirectory: String) -> String {
         var path = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
         if path == "~" {
             path = homeDirectory
         } else if path.hasPrefix("~/") {
             path = homeDirectory + String(path.dropFirst(1))
+        }
+        if path.hasPrefix("/System/Volumes/") || path.hasPrefix("/Volumes/") {
+            path = vaultVolumePath(path)
         }
         if path.hasPrefix("/private/var/") {
             path = "/var/" + String(path.dropFirst("/private/var/".count))

@@ -157,6 +157,20 @@ public enum ExfiltrationHeuristicEngine {
         let fullArgs = arguments.joined(separator: " ")
         let lowerArgs = fullArgs.lowercased()
 
+        let mountsSnapshot = lowerName == "mount_apfs" && arguments.dropFirst().contains("-s")
+        let restoresSnapshot = lowerName == "tmutil" && arguments[1] == "restore"
+            && arguments.dropFirst(2).contains { $0.hasPrefix(PolicyEngine.localSnapshotsRoot + "/") }
+        if mountsSnapshot || restoresSnapshot {
+            let operation = mountsSnapshot ? "mounts" : "restores"
+            return HeuristicThreatMatch(
+                preferredVaultID: "pm.keychain",
+                touchedTarget: mountsSnapshot ? "APFS snapshot" : "Time Machine local snapshot",
+                operation: operation,
+                riskScore: 75,
+                summary: "\(displayChain) \(operation) a snapshot that may expose historical credentials."
+            )
+        }
+
         // 1. Debugger / Memory-Dump Attach to Protected Vault Processes (`lldb -n "Proton Pass"`, `lldb -p <pid>`, `gcore`, `frida`)
         if debuggerAndMemoryTools.contains(lowerName)
             || (shellAndInterpreters.contains(lowerName) && lowerArgs.contains(" -c ") && (lowerArgs.contains("lldb ") || lowerArgs.contains("gcore ") || lowerArgs.contains("frida "))) {

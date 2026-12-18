@@ -208,7 +208,7 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
     private static let preFreezeCLICandidateNames: Set<String> = [
         "security", "osascript", "gpg", "gpg2", "op", "git", "git-credential-osxkeychain",
         "lldb", "gdb", "gcore", "frida", "frida-trace", "dtrace", "vmmap", "heap",
-        "mdfind", "find", "grep", "egrep", "fgrep", "rg",
+        "mdfind", "find", "grep", "egrep", "fgrep", "rg", "tmutil", "mount_apfs",
         "nc", "ncat", "netcat", "socat", "curl",
         "sh", "bash", "zsh", "dash", "ksh", "fish", "python", "python3", "node", "bun", "ruby", "perl"
     ]
