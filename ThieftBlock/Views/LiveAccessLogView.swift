@@ -4,7 +4,7 @@ import UniformTypeIdentifiers
 
 public enum LogFilterKind: String, CaseIterable, Identifiable {
     case all = "All Activity"
-    case threats = "Held & Stopped"
+    case threats = "Alerts"
     case allowed = "Allowed"
     case browsers = "Browsers"
     case passwordManagers = "Vaults & Keychain"
@@ -16,7 +16,7 @@ public enum LogFilterKind: String, CaseIterable, Identifiable {
         guard lang == .polish else { return rawValue }
         switch self {
         case .all: return "Wszystko"
-        case .threats: return "Wstrzymane i blokady"
+        case .threats: return "Alerty"
         case .allowed: return "Dozwolone"
         case .browsers: return "Przeglądarki"
         case .passwordManagers: return "Sejfy i Pęk"
@@ -46,7 +46,7 @@ public struct LiveAccessLogView: View {
             case .all:
                 matchesFilter = true
             case .threats:
-                matchesFilter = (entry.verdict == .held || entry.verdict == .stopped)
+                matchesFilter = entry.wasAlerted
             case .allowed:
                 matchesFilter = (entry.verdict == .allowed)
             case .browsers:
@@ -67,7 +67,8 @@ public struct LiveAccessLogView: View {
                 || entry.localizedVaultDisplayName(lang: lang).lowercased().contains(q)
                 || entry.touchedPath.lowercased().contains(q)
                 || entry.verdict.rawValue.lowercased().contains(q)
-                || entry.verdict.localizedBadgeText(lang: lang).lowercased().contains(q)
+                || entry.statusLabel(lang).lowercased().contains(q)
+                || entry.evidenceLabel(lang).lowercased().contains(q)
                 || "\(entry.actor.pid)".contains(q)
         }
     }
@@ -97,19 +98,9 @@ public struct LiveAccessLogView: View {
 
     public var body: some View {
         let lang = l10n.activeLanguage
-        let blockedCount = coordinator.threatsBlockedTodayCount
-        let subtitleText: String = {
-            if lang == .polish {
-                let phrase = L10n.polishPlural(
-                    blockedCount,
-                    one: "nieautoryzowana próba wstrzymana lub zablokowana dzisiaj",
-                    few: "nieautoryzowane próby wstrzymane lub zablokowane dzisiaj",
-                    many: "nieautoryzowanych prób wstrzymanych lub zablokowanych dzisiaj"
-                )
-                return "\(blockedCount) \(phrase) · Pełny nadzór nad dostępem do sekretów"
-            }
-            return "\(blockedCount) unauthorized attempt\(blockedCount == 1 ? "" : "s") held or stopped today · Every process reaching for a protected secret"
-        }()
+        let count = coordinator.alertsTodayCount
+        let subtitleText = L10n.tr("Today's alerts in this log: \(count) · Alerts do not prove a read was prevented",
+                                   "Dzisiejsze alerty w dzienniku: \(count) · Alert nie potwierdza zablokowania odczytu", lang: lang)
 
         return VStack(alignment: .leading, spacing: 16) {
             // Screen Header (matches antitheft.pro .aw-head)
@@ -684,13 +675,12 @@ public struct LiveAccessLogView: View {
             }
             .frame(width: 235, alignment: .leading)
 
-            // Verb + Target Summary (matches antitheft.pro `reads Chrome Login Data`)
             HStack(spacing: 5) {
-                Text(L10n.localizedOperationVerb(event.operation, lang: l10n.activeLanguage))
+                Text(event.evidenceLabel(l10n.activeLanguage))
                     .font(.system(size: 11.5, design: .monospaced))
                     .foregroundStyle(TBTheme.textSecondary)
                     .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
+                    .truncationMode(.tail)
                 Text(event.localizedTargetSummary(lang: l10n.activeLanguage))
                     .font(.system(size: 12.5, weight: .bold))
                     .foregroundStyle(TBTheme.textPrimary)
@@ -720,7 +710,7 @@ public struct LiveAccessLogView: View {
                 .layoutPriority(1)
             }
 
-            VerdictChip(verdict: event.verdict)
+            VerdictChip(verdict: event.verdict, intervention: event.intervention)
                 .layoutPriority(1)
         }
         .padding(.horizontal, 16)
@@ -801,7 +791,7 @@ public struct LiveAccessLogView: View {
                     .fixedSize()
                     .help(L10n.tr("More copy options", "Więcej opcji kopiowania", lang: lang))
 
-                    VerdictChip(verdict: event.verdict)
+                    VerdictChip(verdict: event.verdict, intervention: event.intervention)
                 }
 
                 Text(event.localizedAlertHeadline(lang: lang))
@@ -878,6 +868,7 @@ public struct LiveAccessLogView: View {
                     "\(event.localizedVaultDisplayName(lang: lang)) (\(event.vaultCategory.localizedTitle(lang: lang)))"
                 )
                 inspectorField(L10n.tr("TOUCHED PATH", "ŚCIEŻKA ZASOBU", lang: lang), event.touchedPath)
+                inspectorField(L10n.tr("EVIDENCE", "OBSERWACJA", lang: lang), event.evidenceLabel(lang))
                 inspectorField(L10n.tr("DETECTION LAYER", "WARSTWA DETEKCJI", lang: lang), event.detectionLayer)
                 inspectorField(L10n.tr("THREAT CLASS", "KLASA ZAGROŻENIA", lang: lang), event.threatKind.localizedTitle(lang: lang))
 

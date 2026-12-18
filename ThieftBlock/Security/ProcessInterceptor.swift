@@ -171,22 +171,25 @@ public final class ProcessInterceptor: @unchecked Sendable {
     @discardableResult
     public func resumeProcess(pid: Int32) -> InterceptOutcome {
         lock.lock()
-        let recorded = heldProcesses.removeValue(forKey: pid)
-        lock.unlock()
-
-        guard let expected = recorded else { return .processAlreadyExited }
+        defer { lock.unlock() }
+        guard let expected = heldProcesses[pid] else { return .processAlreadyExited }
         guard let current = Self.queryBirthIdentity(for: pid, fallbackPath: expected.executablePath) else {
+            if kill(pid, 0) == 0 || errno != ESRCH { return .permissionDenied(EPERM) }
+            heldProcesses.removeValue(forKey: pid)
             return .processAlreadyExited
         }
         guard current.startSec == expected.startSec && current.startUsec == expected.startUsec else {
+            heldProcesses.removeValue(forKey: pid)
             return .targetProcessRecycled
         }
 
         if kill(pid, SIGCONT) == 0 {
+            heldProcesses.removeValue(forKey: pid)
             return .resumed
         }
         let err = errno
         if err == ESRCH {
+            heldProcesses.removeValue(forKey: pid)
             return .processAlreadyExited
         }
         return .permissionDenied(err)
@@ -203,6 +206,13 @@ public final class ProcessInterceptor: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return terminateLocked(pid: pid, processName: processName, executablePath: executablePath)
+    }
+
+    func terminateHeldProcess(pid: Int32) -> InterceptOutcome {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let expected = heldProcesses[pid] else { return .processAlreadyExited }
+        return terminateLocked(pid: pid, processName: "", executablePath: expected.executablePath)
     }
 
     /// Serialize the status check and decision with approval, shutdown and replacement holds.
@@ -290,20 +300,9 @@ public final class ProcessInterceptor: @unchecked Sendable {
     }
 
     /// Releases any still-held processes during graceful application shutdown so processes aren't orphaned frozen.
-    public func resumeAllHeldProcesses() {
-        lock.lock()
-        let snapshot = heldProcesses
-        heldProcesses.removeAll()
-        lock.unlock()
-
-        for (pid, expected) in snapshot {
-            if expected.startSec > 0,
-               let current = Self.queryBirthIdentity(for: pid, fallbackPath: expected.executablePath),
-               current.startSec == expected.startSec,
-               current.startUsec == expected.startUsec {
-                _ = kill(pid, SIGCONT)
-            }
-        }
+    @discardableResult
+    public func resumeAllHeldProcesses() -> [Int32: InterceptOutcome] {
+        Dictionary(uniqueKeysWithValues: currentlyHeldPIDs().map { ($0, resumeProcess(pid: $0)) })
     }
 
     /// Safeguard: unfreezes any verified Apple system daemon (such as `AuthenticationServicesAgent`)

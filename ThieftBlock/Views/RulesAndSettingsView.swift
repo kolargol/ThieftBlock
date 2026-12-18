@@ -2,6 +2,25 @@ import AppKit
 import ServiceManagement
 import SwiftUI
 
+private extension MonitorHealth {
+    func badge(_ lang: ResolvedLanguage) -> String {
+        switch self {
+        case .paused: return L10n.tr("PAUSED", "WSTRZYMANY", lang: lang)
+        case .unknown: return L10n.tr("UNKNOWN", "NIEZNANY", lang: lang)
+        case .running: return L10n.tr("RUNNING", "DZIAŁA", lang: lang)
+        case .degraded: return L10n.tr("DEGRADED", "OGRANICZONY", lang: lang)
+        }
+    }
+
+    var tint: Color {
+        switch self {
+        case .paused, .unknown: return TBTheme.textMuted
+        case .running: return TBTheme.good
+        case .degraded: return TBTheme.warning
+        }
+    }
+}
+
 public struct RulesAndSettingsView: View {
     @ObservedObject var coordinator: ProtectionCoordinator
     @ObservedObject private var l10n = LocalizationManager.shared
@@ -33,7 +52,9 @@ public struct RulesAndSettingsView: View {
                 }
 
                 // 1. macOS Native Defense Engine Status
-                engineLayersCard(lang: lang)
+                TimelineView(.periodic(from: .now, by: 1)) { _ in
+                    engineLayersCard(lang: lang)
+                }
 
                 // 2. Global Protection Mode, Language & Tray Preferences
                 preferencesCard(lang: lang)
@@ -46,9 +67,9 @@ public struct RulesAndSettingsView: View {
     }
 
     private func engineLayersCard(lang: ResolvedLanguage) -> some View {
-        let activeOrPausedBadge = coordinator.globalMode == .disabled
-            ? L10n.tr("PAUSED", "WSTRZYMANY", lang: lang)
-            : L10n.tr("ACTIVE", "AKTYWNY", lang: lang)
+        let health = coordinator.monitorSnapshot()
+        let scanner = health.scannerHealth()
+        let lastScan = health.lastScan?.formatted(date: .omitted, time: .standard) ?? "—"
 
         return VStack(alignment: .leading, spacing: 14) {
             Text(L10n.tr("MACOS NATIVE PROTECTION LAYERS", "NATYWNE WARSTWY OCHRONY MACOS", lang: lang))
@@ -79,8 +100,8 @@ public struct RulesAndSettingsView: View {
                     "Sprawdza polecenia i skrypty przy fork/exec. Odczyt może zakończyć się przed wstrzymaniem.",
                     lang: lang
                 ),
-                badge: activeOrPausedBadge,
-                tint: coordinator.globalMode == .disabled ? TBTheme.textMuted : TBTheme.good
+                badge: health.processes.badge(lang),
+                tint: health.processes.tint
             )
             Divider().overlay(TBTheme.hairline)
 
@@ -92,12 +113,12 @@ public struct RulesAndSettingsView: View {
                     lang: lang
                 ),
                 detail: L10n.tr(
-                    "Scans open files and sockets. VNode changes trigger extra scans, not read notifications.",
-                    "Skanuje otwarte pliki i gniazda. Zmiany VNode wyzwalają dodatkowe skany, nie zgłaszają odczytów.",
+                    "Last FD scan: \(lastScan) · VNode change watchers: \(health.watcherCount) · Unavailable: \(health.unavailableWatchers)",
+                    "Ostatni skan FD: \(lastScan) · Czujki zmian VNode: \(health.watcherCount) · Niedostępne: \(health.unavailableWatchers)",
                     lang: lang
                 ),
-                badge: activeOrPausedBadge,
-                tint: coordinator.globalMode == .disabled ? TBTheme.textMuted : TBTheme.good
+                badge: scanner.badge(lang),
+                tint: scanner.tint
             )
             Divider().overlay(TBTheme.hairline)
 
@@ -132,13 +153,13 @@ public struct RulesAndSettingsView: View {
                     Text(
                         coordinator.hasFullDiskAccess
                             ? L10n.tr(
-                                "Granted — Safari & TCC-protected container vaults are directly observable.",
-                                "Przyznano — sejfy Safari i kontenery chronione przez TCC są bezpośrednio monitorowane.",
+                                "Directory probe passed. This does not verify access to every vault.",
+                                "Test katalogu powiódł się. Nie potwierdza to dostępu do każdego sejfu.",
                                 lang: lang
                             )
                             : L10n.tr(
-                                "Recommended for monitoring ~/Library/Safari and sandboxed password manager containers.",
-                                "Zalecane do monitorowania ~/Library/Safari oraz kontenerów menedżerów haseł.",
+                                "Directory access not confirmed. Some vaults may be inaccessible.",
+                                "Nie potwierdzono dostępu do katalogu. Część sejfów może być niedostępna.",
                                 lang: lang
                             )
                     )
@@ -257,8 +278,8 @@ public struct RulesAndSettingsView: View {
                         .foregroundStyle(TBTheme.textPrimary)
                     Text(
                         L10n.tr(
-                            "Armed freezes unauthorized readers with SIGSTOP and prompts you; Strict kills immediately.",
-                            "Uzbrojony zamraża obce procesy sygnałem SIGSTOP i pyta o decyzję; Ścisły kończy je natychmiast.",
+                            "Armed requests a hold and prompts you. Strict requests termination. Neither guarantees prevention.",
+                            "Tryb uzbrojony żąda wstrzymania i pyta o decyzję, a ścisły żąda zakończenia. Brak gwarancji blokady.",
                             lang: lang
                         )
                     )

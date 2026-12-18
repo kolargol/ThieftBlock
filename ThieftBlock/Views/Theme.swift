@@ -56,13 +56,16 @@ public struct PulsingStatusDot: View {
 
 public struct VerdictChip: View {
     public let verdict: AccessVerdict
+    private let intervention: InterventionOutcome?
     @ObservedObject private var l10n = LocalizationManager.shared
 
-    public init(verdict: AccessVerdict) {
+    public init(verdict: AccessVerdict, intervention: InterventionOutcome? = nil) {
         self.verdict = verdict
+        self.intervention = intervention
     }
 
     private var tint: Color {
+        if intervention == .failed { return TBTheme.critical }
         switch verdict {
         case .allowed: return TBTheme.good
         case .held: return TBTheme.warning
@@ -76,7 +79,7 @@ public struct VerdictChip: View {
             Circle()
                 .fill(tint)
                 .frame(width: 5.5, height: 5.5)
-            Text(verdict.localizedBadgeText(lang: l10n.activeLanguage).uppercased())
+            Text((intervention?.label(l10n.activeLanguage) ?? verdict.localizedBadgeText(lang: l10n.activeLanguage)).uppercased())
                 .font(.system(size: 10, weight: .bold, design: .monospaced))
                 .tracking(0.7)
                 .lineLimit(1)

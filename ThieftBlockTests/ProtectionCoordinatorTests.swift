@@ -53,6 +53,63 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: legacy.appendingPathComponent("Config/config.json").path))
     }
 
+    func testTimestampAlertsDoNotAuthorizeActionsOrReportSuspension() async throws {
+        let coordinator = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: tempRoot.appendingPathComponent("settings"),
+                                                autoStartMonitoring: false)
+        let actor = ProcessInfoRecord(pid: 999_997, executablePath: "/tmp/test-reader", processName: "test-reader")
+        let detect = coordinator.makeDetectionCallback()
+        let path = tempRoot.appendingPathComponent(".ssh/id_ed25519").path
+        XCTAssertFalse(detect(actor, path, "reads", "APFS Atime Sentinel", false, nil))
+        await Task.yield()
+        let hint = try XCTUnwrap(coordinator.accessLog.first)
+        XCTAssertEqual(hint.intervention, .alertOnly)
+        XCTAssertTrue(hint.formattedForensicReport().contains("reader unknown"))
+        XCTAssertTrue(hint.localizedAlertHeadline(lang: .polish).contains("nieznany"))
+        XCTAssertTrue(try XCTUnwrap(hint.singleEventJSONString()).contains("alertOnly"))
+        coordinator.allowEvent(hint, duration: .forever)
+        coordinator.denyAndKillEvent(hint, createPermanentBlockRule: true)
+        XCTAssertTrue(coordinator.trustRules.isEmpty)
+        XCTAssertFalse(detect(actor, path, "reads", "VNode/libproc", false, nil))
+        await Task.yield()
+        XCTAssertEqual(coordinator.accessLog.first?.intervention, .exited)
+        XCTAssertTrue(coordinator.pendingHeldEvents.isEmpty)
+        XCTAssertEqual(coordinator.alertsTodayCount, 2)
+    }
+
+    func testScannerHealthRequiresRecentCompletionAndWatcherCoverage() {
+        let now = ContinuousClock.now
+        var health = MonitorSnapshot()
+        XCTAssertEqual(health.scannerHealth(at: now), .paused)
+        health.enabled = true
+        XCTAssertEqual(health.scannerHealth(at: now), .unknown)
+        health.lastScanInstant = now
+        XCTAssertEqual(health.scannerHealth(at: now), .running)
+        XCTAssertEqual(health.scannerHealth(at: now + .seconds(5)), .degraded)
+        health.unavailableWatchers = 1
+        XCTAssertEqual(health.scannerHealth(at: now), .degraded)
+        health.unavailableWatchers = 0
+        health.scanFailed = true
+        XCTAssertEqual(health.scannerHealth(at: now), .degraded)
+    }
+
+    func testMonitorPublishesCompletedScanAndClearsItOnStop() async throws {
+        let coordinator = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: tempRoot.appendingPathComponent("settings"),
+                                                autoStartMonitoring: true)
+        defer { coordinator.stopMonitoring() }
+        for _ in 0..<30 where coordinator.monitorSnapshot().lastScan == nil {
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        let health = coordinator.monitorSnapshot()
+        XCTAssertNotNil(health.lastScan)
+        XCTAssertEqual(health.scannerHealth(), .running)
+        coordinator.stopMonitoring()
+        for _ in 0..<30 where coordinator.monitorSnapshot().enabled {
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        XCTAssertNil(coordinator.monitorSnapshot().lastScan)
+        XCTAssertEqual(coordinator.monitorSnapshot().scannerHealth(), .paused)
+    }
+
     func testWatchdogTerminatesOnlyUnapprovedResumeAndAlerts() async throws {
         let interceptor = ProcessInterceptor()
         let coordinator = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: tempRoot.appendingPathComponent("settings"),
@@ -70,12 +127,13 @@ final class ProtectionCoordinatorTests: XCTestCase {
         let event = AccessEvent(actor: ProcessInfoRecord(pid: pid, executablePath: "/bin/sleep", processName: "sleep"),
                                 vaultID: "shell.ssh", vaultName: "SSH", vaultCategory: .shellCredential,
                                 touchedPath: "~/.ssh", verdict: .held, threatKind: .unauthorizedVaultAccess,
-                                reason: "Test", isProcessCurrentlyHeld: true)
+                                reason: "Test", isProcessCurrentlyHeld: true, intervention: .stopSent)
         coordinator.ingestDetectedEvent(event)
         var alert: AccessEvent?
         coordinator.onCriticalAlert = { alert = $0 }
         try await Task.sleep(nanoseconds: 350_000_000)
         XCTAssertTrue(interceptor.isProcessSuspended(pid: pid))
+        XCTAssertEqual(coordinator.accessLog.first?.intervention, .suspended)
         XCTAssertNil(alert)
         XCTAssertEqual(kill(pid, SIGCONT), 0)
         for _ in 0..<30 where child.isRunning || alert == nil {
@@ -84,6 +142,7 @@ final class ProtectionCoordinatorTests: XCTestCase {
         guard !child.isRunning else { return XCTFail("Watchdog did not terminate resumed child") }
         XCTAssertEqual(child.terminationStatus, SIGKILL)
         XCTAssertEqual(alert?.verdict, .stopped)
+        XCTAssertEqual(alert?.intervention, .killSent)
         XCTAssertFalse(try XCTUnwrap(alert).isProcessCurrentlyHeld)
         XCTAssertTrue(coordinator.pendingHeldEvents.isEmpty)
         XCTAssertTrue(interceptor.currentlyHeldPIDs().isEmpty)
@@ -123,7 +182,7 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertEqual(coordinator.accessLog.count, 1)
         XCTAssertEqual(coordinator.pendingHeldEvents.count, 1)
         XCTAssertEqual(alertedEvents.count, 1)
-        XCTAssertEqual(coordinator.threatsBlockedTodayCount, 1)
+        XCTAssertEqual(coordinator.alertsTodayCount, 1)
 
         // Allow for 5 minutes -> clears pendingHeldEvents, creates TrustRule, updates verdict to .allowed
         coordinator.allowEvent(heldEvent, duration: .fiveMinutes, applyToAllVaults: false)
@@ -131,6 +190,8 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertEqual(coordinator.trustRules.count, 1)
         XCTAssertEqual(coordinator.trustRules.first?.action, .allow)
         XCTAssertEqual(coordinator.accessLog.first?.verdict, .allowed)
+        XCTAssertEqual(coordinator.accessLog.first?.intervention, .exited)
+        XCTAssertEqual(coordinator.alertsTodayCount, 1)
 
         // Second held event -> Deny & permanently block
         let secondActor = ProcessInfoRecord(
@@ -154,6 +215,7 @@ final class ProtectionCoordinatorTests: XCTestCase {
 
         XCTAssertTrue(coordinator.pendingHeldEvents.isEmpty)
         XCTAssertEqual(coordinator.accessLog.first?.verdict, .stopped)
+        XCTAssertEqual(coordinator.accessLog.first?.intervention, .exited)
         XCTAssertTrue(coordinator.trustRules.contains { $0.processName == "dropper" && $0.action == .deny })
 
         // Custom vault + persistence reload check
@@ -210,6 +272,7 @@ final class ProtectionCoordinatorTests: XCTestCase {
             "Denied canary probe must be removed from pendingHeldEvents."
         )
         XCTAssertEqual(coordinator.accessLog.first(where: { $0.id == intercepted.id })?.verdict, .stopped)
+        XCTAssertEqual(coordinator.accessLog.first(where: { $0.id == intercepted.id })?.intervention, .killSent)
     }
 
     func testSQLiteSidecarCanonicalizationAndDuplicateHeldAlertSuppression() {
@@ -456,7 +519,8 @@ final class ProtectionCoordinatorTests: XCTestCase {
         // Verify formatted forensic report contains paste-ready fields
         let report = s3Event.formattedForensicReport()
         XCTAssertTrue(report.contains("ThieftBlock Event Forensics"))
-        XCTAssertTrue(report.contains("Python (s3cmd) tried to access"))
+        XCTAssertTrue(report.contains("Python (s3cmd)"))
+        XCTAssertTrue(report.contains("Command intent"))
         XCTAssertTrue(report.contains("/Users/test/.s3cfg"))
         XCTAssertTrue(report.contains("/opt/homebrew/bin/s3cmd ls"))
         XCTAssertNotNil(s3Event.singleEventJSONString())

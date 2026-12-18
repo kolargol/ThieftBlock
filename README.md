@@ -58,6 +58,8 @@ For recognized shells and interpreters, **Always Trust** is unavailable because 
   - **Process events (`EVFILT_PROC`)**: On fork and exec notifications, the monitor checks arguments, scripts and symlinks for protected paths. It can request an early hold for commands such as `cat ~/.ssh/id_ed25519`, but the kernel does not wait for that decision.
   - **Open descriptors (`libproc`)**: Periodic scans check open files and UNIX sockets, skipping idle processes. VNode notifications (`EVFILT_VNODE`) trigger additional scans on changes such as writes or renames. They do **not** report reads.
   - **APFS access times**: A timestamp change on a tracked file may indicate a past read. It does not identify the reader, so this signal alone does not trigger suspension or termination.
+  - **Monitoring status**: Rules & Engine shows process watcher activity, the last completed descriptor scan and counts of attached and unavailable VNode watchers. A running scanner or successful directory probe does not establish visibility into every vault.
+  - **Alert outcomes**: The daily count includes alerts still in the log, not confirmed blocks. The log distinguishes command intent, observed descriptors and access-time hints. A sent signal is not confirmation that the process stopped or that a read was prevented.
   - **Activity Log Retention**: Retains events for up to 3 days or a configurable cap (`200`–`2000` events, default `500`), evicting oldest resolved entries while preserving currently held processes. Exported JSON logs redact inline passwords, private key blocks, and common API tokens.
 - **Heuristics & Local Hardening**:
   - **Command & Payload Analysis (`ExfiltrationHeuristicEngine`)**: Decodes Base64 payloads in command arguments, detects decode-to-shell chains (`base64 -d | sh`, `exec(b64decode(...))`), flags credential-discovery scans (`mdfind`, `find`, recursive `grep`/`rg`), and catches CLI secret exporters (`security dump-keychain` / `find-generic-password`, `gpg --export-secret*`, `op read` / `--reveal`, `git credential fill`, `osascript` `with hidden answer` prompts, `ssh-add` / `pbpaste` scraping, and `lldb`/`gcore`/`frida` debugger attaches).
@@ -77,9 +79,11 @@ For recognized shells and interpreters, **Always Trust** is unavailable because 
 # Open in Xcode
 open ThieftBlock.xcodeproj
 
-# Run the full XCTest suite (61 tests)
+# Run the full XCTest suite. Use the executed-test summary for the current count.
 xcodebuild -project ThieftBlock.xcodeproj -scheme ThieftBlock -destination 'platform=macOS' test
 ```
+
+Policy tests check decisions for known inputs. Live tests also depend on macOS scheduling and caches. To measure timing variability, repeat a synthetic integration case with `-only-testing:ThieftBlockTests/ShellAndScriptAttackTests/testFirstColdRunCatSSHPrivateKeyEmitsZeroBytesBeforeSIGSTOPAndAllowOnceDoesNotLeakToNextCat -test-iterations 20`. Report all attempts, including misses, with the machine and OS version. A passing suite is not a theft-prevention rate. Measure detection, correct attribution, signal delivery, bytes read, latency (median/p95/p99), duplicate alerts, monitor errors and benign false positives separately.
 
 > Note: The `Debug` Xcode configuration uses bundle ID `pro.thieftblock.macos.debug` so local ad-hoc builds and test runs do not overwrite `/Applications/ThieftBlock.app` (`pro.thieftblock.macos`) in LaunchServices or TCC.
 
@@ -167,7 +171,7 @@ ThieftBlock/
 │                      # ProcessLifecycleMonitor, EndpointSecurityBridge, ProcessInterceptor, AutoUpdateManager
 └── Views/             # SwiftUI TrayPopoverView, ControlCenterView, LiveAccessLogView, VaultsView,
                        # HardeningAndIdentityView, RulesAndSettingsView, CriticalAlertCardView
-ThieftBlockTests/      # 61 XCTest unit and live SIGSTOP interception tests
+ThieftBlockTests/      # XCTest policy, integration and live SIGSTOP interception tests
 scripts/               # sign-and-package.sh (Developer ID signing, notarization, manifest, site sync), bump-version.sh
 site/                  # Static bilingual (EN/PL) single-page website (index.html, styles.css, app.js, assets/)
 docs/                  # Security review notes and icon assets

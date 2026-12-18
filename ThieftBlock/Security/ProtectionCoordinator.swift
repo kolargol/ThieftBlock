@@ -271,10 +271,10 @@ public final class ProtectionCoordinator: ObservableObject {
         vaults.filter { $0.mode != .disabled && $0.isInstalled(homeDirectory: homeDirectory) }.count
     }
 
-    public var threatsBlockedTodayCount: Int {
+    public var alertsTodayCount: Int {
         let cal = Calendar.current
         return accessLog.filter {
-            ($0.verdict == .held || $0.verdict == .stopped) && cal.isDateInToday($0.timestamp)
+            $0.wasAlerted && cal.isDateInToday($0.timestamp)
         }.count
     }
 
@@ -287,6 +287,10 @@ public final class ProtectionCoordinator: ObservableObject {
     }
 
     // MARK: - Monitoring Lifecycle
+
+    func monitorSnapshot() -> MonitorSnapshot {
+        monitor.snapshot()
+    }
 
     public func startMonitoring() {
         // Ensure no Apple system daemons (e.g. AuthenticationServicesAgent) remain suspended from a prior run
@@ -344,13 +348,18 @@ public final class ProtectionCoordinator: ObservableObject {
         }
         snapshotBox.clearOwnerLogCooldown()
         monitor.stop()
-        interceptor.resumeAllHeldProcesses()
-        if !pendingHeldEvents.isEmpty {
-            pendingHeldEvents.removeAll()
+        let outcomes = interceptor.resumeAllHeldProcesses()
+        let unresolved = interceptor.currentlyHeldPIDs()
+        pendingHeldEvents.removeAll { !unresolved.contains($0.actor.pid) }
+        for idx in pendingHeldEvents.indices {
+            pendingHeldEvents[idx].intervention = .failed
         }
         for idx in accessLog.indices where accessLog[idx].isProcessCurrentlyHeld {
-            accessLog[idx].isProcessCurrentlyHeld = false
+            let pid = accessLog[idx].actor.pid
+            accessLog[idx].intervention = InterventionOutcome(outcomes[pid] ?? .processAlreadyExited)
+            accessLog[idx].isProcessCurrentlyHeld = unresolved.contains(pid)
         }
+        if !pendingHeldEvents.isEmpty { startHoldWatchdog() }
         cleanupSelfTestProcesses()
         endpointSecurityStatus = .disabled
     }
@@ -493,7 +502,7 @@ public final class ProtectionCoordinator: ObservableObject {
         }
     }
 
-    private func makeDetectionCallback() -> FileAccessMonitor.DetectionCallback {
+    func makeDetectionCallback() -> FileAccessMonitor.DetectionCallback {
         let engine = self.policyEngine
         let procInterceptor = self.interceptor
         let box = self.snapshotBox
@@ -550,9 +559,8 @@ public final class ProtectionCoordinator: ObservableObject {
                 return true
             }
 
-            var isCurrentlyHeld = false
             var finalVerdict = resolvedDecision.verdict
-            var signalNote: String?
+            var intervention: InterventionOutcome? = finalVerdict.isThreat ? .alertOnly : nil
             let isTopLevelInteractiveShell = ProcessInterceptor.isInteractiveShellSession(actor)
             // Post-hoc APFS atime heuristics lack direct causal FD/argv proof, so alert without signaling a bystander PID
             let isHeuristicAtimeOnly = (layer == "APFS Atime Sentinel")
@@ -561,17 +569,17 @@ public final class ProtectionCoordinator: ObservableObject {
                 switch resolvedDecision.verdict {
                 case .held:
                     if procInterceptor.currentlyHeldPIDs().contains(actor.pid) {
-                        isCurrentlyHeld = true
+                        intervention = .stopSent
                     } else {
                         let outcome = procInterceptor.holdProcess(
                             pid: actor.pid,
                             processName: actor.processName,
                             executablePath: actor.executablePath
                         )
-                        isCurrentlyHeld = (outcome == .held)
-                        if outcome == .processAlreadyExited {
-                            signalNote = "Process exited before SIGSTOP hold"
-                        }
+                        intervention = InterventionOutcome(outcome)
+                    }
+                    if intervention == .stopSent && procInterceptor.isProcessSuspended(pid: actor.pid) {
+                        intervention = .suspended
                     }
                 case .stopped:
                     let outcome = procInterceptor.terminateProcess(
@@ -579,10 +587,7 @@ public final class ProtectionCoordinator: ObservableObject {
                         processName: actor.processName,
                         executablePath: actor.executablePath
                     )
-                    finalVerdict = .stopped
-                    if outcome == .processAlreadyExited {
-                        signalNote = "Process exited before SIGKILL delivery"
-                    }
+                    intervention = InterventionOutcome(outcome)
                 case .allowed, .watched:
                     break
                 }
@@ -590,10 +595,8 @@ public final class ProtectionCoordinator: ObservableObject {
                 // In EndpointSecurity pre-open kernel mode, denying open() stops the access cleanly without killing
                 if resolvedDecision.verdict == .held || resolvedDecision.verdict == .stopped {
                     finalVerdict = .stopped
-                    signalNote = "Open denied at EndpointSecurity kernel gate"
+                    intervention = .openDenied
                 }
-            } else if isHeuristicAtimeOnly && (resolvedDecision.verdict == .held || resolvedDecision.verdict == .stopped) {
-                signalNote = "Detected via APFS atime sentinel (alert-only; no process signal sent)"
             }
 
             let event = AccessEvent(
@@ -602,13 +605,16 @@ public final class ProtectionCoordinator: ObservableObject {
                 vaultName: resolvedDecision.vault.name,
                 vaultCategory: resolvedDecision.vault.category,
                 touchedPath: resolvedDecision.touchedPath,
-                operation: resolvedDecision.operation,
+                operation: isHeuristicAtimeOnly ? "access time changed" : resolvedDecision.operation,
                 verdict: finalVerdict,
                 threatKind: resolvedDecision.threatKind,
-                reason: resolvedDecision.reason,
+                reason: isHeuristicAtimeOnly
+                    ? L10n.tr("Access time changed. The displayed process is only a possible reader.",
+                              "Zmienił się czas dostępu. Nie potwierdzono odczytu przez wskazany proces.")
+                    : resolvedDecision.reason,
                 detectionLayer: layer,
-                isProcessCurrentlyHeld: isCurrentlyHeld,
-                resolutionNote: signalNote
+                isProcessCurrentlyHeld: intervention == .stopSent || intervention == .suspended,
+                intervention: intervention
             )
 
             let matchedRuleID = resolvedDecision.matchedRuleID
@@ -690,22 +696,32 @@ public final class ProtectionCoordinator: ObservableObject {
             let note: String
             switch outcome {
             case .held:
+                if event.intervention == .stopSent && interceptor.isProcessSuspended(pid: pid) {
+                    for index in accessLog.indices where accessLog[index].actor.pid == pid && accessLog[index].isProcessCurrentlyHeld {
+                        accessLog[index].intervention = .suspended
+                    }
+                    for index in pendingHeldEvents.indices where pendingHeldEvents[index].actor.pid == pid {
+                        pendingHeldEvents[index].intervention = .suspended
+                    }
+                }
                 continue
             case .stopped:
-                note = L10n.tr("Resumed without approval; terminated by watchdog.",
-                               "Wznowiono bez zgody; proces zakończony przez strażnika.")
+                note = L10n.tr("Resumed without approval; watchdog sent SIGKILL.",
+                               "Wznowiono bez zgody; strażnik wysłał SIGKILL.")
             case .permissionDenied(let code):
                 note = L10n.tr("Watchdog could not verify or enforce hold (\(code)).",
                                "Strażnik nie mógł sprawdzić lub wymusić wstrzymania (\(code)).")
                 guard event.resolutionNote != note,
                       let index = accessLog.firstIndex(where: { $0.id == event.id }) else { continue }
                 accessLog[index].resolutionNote = note
+                accessLog[index].intervention = .failed
                 onCriticalAlert?(accessLog[index])
                 continue
             case .processAlreadyExited, .targetProcessRecycled, .resumed:
                 note = L10n.tr("Original process no longer held.", "Pierwotny proces nie jest już wstrzymany.")
             }
-            updateEventState(eventID: event.id, pid: pid, newVerdict: outcome == .stopped ? .stopped : .watched, note: note)
+            updateEventState(eventID: event.id, pid: pid, newVerdict: outcome == .stopped ? .stopped : .watched,
+                             note: note, outcome: outcome)
             if outcome == .stopped, let updated = accessLog.first(where: { $0.id == event.id }) {
                 onCriticalAlert?(updated)
             }
@@ -723,6 +739,10 @@ public final class ProtectionCoordinator: ObservableObject {
         duration: RuleDuration,
         applyToAllVaults: Bool = false
     ) {
+        guard !event.readerUnconfirmed else {
+            NSLog("Cannot grant trust based on an access timestamp")
+            return
+        }
         guard duration != .forever || !event.actor.isScriptRunner else {
             NSLog("Rejected permanent interpreter approval for PID %d", event.actor.pid)
             return
@@ -781,7 +801,7 @@ public final class ProtectionCoordinator: ObservableObject {
         )
         trustRules.insert(rule, at: 0)
 
-        _ = interceptor.resumeProcess(pid: event.actor.pid)
+        let resumeOutcome = isResumingFrozenPID ? interceptor.resumeProcess(pid: event.actor.pid) : nil
 
         // Automatically reap ephemeral PID-pinned resume tokens once the resumed short-lived CLI process exits
         if let resumedPID = pinnedPID {
@@ -803,15 +823,14 @@ public final class ProtectionCoordinator: ObservableObject {
             }
         }
 
-        let resolutionMessage = isResumingFrozenPID
-            ? "Allowed (\(duration.rawValue)) — process resumed (SIGCONT)"
-            : "Allowed (\(duration.rawValue)) — rule added"
+        let resolutionMessage = "Allowed (\(duration.rawValue)) — rule added"
 
         updateEventState(
             eventID: event.id,
             pid: event.actor.pid,
             newVerdict: .allowed,
-            note: resolutionMessage
+            note: resolutionMessage,
+            outcome: resumeOutcome
         )
 
         // When creating a timed or permanent trust rule, immediately resume and resolve any other already-queued
@@ -822,7 +841,7 @@ public final class ProtectionCoordinator: ObservableObject {
             }
             for pending in matchingQueued {
                 monitor.recordAllowedPathAccess(pending.touchedPath)
-                _ = interceptor.resumeProcess(pid: pending.actor.pid)
+                let siblingOutcome = interceptor.resumeProcess(pid: pending.actor.pid)
                 if let testProc = selfTestProcesses.removeValue(forKey: pending.actor.pid) {
                     Task {
                         try? await Task.sleep(nanoseconds: 250_000_000)
@@ -833,7 +852,8 @@ public final class ProtectionCoordinator: ObservableObject {
                     eventID: pending.id,
                     pid: pending.actor.pid,
                     newVerdict: .allowed,
-                    note: resolutionMessage
+                    note: resolutionMessage,
+                    outcome: siblingOutcome
                 )
             }
         }
@@ -843,6 +863,10 @@ public final class ProtectionCoordinator: ObservableObject {
         _ event: AccessEvent,
         createPermanentBlockRule: Bool = false
     ) {
+        guard !event.readerUnconfirmed else {
+            NSLog("Cannot deny a process based on an access timestamp")
+            return
+        }
         var createdDenyRule: TrustRule?
         if createPermanentBlockRule {
             trustRules.removeAll { existing in
@@ -863,42 +887,25 @@ public final class ProtectionCoordinator: ObservableObject {
             createdDenyRule = rule
         }
 
-        if event.verdict != .stopped {
-            _ = interceptor.terminateProcess(
-                pid: event.actor.pid,
-                processName: event.actor.processName,
-                executablePath: event.actor.executablePath
-            )
-        }
-        selfTestProcesses.removeValue(forKey: event.actor.pid)
-
-        updateEventState(
-            eventID: event.id,
-            pid: event.actor.pid,
-            newVerdict: .stopped,
-            note: "Denied & terminated (SIGKILL)"
-        )
-
+        denyHeldProcess(event)
         if let denyRule = createdDenyRule {
             let now = Date()
             let matchingQueued = pendingHeldEvents.filter { pending in
                 denyRule.matches(actor: pending.actor, targetVaultID: pending.vaultID, now: now)
             }
             for pending in matchingQueued {
-                _ = interceptor.terminateProcess(
-                    pid: pending.actor.pid,
-                    processName: pending.actor.processName,
-                    executablePath: pending.actor.executablePath
-                )
-                selfTestProcesses.removeValue(forKey: pending.actor.pid)
-                updateEventState(
-                    eventID: pending.id,
-                    pid: pending.actor.pid,
-                    newVerdict: .stopped,
-                    note: "Denied & terminated (SIGKILL)"
-                )
+                denyHeldProcess(pending)
             }
         }
+    }
+
+    private func denyHeldProcess(_ event: AccessEvent) {
+        guard event.isProcessCurrentlyHeld else { return }
+        let pid = event.actor.pid
+        let outcome = interceptor.terminateHeldProcess(pid: pid)
+        selfTestProcesses.removeValue(forKey: pid)
+        updateEventState(eventID: event.id, pid: pid, newVerdict: .stopped,
+                         note: InterventionOutcome(outcome).label(L10n.current), outcome: outcome)
     }
 
     public func dismissPendingAlert(_ event: AccessEvent) {
@@ -914,13 +921,26 @@ public final class ProtectionCoordinator: ObservableObject {
         eventID: UUID,
         pid: Int32,
         newVerdict: AccessVerdict,
-        note: String
+        note: String,
+        outcome: InterceptOutcome?
     ) {
+        if case .permissionDenied(let code) = outcome, interceptor.currentlyHeldPIDs().contains(pid) {
+            for idx in accessLog.indices where accessLog[idx].actor.pid == pid && accessLog[idx].isProcessCurrentlyHeld {
+                accessLog[idx].intervention = .failed
+                accessLog[idx].resolutionNote = L10n.tr("Signal failed (\(code)); hold still pending.",
+                                                       "Błąd sygnału (\(code)); sprawa nadal oczekuje na decyzję.")
+            }
+            for idx in pendingHeldEvents.indices where pendingHeldEvents[idx].actor.pid == pid {
+                pendingHeldEvents[idx].intervention = .failed
+            }
+            return
+        }
         pendingHeldEvents.removeAll { $0.id == eventID || $0.actor.pid == pid }
         for idx in accessLog.indices where accessLog[idx].id == eventID || (accessLog[idx].actor.pid == pid && accessLog[idx].isProcessCurrentlyHeld) {
             accessLog[idx].verdict = newVerdict
             accessLog[idx].isProcessCurrentlyHeld = false
             accessLog[idx].resolutionNote = note
+            if let outcome { accessLog[idx].intervention = InterventionOutcome(outcome) }
         }
         pruneAccessLog()
         if pendingHeldEvents.isEmpty, case .deferredPendingHeldAlerts(let ver, let stagedPath) = autoUpdateStatus {

@@ -3,6 +3,28 @@ import Darwin
 import Foundation
 import OSLog
 
+enum MonitorHealth: Sendable {
+    case paused, unknown, running, degraded
+}
+
+struct MonitorSnapshot: Sendable {
+    var enabled = false
+    var processes: MonitorHealth = .paused
+    var lastScan: Date?
+    var lastScanInstant: ContinuousClock.Instant?
+    var watcherCount = 0
+    var unavailableWatchers = 0
+    var scanFailed = false
+
+    func scannerHealth(at now: ContinuousClock.Instant = .now) -> MonitorHealth {
+        guard enabled else { return .paused }
+        guard !scanFailed, unavailableWatchers == 0 else { return .degraded }
+        guard let lastScanInstant else { return .unknown }
+        // Allow for timer leeway and scheduling jitter across several 900 ms scan periods.
+        return lastScanInstant.duration(to: now) <= .seconds(4) ? .running : .degraded
+    }
+}
+
 /// User-space monitoring combines fork/exec notifications, APFS access-time hints and periodic `libproc` scans.
 /// VNode changes schedule additional scans; `EVFILT_VNODE` does not report reads.
 public final class FileAccessMonitor: @unchecked Sendable {
@@ -55,6 +77,14 @@ public final class FileAccessMonitor: @unchecked Sendable {
     private var activeOpenProcessFiles: Set<String> = []
     private var seenCLIEvents: Set<Int32> = []
     private var isRunning = false
+    private let healthLock = NSLock()
+    private var health = MonitorSnapshot()
+
+    func snapshot() -> MonitorSnapshot {
+        var result = healthLock.withLock { health }
+        if result.enabled { result.processes = lifecycleMonitor.processHealth() }
+        return result
+    }
 
     public private(set) var endpointSecurityStatus: EndpointSecurityStatus = .disabled
     public private(set) var hasFullDiskAccess: Bool = false
@@ -100,6 +130,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
             guard let self else { return }
             self.stopLocked()
             self.isRunning = true
+            self.healthLock.withLock { self.health.enabled = true }
             self.hasFullDiskAccess = Self.probeFullDiskAccess(homeDirectory: homeDirectory)
             self.updateWatchedPathsLocked(vaults: vaults, homeDirectory: homeDirectory, onDetection: onDetection)
 
@@ -188,6 +219,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
 
     private func stopLocked() {
         isRunning = false
+        healthLock.withLock { health = MonitorSnapshot() }
         vnodeScanScheduled = false
         scanTimer?.cancel()
         scanTimer = nil
@@ -212,6 +244,13 @@ public final class FileAccessMonitor: @unchecked Sendable {
         homeDirectory: String,
         onDetection: @escaping DetectionCallback
     ) {
+        healthLock.withLock {
+            health.unavailableWatchers = 0
+            health.watcherCount = 0
+            health.lastScan = nil
+            health.lastScanInstant = nil
+            health.scanFailed = false
+        }
         for src in vnodeSources {
             src.cancel()
         }
@@ -261,6 +300,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
         }
 
         watchedPrefixes = prefixes
+        healthLock.withLock { health.watcherCount = vnodeSources.count }
         watchedCPrefixes = ProcessInspector.buildWatchedCPrefixes(from: prefixes)
         // Force a fresh FD & policy pass across all user PIDs whenever watched vaults or modes change
         pidStateCache.removeAll()
@@ -269,9 +309,15 @@ public final class FileAccessMonitor: @unchecked Sendable {
 
     private func attachVNodeWatcherLocked(path: String, onDetection: @escaping DetectionCallback) {
         // Guard against opening too many FDs
-        guard vnodeSources.count < 64 else { return }
+        guard vnodeSources.count < 64 else {
+            healthLock.withLock { health.unavailableWatchers += 1 }
+            return
+        }
         let fd = open(path, O_EVTONLY)
-        guard fd >= 0 else { return }
+        guard fd >= 0 else {
+            healthLock.withLock { health.unavailableWatchers += 1 }
+            return
+        }
 
         let mask: DispatchSource.FileSystemEvent = [.write, .extend, .attrib, .rename, .delete, .link]
         let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: mask, queue: monitorQueue)
@@ -324,7 +370,10 @@ public final class FileAccessMonitor: @unchecked Sendable {
         }
 
         let rawPIDs = ProcessInspector.listAllPIDs()
-        guard !rawPIDs.isEmpty else { return }
+        guard !rawPIDs.isEmpty else {
+            healthLock.withLock { health.scanFailed = true }
+            return
+        }
         let allPIDSet = Set(rawPIDs)
 
         // Prune exited PIDs from caches; periodically clear non-UID cache every 64 ticks (~57s) against PID wraparound
@@ -477,6 +526,11 @@ public final class FileAccessMonitor: @unchecked Sendable {
 
         if !kernelBlocking {
             activeOpenProcessFiles = currentScanOpenFiles
+            healthLock.withLock {
+                health.lastScan = Date()
+                health.lastScanInstant = .now
+                health.scanFailed = false
+            }
         }
     }
 

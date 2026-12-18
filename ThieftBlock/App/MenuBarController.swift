@@ -141,17 +141,8 @@ public final class MenuBarController: NSObject {
         button.imagePosition = heldCount > 0 ? .imageLeading : .imageOnly
         button.title = heldCount > 0 ? " \(heldCount)" : ""
         if heldCount > 0 {
-            if lang == .polish {
-                let phrase = L10n.polishPlural(
-                    heldCount,
-                    one: "wstrzymany nieautoryzowany proces",
-                    few: "wstrzymane nieautoryzowane procesy",
-                    many: "wstrzymanych nieautoryzowanych procesów"
-                )
-                button.toolTip = "ThieftBlock — \(heldCount) \(phrase)"
-            } else {
-                button.toolTip = "ThieftBlock — \(heldCount) unauthorized process(es) held"
-            }
+            button.toolTip = L10n.tr("ThieftBlock — Pending decisions: \(heldCount)",
+                                     "ThieftBlock — Oczekujące decyzje: \(heldCount)", lang: lang)
         } else if let ver = readyBadge {
             button.toolTip = L10n.tr(
                 "ThieftBlock — \(mode.localizedTitle(lang: lang)) · Update v\(ver) ready to install",

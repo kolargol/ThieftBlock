@@ -31,22 +31,13 @@ public struct TrayPopoverView: View {
         let lang = l10n.activeLanguage
         let heldCount = coordinator.pendingHeldEvents.count
         if heldCount > 0 {
-            if lang == .polish {
-                let phrase = L10n.polishPlural(
-                    heldCount,
-                    one: "proces wstrzymany — czeka na decyzję",
-                    few: "procesy wstrzymane — czekają na decyzję",
-                    many: "procesów wstrzymanych — czeka na decyzję"
-                )
-                return "\(heldCount) \(phrase)"
-            }
-            return "\(heldCount) process\(heldCount == 1 ? "" : "es") held for your verdict"
+            return L10n.tr("Pending decisions: \(heldCount)", "Oczekujące decyzje: \(heldCount)", lang: lang)
         }
         switch coordinator.globalMode {
         case .armedHold:
-            return L10n.tr("Armed · Vaults locked to owners", "Uzbrojony · Sejfy chronione przed obcymi", lang: lang)
+            return L10n.tr("Armed · Monitor unauthorized access", "Uzbrojony · Nadzór nad dostępem", lang: lang)
         case .strictStop:
-            return L10n.tr("Strict · Unauthorized readers auto-stopped", "Ścisły · Obcy dostęp automatycznie blokowany", lang: lang)
+            return L10n.tr("Strict · Request termination", "Ścisły · Żądanie zakończenia procesu", lang: lang)
         case .watchOnly:
             return L10n.tr("Watch Only · Auditing secret reads", "Tylko nadzór · Audyt odczytu sekretów", lang: lang)
         case .disabled:
@@ -125,7 +116,7 @@ public struct TrayPopoverView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 6) {
                         PulsingStatusDot(color: TBTheme.warning, size: 7)
-                        Text(L10n.tr("HELD PROCESS (PID \(held.actor.pid))", "WSTRZYMANY PROCES (PID \(held.actor.pid))", lang: lang))
+                        Text("\(held.statusLabel(lang).uppercased()) (PID \(held.actor.pid))")
                             .font(.system(size: 10, weight: .bold, design: .monospaced))
                             .foregroundStyle(TBTheme.warning)
                             .lineLimit(1)
@@ -191,9 +182,9 @@ public struct TrayPopoverView: View {
                     onOpenControlCenter(.vaults)
                 }
                 statTile(
-                    value: "\(coordinator.threatsBlockedTodayCount)",
-                    label: L10n.tr("Held / Stopped", "Wstrzymane dziś", lang: lang),
-                    tint: coordinator.threatsBlockedTodayCount > 0 ? TBTheme.critical : TBTheme.good
+                    value: "\(coordinator.alertsTodayCount)",
+                    label: L10n.tr("Alerts today", "Alerty dziś", lang: lang),
+                    tint: coordinator.alertsTodayCount > 0 ? TBTheme.critical : TBTheme.good
                 ) {
                     onOpenControlCenter(.accessLog)
                 }
@@ -262,7 +253,9 @@ public struct TrayPopoverView: View {
                                         .foregroundStyle(TBTheme.textMuted)
                                         .fixedSize(horizontal: true, vertical: false)
 
-                                    Text(entry.actor.effectiveDisplayName)
+                                    Text(entry.readerUnconfirmed
+                                         ? L10n.tr("Unknown reader", "Nieznany proces", lang: lang)
+                                         : entry.actor.effectiveDisplayName)
                                         .font(.system(size: 11.5, weight: .semibold))
                                         .foregroundStyle(TBTheme.textPrimary)
                                         .lineLimit(1)
@@ -276,7 +269,7 @@ public struct TrayPopoverView: View {
 
                                     Spacer(minLength: 6)
 
-                                    VerdictChip(verdict: entry.verdict)
+                                    VerdictChip(verdict: entry.verdict, intervention: entry.intervention)
                                         .layoutPriority(1)
                                 }
                                 .padding(.horizontal, 11)

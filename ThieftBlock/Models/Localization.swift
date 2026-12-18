@@ -166,6 +166,7 @@ public enum L10n {
         guard lang == .polish else { return rawOperation }
         switch rawOperation.lowercased() {
         case "reads": return "odczytuje"
+        case "access time changed": return "zmiana czasu dostępu"
         case "opens": return "otwiera"
         case "writes", "modifies": return "modyfikuje"
         case "scripts", "executes": return "wykonuje"

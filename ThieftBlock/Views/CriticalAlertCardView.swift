@@ -28,10 +28,7 @@ public struct CriticalAlertCardView: View {
 
     private var severityLabel: String {
         let lang = l10n.activeLanguage
-        if event.verdict == .held {
-            return L10n.tr("CRITICAL · HELD", "KRYTYCZNE · WSTRZYMANO", lang: lang)
-        }
-        return L10n.tr("CRITICAL · STOPPED", "KRYTYCZNE · ZABLOKOWANO", lang: lang)
+        return event.statusLabel(lang).uppercased()
     }
 
     public var body: some View {
@@ -128,15 +125,15 @@ public struct CriticalAlertCardView: View {
                 VStack(spacing: 0) {
                     Divider().overlay(TBTheme.hairline)
                     factRow(
-                        label: L10n.tr("TOUCHED", "ZASÓB", lang: lang),
+                        label: L10n.tr("TARGET", "ZASÓB", lang: lang),
                         icon: event.vaultCategory.symbolName,
                         value: "\(localizedVault) · \(ProcessInspector.fastLastPathComponent(event.touchedPath))"
                     )
                     Divider().overlay(TBTheme.hairline)
                     factRow(
-                        label: L10n.tr("TYPE", "TYP", lang: lang),
+                        label: L10n.tr("EVIDENCE", "OBSERWACJA", lang: lang),
                         icon: event.threatKind.symbolName,
-                        value: event.threatKind.localizedTitle(lang: lang)
+                        value: event.evidenceLabel(lang)
                     )
                     Divider().overlay(TBTheme.hairline)
                     factRow(
@@ -156,7 +153,7 @@ public struct CriticalAlertCardView: View {
             HStack(spacing: 8) {
                 Menu {
                     if event.isProcessCurrentlyHeld {
-                        Button(L10n.tr("Allow Once (Resume Frozen PID \(event.actor.pid))", "Zezwól raz (wznów wstrzymany PID \(event.actor.pid))", lang: lang)) {
+                        Button(L10n.tr("Allow Once (Resume PID \(event.actor.pid))", "Zezwól raz (wznów PID \(event.actor.pid))", lang: lang)) {
                             onAllow(.once, false)
                         }
                     } else {
@@ -195,12 +192,15 @@ public struct CriticalAlertCardView: View {
                 }
                 .menuStyle(.borderedButton)
                 .tint(TBTheme.accent)
+                .disabled(event.readerUnconfirmed)
 
                 Menu {
-                    Button(L10n.tr("Deny & Kill Process (SIGKILL)", "Odrzuć i zakończ proces (SIGKILL)", lang: lang)) {
-                        onDenyKill(false)
+                    if event.isProcessCurrentlyHeld {
+                        Button(L10n.tr("Deny & Kill Process (SIGKILL)", "Odrzuć i zakończ proces (SIGKILL)", lang: lang)) {
+                            onDenyKill(false)
+                        }
                     }
-                    Button(L10n.tr("Kill & Permanently Block \(event.actor.processName)", "Zakończ i trwale zablokuj \(event.actor.processName)", lang: lang)) {
+                    Button(L10n.tr("Permanently Block \(event.actor.processName)", "Trwale zablokuj \(event.actor.processName)", lang: lang)) {
                         onDenyKill(true)
                     }
                 } label: {
@@ -216,6 +216,7 @@ public struct CriticalAlertCardView: View {
                 }
                 .menuStyle(.borderedButton)
                 .tint(TBTheme.critical)
+                .disabled(event.readerUnconfirmed)
 
                 Button(action: onViewDetails) {
                     HStack(spacing: 4) {

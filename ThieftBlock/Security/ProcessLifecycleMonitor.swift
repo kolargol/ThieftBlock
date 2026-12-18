@@ -43,6 +43,16 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
     private static let shutdownWakeIdent: UInt64 = 0x5442_5354
 
     private var isRunning = false
+    private var loopActive = false
+    private var lastResync: ContinuousClock.Instant?
+    private var watcherFailure = false
+
+    func processHealth() -> MonitorHealth {
+        guard stateLock.try() else { return .unknown }
+        defer { stateLock.unlock() }
+        guard isRunning, loopActive, !watcherFailure, !watchedPIDs.isEmpty, let lastResync else { return .degraded }
+        return lastResync.duration(to: .now) <= .seconds(3) ? .running : .degraded
+    }
     private var watchedPIDs: Set<Int32> = []
     private var ignoredOtherUIDPIDs: Set<Int32> = []
     private var resyncTickCount: UInt64 = 0
@@ -167,6 +177,9 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         stateLock.lock()
         let wasRunning = isRunning
         isRunning = false
+        loopActive = false
+        lastResync = nil
+        watcherFailure = false
         let oldKq = kq
         kq = -1
         watchedPIDs.removeAll()
@@ -218,6 +231,7 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         guard !rawPIDs.isEmpty else { return }
 
         stateLock.lock()
+        watcherFailure = false
         if (tick & 63) == 0 {
             ignoredOtherUIDPIDs.removeAll(keepingCapacity: true)
         } else if (tick & 7) == 0 {
@@ -248,13 +262,12 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
             }
         }
 
-        if !newlyIgnored.isEmpty {
-            stateLock.lock()
-            for pid in newlyIgnored {
-                ignoredOtherUIDPIDs.insert(pid)
-            }
-            stateLock.unlock()
+        stateLock.lock()
+        if isRunning && self.kq == kq {
+            ignoredOtherUIDPIDs.formUnion(newlyIgnored)
+            lastResync = .now
         }
+        stateLock.unlock()
     }
 
     /// Returns whether the child needs first inspection, even if the kernel rejected its watcher.
@@ -278,7 +291,9 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         )
         let rc = kevent64(kq, &kev, 1, nil, 0, 0, nil)
         if rc < 0 {
+            let error = errno
             stateLock.lock()
+            if error != ESRCH { watcherFailure = true }
             watchedPIDs.remove(pid)
             stateLock.unlock()
         }
@@ -295,6 +310,14 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         let noteExit = NOTE_EXIT
 
         var events = [kevent64_s](repeating: kevent64_s(), count: 64)
+        stateLock.lock()
+        if self.kq == kq { loopActive = true }
+        stateLock.unlock()
+        defer {
+            stateLock.lock()
+            if self.kq == kq && !Thread.current.isCancelled { loopActive = false }
+            stateLock.unlock()
+        }
 
         while !Thread.current.isCancelled {
             stateLock.lock()

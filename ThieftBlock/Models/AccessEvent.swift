@@ -88,6 +88,35 @@ public enum ThreatKind: String, Codable, CaseIterable, Sendable {
     }
 }
 
+public enum InterventionOutcome: String, Codable, Sendable {
+    case alertOnly, stopSent, suspended, killSent, exited, recycled, failed, resumeSent, openDenied
+
+    init(_ outcome: InterceptOutcome) {
+        switch outcome {
+        case .held: self = .stopSent
+        case .stopped: self = .killSent
+        case .resumed: self = .resumeSent
+        case .processAlreadyExited: self = .exited
+        case .targetProcessRecycled: self = .recycled
+        case .permissionDenied: self = .failed
+        }
+    }
+
+    func label(_ lang: ResolvedLanguage) -> String {
+        switch self {
+        case .alertOnly: return L10n.tr("Alert only", "Tylko alert", lang: lang)
+        case .stopSent: return L10n.tr("SIGSTOP sent", "Wysłano SIGSTOP", lang: lang)
+        case .suspended: return L10n.tr("Held", "Wstrzymano", lang: lang)
+        case .killSent: return L10n.tr("SIGKILL sent", "Wysłano SIGKILL", lang: lang)
+        case .resumeSent: return L10n.tr("SIGCONT sent", "Wysłano SIGCONT", lang: lang)
+        case .exited: return L10n.tr("Process gone", "Brak procesu", lang: lang)
+        case .recycled: return L10n.tr("PID reused", "PID zmieniony", lang: lang)
+        case .failed: return L10n.tr("Action failed", "Błąd działania", lang: lang)
+        case .openDenied: return L10n.tr("Open denied", "Odmowa otwarcia", lang: lang)
+        }
+    }
+}
+
 public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
     public var id: UUID
     public var timestamp: Date
@@ -99,11 +128,13 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
     public var targetSummary: String
     public var operation: String
     public var verdict: AccessVerdict
+    public let initialVerdict: AccessVerdict?
     public var threatKind: ThreatKind
     public var reason: String
     public var detectionLayer: String
     public var isProcessCurrentlyHeld: Bool
     public var resolutionNote: String?
+    public var intervention: InterventionOutcome?
 
     public init(
         id: UUID = UUID(),
@@ -120,7 +151,8 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
         reason: String,
         detectionLayer: String = "macOS Guard",
         isProcessCurrentlyHeld: Bool = false,
-        resolutionNote: String? = nil
+        resolutionNote: String? = nil,
+        intervention: InterventionOutcome? = nil
     ) {
         self.id = id
         self.timestamp = timestamp
@@ -132,23 +164,35 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
         self.targetSummary = targetSummary ?? Self.summarizeTarget(vaultName: vaultName, path: touchedPath)
         self.operation = operation
         self.verdict = verdict
+        self.initialVerdict = verdict
         self.threatKind = threatKind
         self.reason = reason
         self.detectionLayer = detectionLayer
         self.isProcessCurrentlyHeld = isProcessCurrentlyHeld
         self.resolutionNote = resolutionNote
+        self.intervention = intervention
     }
 
-    public var alertHeadline: String {
-        let suffix: String
-        switch verdict {
-        case .held: suffix = "held"
-        case .stopped: suffix = "stopped"
-        case .watched: suffix = "spotted"
-        case .allowed: suffix = "allowed"
+    var wasAlerted: Bool { (initialVerdict ?? verdict).isThreat }
+    var readerUnconfirmed: Bool { detectionLayer == "APFS Atime Sentinel" }
+
+    func evidenceLabel(_ lang: ResolvedLanguage) -> String {
+        switch detectionLayer {
+        case "APFS Atime Sentinel": return L10n.tr("Access time changed; reader unknown", "Zmiana czasu dostępu; czytelnik nieznany", lang: lang)
+        case "CLI Guard", "EVFILT_PROC/Exec": return L10n.tr("Command intent", "Zamiar polecenia", lang: lang)
+        case "VNode/libproc": return L10n.tr("Open file observed", "Otwarty plik", lang: lang)
+        case "UNIX Socket/libproc": return L10n.tr("Socket observed", "Wykryto gniazdo", lang: lang)
+        default: return detectionLayer
         }
-        return "\(actor.effectiveDisplayName) tried to access \(targetSummary) — \(suffix)"
     }
+
+    func statusLabel(_ lang: ResolvedLanguage) -> String {
+        if let intervention { return intervention.label(lang) }
+        if verdict.isThreat { return L10n.tr("Unverified", "Niepotwierdzone", lang: lang) }
+        return verdict.localizedBadgeText(lang: lang)
+    }
+
+    public var alertHeadline: String { localizedAlertHeadline(lang: .english) }
 
     public func localizedVaultDisplayName(lang: ResolvedLanguage = L10n.current) -> String {
         L10n.localizedVaultName(id: vaultID, fallbackName: vaultName, lang: lang)
@@ -177,15 +221,9 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
     }
 
     public func localizedAlertHeadline(lang: ResolvedLanguage = L10n.current) -> String {
-        guard lang == .polish else { return alertHeadline }
-        let suffix: String
-        switch verdict {
-        case .held: suffix = "wstrzymano"
-        case .stopped: suffix = "zablokowano"
-        case .watched: suffix = "wykryto"
-        case .allowed: suffix = "dozwolono"
-        }
-        return "\(actor.effectiveDisplayName) próbował uzyskać dostęp do: \(localizedTargetSummary(lang: lang)) — \(suffix)"
+        let target = localizedTargetSummary(lang: lang)
+        if readerUnconfirmed { return "\(evidenceLabel(lang)): \(target)" }
+        return "\(actor.effectiveDisplayName) · \(target) — \(statusLabel(lang))"
     }
 
     /// Formats a clean, structured multi-line forensic report ready for pasting into notes, terminals, tickets, or chat.
@@ -196,7 +234,9 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
                 "ThieftBlock — Analiza zdarzenia",
                 "────────────────────────────────────────",
                 "Czas            : \(iso.string(from: timestamp))",
-                "Werdykt         : \(verdict.localizedBadgeText(lang: .polish).uppercased())\(isProcessCurrentlyHeld ? " (Wstrzymany przez SIGSTOP)" : "")",
+                "Werdykt reguł   : \((initialVerdict ?? verdict).localizedBadgeText(lang: .polish).uppercased())",
+                "Wynik           : \(statusLabel(lang))",
+                "Obserwacja      : \(evidenceLabel(lang))",
                 "Podsumowanie    : \(localizedAlertHeadline(lang: .polish))",
                 "Powód           : \(reason)"
             ]
@@ -236,7 +276,9 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
             "ThieftBlock Event Forensics",
             "────────────────────────────────────────",
             "Timestamp       : \(iso.string(from: timestamp))",
-            "Verdict         : \(verdict.rawValue.uppercased())\(isProcessCurrentlyHeld ? " (Frozen via SIGSTOP)" : "")",
+            "Policy verdict  : \((initialVerdict ?? verdict).rawValue.uppercased())",
+            "Outcome         : \(statusLabel(lang))",
+            "Evidence        : \(evidenceLabel(lang))",
             "Headline        : \(alertHeadline)",
             "Reason          : \(reason)"
         ]
