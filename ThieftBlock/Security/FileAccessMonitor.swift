@@ -66,8 +66,6 @@ public final class FileAccessMonitor: @unchecked Sendable {
     private var sshVaultEnabled: Bool = false
     /// Per-PID syscall-delta cache: skips FD & exec inspection completely for processes that executed 0 Unix syscalls since the last tick.
     private var pidStateCache: [Int32: CachedPIDState] = [:]
-    /// Negative cache of non-user (root/daemon) PIDs so we never repeat `proc_pidinfo` on system processes.
-    private var knownOtherUIDPIDs: Set<Int32> = []
     private var scanTickCounter: UInt64 = 0
     private var vnodeScanScheduled = false
     private var lastScanUptimeNS: UInt64 = 0
@@ -241,7 +239,6 @@ public final class FileAccessMonitor: @unchecked Sendable {
         lifecycleMonitor.stop()
         endpointSecurityStatus = .disabled
         pidStateCache.removeAll()
-        knownOtherUIDPIDs.removeAll()
         activeOpenProcessFiles.removeAll()
         seenCLIEvents.removeAll()
     }
@@ -391,21 +388,16 @@ public final class FileAccessMonitor: @unchecked Sendable {
             }
         }
 
-        let rawPIDs = ProcessInspector.listAllPIDs()
+        let myUID = getuid()
+        let rawPIDs = ProcessInspector.candidatePIDs(uid: myUID)
         guard !rawPIDs.isEmpty else {
             healthLock.withLock { health.scanFailed = true }
             return
         }
         let allPIDSet = Set(rawPIDs)
 
-        // Prune exited PIDs from caches; periodically clear non-UID cache every 64 ticks (~57s) against PID wraparound
-        if (scanTickCounter & 63) == 0 {
-            knownOtherUIDPIDs.removeAll(keepingCapacity: true)
-        } else {
-            knownOtherUIDPIDs.formIntersection(allPIDSet)
-        }
         if !pidStateCache.isEmpty {
-            for cachedPID in Array(pidStateCache.keys) where !allPIDSet.contains(cachedPID) {
+            for cachedPID in pidStateCache.keys.filter({ !allPIDSet.contains($0) }) {
                 pidStateCache.removeValue(forKey: cachedPID)
             }
         }
@@ -413,7 +405,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
             seenCLIEvents.formIntersection(allPIDSet)
         }
 
-        let myUID = getuid()
+        var descriptorBuffer = ProcessInspector.DescriptorBuffer()
         let selfPID = getpid()
         let currentlyHeldPIDs = ProcessInterceptor.shared.currentlyHeldPIDs()
         let kernelBlocking = endpointSecurityStatus.isKernelBlockingActive
@@ -421,7 +413,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
         var currentScanOpenFiles: Set<String> = []
 
         for pid in rawPIDs {
-            guard pid > 1, pid != selfPID, !knownOtherUIDPIDs.contains(pid) else { continue }
+            guard pid > 1, pid != selfPID else { continue }
 
             // If this PID is already frozen via SIGSTOP awaiting user input, keep its open entries latched
             // with zero syscalls and never re-emit duplicate notifications while suspended.
@@ -438,11 +430,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
                 continue
             }
 
-            guard let stamp = ProcessInspector.queryActivityStamp(for: pid) else { continue }
-            if stamp.uid != myUID {
-                knownOtherUIDPIDs.insert(pid)
-                continue
-            }
+            guard let stamp = ProcessInspector.queryActivityStamp(for: pid), stamp.uid == myUID else { continue }
 
             let previous = pidStateCache[pid]
             let sameProcessInstance = (
@@ -473,7 +461,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
             if !kernelBlocking {
                 let candidatePaths = ProcessInspector.openCandidateVaultPaths(
                     for: pid,
-                    hintFDCount: stamp.openFDCount,
+                    buffer: &descriptorBuffer,
                     cPrefixes: cPrefixes
                 )
 

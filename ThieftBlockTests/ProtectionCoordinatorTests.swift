@@ -753,6 +753,39 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertFalse(normalizedCandidates.contains("/private/etc/hosts"))
     }
 
+    func testUserEnumerationIncludesNewChildAndExcludesSelf() throws {
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        child.arguments = ["30"]
+        try child.run()
+        defer { if child.isRunning { child.terminate() } }
+
+        let pids = ProcessInspector.listUserPIDs()
+        XCTAssertTrue(pids.contains(child.processIdentifier))
+        XCTAssertFalse(pids.contains(getpid()))
+    }
+
+    func testReusedDescriptorBufferReflectsClosedAndNewFiles() throws {
+        let first = tempRoot.appendingPathComponent("first")
+        let second = tempRoot.appendingPathComponent("second")
+        try Data().write(to: first)
+        try Data().write(to: second)
+        let prefixes = ProcessInspector.buildWatchedCPrefixes(from: [first.path, second.path])
+        var buffer = ProcessInspector.DescriptorBuffer()
+        func matches() -> [String] {
+            ProcessInspector.openCandidateVaultPaths(for: getpid(), buffer: &buffer, cPrefixes: prefixes)
+                .map { ($0 as NSString).lastPathComponent }
+        }
+
+        let handle = try FileHandle(forReadingFrom: first)
+        XCTAssertEqual(matches(), ["first"])
+        try handle.close()
+        XCTAssertTrue(matches().isEmpty)
+        let next = try FileHandle(forReadingFrom: second)
+        XCTAssertEqual(matches(), ["second"])
+        try next.close()
+    }
+
     func testEarlyHoldsRequireVerificationOutsideSealedSystemLocations() {
         let coordinator = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: tempRoot.appendingPathComponent("holds"),
                                                 autoStartMonitoring: false)

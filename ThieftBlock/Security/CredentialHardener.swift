@@ -35,7 +35,9 @@ public final class CredentialHardener: @unchecked Sendable {
                 )
             }
 
-            let sig = signatureInspector.inspect(executableOrBundlePath: foundPath, computeHash: true)
+            let sig = autoreleasepool {
+                signatureInspector.inspect(executableOrBundlePath: foundPath, computeHash: true)
+            }
             var issues: [String] = []
 
             if !sig.isSigned {

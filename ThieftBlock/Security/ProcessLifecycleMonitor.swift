@@ -54,7 +54,6 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         return lastResync.duration(to: .now) <= .seconds(3) ? .running : .degraded
     }
     private var watchedPIDs: Set<Int32> = []
-    private var ignoredOtherUIDPIDs: Set<Int32> = []
     private var resyncTickCount: UInt64 = 0
     private var evaluatedExecKeys: [String: Date] = [:]
     private var watchedPrefixes: [String] = []
@@ -183,7 +182,6 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         let oldKq = kq
         kq = -1
         watchedPIDs.removeAll()
-        ignoredOtherUIDPIDs.removeAll()
         evaluatedExecKeys.removeAll()
         recentExecRing.removeAll()
         recentlyHandledPaths.removeAll()
@@ -227,29 +225,23 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
     /// Incremental PID delta watcher: performs ONE `proc_listpids` syscall and only calls `proc_pidinfo` on
     /// genuinely new unseen PIDs (`0` `proc_pidinfo` syscalls when the system is idle).
     private func attachWatchersToExistingUserProcesses(kq: Int32, tick: UInt64 = 1) {
-        let rawPIDs = ProcessInspector.listAllPIDs()
+        let myUID = getuid()
+        let rawPIDs = ProcessInspector.candidatePIDs(uid: myUID)
         guard !rawPIDs.isEmpty else { return }
 
         stateLock.lock()
         watcherFailure = false
-        if (tick & 63) == 0 {
-            ignoredOtherUIDPIDs.removeAll(keepingCapacity: true)
-        } else if (tick & 7) == 0 {
-            let liveSet = Set(rawPIDs)
-            ignoredOtherUIDPIDs.formIntersection(liveSet)
-            watchedPIDs.formIntersection(liveSet)
+        if (tick & 7) == 0 {
+            watchedPIDs.formIntersection(rawPIDs)
         }
         let knownWatched = watchedPIDs
-        let knownIgnored = ignoredOtherUIDPIDs
         stateLock.unlock()
 
         let selfPID = getpid()
-        let myUID = getuid()
-        var newlyIgnored: [Int32] = []
 
         for pid in rawPIDs {
             guard pid > 1, pid != selfPID else { continue }
-            if knownWatched.contains(pid) || knownIgnored.contains(pid) {
+            if knownWatched.contains(pid) {
                 continue
             }
             var bsd = proc_bsdinfo()
@@ -257,14 +249,11 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
             guard sz == Int32(MemoryLayout<proc_bsdinfo>.size) else { continue }
             if bsd.pbi_uid == myUID {
                 registerProcWatcher(kq: kq, pid: pid)
-            } else {
-                newlyIgnored.append(pid)
             }
         }
 
         stateLock.lock()
         if isRunning && self.kq == kq {
-            ignoredOtherUIDPIDs.formUnion(newlyIgnored)
             lastResync = .now
         }
         stateLock.unlock()
@@ -384,7 +373,6 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
                 if (fflags & noteExit) != 0 {
                     stateLock.lock()
                     watchedPIDs.remove(pid)
-                    ignoredOtherUIDPIDs.remove(pid)
                     stateLock.unlock()
                 }
             }

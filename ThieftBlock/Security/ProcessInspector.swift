@@ -207,7 +207,7 @@ public final class ProcessInspector: @unchecked Sendable {
         // Inspect bound listening AF_UNIX sockets of running `ssh-agent` and `gpg-agent` processes owned by `myUID`
         // (catches custom sockets like `/var/folders/.../T/gpg-XXXX/S.gpg-agent.ssh` set inside shell profiles).
         let sockInfoSize = Int32(MemoryLayout<socket_fdinfo>.size)
-        for pid in listAllPIDs() where pid > 1 {
+        for pid in candidatePIDs(uid: myUID) where pid > 1 {
             var bsd = proc_bsdinfo()
             let bsdSz = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, Int32(MemoryLayout<proc_bsdinfo>.size))
             guard bsdSz == Int32(MemoryLayout<proc_bsdinfo>.size), bsd.pbi_uid == myUID else { continue }
@@ -513,16 +513,30 @@ public final class ProcessInspector: @unchecked Sendable {
 
     /// Single-syscall enumeration of all live PIDs on the system (`proc_listpids`), avoiding `N × proc_pidinfo` overhead.
     public static func listAllPIDs() -> [Int32] {
+        listPIDs(type: UInt32(PROC_ALL_PIDS), argument: 0)
+    }
+
+    /// Prefilter only. Callers still verify live ownership because a PID may be reused.
+    static func candidatePIDs(uid: uid_t) -> [Int32] {
+        let candidates = listPIDs(type: UInt32(PROC_UID_ONLY), argument: uid)
+        guard !candidates.isEmpty, uid != geteuid() || candidates.contains(getpid()) else {
+            return listAllPIDs()
+        }
+        return candidates
+    }
+
+    private static func listPIDs(type: UInt32, argument: UInt32) -> [Int32] {
         var capacity = 2048
         while capacity <= 65536 {
             var pids = [Int32](repeating: 0, count: capacity)
             let bytesReturned = pids.withUnsafeMutableBytes { rawBuf in
-                proc_listpids(UInt32(PROC_ALL_PIDS), 0, rawBuf.baseAddress, Int32(rawBuf.count))
+                proc_listpids(type, argument, rawBuf.baseAddress, Int32(rawBuf.count))
             }
             guard bytesReturned > 0 else { return [] }
             let count = Int(bytesReturned) / MemoryLayout<Int32>.size
             if count < capacity {
-                return Array(pids.prefix(count))
+                pids.removeSubrange(count...)
+                return pids
             }
             capacity *= 2
         }
@@ -645,12 +659,12 @@ public final class ProcessInspector: @unchecked Sendable {
     }
 
     public static func listUserPIDs(uid: uid_t = getuid()) -> [Int32] {
-        let rawPIDs = listAllPIDs()
+        let rawPIDs = candidatePIDs(uid: uid)
         guard !rawPIDs.isEmpty else { return [] }
         let selfPID = getpid()
 
         var result: [Int32] = []
-        result.reserveCapacity(rawPIDs.count / 2)
+        result.reserveCapacity(rawPIDs.count)
         for pid in rawPIDs {
             guard pid > 1, pid != selfPID else { continue }
             var bsd = proc_bsdinfo()
@@ -682,38 +696,28 @@ public final class ProcessInspector: @unchecked Sendable {
         return result
     }
 
-    /// High-throughput open vnode FD scanner that checks `vip_path` directly in C stack memory against `cPrefixes`
-    /// BEFORE allocating any Swift `String`, eliminating ~21,000 heap allocations per scan.
+    struct DescriptorBuffer {
+        // Match the existing per-process inspection limit, regardless of the size of the FD table.
+        fileprivate var entries = [proc_fdinfo](repeating: proc_fdinfo(), count: 512)
+    }
+
     public static func openCandidateVaultPaths(
         for pid: Int32,
-        hintFDCount: UInt32 = 0,
+        hintFDCount _: UInt32 = 0,
+        cPrefixes: [[UInt8]]
+    ) -> [String] {
+        var buffer = DescriptorBuffer()
+        return openCandidateVaultPaths(for: pid, buffer: &buffer, cPrefixes: cPrefixes)
+    }
+
+    static func openCandidateVaultPaths(
+        for pid: Int32,
+        buffer: inout DescriptorBuffer,
         cPrefixes: [[UInt8]]
     ) -> [String] {
         guard !cPrefixes.isEmpty else { return [] }
-
-        let initialCap: Int
-        if hintFDCount > 0 {
-            initialCap = Int(min(hintFDCount + 32, 4096))
-        } else {
-            let byteSize = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
-            guard byteSize > 0 else { return [] }
-            initialCap = max(Int(byteSize) / MemoryLayout<proc_fdinfo>.size, 16)
-        }
-
-        var fds = [proc_fdinfo](repeating: proc_fdinfo(), count: initialCap)
-        var actualBytes = fds.withUnsafeMutableBytes { rawBuf in
+        let actualBytes = buffer.entries.withUnsafeMutableBytes { rawBuf in
             proc_pidinfo(pid, PROC_PIDLISTFDS, 0, rawBuf.baseAddress, Int32(rawBuf.count))
-        }
-        if actualBytes == Int32(initialCap * MemoryLayout<proc_fdinfo>.size) {
-            // Buffer filled completely; resize once to capture all FDs
-            let byteSize = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
-            if byteSize > actualBytes {
-                let biggerCount = Int(byteSize) / MemoryLayout<proc_fdinfo>.size + 16
-                fds = [proc_fdinfo](repeating: proc_fdinfo(), count: biggerCount)
-                actualBytes = fds.withUnsafeMutableBytes { rawBuf in
-                    proc_pidinfo(pid, PROC_PIDLISTFDS, 0, rawBuf.baseAddress, Int32(rawBuf.count))
-                }
-            }
         }
         guard actualBytes > 0 else { return [] }
         let actualCount = Int(actualBytes) / MemoryLayout<proc_fdinfo>.size
@@ -724,8 +728,8 @@ public final class ProcessInspector: @unchecked Sendable {
         let maxPathLen = Int(MAXPATHLEN)
         let sunPathCap = 104 // sizeof(((struct sockaddr_un *)0)->sun_path)
 
-        for idx in 0..<min(actualCount, 512) {
-            let fd = fds[idx]
+        for idx in 0..<min(actualCount, buffer.entries.count) {
+            let fd = buffer.entries[idx]
             if fd.proc_fdtype == 1 {
                 // PROX_FDTYPE_VNODE == 1
                 var vnodeInfo = vnode_fdinfowithpath()
