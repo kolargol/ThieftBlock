@@ -417,7 +417,7 @@ final class AutoUpdateTests: XCTestCase {
                 rootView: TrayPopoverView(coordinator: coord, onOpenControlCenter: { _ in }, onQuit: {})
             )
             let popoverFit = popoverHosting.sizeThatFits(in: NSSize(width: 500, height: 900))
-            XCTAssertEqual(popoverFit.width, 500, accuracy: 1.0)
+            XCTAssertEqual(popoverFit.width, 380, accuracy: 1.0)
         }
     }
 

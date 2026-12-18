@@ -99,19 +99,17 @@ public struct LiveAccessLogView: View {
     public var body: some View {
         let lang = l10n.activeLanguage
         let count = coordinator.alertsTodayCount
-        let subtitleText = L10n.tr("Today's alerts in this log: \(count) · Alerts do not prove a read was prevented",
-                                   "Dzisiejsze alerty w dzienniku: \(count) · Alert nie potwierdza zablokowania odczytu", lang: lang)
+        let subtitleText = L10n.tr("Alerts logged today: \(count)", "Dzisiejsze alerty w dzienniku: \(count)", lang: lang)
 
         return VStack(alignment: .leading, spacing: 16) {
-            // Screen Header (matches antitheft.pro .aw-head)
             HStack(alignment: .center, spacing: 14) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(L10n.tr("Access log", "Dziennik dostępu", lang: lang))
-                        .font(.system(size: 23, weight: .bold))
+                    Text(ControlCenterTab.accessLog.localizedTitle(lang: lang))
+                        .font(.title.bold())
                         .foregroundStyle(TBTheme.textPrimary)
                         .lineLimit(1)
                     Text(subtitleText)
-                        .font(.system(size: 12, design: .monospaced))
+                        .font(.callout)
                         .foregroundStyle(TBTheme.textSecondary)
                         .lineLimit(1)
                         .minimumScaleFactor(0.88)
@@ -119,34 +117,13 @@ public struct LiveAccessLogView: View {
 
                 Spacer(minLength: 8)
 
-                Button {
-                    coordinator.runLiveProtectionSelfTest()
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "bolt.shield.fill")
-                        Text(L10n.tr("Simulate Attack", "Symuluj atak", lang: lang))
-                            .lineLimit(1)
-                    }
-                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                    .fixedSize(horizontal: true, vertical: false)
-                    .foregroundStyle(TBTheme.textPrimary)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(TBTheme.accent.opacity(0.22), in: RoundedRectangle(cornerRadius: 9))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 9)
-                            .strokeBorder(TBTheme.accent.opacity(0.5), lineWidth: 1)
-                    )
-                }
-                .buttonStyle(.plain)
-
                 // Search Box
                 HStack(spacing: 8) {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 12))
                         .foregroundStyle(TBTheme.textMuted)
                     TextField(
-                        L10n.tr("Search process, vault, PID, path…", "Szukaj procesu, sejfu, PID, ścieżki…", lang: lang),
+                        L10n.tr("Search activity", "Szukaj w aktywności", lang: lang),
                         text: $searchQuery
                     )
                         .textFieldStyle(.plain)
@@ -164,74 +141,31 @@ public struct LiveAccessLogView: View {
                 }
                 .padding(.horizontal, 11)
                 .frame(width: 285, height: 34)
-                .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 9))
+                .background(TBTheme.panel, in: RoundedRectangle(cornerRadius: 9))
                 .overlay(
                     RoundedRectangle(cornerRadius: 9)
                         .strokeBorder(TBTheme.glassBorder, lineWidth: 1)
                 )
             }
 
-            // Filter Bar + Folder Grouping Toggle + Export/Clear (single-line locked, never wraps)
             HStack(spacing: 8) {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(LogFilterKind.allCases) { kind in
-                            Button {
-                                filter = kind
-                            } label: {
-                                Text(kind.localizedTitle(lang: lang))
-                                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                                    .lineLimit(1)
-                                    .fixedSize(horizontal: true, vertical: false)
-                                    .foregroundStyle(filter == kind ? TBTheme.textPrimary : TBTheme.textSecondary)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 5)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 7)
-                                            .fill(filter == kind ? Color.white.opacity(0.13) : Color.white.opacity(0.03))
-                                    )
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 7)
-                                            .strokeBorder(filter == kind ? TBTheme.glassBorder : .clear, lineWidth: 1)
-                                    )
-                            }
-                            .buttonStyle(.plain)
-                        }
+                Picker(L10n.tr("Filter", "Filtr", lang: lang), selection: $filter) {
+                    ForEach(LogFilterKind.allCases) { kind in
+                        Text(kind.localizedTitle(lang: lang)).tag(kind)
                     }
                 }
+                .fixedSize()
 
                 Spacer(minLength: 6)
 
                 HStack(spacing: 6) {
-                    Button {
-                        withAnimation(.snappy(duration: 0.18)) {
-                            groupAllowedFolders.toggle()
-                            if !groupAllowedFolders {
-                                expandedFolderIDs.removeAll()
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: groupAllowedFolders ? "folder.fill" : "list.bullet")
-                                .font(.system(size: 10.5))
-                            Text(
-                                groupAllowedFolders
-                                    ? L10n.tr("Grouped Folders", "Grupowanie", lang: lang)
-                                    : L10n.tr("Flat List", "Płaska lista", lang: lang)
-                            )
-                                .lineLimit(1)
-                        }
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                        .fixedSize(horizontal: true, vertical: false)
-                        .foregroundStyle(groupAllowedFolders ? TBTheme.good : TBTheme.textSecondary)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
-                        .background(
-                            (groupAllowedFolders ? TBTheme.good : Color.white).opacity(0.10),
-                            in: RoundedRectangle(cornerRadius: 7)
-                        )
+                    Toggle(isOn: $groupAllowedFolders) {
+                        Label(L10n.tr("Group by app", "Grupuj według aplikacji", lang: lang), systemImage: "folder")
                     }
-                    .buttonStyle(.plain)
+                    .toggleStyle(.button)
+                    .onChange(of: groupAllowedFolders) { _, enabled in
+                        if !enabled { expandedFolderIDs.removeAll() }
+                    }
                     .help(
                         L10n.tr(
                             "Group repetitive allowed application accesses into collapsible folder rows",
@@ -253,33 +187,19 @@ public struct LiveAccessLogView: View {
                         .foregroundStyle(TBTheme.accent)
                     }
 
-                    Text("·").foregroundStyle(TBTheme.textMuted)
-
                     Button {
                         exportJSON()
                     } label: {
                         Label(L10n.tr("Export JSON", "Eksport JSON", lang: lang), systemImage: "square.and.arrow.up")
-                            .font(.system(size: 11, design: .monospaced))
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                            .foregroundStyle(TBTheme.textSecondary)
                     }
-                    .buttonStyle(.plain)
                     .disabled(coordinator.accessLog.isEmpty)
 
-                    Text("·").foregroundStyle(TBTheme.textMuted)
-
-                    Button {
+                    Button(role: .destructive) {
                         coordinator.clearAccessLog()
                         expandedFolderIDs.removeAll()
                     } label: {
                         Label(L10n.tr("Clear", "Wyczyść", lang: lang), systemImage: "trash")
-                            .font(.system(size: 11, design: .monospaced))
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                            .foregroundStyle(TBTheme.textSecondary)
                     }
-                    .buttonStyle(.plain)
                     .disabled(coordinator.accessLog.isEmpty)
                 }
                 .fixedSize(horizontal: true, vertical: false)
@@ -347,7 +267,7 @@ public struct LiveAccessLogView: View {
                 // Right: Forensic Event Inspector
                 if let inspected = selectedEvent {
                     forensicInspector(for: inspected)
-                        .frame(width: 380)
+                        .frame(width: 340)
                         .frame(maxHeight: .infinity)
                         .tbGlassCard(cornerRadius: 14)
                 }
@@ -469,18 +389,8 @@ public struct LiveAccessLogView: View {
                         .foregroundStyle(TBTheme.textSecondary)
                         .frame(width: 12)
 
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .fill(TBTheme.good.opacity(0.16))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                    .strokeBorder(TBTheme.good.opacity(0.35), lineWidth: 1)
-                            )
-                        Image(systemName: isExpanded ? "folder.fill.badge.gearshape" : "folder.fill")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(TBTheme.good)
-                    }
-                    .frame(width: 26, height: 26)
+                    Image(systemName: isExpanded ? "folder.fill" : "folder")
+                        .foregroundStyle(.secondary)
 
                     VStack(alignment: .leading, spacing: 1) {
                         Text(group.localizedActorTitle(lang: l10n.activeLanguage))
@@ -493,16 +403,11 @@ public struct LiveAccessLogView: View {
                             .lineLimit(1)
                     }
                 }
-                .frame(width: 235, alignment: .leading)
+                .frame(width: 165, alignment: .leading)
 
                 // Folder Target Summary + File Preview
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 5) {
-                        Text(L10n.tr("accessed", "odczytał", lang: l10n.activeLanguage))
-                            .font(.system(size: 11.5, design: .monospaced))
-                            .foregroundStyle(TBTheme.textSecondary)
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
                         Text(L10n.localizedVaultName(id: group.vaultID, fallbackName: group.vaultName, lang: l10n.activeLanguage))
                             .font(.system(size: 12.5, weight: .bold))
                             .foregroundStyle(TBTheme.textPrimary)
@@ -529,7 +434,7 @@ public struct LiveAccessLogView: View {
                 .foregroundStyle(TBTheme.textSecondary)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 3)
-                .background(Color.white.opacity(0.07), in: Capsule())
+                .background(Color.secondary.opacity(0.08), in: Capsule())
                 .overlay(
                     Capsule().strokeBorder(TBTheme.glassBorder, lineWidth: 1)
                 )
@@ -542,7 +447,7 @@ public struct LiveAccessLogView: View {
             .background(
                 isGroupSelected && !isExpanded
                     ? TBTheme.accent.opacity(0.10)
-                    : Color.white.opacity(0.02)
+                    : Color.clear
             )
             .contentShape(Rectangle())
             .onTapGesture {
@@ -566,7 +471,7 @@ public struct LiveAccessLogView: View {
                             .background(
                                 selectedEvent?.id == childEvent.id
                                     ? TBTheme.accent.opacity(0.16)
-                                    : Color.black.opacity(0.16)
+                                    : Color.secondary.opacity(0.05)
                             )
                             .overlay(alignment: .leading) {
                                 if selectedEvent?.id == childEvent.id {
@@ -617,7 +522,7 @@ public struct LiveAccessLogView: View {
                     .foregroundStyle(TBTheme.textMuted)
                     .lineLimit(1)
             }
-            .frame(width: 235, alignment: .leading)
+            .frame(width: 165, alignment: .leading)
 
             HStack(spacing: 5) {
                 Image(systemName: "doc.text.fill")
@@ -650,17 +555,9 @@ public struct LiveAccessLogView: View {
 
             // Actor Icon + Chain
             HStack(spacing: 8) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(
-                            (event.verdict.isThreat ? TBTheme.critical : TBTheme.accent)
-                                .opacity(0.16)
-                        )
-                    Image(systemName: event.threatKind.symbolName)
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(event.verdict.isThreat ? TBTheme.critical : TBTheme.accent)
-                }
-                .frame(width: 26, height: 26)
+                Image(systemName: event.threatKind.symbolName)
+                    .foregroundStyle(event.isProcessCurrentlyHeld ? TBTheme.warning : TBTheme.textSecondary)
+                    .frame(width: 20)
 
                 VStack(alignment: .leading, spacing: 1) {
                     Text(event.actor.displayChain)
@@ -673,11 +570,11 @@ public struct LiveAccessLogView: View {
                         .lineLimit(1)
                 }
             }
-            .frame(width: 235, alignment: .leading)
+            .frame(width: 165, alignment: .leading)
 
-            HStack(spacing: 5) {
+            VStack(alignment: .leading, spacing: 2) {
                 Text(event.evidenceLabel(l10n.activeLanguage))
-                    .font(.system(size: 11.5, design: .monospaced))
+                    .font(.caption)
                     .foregroundStyle(TBTheme.textSecondary)
                     .lineLimit(1)
                     .truncationMode(.tail)
@@ -688,27 +585,6 @@ public struct LiveAccessLogView: View {
                     .truncationMode(.middle)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-
-            // Inline Quick Controls if Currently Held via SIGSTOP
-            if event.isProcessCurrentlyHeld {
-                HStack(spacing: 5) {
-                    Button(L10n.tr("Allow", "Zezwól", lang: l10n.activeLanguage)) {
-                        coordinator.allowEvent(event, duration: .once)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(TBTheme.accent)
-                    .controlSize(.mini)
-
-                    Button(L10n.tr("Kill", "Zakończ", lang: l10n.activeLanguage)) {
-                        coordinator.denyAndKillEvent(event)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(TBTheme.critical)
-                    .controlSize(.mini)
-                }
-                .fixedSize(horizontal: true, vertical: false)
-                .layoutPriority(1)
-            }
 
             VerdictChip(verdict: event.verdict, intervention: event.intervention)
                 .layoutPriority(1)
@@ -723,43 +599,9 @@ public struct LiveAccessLogView: View {
         return ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 HStack(spacing: 8) {
-                    Text(L10n.tr("EVENT FORENSICS", "ANALIZA ZDARZENIA", lang: lang))
-                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                        .tracking(1.0)
-                        .foregroundStyle(TBTheme.textMuted)
-                        .lineLimit(1)
+                    VerdictChip(verdict: event.verdict, intervention: event.intervention)
 
                     Spacer(minLength: 4)
-
-                    // One-click Copy Details button + quick-copy format menu
-                    Button {
-                        copyToPasteboard(event.formattedForensicReport(lang: lang), feedback: L10n.tr("Copied!", "Skopiowano!", lang: lang))
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: copiedFeedbackLabel != nil ? "checkmark" : "doc.on.doc")
-                                .font(.system(size: 9.5, weight: .bold))
-                            Text(copiedFeedbackLabel ?? L10n.tr("Copy", "Kopiuj", lang: lang))
-                                .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                .lineLimit(1)
-                        }
-                        .fixedSize(horizontal: true, vertical: false)
-                        .foregroundStyle(copiedFeedbackLabel != nil ? TBTheme.good : TBTheme.textPrimary)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(
-                            (copiedFeedbackLabel != nil ? TBTheme.good : Color.white).opacity(0.10),
-                            in: RoundedRectangle(cornerRadius: 6)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 6)
-                                .strokeBorder(
-                                    copiedFeedbackLabel != nil ? TBTheme.good.opacity(0.45) : TBTheme.glassBorder,
-                                    lineWidth: 1
-                                )
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .help(L10n.tr("Copy formatted forensic report to clipboard", "Kopiuj sformatowany raport analizy do schowka", lang: lang))
 
                     Menu {
                         Button(L10n.tr("Copy Formatted Report", "Kopiuj raport analizy", lang: lang)) {
@@ -783,15 +625,11 @@ public struct LiveAccessLogView: View {
                             }
                         }
                     } label: {
-                        Image(systemName: "ellipsis.circle")
-                            .font(.system(size: 12))
-                            .foregroundStyle(TBTheme.textSecondary)
+                        Label(copiedFeedbackLabel ?? L10n.tr("Copy", "Kopiuj", lang: lang),
+                              systemImage: copiedFeedbackLabel == nil ? "doc.on.doc" : "checkmark")
                     }
                     .menuStyle(.borderlessButton)
                     .fixedSize()
-                    .help(L10n.tr("More copy options", "Więcej opcji kopiowania", lang: lang))
-
-                    VerdictChip(verdict: event.verdict, intervention: event.intervention)
                 }
 
                 Text(event.localizedAlertHeadline(lang: lang))
@@ -814,15 +652,15 @@ public struct LiveAccessLogView: View {
 
                 if let note = event.resolutionNote {
                     Text(L10n.localizedResolutionNote(note, lang: lang))
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(TBTheme.good)
+                        .font(.callout)
+                        .foregroundStyle(.primary)
                         .lineLimit(3)
                         .truncationMode(.tail)
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
                         .padding(8)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(TBTheme.good.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                        .background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
                 }
 
                 if event.isProcessCurrentlyHeld {
@@ -946,37 +784,25 @@ public struct LiveAccessLogView: View {
 
     private var emptyFeedPlaceholder: some View {
         let lang = l10n.activeLanguage
-        return VStack(spacing: 12) {
-            Image(systemName: "shield.lefthalf.filled.badge.checkmark")
-                .font(.system(size: 36))
-                .foregroundStyle(TBTheme.accent.opacity(0.8))
-            Text(L10n.tr("Live Guard Active — No Matching Events Yet", "Ochrona na żywo aktywna — brak pasujących zdarzeń", lang: lang))
-                .font(.system(size: 15, weight: .bold))
-                .foregroundStyle(TBTheme.textPrimary)
-            Text(
-                L10n.tr(
-                    "Monitoring browser profiles, messaging sessions, wallets, password managers,\nmacOS Keychain, shell credentials and registry tokens.",
-                    "Monitorowanie profili przeglądarek, sesji komunikatorów, portfeli, menedżerów haseł,\nPęku kluczy macOS, poświadczeń powłoki i tokenów rejestrów.",
-                    lang: lang
-                )
-            )
-                .font(.system(size: 12, design: .monospaced))
-                .foregroundStyle(TBTheme.textSecondary)
-                .multilineTextAlignment(.center)
-
-            Button {
-                coordinator.runLiveProtectionSelfTest()
-            } label: {
-                Label(L10n.tr("Run Benign Attack Simulation", "Uruchom bezpieczną symulację ataku", lang: lang), systemImage: "bolt.shield.fill")
-                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                    .lineLimit(1)
+        let filtered = !searchQuery.isEmpty || filter != .all
+        return ContentUnavailableView {
+            Label(filtered ? L10n.tr("No matches", "Brak wyników", lang: lang)
+                           : L10n.tr("No activity yet", "Brak aktywności", lang: lang),
+                  systemImage: filtered ? "magnifyingglass" : "list.bullet.rectangle")
+        } description: {
+            if !filtered {
+                Text(coordinator.globalMode == .disabled
+                     ? L10n.tr("Monitoring is paused. Change the mode in Protection.", "Monitorowanie wstrzymane. Zmień tryb w sekcji Ochrona.", lang: lang)
+                     : L10n.tr("Detected events will appear here.", "Tutaj pojawią się wykryte zdarzenia.", lang: lang))
             }
-            .buttonStyle(.borderedProminent)
-            .tint(TBTheme.accent)
-            .padding(.top, 4)
+        } actions: {
+            if filtered {
+                Button(L10n.tr("Clear filters", "Wyczyść filtry", lang: lang)) {
+                    searchQuery = ""
+                    filter = .all
+                }
+            }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding(32)
     }
 
     private func exportJSON() {

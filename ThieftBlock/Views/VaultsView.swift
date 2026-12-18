@@ -32,15 +32,14 @@ public struct VaultsView: View {
         let lang = l10n.activeLanguage
         let alert = coordinator.latestVaultAlert
         return VStack(alignment: .leading, spacing: 18) {
-            // Header (matches antitheft.pro "Your vault")
             HStack(spacing: 14) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(L10n.tr("Your vault", "Chronione sejfy", lang: lang))
-                        .font(.system(size: 23, weight: .bold))
+                    Text(ControlCenterTab.vaults.localizedTitle(lang: lang))
+                        .font(.title.bold())
                         .foregroundStyle(TBTheme.textPrimary)
                         .lineLimit(1)
                     Text(vaultSummarySubtitle)
-                        .font(.system(size: 12, design: .monospaced))
+                        .font(.callout)
                         .foregroundStyle(TBTheme.textSecondary)
                         .lineLimit(1)
                         .minimumScaleFactor(0.9)
@@ -51,23 +50,9 @@ public struct VaultsView: View {
                 Button {
                     showingAddCustomSheet = true
                 } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "plus.circle.fill")
-                        Text(L10n.tr("Protect Custom Secret", "Chroń własny sekret", lang: lang))
-                            .lineLimit(1)
-                    }
-                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                    .fixedSize(horizontal: true, vertical: false)
-                    .foregroundStyle(TBTheme.textPrimary)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(TBTheme.accent.opacity(0.22), in: RoundedRectangle(cornerRadius: 9))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 9)
-                            .strokeBorder(TBTheme.accent.opacity(0.5), lineWidth: 1)
-                    )
+                    Label(L10n.tr("Add Vault", "Dodaj sejf", lang: lang), systemImage: "plus")
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.borderedProminent)
 
                 HStack(spacing: 8) {
                     Image(systemName: "magnifyingglass")
@@ -80,7 +65,7 @@ public struct VaultsView: View {
                 }
                 .padding(.horizontal, 11)
                 .frame(width: 240, height: 34)
-                .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 9))
+                .background(TBTheme.panel, in: RoundedRectangle(cornerRadius: 9))
                 .overlay(
                     RoundedRectangle(cornerRadius: 9)
                         .strokeBorder(TBTheme.glassBorder, lineWidth: 1)
@@ -117,9 +102,9 @@ public struct VaultsView: View {
         let pms = coordinator.vaults.filter { $0.category == .passwordManager && $0.mode != .disabled }.count
         let shells = coordinator.vaults.filter { $0.category == .shellCredential && $0.mode != .disabled }.count
         if lang == .polish {
-            return "Ochrona: \(browsers) przeglądarek, \(pms) menedżerów haseł i Pęku kluczy, \(shells) magazynów kluczy powłoki"
+            return "Przeglądarki: \(browsers) · Menedżery haseł i Pęk kluczy: \(pms) · Magazyny powłoki: \(shells)"
         }
-        return "Guarding \(browsers) browsers, \(pms) password vaults & Keychain, \(shells) shell credential stores"
+        return "Browsers: \(browsers) · Password vaults & Keychain: \(pms) · Shell credential stores: \(shells)"
     }
 
     private func groupHeader(title: String, symbol: String, count: Int) -> some View {
@@ -144,7 +129,7 @@ public struct VaultsView: View {
 
     private func vaultRow(_ vault: ProtectedVault, alert: AccessEvent?) -> some View {
         let lang = l10n.activeLanguage
-        let accent = TBTheme.color(fromHex: vault.accentHex)
+        let accent = TBTheme.textSecondary
         let installed = vault.isInstalled(homeDirectory: coordinator.homeDirectory)
         let existingCount = vault.existingPaths(homeDirectory: coordinator.homeDirectory).count
         let isRecentlyHit = alert != nil
@@ -184,12 +169,12 @@ public struct VaultsView: View {
 
                     Text(detectedBadgeText)
                         .font(.system(size: 10, weight: .medium, design: .monospaced))
-                        .foregroundStyle(installed ? TBTheme.good : TBTheme.textMuted)
+                        .foregroundStyle(TBTheme.textSecondary)
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
-                        .background((installed ? TBTheme.good : Color.white).opacity(0.09), in: Capsule())
+                        .background(Color.secondary.opacity(0.09), in: Capsule())
 
                     if let alert {
                         Button {
@@ -249,7 +234,7 @@ public struct VaultsView: View {
             } label: {
                 HStack(spacing: 5) {
                     Circle()
-                        .fill(modeTint(vault.mode))
+                        .fill(vault.mode.modeTint)
                         .frame(width: 6, height: 6)
                     Text(vault.mode.localizedShortLabel(lang: lang))
                         .font(.system(size: 11, weight: .semibold, design: .monospaced))
@@ -285,14 +270,6 @@ public struct VaultsView: View {
         return L10n.tr("Signed owner only", "Tylko podpisany właściciel", lang: lang)
     }
 
-    private func modeTint(_ mode: VaultProtectionMode) -> Color {
-        switch mode {
-        case .armedHold: return TBTheme.good
-        case .strictStop: return TBTheme.critical
-        case .watchOnly: return TBTheme.accent
-        case .disabled: return TBTheme.textMuted
-        }
-    }
 
     private var addCustomVaultSheet: some View {
         let lang = l10n.activeLanguage
@@ -359,6 +336,5 @@ public struct VaultsView: View {
         .padding(22)
         .frame(width: 520)
         .background(TBTheme.canvas)
-        .preferredColorScheme(.dark)
     }
 }

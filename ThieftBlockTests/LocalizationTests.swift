@@ -171,20 +171,18 @@ final class LocalizationTests: XCTestCase {
         )
         coordinator.ingestDetectedEvent(sampleHeldEvent)
 
-        // 1. Control Center minimum non-wrapping width (`sizeThatFits(in: .zero)`) across all 4 tabs in Polish
-        //    must fit within defaultWindowSize (1240x740) so top-bar tabs, filter pills, and buttons never clip or wrap.
+        // Exercise each sidebar destination with a pending decision.
         for tab in ControlCenterTab.allCases {
             coordinator.selectedTab = tab
-            let ccController = NSHostingController(rootView: ControlCenterView(coordinator: coordinator))
-            let minNonWrappingSize = ccController.sizeThatFits(in: .zero)
-            XCTAssertLessThanOrEqual(
-                minNonWrappingSize.width,
-                MenuBarController.defaultWindowSize.width,
-                "Polish ControlCenterView (\(tab.rawValue)) minimum non-wrapping width (\(minNonWrappingSize.width)) must fit inside defaultWindowSize (\(MenuBarController.defaultWindowSize.width))."
-            )
+            for scheme in [ColorScheme.light, .dark] {
+                let ccController = NSHostingController(rootView: ControlCenterView(coordinator: coordinator).environment(\.colorScheme, scheme))
+                let minimum = ccController.sizeThatFits(in: .zero)
+                XCTAssertLessThanOrEqual(minimum.width, MenuBarController.minimumWindowSize.width, "\(tab.rawValue) in \(scheme)")
+                XCTAssertLessThanOrEqual(minimum.height, MenuBarController.minimumWindowSize.height, "\(tab.rawValue) in \(scheme)")
+            }
         }
 
-        // 2. Tray Popover in Polish with an active held process banner fits cleanly at 500pt
+        // Compact popover with a pending decision.
         let popoverHosting = NSHostingView(
             rootView: TrayPopoverView(
                 coordinator: coordinator,
@@ -192,7 +190,8 @@ final class LocalizationTests: XCTestCase {
                 onQuit: {}
             )
         )
-        XCTAssertEqual(popoverHosting.fittingSize.width, 500)
+        XCTAssertEqual(popoverHosting.fittingSize.width, 380)
+        XCTAssertLessThan(popoverHosting.fittingSize.height, 500)
 
         // 3. Floating Critical Alert Card in Polish fits cleanly at 440pt and formats Polish forensic summary
         let alertHosting = NSHostingView(

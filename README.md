@@ -18,7 +18,7 @@
 
 ---
 
-**ThieftBlock** watches for processes accessing protected credentials and checks them against vault owners and your trust rules. In **Armed** mode it attempts to suspend unauthorized processes with `SIGSTOP`. For a held process, choose **ALLOW** (`SIGCONT`) or **DENY & KILL** (`SIGKILL`) in the alert or **Access Log**.
+**ThieftBlock** watches for processes accessing protected credentials and checks them against vault owners and your trust rules. In **Armed** mode it attempts to suspend unauthorized processes with `SIGSTOP`. For a held process, choose **Allow** (`SIGCONT`) or **Deny & Kill** (`SIGKILL`) in the alert or **Activity**.
 
 **Protection is best effort.** The shipped app runs in user space. A process can read data before suspension or between scans. Full Disk Access improves visibility but does not enable kernel authorization. A privileged EndpointSecurity extension is [planned, not shipped](SECURITY.md#planned-endpointsecurity-system-extension).
 
@@ -27,13 +27,15 @@
 
 ## Interface
 
-### Control Center
-<p align="center">
-  <img src="img/activity-log.jpg" alt="ThieftBlock Control Center — Access Log and Protected Vaults" width="880">
-</p>
-<p align="center">
-  <em>Four-tab Control Center (<strong>Access Log</strong>, <strong>Protected Vaults</strong>, <strong>Identity &amp; Hardening</strong>, <strong>Rules &amp; Engine</strong>) showing per-vault modes, verified Team/Bundle IDs, grouped allowed reads, and event forensics.</em>
-</p>
+Click the menu-bar shield to review pending decisions and recent activity. Click the mode badge to switch global protection: **Armed** (green), **Strict** (red), **Watch Only** (blue) or **Off** (gray). Turning protection off resumes held processes. Choose **Open** for the main window, or right-click the shield to jump directly to a section. The interface follows the macOS appearance and accent color.
+
+| Sidebar | Actions |
+| --- | --- |
+| **Activity** | Search, filter, inspect and export events. Resolve pending decisions in the inspector. |
+| **Vaults** | Review protected paths, set per-vault modes and add custom vaults. |
+| **Protection** | Change the global mode, run Self-Test, check monitoring status and manage credential protection. |
+| **Rules** | Inspect or remove trust and deny rules. |
+| **Settings** | Configure language, log retention, Launch at Login, quit confirmation and updates. |
 
 ### Critical Alert Popup (`SIGSTOP` Hold)
 <p align="center">
@@ -43,17 +45,17 @@
   <em>Floating alert displayed when an unauthorized process is suspended. Shows process ancestry, PID, target path, threat category, and code-signing status, with controls for <strong>ALLOW</strong> (Once / 5m / 1h / Always), <strong>DENY</strong> (Kill / Permanent Block), and <strong>DETAILS</strong>.</em>
 </p>
 
-For recognized shells and interpreters, **Always Trust** is unavailable because it would cover every script run by that executable. Prefer **Allow Once**. A timed approval can also cover other scripts during its lifetime. Existing permanent interpreter approvals are inactive and can be removed in **Rules & Engine**.
+For recognized shells and interpreters, **Always Trust** is unavailable because it would cover every script run by that executable. Prefer **Allow Once**. A timed approval can also cover other scripts during its lifetime. Existing permanent interpreter approvals are inactive and can be removed in **Rules**.
 
 For direct password lookups with `/usr/bin/security`, Apple's signature identifies the tool, not the app requesting the lookup. **Allow Once** resumes the held request. **Allow for This Session** permits the same lookup until the requesting process exits, without a fixed time limit. Session and timed approvals apply only to the same parent process instance, vault and exact command arguments. Restarting the caller or ThieftBlock requires fresh approval. Without a verifiable parent, only the currently held request can be approved. Existing tool-wide approvals do not authorize these lookups.
 
 When a Keychain alert opens, it shows repeated matching requests recorded in the last 60 seconds, including the current request. The count uses retained log entries, not successful password reads.
 
-In **Your vault**, click **View alert** to open the most recent retained alert in **Access Log**, including the requesting process, evidence and outcome.
+In **Vaults**, click **View alert** to open the most recent retained alert in **Activity**, including the requesting process, evidence and outcome.
 
 ## Capabilities
 
-- **Menu-Bar Application (`LSUIElement = true`)**: Runs without a Dock icon. Provides a Tray Popover, a 4-tab Control Center that opens centered in the active macOS Space while preserving user window dimensions, a floating Critical Alert Card synced with tray actions, English and Polish localization (defaults to macOS system language with live switching), quit confirmation, and `LaunchAgent` login autostart.
+- **Menu-Bar Application (`LSUIElement = true`)**: Runs without a Dock icon. The main window opens in the active macOS Space and preserves its size. Supports English and Polish, quit confirmation, and optional launch at login.
 - **Protected Vaults**:
   - **Browsers**: Safari (including Cryptex and AutoFill helpers), Firefox, Google Chrome, Brave Browser, Microsoft Edge, Arc, Opera and Vivaldi. Chromium profile roots cover multiple profiles, including their cookies and saved logins.
   - **Messaging sessions**: Telegram Desktop and Telegram Lite `tdata`, plus Discord's local LevelDB, session storage and local state.
@@ -64,7 +66,7 @@ In **Your vault**, click **View alert** to open the most recent retained alert i
   - **Process events (`EVFILT_PROC`)**: On fork and exec notifications, the monitor checks arguments, scripts and symlinks for protected paths. It can request an early hold for commands such as `cat ~/.ssh/id_ed25519`, but the kernel does not wait for that decision.
   - **Open descriptors (`libproc`)**: Periodic scans check open files and UNIX sockets, skipping idle processes. VNode notifications (`EVFILT_VNODE`) trigger additional scans on changes such as writes or renames. They do **not** report reads.
   - **APFS access times**: A timestamp change on a tracked file may indicate a past read. It does not identify the reader, so this signal alone does not trigger suspension or termination.
-  - **Monitoring status**: Rules & Engine shows process watcher activity, the last completed descriptor scan and counts of attached and unavailable VNode watchers. A running scanner or successful directory probe does not establish visibility into every vault.
+  - **Monitoring status**: Protection shows process watcher activity, the last completed descriptor scan and counts of attached and unavailable VNode watchers. A running scanner or successful directory probe does not establish visibility into every vault.
   - **Alert outcomes**: The daily count includes alerts still in the log, not confirmed blocks. The log distinguishes command intent, observed descriptors and access-time hints. A sent signal is not confirmation that the process stopped or that a read was prevented.
   - **Activity Log Retention**: Retains events for up to 3 days or a configurable cap (`200`–`2000` events, default `500`), evicting oldest resolved entries while preserving currently held processes. JSON exports, copied reports and copied command lines mask recognized password flags, private key blocks and common tokens. Review output before sharing: redaction is not exhaustive.
 - **Heuristics & Local Hardening**:
@@ -157,7 +159,7 @@ GitHub Actions (`.github/workflows/macos-ci.yml`) runs on semantic version tags 
 
 ### Signed Updates (`https://saturn.onefellow.com/d/thieftblock-latest.json`)
 
-ThieftBlock checks `https://saturn.onefellow.com/d/thieftblock-latest.json` every 6 hours (or manually via **Rules & Engine → Check Now** / menu bar **Check for Updates…**):
+ThieftBlock checks `https://saturn.onefellow.com/d/thieftblock-latest.json` every 6 hours (or manually via **Settings → Check Now**):
 
 1. **Pinned HTTPS Origin**: Rejects HTTP and cancels redirects outside `saturn.onefellow.com`.
 2. **Anti-Downgrade & OS Check**: Accepts only versions strictly newer than the running version/build and compatible with the host macOS version.

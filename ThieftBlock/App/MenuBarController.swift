@@ -24,14 +24,6 @@ public final class MenuBarController: NSObject {
         configureStatusButton()
         configureAlertController()
         observeCoordinator()
-
-        // Briefly reveal the tray popover under the menu bar icon on launch so the user immediately spots it
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-            guard let self, let button = self.statusItem.button, button.window != nil, !self.popover.isShown else {
-                return
-            }
-            self.popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-        }
     }
 
     private func configurePopover() {
@@ -95,13 +87,8 @@ public final class MenuBarController: NSObject {
             .sink { [weak self] mode, held, _, _ in
                 guard let self else { return }
                 self.updateStatusIcon(mode: mode, heldCount: held.count)
-                self.controlCenterWindow?.title = Self.localizedWindowTitle()
             }
             .store(in: &cancellables)
-    }
-
-    private static func localizedWindowTitle() -> String {
-        L10n.tr("ThieftBlock — macOS Secrets & Vault Guard", "ThieftBlock — Ochrona sekretów i sejfów macOS")
     }
 
     private func updateStatusIcon(mode: VaultProtectionMode, heldCount: Int) {
@@ -179,96 +166,13 @@ public final class MenuBarController: NSObject {
         let lang = L10n.current
         let menu = NSMenu()
 
-        let openLog = NSMenuItem(
-            title: L10n.tr("Open Live Access Log…", "Otwórz dziennik dostępu…", lang: lang),
-            action: #selector(openLogAction),
-            keyEquivalent: "l"
-        )
-        openLog.target = self
-        menu.addItem(openLog)
-
-        let openVaults = NSMenuItem(
-            title: L10n.tr("Open Protected Vaults…", "Otwórz chronione sejfy…", lang: lang),
-            action: #selector(openVaultsAction),
-            keyEquivalent: "v"
-        )
-        openVaults.target = self
-        menu.addItem(openVaults)
-
-        menu.addItem(.separator())
-
-        for mode in VaultProtectionMode.allCases {
-            let item = NSMenuItem(title: mode.localizedTitle(lang: lang), action: #selector(selectModeAction(_:)), keyEquivalent: "")
+        for tab in ControlCenterTab.allCases {
+            let item = NSMenuItem(title: tab.localizedTitle(lang: lang), action: #selector(openSection(_:)),
+                                  keyEquivalent: tab == .settings ? "," : "")
             item.target = self
-            item.representedObject = mode.rawValue
-            item.state = (coordinator.globalMode == mode) ? .on : .off
+            item.representedObject = tab.rawValue
             menu.addItem(item)
         }
-
-        menu.addItem(.separator())
-
-        let testItem = NSMenuItem(
-            title: L10n.tr("Run Benign Attack Self-Test", "Uruchom bezpieczny autotest ochrony", lang: lang),
-            action: #selector(runSelfTestAction),
-            keyEquivalent: "t"
-        )
-        testItem.target = self
-        menu.addItem(testItem)
-
-        let updateTitle: String = {
-            switch coordinator.autoUpdateStatus {
-            case .readyToInstall(let v, _), .deferredPendingHeldAlerts(let v, _):
-                return L10n.tr("Install Update v\(v) & Restart", "Zainstaluj aktualizację v\(v) i uruchom ponownie", lang: lang)
-            default:
-                return coordinator.autoUpdateStatus.localizedPendingVersionBadge(lang: lang)
-                    ?? L10n.tr("Check for Updates…", "Sprawdź dostępność aktualizacji…", lang: lang)
-            }
-        }()
-        let checkUpdatesItem = NSMenuItem(title: updateTitle, action: #selector(checkForUpdatesAction), keyEquivalent: "u")
-        checkUpdatesItem.target = self
-        menu.addItem(checkUpdatesItem)
-
-        menu.addItem(.separator())
-
-        // Interface Language submenu
-        let languageMenuItem = NSMenuItem(
-            title: L10n.tr("Interface Language", "Język interfejsu", lang: lang),
-            action: nil,
-            keyEquivalent: ""
-        )
-        let languageSubmenu = NSMenu()
-        let systemDetected = LocalizationManager.detectSystemLanguage()
-        for option in AppLanguage.allCases {
-            let langItem = NSMenuItem(
-                title: option.pickerTitle(in: lang, systemDetected: systemDetected),
-                action: #selector(selectLanguageAction(_:)),
-                keyEquivalent: ""
-            )
-            langItem.target = self
-            langItem.representedObject = option.rawValue
-            langItem.state = (coordinator.appLanguage == option) ? .on : .off
-            languageSubmenu.addItem(langItem)
-        }
-        languageMenuItem.submenu = languageSubmenu
-        menu.addItem(languageMenuItem)
-
-        let autoStartItem = NSMenuItem(
-            title: L10n.tr("Start Automatically When macOS Starts", "Uruchamiaj automatycznie ze startem macOS", lang: lang),
-            action: #selector(toggleAutoStartAction),
-            keyEquivalent: ""
-        )
-        autoStartItem.target = self
-        autoStartItem.state = coordinator.launchAtLoginEnabled ? .on : .off
-        menu.addItem(autoStartItem)
-
-        let confirmQuitItem = NSMenuItem(
-            title: L10n.tr("Confirm Before Quitting", "Potwierdzaj przed zamknięciem", lang: lang),
-            action: #selector(toggleConfirmQuitAction),
-            keyEquivalent: ""
-        )
-        confirmQuitItem.target = self
-        confirmQuitItem.state = coordinator.confirmBeforeQuit ? .on : .off
-        menu.addItem(confirmQuitItem)
 
         menu.addItem(.separator())
 
@@ -285,42 +189,11 @@ public final class MenuBarController: NSObject {
         statusItem.menu = nil
     }
 
-    @objc private func openLogAction() { openControlCenter(tab: .accessLog) }
-    @objc private func openVaultsAction() { openControlCenter(tab: .vaults) }
-
-    @objc private func selectModeAction(_ sender: NSMenuItem) {
+    @objc private func openSection(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String,
-              let mode = VaultProtectionMode(rawValue: raw) else { return }
-        coordinator.setGlobalProtectionMode(mode)
-    }
-
-    @objc private func selectLanguageAction(_ sender: NSMenuItem) {
-        guard let raw = sender.representedObject as? String,
-              let option = AppLanguage(rawValue: raw) else { return }
-        coordinator.appLanguage = option
-    }
-
-    @objc private func runSelfTestAction() {
-        coordinator.runLiveProtectionSelfTest()
-    }
-
-    @objc private func checkForUpdatesAction() {
-        switch coordinator.autoUpdateStatus {
-        case .deferredPendingHeldAlerts, .readyToInstall:
-            openControlCenter(tab: .settings)
-            coordinator.installStagedUpdateNow()
-        default:
-            openControlCenter(tab: .settings)
-            coordinator.checkForUpdates(userInitiated: true)
-        }
-    }
-
-    @objc private func toggleAutoStartAction() {
-        coordinator.setLaunchAtLoginEnabled(!coordinator.launchAtLoginEnabled)
-    }
-
-    @objc private func toggleConfirmQuitAction() {
-        coordinator.confirmBeforeQuit.toggle()
+              let tab = ControlCenterTab(rawValue: raw) else { return }
+        closePopover()
+        openControlCenter(tab: tab)
     }
 
     @objc private func quitAction() {
@@ -384,15 +257,14 @@ public final class MenuBarController: NSObject {
 
         let window = NSWindow(
             contentRect: initialFrame,
-            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
         )
-        window.title = Self.localizedWindowTitle()
-        window.titlebarAppearsTransparent = true
-        window.titleVisibility = .hidden
+        window.title = "ThieftBlock"
+        window.toolbarStyle = .unified
         window.isMovableByWindowBackground = false
-        window.backgroundColor = NSColor(calibratedRed: 0.06, green: 0.07, blue: 0.10, alpha: 1.0)
+        window.backgroundColor = .windowBackgroundColor
         window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
         window.minSize = Self.minimumWindowSize
         window.contentMinSize = Self.minimumWindowSize

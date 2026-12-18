@@ -21,48 +21,13 @@ private extension MonitorHealth {
     }
 }
 
-public struct RulesAndSettingsView: View {
+struct EngineStatusView: View {
     @ObservedObject var coordinator: ProtectionCoordinator
     @ObservedObject private var l10n = LocalizationManager.shared
 
-    public init(coordinator: ProtectionCoordinator) {
-        self.coordinator = coordinator
-    }
-
-    public var body: some View {
-        let lang = l10n.activeLanguage
-        return ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(L10n.tr("Rules & macOS Security Engine", "Reguły i silnik bezpieczeństwa macOS", lang: lang))
-                        .font(.system(size: 23, weight: .bold))
-                        .foregroundStyle(TBTheme.textPrimary)
-                        .lineLimit(1)
-                    Text(
-                        L10n.tr(
-                            "Review protection status and manage trust exceptions, language, and login startup",
-                            "Sprawdź stan ochrony i zarządzaj wyjątkami zaufania, językiem interfejsu i autostartem",
-                            lang: lang
-                        )
-                    )
-                        .font(.system(size: 12, design: .monospaced))
-                        .foregroundStyle(TBTheme.textSecondary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.9)
-                }
-
-                // 1. macOS Native Defense Engine Status
-                TimelineView(.periodic(from: .now, by: 1)) { _ in
-                    engineLayersCard(lang: lang)
-                }
-
-                // 2. Global Protection Mode, Language & Tray Preferences
-                preferencesCard(lang: lang)
-
-                // 3. Active User Trust & Deny Rules
-                trustRulesCard(lang: lang)
-            }
-            .padding(24)
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { _ in
+            engineLayersCard(lang: l10n.activeLanguage)
         }
     }
 
@@ -72,14 +37,12 @@ public struct RulesAndSettingsView: View {
         let lastScan = health.lastScan?.formatted(date: .omitted, time: .standard) ?? "—"
 
         return VStack(alignment: .leading, spacing: 14) {
-            Text(L10n.tr("MACOS NATIVE PROTECTION LAYERS", "NATYWNE WARSTWY OCHRONY MACOS", lang: lang))
-                .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                .tracking(1.0)
-                .foregroundStyle(TBTheme.textMuted)
+            Text(L10n.tr("Monitoring status", "Stan monitorowania", lang: lang))
+                .font(.headline)
 
             layerRow(
                 icon: "cpu.fill",
-                title: "Apple EndpointSecurity Framework (ES_EVENT_TYPE_AUTH_OPEN)",
+                title: "Apple EndpointSecurity",
                 detail: coordinator.endpointSecurityStatus.localizedDisplayTitle(lang: lang),
                 badge: coordinator.endpointSecurityStatus.isKernelBlockingActive
                     ? L10n.tr("KERNEL PRE-OPEN", "BLOKADA JĄDRA", lang: lang)
@@ -91,8 +54,8 @@ public struct RulesAndSettingsView: View {
             layerRow(
                 icon: "terminal.fill",
                 title: L10n.tr(
-                    "XNU EVFILT_PROC Fork/Exec + Script & Symlink Analyzer + APFS Atime Sentinel",
-                    "XNU EVFILT_PROC Fork/Exec + Analizator skryptów i dowiązań + Strażnik APFS Atime",
+                    "Process and script monitoring",
+                    "Monitorowanie procesów i skryptów",
                     lang: lang
                 ),
                 detail: L10n.tr(
@@ -108,8 +71,8 @@ public struct RulesAndSettingsView: View {
             layerRow(
                 icon: "waveform.path.ecg.rectangle.fill",
                 title: L10n.tr(
-                    "Darwin VNode kqueue + libproc FD & CLI Inspector",
-                    "Darwin VNode kqueue + Inspektor deskryptorów libproc, CLI i SSH_AUTH_SOCK",
+                    "Open files and sockets",
+                    "Otwarte pliki i gniazda",
                     lang: lang
                 ),
                 detail: L10n.tr(
@@ -122,31 +85,14 @@ public struct RulesAndSettingsView: View {
             )
             Divider().overlay(TBTheme.hairline)
 
-            layerRow(
-                icon: "pause.circle.fill",
-                title: L10n.tr(
-                    "POSIX SIGSTOP Process Hold & SIGCONT / SIGKILL Gate",
-                    "Bramka wstrzymywania procesów POSIX SIGSTOP oraz SIGCONT / SIGKILL",
-                    lang: lang
-                ),
-                detail: L10n.tr(
-                    "In Armed mode, attempts to hold unauthorized processes for your decision",
-                    "W trybie uzbrojonym próbuje wstrzymać nieautoryzowane procesy do czasu Twojej decyzji",
-                    lang: lang
-                ),
-                badge: coordinator.globalMode.localizedShortLabel(lang: lang).uppercased(),
-                tint: coordinator.globalMode == .disabled ? TBTheme.textMuted : TBTheme.good
-            )
-            Divider().overlay(TBTheme.hairline)
-
             HStack(spacing: 12) {
                 Image(systemName: coordinator.hasFullDiskAccess ? "externaldrive.fill.badge.checkmark" : "externaldrive.fill.badge.exclamationmark")
                     .font(.system(size: 18))
-                    .foregroundStyle(coordinator.hasFullDiskAccess ? TBTheme.good : TBTheme.warning)
+                    .foregroundStyle(.secondary)
                     .frame(width: 28)
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(L10n.tr("macOS Full Disk Access (TCC Permission)", "Pełny dostęp do dysku macOS (uprawnienie TCC)", lang: lang))
+                    Text(L10n.tr("Full Disk Access", "Pełny dostęp do dysku", lang: lang))
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(TBTheme.textPrimary)
                         .lineLimit(1)
@@ -163,7 +109,7 @@ public struct RulesAndSettingsView: View {
                                 lang: lang
                             )
                     )
-                        .font(.system(size: 11, design: .monospaced))
+                        .font(.callout)
                         .foregroundStyle(TBTheme.textSecondary)
                         .lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
@@ -178,13 +124,13 @@ public struct RulesAndSettingsView: View {
                     }
                     .buttonStyle(.bordered)
                     .fixedSize(horizontal: true, vertical: false)
-                } else {
-                    Text(L10n.tr("GRANTED", "PRZYZNANO", lang: lang))
-                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                        .foregroundStyle(TBTheme.good)
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
                 }
+                ProtectionStatusBadge(
+                    title: coordinator.hasFullDiskAccess
+                        ? L10n.tr("Probe passed", "Test zaliczony", lang: lang)
+                        : L10n.tr("Unconfirmed", "Niepotwierdzony", lang: lang),
+                    tint: coordinator.hasFullDiskAccess ? TBTheme.good : TBTheme.warning
+                )
             }
         }
         .padding(18)
@@ -195,7 +141,7 @@ public struct RulesAndSettingsView: View {
         HStack(spacing: 12) {
             Image(systemName: icon)
                 .font(.system(size: 17))
-                .foregroundStyle(tint)
+                .foregroundStyle(.secondary)
                 .frame(width: 28)
 
             VStack(alignment: .leading, spacing: 2) {
@@ -205,22 +151,48 @@ public struct RulesAndSettingsView: View {
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
                 Text(detail)
-                    .font(.system(size: 11, design: .monospaced))
+                    .font(.callout)
                     .foregroundStyle(TBTheme.textSecondary)
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            Text(badge)
-                .font(.system(size: 10, weight: .bold, design: .monospaced))
-                .foregroundStyle(tint)
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-                .layoutPriority(1)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 6))
+            ProtectionStatusBadge(title: badge, tint: tint)
+        }
+    }
+
+}
+
+public struct RulesAndSettingsView: View {
+    @ObservedObject var coordinator: ProtectionCoordinator
+    @ObservedObject private var l10n = LocalizationManager.shared
+
+    public init(coordinator: ProtectionCoordinator) {
+        self.coordinator = coordinator
+    }
+
+    public var body: some View {
+        let lang = l10n.activeLanguage
+        let rules = coordinator.selectedTab == .rules
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                Text((rules ? ControlCenterTab.rules : .settings).localizedTitle(lang: lang))
+                    .font(.title.bold())
+                if rules {
+                    trustRulesCard(lang: lang)
+                } else {
+                    preferencesCard(lang: lang)
+                    if let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
+                       let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String {
+                        Text("ThieftBlock \(version) (\(build))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .frame(maxWidth: rules ? .infinity : 780, alignment: .leading)
+            .padding(24)
         }
     }
 
@@ -233,11 +205,6 @@ public struct RulesAndSettingsView: View {
         }
 
         return VStack(alignment: .leading, spacing: 14) {
-            Text(L10n.tr("TRAY, LANGUAGE & ENFORCEMENT PREFERENCES", "PREFERENCJE ZASOBNIKA, JĘZYKA I OCHRONY", lang: lang))
-                .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                .tracking(1.0)
-                .foregroundStyle(TBTheme.textMuted)
-
             // Interface Language Selector (defaults to Automatic macOS System Language)
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
@@ -251,51 +218,17 @@ public struct RulesAndSettingsView: View {
                             lang: lang
                         )
                     )
-                        .font(.system(size: 11, design: .monospaced))
+                        .font(.callout)
                         .foregroundStyle(TBTheme.textSecondary)
                         .lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-                Picker("", selection: $coordinator.appLanguage) {
+                Picker(L10n.tr("Language", "Język", lang: lang), selection: $coordinator.appLanguage) {
                     ForEach(AppLanguage.allCases) { option in
                         Text(option.pickerTitle(in: lang, systemDetected: systemDetected))
                             .tag(option)
-                    }
-                }
-                .labelsHidden()
-                .frame(width: 265)
-                .layoutPriority(1)
-            }
-
-            Divider().overlay(TBTheme.hairline)
-
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(L10n.tr("Default Enforcement Policy", "Domyślny tryb egzekwowania ochrony", lang: lang))
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(TBTheme.textPrimary)
-                    Text(
-                        L10n.tr(
-                            "Armed requests a hold and prompts you. Strict requests termination. Neither guarantees prevention.",
-                            "Tryb uzbrojony żąda wstrzymania i pyta o decyzję, a ścisły żąda zakończenia. Brak gwarancji blokady.",
-                            lang: lang
-                        )
-                    )
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(TBTheme.textSecondary)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-                Picker("", selection: Binding(
-                    get: { coordinator.globalMode },
-                    set: { coordinator.setGlobalProtectionMode($0) }
-                )) {
-                    ForEach(VaultProtectionMode.allCases) { mode in
-                        Text(mode.localizedTitle(lang: lang)).tag(mode)
                     }
                 }
                 .labelsHidden()
@@ -318,14 +251,14 @@ public struct RulesAndSettingsView: View {
                             lang: lang
                         )
                     )
-                        .font(.system(size: 11, design: .monospaced))
+                        .font(.callout)
                         .foregroundStyle(TBTheme.textSecondary)
                         .lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-                Picker("", selection: $coordinator.maxAccessLogEvents) {
+                Picker(L10n.tr("Activity limit", "Limit zdarzeń", lang: lang), selection: $coordinator.maxAccessLogEvents) {
                     ForEach(logCapChoices, id: \.self) { limit in
                         Text(
                             L10n.tr(
@@ -348,23 +281,23 @@ public struct RulesAndSettingsView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(
                         L10n.tr(
-                            "Start ThieftBlock Automatically When macOS Starts",
-                            "Uruchamiaj ThieftBlock automatycznie wraz ze startem macOS",
+                            "Launch at Login",
+                            "Uruchamiaj przy logowaniu",
                             lang: lang
                         )
                     )
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(TBTheme.textPrimary)
                     Text(coordinator.launchAtLoginStatusNote)
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(coordinator.launchAtLoginEnabled ? TBTheme.good : TBTheme.textSecondary)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
                         .lineLimit(2)
                         .truncationMode(.middle)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-                Toggle("", isOn: Binding(
+                Toggle(L10n.tr("Launch at Login", "Uruchamiaj przy logowaniu", lang: lang), isOn: Binding(
                     get: { coordinator.launchAtLoginEnabled },
                     set: { coordinator.setLaunchAtLoginEnabled($0) }
                 ))
@@ -387,14 +320,14 @@ public struct RulesAndSettingsView: View {
                             lang: lang
                         )
                     )
-                        .font(.system(size: 11, design: .monospaced))
+                        .font(.callout)
                         .foregroundStyle(TBTheme.textSecondary)
                         .lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-                Toggle("", isOn: $coordinator.confirmBeforeQuit)
+                Toggle(L10n.tr("Confirm before quitting", "Potwierdzaj przed zamknięciem", lang: lang), isOn: $coordinator.confirmBeforeQuit)
                     .toggleStyle(.switch)
                     .labelsHidden()
                     .layoutPriority(1)
@@ -402,7 +335,7 @@ public struct RulesAndSettingsView: View {
 
             Divider().overlay(TBTheme.hairline)
 
-            HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 12) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(
                         L10n.tr(
@@ -414,23 +347,15 @@ public struct RulesAndSettingsView: View {
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(TBTheme.textPrimary)
                     Text(coordinator.autoUpdateStatus.localizedSummaryText(lang: lang))
-                        .font(.system(size: 11, design: .monospaced))
+                        .font(.callout)
                         .foregroundStyle(updateStatusTint)
                         .lineLimit(3)
                         .truncationMode(.tail)
                         .fixedSize(horizontal: false, vertical: true)
-                    Text(
-                        L10n.tr(
-                            "Feed: \(coordinator.updateManifestFeedURLString) · Developer ID 74K56878JF + SHA-256 · Never restarts without your click",
-                            "Kanał: \(coordinator.updateManifestFeedURLString) · Developer ID 74K56878JF + SHA-256 · Nigdy nie restartuje bez Twojej zgody",
-                            lang: lang
-                        )
-                    )
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(TBTheme.textMuted)
-                        .lineLimit(2)
-                        .truncationMode(.middle)
-                        .fixedSize(horizontal: false, vertical: true)
+                    Text(L10n.tr("Installation requires your approval.", "Instalacja wymaga Twojej zgody.", lang: lang))
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .help(coordinator.updateManifestFeedURLString)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -483,12 +408,12 @@ public struct RulesAndSettingsView: View {
                         .disabled(coordinator.autoUpdateStatus == .checking)
                     }
 
-                    Toggle("", isOn: $coordinator.autoUpdateEnabled)
+                    Spacer()
+                    Toggle(L10n.tr("Automatic updates", "Automatyczne aktualizacje", lang: lang), isOn: $coordinator.autoUpdateEnabled)
                         .toggleStyle(.switch)
                         .labelsHidden()
                 }
-                .fixedSize(horizontal: true, vertical: false)
-                .layoutPriority(1)
+                .frame(maxWidth: .infinity)
             }
         }
         .padding(18)
@@ -515,14 +440,12 @@ public struct RulesAndSettingsView: View {
             HStack {
                 Text(
                     L10n.tr(
-                        "ACTIVE USER ALLOW / DENY RULES (\(displayRules.count))",
-                        "AKTYWNE REGUŁY UŻYTKOWNIKA ZEZWÓL / BLOKUJ (\(displayRules.count))",
+                        "Allow and deny rules (\(displayRules.count))",
+                        "Reguły dostępu i blokady (\(displayRules.count))",
                         lang: lang
                     )
                 )
-                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                    .tracking(1.0)
-                    .foregroundStyle(TBTheme.textMuted)
+                    .font(.headline)
                 Spacer()
                 if !displayRules.isEmpty {
                     Button(L10n.tr("Purge Expired", "Usuń wygasłe", lang: lang)) {
@@ -539,12 +462,12 @@ public struct RulesAndSettingsView: View {
             if displayRules.isEmpty {
                 Text(
                     L10n.tr(
-                        "No custom overrides active — only verified vault owner applications and CLI tools are permitted.",
-                        "Brak własnych wyjątków — dostęp mają wyłącznie zweryfikowane aplikacje właścicieli sejfów i narzędzia CLI.",
+                        "No custom rules. Approvals and blocks you create in alerts will appear here.",
+                        "Brak własnych reguł. Tutaj pojawią się zezwolenia i blokady utworzone w alertach.",
                         lang: lang
                     )
                 )
-                    .font(.system(size: 11.5, design: .monospaced))
+                    .font(.body)
                     .foregroundStyle(TBTheme.textSecondary)
                     .padding(.vertical, 10)
             } else {

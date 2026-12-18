@@ -16,23 +16,8 @@ public struct HardeningAndIdentityView: View {
             VStack(alignment: .leading, spacing: 20) {
                 // Header
                 HStack {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(L10n.tr("Identity, Hardening & Tripwires", "Tożsamość, utwardzanie i pułapki", lang: lang))
-                            .font(.system(size: 23, weight: .bold))
-                            .foregroundStyle(TBTheme.textPrimary)
-                            .lineLimit(1)
-                        Text(
-                            L10n.tr(
-                                "Cryptographic anti-hijack verification, SSH/cloud permission locking, canary honeypots & persistence watch",
-                                "Kryptograficzna weryfikacja aplikacji, blokada uprawnień SSH/chmury, pułapki Canary i nadzór autostartu",
-                                lang: lang
-                            )
-                        )
-                            .font(.system(size: 12, design: .monospaced))
-                            .foregroundStyle(TBTheme.textSecondary)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.9)
-                    }
+                    Text(ControlCenterTab.hardening.localizedTitle(lang: lang))
+                        .font(.title.bold())
                     Spacer()
                     Button {
                         coordinator.refreshSecurityPosture()
@@ -45,7 +30,8 @@ public struct HardeningAndIdentityView: View {
                     .fixedSize(horizontal: true, vertical: false)
                 }
 
-                // 1. Canary Honeypot Tripwire Card
+                protectionControls(lang: lang)
+                EngineStatusView(coordinator: coordinator)
                 canaryCard(lang: lang)
 
                 // 2. Installed Browser & Password Manager Cryptographic Identity Check
@@ -61,35 +47,62 @@ public struct HardeningAndIdentityView: View {
         }
     }
 
+    private func protectionControls(lang: ResolvedLanguage) -> some View {
+        let canaryMode = coordinator.vaults.first { $0.id == "canary.honeypot" }?.mode ?? .armedHold
+        let effective = PolicyEngine.resolveEffectiveMode(globalMode: coordinator.globalMode, vaultMode: canaryMode)
+        let canTest = effective == .armedHold || effective == .strictStop
+        return VStack(alignment: .leading, spacing: 12) {
+            Picker(L10n.tr("Protection mode", "Tryb ochrony", lang: lang), selection: Binding(
+                get: { coordinator.globalMode },
+                set: { coordinator.setGlobalProtectionMode($0) }
+            )) {
+                ForEach(VaultProtectionMode.allCases) { mode in
+                    Text(mode.localizedShortLabel(lang: lang)).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            Text(L10n.tr("Armed asks you to decide. Strict requests termination. Watch Only records activity. Pausing resumes held processes.",
+                         "Tryb uzbrojony pyta o decyzję, ścisły żąda zakończenia procesu, a nadzór tylko rejestruje zdarzenia. Pauza wznawia wstrzymane procesy.", lang: lang))
+                .foregroundStyle(.secondary)
+                .font(.callout)
+            Divider()
+            HStack {
+                Text(canTest
+                     ? L10n.tr("Test detection with a harmless process and a decoy file. The decoy stays enabled.", "Sprawdź wykrywanie za pomocą bezpiecznego procesu i pliku przynęty. Przynęta pozostanie włączona.", lang: lang)
+                     : L10n.tr("Self-Test requires Armed or Strict protection for the decoy.", "Autotest wymaga trybu uzbrojonego lub ścisłego dla przynęty.", lang: lang))
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button(L10n.tr("Run Self-Test", "Uruchom autotest", lang: lang)) {
+                    coordinator.runLiveProtectionSelfTest()
+                }
+                .disabled(!canTest)
+            }
+            if let status = coordinator.canaryStatus {
+                Label(status, systemImage: "info.circle")
+            }
+        }
+        .padding(18)
+        .tbGlassCard()
+    }
+
     private func canaryCard(lang: ResolvedLanguage) -> some View {
         HStack(spacing: 16) {
             ZStack {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(TBTheme.critical.opacity(0.16))
+                    .fill(Color.secondary.opacity(0.1))
                 Image(systemName: "sensor.tag.radiowaves.forward.fill")
                     .font(.system(size: 22, weight: .semibold))
-                    .foregroundStyle(TBTheme.critical)
+                    .foregroundStyle(.secondary)
             }
             .frame(width: 48, height: 48)
 
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 8) {
-                    Text(L10n.tr("Canary Honeypot Secret Trap", "Pułapka sekretów Canary (Honeypot)", lang: lang))
+                    Text(L10n.tr("Decoy credentials", "Plik przynęty", lang: lang))
                         .font(.system(size: 15, weight: .bold))
                         .foregroundStyle(TBTheme.textPrimary)
                         .lineLimit(1)
-                    Text(
-                        coordinator.isCanaryDeployed
-                            ? L10n.tr("ARMED", "UZBROJONA", lang: lang)
-                            : L10n.tr("INACTIVE", "NIEAKTYWNA", lang: lang)
-                    )
-                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                        .foregroundStyle(coordinator.isCanaryDeployed ? TBTheme.good : TBTheme.textMuted)
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background((coordinator.isCanaryDeployed ? TBTheme.good : Color.white).opacity(0.12), in: Capsule())
                 }
                 Text(
                     L10n.tr(
@@ -105,7 +118,7 @@ public struct HardeningAndIdentityView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            Toggle("", isOn: Binding(
+            Toggle(L10n.tr("Decoy credentials", "Plik przynęty", lang: lang), isOn: Binding(
                 get: { coordinator.isCanaryDeployed },
                 set: { coordinator.setCanaryTrapEnabled($0) }
             ))
@@ -113,25 +126,17 @@ public struct HardeningAndIdentityView: View {
             .labelsHidden()
         }
         .padding(18)
-        .tbGlassCard(cornerRadius: 14, borderTint: coordinator.isCanaryDeployed ? TBTheme.good.opacity(0.4) : TBTheme.glassBorder)
+        .tbGlassCard()
     }
 
     private func identityCard(lang: ResolvedLanguage) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Label(
-                    L10n.tr("APP IDENTITY & ANTI-HIJACK VERIFICATION", "WERYFIKACJA TOŻSAMOŚCI APLIKACJI I OCHRONA PRZED PODMIANĄ", lang: lang),
+                    L10n.tr("App signatures", "Podpisy aplikacji", lang: lang),
                     systemImage: "checkmark.seal.fill"
                 )
-                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                    .tracking(1.0)
-                    .foregroundStyle(TBTheme.textMuted)
-                    .lineLimit(1)
-                Spacer()
-                Text(L10n.tr("Security.framework SecStaticCode Check", "Kontrola Security.framework SecStaticCode", lang: lang))
-                    .font(.system(size: 10.5, design: .monospaced))
-                    .foregroundStyle(TBTheme.textMuted)
-                    .lineLimit(1)
+                    .font(.headline)
             }
 
             VStack(spacing: 0) {
@@ -139,7 +144,7 @@ public struct HardeningAndIdentityView: View {
                     HStack(spacing: 12) {
                         Image(systemName: report.iconSymbol)
                             .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(healthColor(report.health))
+                            .foregroundStyle(.secondary)
                             .frame(width: 28)
 
                         VStack(alignment: .leading, spacing: 3) {
@@ -175,19 +180,7 @@ public struct HardeningAndIdentityView: View {
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
 
-                        Text(report.health.localizedTitle(lang: lang).uppercased())
-                            .font(.system(size: 10, weight: .bold, design: .monospaced))
-                            .foregroundStyle(healthColor(report.health))
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                            .layoutPriority(1)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4)
-                            .background(healthColor(report.health).opacity(0.14), in: RoundedRectangle(cornerRadius: 7))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 7)
-                                    .strokeBorder(healthColor(report.health).opacity(0.38), lineWidth: 1)
-                            )
+                        ProtectionStatusBadge(title: report.health.localizedTitle(lang: lang), tint: healthColor(report.health))
                     }
                     .padding(.vertical, 10)
 
@@ -206,15 +199,13 @@ public struct HardeningAndIdentityView: View {
             HStack {
                 Label(
                     L10n.tr(
-                        "SHELL & CLOUD CREDENTIAL HARDENING (POSIX + BSD IMMUTABLE LOCK)",
-                        "UTWARDZANIE POŚWIADCZEŃ POWŁOKI I CHMURY (POSIX + BLOKADA BSD UCHG)",
+                        "Credential file permissions",
+                        "Uprawnienia plików poświadczeń",
                         lang: lang
                     ),
                     systemImage: "key.horizontal.fill"
                 )
-                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                    .tracking(1.0)
-                    .foregroundStyle(TBTheme.textMuted)
+                    .font(.headline)
                     .lineLimit(1)
 
                 Spacer()
@@ -262,7 +253,7 @@ public struct HardeningAndIdentityView: View {
                     ForEach(Array(existingItems.enumerated()), id: \.element.id) { idx, item in
                         HStack(spacing: 12) {
                             Image(systemName: item.isSecure ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                                .foregroundStyle(item.isSecure ? TBTheme.good : TBTheme.warning)
+                                .foregroundStyle(.secondary)
 
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(L10n.localizedCredentialAuditLabel(id: item.id, fallback: item.label, lang: lang))
@@ -284,7 +275,7 @@ public struct HardeningAndIdentityView: View {
                                 .fixedSize(horizontal: true, vertical: false)
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 3)
-                                .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
+                                .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
 
                             Button {
                                 coordinator.toggleImmutableLock(for: item)
@@ -335,15 +326,13 @@ public struct HardeningAndIdentityView: View {
             HStack(spacing: 10) {
                 Label(
                     L10n.tr(
-                        "AUTOSTART & PERSISTENCE WATCH (LAUNCHAGENTS & SHELL PROFILES)",
-                        "NADZÓR AUTOSTARTU I TRWAŁOŚCI (LAUNCHAGENTS I PROFILE POWŁOKI)",
+                        "Launch agents and shell profiles",
+                        "Agenty uruchamiania i profile powłoki",
                         lang: lang
                     ),
                     systemImage: "clock.badge.checkmark.fill"
                 )
-                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                    .tracking(1.0)
-                    .foregroundStyle(TBTheme.textMuted)
+                    .font(.headline)
                     .lineLimit(1)
                 Spacer()
 
@@ -391,7 +380,7 @@ public struct HardeningAndIdentityView: View {
             ForEach(visibleEntries) { entry in
                 HStack(spacing: 10) {
                     Image(systemName: entry.isNewlyAddedOrChanged ? "exclamationmark.triangle.fill" : "checkmark.circle")
-                        .foregroundStyle(entry.isNewlyAddedOrChanged ? TBTheme.warning : TBTheme.good)
+                        .foregroundStyle(.secondary)
                         .font(.system(size: 12))
 
                     Text(L10n.localizedPersistenceLocationType(entry.locationType, lang: lang))

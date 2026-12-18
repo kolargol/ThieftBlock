@@ -1,32 +1,45 @@
 import SwiftUI
 
 public enum TBTheme {
-    public static let canvas = Color(red: 0.06, green: 0.07, blue: 0.10)
-    public static let panel = Color(red: 0.10, green: 0.11, blue: 0.16)
-    public static let panelElevated = Color(red: 0.13, green: 0.15, blue: 0.21)
-    public static let glassBorder = Color.white.opacity(0.11)
-    public static let hairline = Color.white.opacity(0.08)
+    public static let canvas = Color(nsColor: .windowBackgroundColor)
+    public static let panel = Color(nsColor: .controlBackgroundColor)
+    public static let glassBorder = Color(nsColor: .separatorColor)
+    public static let hairline = Color(nsColor: .separatorColor)
+    public static let accent = Color.accentColor
+    public static let good = Color(nsColor: .systemGreen)
+    public static let warning = Color(nsColor: .systemOrange)
+    public static let critical = Color(nsColor: .systemRed)
+    public static let textPrimary = Color.primary
+    public static let textSecondary = Color.secondary
+    public static let textMuted = Color(nsColor: .secondaryLabelColor)
+}
 
-    public static let accent = Color(red: 0.28, green: 0.54, blue: 1.0)
-    public static let good = Color(red: 0.19, green: 0.82, blue: 0.35)
-    public static let warning = Color(red: 1.0, green: 0.62, blue: 0.04)
-    public static let critical = Color(red: 1.0, green: 0.27, blue: 0.23)
-    public static let textPrimary = Color.white.opacity(0.95)
-    public static let textSecondary = Color.white.opacity(0.58)
-    public static let textMuted = Color.white.opacity(0.40)
+extension VaultProtectionMode {
+    var modeTint: Color {
+        switch self {
+        case .armedHold: return TBTheme.good
+        case .strictStop: return TBTheme.critical
+        case .watchOnly: return Color(nsColor: .systemBlue)
+        case .disabled: return TBTheme.textMuted
+        }
+    }
+}
 
-    public static func color(fromHex hex: String) -> Color {
-        var cleaned = hex.trimmingCharacters(in: .whitespacesAndNewlines)
-        if cleaned.hasPrefix("#") {
-            cleaned.removeFirst()
-        }
-        guard cleaned.count == 6, let val = UInt64(cleaned, radix: 16) else {
-            return accent
-        }
-        let r = Double((val >> 16) & 0xFF) / 255.0
-        let g = Double((val >> 8) & 0xFF) / 255.0
-        let b = Double(val & 0xFF) / 255.0
-        return Color(red: r, green: g, blue: b)
+struct ProtectionStatusBadge: View {
+    let title: String
+    let tint: Color
+
+    var body: some View {
+        Text(title.uppercased())
+            .font(.system(size: 10, weight: .bold, design: .monospaced))
+            .foregroundStyle(tint)
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 7))
+            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(tint.opacity(0.38), lineWidth: 1))
+            .layoutPriority(1)
     }
 }
 
@@ -64,38 +77,33 @@ public struct VerdictChip: View {
         self.intervention = intervention
     }
 
-    private var tint: Color {
-        if intervention == .failed { return TBTheme.critical }
+    private var indicator: (symbol: String, color: Color) {
+        switch intervention {
+        case .failed: return ("exclamationmark.triangle.fill", TBTheme.critical)
+        case .killSent, .openDenied: return ("xmark.circle.fill", TBTheme.critical)
+        case .exited, .recycled: return ("minus.circle", .secondary)
+        case .alertOnly: return ("exclamationmark.triangle.fill", TBTheme.warning)
+        default: break
+        }
         switch verdict {
-        case .allowed: return TBTheme.good
-        case .held: return TBTheme.warning
-        case .stopped: return TBTheme.critical
-        case .watched: return TBTheme.accent
+        case .allowed: return ("checkmark.circle", TBTheme.good)
+        case .held: return ("pause.circle.fill", TBTheme.warning)
+        case .stopped: return ("xmark.circle", TBTheme.critical)
+        case .watched: return ("eye", .secondary)
         }
     }
 
     public var body: some View {
         HStack(spacing: 5) {
-            Circle()
-                .fill(tint)
-                .frame(width: 5.5, height: 5.5)
-            Text((intervention?.label(l10n.activeLanguage) ?? verdict.localizedBadgeText(lang: l10n.activeLanguage)).uppercased())
-                .font(.system(size: 10, weight: .bold, design: .monospaced))
-                .tracking(0.7)
+            Image(systemName: indicator.symbol)
+                .foregroundStyle(indicator.color)
+                .accessibilityHidden(true)
+            Text(intervention?.label(l10n.activeLanguage) ?? verdict.localizedBadgeText(lang: l10n.activeLanguage).capitalized)
+                .foregroundStyle(.primary)
                 .lineLimit(1)
         }
+        .font(.caption.weight(.medium))
         .fixedSize(horizontal: true, vertical: false)
-        .foregroundStyle(tint)
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
-        .background(
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .fill(tint.opacity(0.14))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .strokeBorder(tint.opacity(0.38), lineWidth: 1)
-        )
     }
 }
 
@@ -107,16 +115,7 @@ public struct GlassCardModifier: ViewModifier {
         content
             .background(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [
-                                TBTheme.panelElevated.opacity(0.92),
-                                TBTheme.panel.opacity(0.95)
-                            ],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                    )
+                    .fill(TBTheme.panel)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)

@@ -65,7 +65,7 @@ public struct CriticalAlertCardView: View {
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(TBTheme.textSecondary)
                         .frame(width: 24, height: 24)
-                        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
+                        .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
                 }
                 .buttonStyle(.plain)
             }
@@ -120,7 +120,7 @@ public struct CriticalAlertCardView: View {
                                 .layoutPriority(1)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
-                                .background(Color.white.opacity(0.08), in: Capsule())
+                                .background(Color.secondary.opacity(0.08), in: Capsule())
                         }
                         Text(event.actor.executablePath)
                             .font(.system(size: 10.5, design: .monospaced))
@@ -256,7 +256,7 @@ public struct CriticalAlertCardView: View {
                     .foregroundStyle(TBTheme.textPrimary)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 9)
-                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                    .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
                     .overlay(
                         RoundedRectangle(cornerRadius: 8)
                             .strokeBorder(TBTheme.glassBorder, lineWidth: 1)
@@ -268,24 +268,12 @@ public struct CriticalAlertCardView: View {
             .padding(.bottom, 15)
         }
         .frame(width: 440)
-        .background(
-            ZStack {
-                TBTheme.canvas
-                RadialGradient(
-                    colors: [severityColor.opacity(0.20), .clear],
-                    center: .topTrailing,
-                    startRadius: 10,
-                    endRadius: 240
-                )
-            }
-        )
+        .background(TBTheme.canvas)
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .strokeBorder(severityColor.opacity(0.45), lineWidth: 1.2)
         )
-        .shadow(color: .black.opacity(0.55), radius: 24, x: 0, y: 12)
-        .preferredColorScheme(.dark)
     }
 
     private func factRow(label: String, icon: String, value: String) -> some View {
