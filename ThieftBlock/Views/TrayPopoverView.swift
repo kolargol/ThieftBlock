@@ -1,8 +1,32 @@
 import SwiftUI
 
+struct PendingDecisionMenu: View {
+    let events: [AccessEvent]
+    let lang: ResolvedLanguage
+    let select: (AccessEvent) -> Void
+
+    var body: some View {
+        Menu {
+            ForEach(events) { event in
+                Button("PID \(event.actor.pid) · \(event.localizedAlertHeadline(lang: lang))") {
+                    select(event)
+                }
+            }
+        } label: {
+            Label(L10n.tr("Pending decisions: \(events.count)", "Oczekujące decyzje: \(events.count)", lang: lang),
+                  systemImage: "pause.circle.fill")
+                .foregroundStyle(TBTheme.warning)
+                .font(.headline)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+    }
+}
+
 public struct TrayPopoverView: View {
     @ObservedObject var coordinator: ProtectionCoordinator
     @ObservedObject private var l10n = LocalizationManager.shared
+    @State private var selectedPendingID: UUID?
     let onOpenControlCenter: (ControlCenterTab) -> Void
     let onQuit: () -> Void
 
@@ -19,6 +43,7 @@ public struct TrayPopoverView: View {
     public var body: some View {
         let lang = l10n.activeLanguage
         let pending = coordinator.pendingHeldEvents
+        let selectedPending = pending.first(where: { $0.id == selectedPendingID }) ?? pending.first
         let recent = coordinator.accessLog.lazy.filter { !$0.isProcessCurrentlyHeld }.prefix(3)
         VStack(alignment: .leading, spacing: 12) {
             HStack {
@@ -54,12 +79,13 @@ public struct TrayPopoverView: View {
                     .foregroundStyle(TBTheme.critical)
                     .lineLimit(3)
             }
-            if let event = pending.first {
+            if let event = selectedPending {
                 Divider()
-                Label(L10n.tr("Pending decisions: \(pending.count)", "Oczekujące decyzje: \(pending.count)", lang: lang),
-                      systemImage: "pause.circle.fill")
-                    .foregroundStyle(TBTheme.warning)
-                    .font(.headline)
+                HStack {
+                    PendingDecisionMenu(events: pending, lang: lang) { selectedPendingID = $0.id }
+                    Spacer()
+                    Text("PID \(event.actor.pid)").font(.caption.monospacedDigit())
+                }
                 Text(event.localizedAlertHeadline(lang: lang))
                     .lineLimit(3)
                     .truncationMode(.middle)
@@ -74,6 +100,7 @@ public struct TrayPopoverView: View {
                     }
                 }
                 .controlSize(.small)
+                .id(event.id)
             }
             Divider()
             Text(L10n.tr("Recent activity", "Ostatnia aktywność", lang: lang))
@@ -110,7 +137,13 @@ public struct TrayPopoverView: View {
             }
             Divider()
             HStack {
-                Button(L10n.tr("Open", "Otwórz", lang: lang)) { onOpenControlCenter(.accessLog) }
+                Button(L10n.tr("Open", "Otwórz", lang: lang)) {
+                    if let event = selectedPending {
+                        open(event)
+                    } else {
+                        onOpenControlCenter(.accessLog)
+                    }
+                }
                     .buttonStyle(.borderedProminent)
                 Button(L10n.tr("Settings…", "Ustawienia…", lang: lang)) { onOpenControlCenter(.settings) }
                     .keyboardShortcut(",")

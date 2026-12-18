@@ -81,13 +81,15 @@ public struct LiveAccessLogView: View {
     }
 
     private var selectedEvent: AccessEvent? {
-        if let id = selectedEventID,
-           let match = filteredEvents.first(where: { $0.id == id }) ?? coordinator.accessLog.first(where: { $0.id == id }) {
-            return match
-        }
         if let focused = coordinator.focusedEventID,
            let match = coordinator.accessLog.first(where: { $0.id == focused }) {
             return match
+        }
+        if let id = selectedEventID, let match = filteredEvents.first(where: { $0.id == id }) {
+            return match
+        }
+        if let pending = filteredEvents.first(where: \.isProcessCurrentlyHeld) {
+            return pending
         }
         // Prefer highlighting an active threat by default when one exists so important alerts stand out
         if let firstThreat = filteredEvents.first(where: { $0.verdict.isThreat }) {
@@ -116,6 +118,14 @@ public struct LiveAccessLogView: View {
                 }
 
                 Spacer(minLength: 8)
+
+                if !coordinator.pendingHeldEvents.isEmpty {
+                    PendingDecisionMenu(events: coordinator.pendingHeldEvents, lang: lang) { event in
+                        filter = .all
+                        searchQuery = ""
+                        coordinator.focusEventInAccessLog(event.id)
+                    }
+                }
 
                 // Search Box
                 HStack(spacing: 8) {
@@ -208,11 +218,11 @@ public struct LiveAccessLogView: View {
             // Split Main Feed + Forensic Detail Drawer
             HStack(spacing: 14) {
                 // Left: Live Feed Panel (.aw-panel--log)
-                Group {
-                    if displayItems.isEmpty {
-                        emptyFeedPlaceholder
-                    } else {
-                        ScrollViewReader { scrollProxy in
+                ScrollViewReader { scrollProxy in
+                    Group {
+                        if displayItems.isEmpty {
+                            emptyFeedPlaceholder
+                        } else {
                             ScrollView {
                                 LazyVStack(spacing: 0) {
                                     ForEach(Array(displayItems.enumerated()), id: \.element.id) { index, item in
@@ -248,16 +258,11 @@ public struct LiveAccessLogView: View {
                                 }
                                 .padding(.vertical, 6)
                             }
-                            .onAppear {
-                                if let targetID = coordinator.focusedEventID {
-                                    applyFocusAndScroll(to: targetID, proxy: scrollProxy)
-                                }
-                            }
-                            .onChange(of: coordinator.focusedEventID) { _, newTargetID in
-                                if let targetID = newTargetID {
-                                    applyFocusAndScroll(to: targetID, proxy: scrollProxy)
-                                }
-                            }
+                        }
+                    }
+                    .onChange(of: coordinator.focusedEventID, initial: true) { _, targetID in
+                        if let targetID {
+                            applyFocusAndScroll(to: targetID, proxy: scrollProxy)
                         }
                     }
                 }
@@ -267,6 +272,7 @@ public struct LiveAccessLogView: View {
                 // Right: Forensic Event Inspector
                 if let inspected = selectedEvent {
                     forensicInspector(for: inspected)
+                        .id(inspected.id)
                         .frame(width: 340)
                         .frame(maxHeight: .infinity)
                         .tbGlassCard(cornerRadius: 14)
@@ -298,6 +304,7 @@ public struct LiveAccessLogView: View {
         }
 
         selectedEventID = targetID
+        coordinator.focusedEventID = nil
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
             withAnimation(.snappy(duration: 0.24)) {
                 proxy.scrollTo(targetID, anchor: .center)
@@ -665,6 +672,11 @@ public struct LiveAccessLogView: View {
 
                 if event.isProcessCurrentlyHeld {
                     VStack(spacing: 6) {
+                        Button(L10n.tr("Reopen Alert", "Pokaż alert ponownie", lang: lang)) {
+                            coordinator.reopenPendingAlert(id: event.id)
+                        }
+                        .buttonStyle(.link)
+
                         Button {
                             coordinator.allowEvent(event, duration: .once)
                         } label: {

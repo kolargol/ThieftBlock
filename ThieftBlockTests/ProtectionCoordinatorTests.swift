@@ -1070,6 +1070,49 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertEqual(reloaded.maxAccessLogEvents, 1000)
     }
 
+    func testDismissedHoldSurvivesLogClearAndCanBeReopenedAndResumed() async throws {
+        let interceptor = ProcessInterceptor()
+        let coordinator = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: tempRoot.appendingPathComponent("deferred"),
+                                                interceptor: interceptor, autoStartMonitoring: false)
+        let panel = FloatingAlertPanelController(coordinator: coordinator) { _ in }
+        coordinator.onCriticalAlert = { panel.presentAlert(for: $0, playSound: false) }
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        child.arguments = ["30"]
+        try child.run()
+        let pid = child.processIdentifier
+        defer {
+            panel.dismissPanel()
+            coordinator.stopMonitoring()
+            if child.isRunning { child.terminate() }
+        }
+        XCTAssertEqual(interceptor.holdProcess(pid: pid), .held)
+        let event = AccessEvent(actor: ProcessInfoRecord(pid: pid, executablePath: "/bin/sleep"),
+                                vaultID: "shell.ssh", vaultName: "SSH", vaultCategory: .shellCredential,
+                                touchedPath: "~/.ssh", verdict: .held, threatKind: .unauthorizedVaultAccess,
+                                reason: "Test", isProcessCurrentlyHeld: true, intervention: .stopSent)
+        coordinator.selectedTab = .settings
+        coordinator.ingestDetectedEvent(event)
+        panel.deferDecision()
+        coordinator.clearAccessLog()
+        try await Task.sleep(nanoseconds: 350_000_000)
+        XCTAssertFalse(panel.isPanelVisible)
+        XCTAssertEqual(coordinator.selectedTab, .settings)
+        XCTAssertEqual(coordinator.focusedEventID, event.id)
+        XCTAssertTrue(interceptor.isProcessSuspended(pid: pid))
+        XCTAssertEqual(coordinator.pendingHeldEvents.first?.id, event.id)
+        coordinator.reopenPendingAlert(id: event.id)
+        XCTAssertEqual(panel.currentDisplayedEvent?.id, event.id)
+        panel.deferDecision()
+        let pending = try XCTUnwrap(coordinator.accessLog.first(where: { $0.id == event.id }))
+        XCTAssertTrue(pending.isProcessCurrentlyHeld)
+        coordinator.allowEvent(pending, duration: .once)
+        XCTAssertTrue(coordinator.pendingHeldEvents.isEmpty)
+        XCTAssertEqual(coordinator.accessLog.first?.intervention, .resumeSent)
+        coordinator.reopenPendingAlert(id: event.id)
+        XCTAssertFalse(panel.isPanelVisible)
+    }
+
     func testFloatingAlertPopupAutoDismissesAndAdvancesWhenResolvedFromTrayPopover() {
         let storageDir = tempRoot.appendingPathComponent("alert-sync-storage", isDirectory: true)
         let coordinator = ProtectionCoordinator(

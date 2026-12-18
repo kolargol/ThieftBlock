@@ -962,8 +962,9 @@ public final class ProtectionCoordinator: ObservableObject {
                          note: InterventionOutcome(outcome).label(L10n.current), outcome: outcome)
     }
 
-    public func dismissPendingAlert(_ event: AccessEvent) {
-        pendingHeldEvents.removeAll { $0.id == event.id }
+    func reopenPendingAlert(id: UUID) {
+        guard let event = pendingHeldEvents.first(where: { $0.id == id }) else { return }
+        onCriticalAlert?(event)
     }
 
     public func focusEventInAccessLog(_ eventID: UUID) {

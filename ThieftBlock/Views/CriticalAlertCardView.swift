@@ -68,6 +68,10 @@ public struct CriticalAlertCardView: View {
                         .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
                 }
                 .buttonStyle(.plain)
+                .help(event.isProcessCurrentlyHeld
+                      ? L10n.tr("Keep on hold and decide later in the menu bar or Activity",
+                                "Pozostaw wstrzymany i zdecyduj później na pasku menu lub w Aktywności", lang: lang)
+                      : L10n.tr("Dismiss", "Zamknij", lang: lang))
             }
             .padding(.horizontal, 18)
             .padding(.top, 14)

@@ -96,9 +96,7 @@ public final class FloatingAlertPanelController {
                 self?.dismissPanel()
             },
             onDismiss: { [weak self] in
-                // Hide the floating alert window while keeping the held process visible in the Tray Popover
-                // so the user can still Allow (SIGCONT) or Deny (SIGKILL) it without leaving it orphaned.
-                self?.dismissPanel()
+                self?.deferDecision()
             }
         )
 
@@ -145,6 +143,14 @@ public final class FloatingAlertPanelController {
         } else {
             dismissPanel()
         }
+    }
+
+    func deferDecision() {
+        if let event = currentDisplayedEvent, event.isProcessCurrentlyHeld {
+            // Select the pending decision without opening the window or changing the current tab.
+            coordinator?.focusedEventID = event.id
+        }
+        dismissPanel()
     }
 
     public func dismissPanel() {

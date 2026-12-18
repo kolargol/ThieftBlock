@@ -31,11 +31,13 @@ Click the menu-bar shield to review pending decisions and recent activity. Click
 
 | Sidebar | Actions |
 | --- | --- |
-| **Activity** | Search, filter, inspect and export events. Resolve pending decisions in the inspector. |
+| **Activity** | Search, filter, inspect and export events. Select a pending decision to resolve it in the inspector or reopen its alert. |
 | **Vaults** | Review protected paths, set per-vault modes and add custom vaults. |
 | **Protection** | Change the global mode, run Self-Test, check monitoring status and manage credential protection. |
 | **Rules** | Inspect or remove trust and deny rules. |
 | **Settings** | Configure language, log retention, Launch at Login, quit confirmation and updates. |
+
+Closing a floating alert does not resume or terminate a held process. Use **Pending decisions** in the menu-bar popover or **Activity** to select the process by PID, then allow or deny it. Clearing activity keeps unresolved holds.
 
 ### Critical Alert Popup (`SIGSTOP` Hold)
 <p align="center">
