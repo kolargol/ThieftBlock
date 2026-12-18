@@ -412,6 +412,15 @@ public final class ProtectionCoordinator: ObservableObject {
                 let isCandidateCLI = vault.ownerMatcher.allowedExecutableNames.contains(processName)
                     || vault.ownerMatcher.allowedAppleProcessNames.contains(processName)
                 if isCandidateCLI && PolicyEngine.isTrustedCLIInstallLocation(executablePath, processName: processName) {
+                    // Freeze owner tools that are about to ship the credential file itself to a remote destination
+                    if PolicyEngine.ownerToolTransferReason(
+                        processName: processName,
+                        arguments: arguments,
+                        matchedPath: path,
+                        homeDirectory: snap.homeDirectory
+                    ) != nil {
+                        return true
+                    }
                     continue
                 }
 
