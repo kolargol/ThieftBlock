@@ -60,6 +60,9 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
     /// while still blocking any newly introduced unapproved injection flags (such as `DYLD_INSERT_LIBRARIES`).
     public var allowedSuspiciousFlags: Set<String>
     public var note: String?
+    /// Optional code-identity pin (`CodeSignatureSummary.cdHash`). When set, an Allow rule only matches that exact binary,
+    /// so replacing an approved unsigned/ad-hoc CLI in a user-writable directory invalidates the approval.
+    public var executableCDHash: String?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -76,6 +79,7 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
         case allowedPID
         case allowedSuspiciousFlags
         case note
+        case executableCDHash
     }
 
     public init(
@@ -92,7 +96,8 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
         remainingUses: Int? = nil,
         allowedPID: Int32? = nil,
         allowedSuspiciousFlags: Set<String> = [],
-        note: String? = nil
+        note: String? = nil,
+        executableCDHash: String? = nil
     ) {
         self.id = id
         self.executablePath = executablePath
@@ -108,6 +113,7 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
         self.allowedPID = allowedPID
         self.allowedSuspiciousFlags = allowedSuspiciousFlags
         self.note = note
+        self.executableCDHash = executableCDHash
     }
 
     public init(from decoder: Decoder) throws {
@@ -126,6 +132,7 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
         self.allowedPID = try c.decodeIfPresent(Int32.self, forKey: .allowedPID)
         self.allowedSuspiciousFlags = try c.decodeIfPresent(Set<String>.self, forKey: .allowedSuspiciousFlags) ?? []
         self.note = try c.decodeIfPresent(String.self, forKey: .note)
+        self.executableCDHash = try c.decodeIfPresent(String.self, forKey: .executableCDHash)
     }
 
     public func isExpired(at now: Date = Date()) -> Bool {
@@ -156,6 +163,11 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
         }
         if requireValidSignature && (!actor.codeSignature.isValid || actor.codeSignature.isAdHoc) {
             return false
+        }
+        if action == .allow, let pinned = executableCDHash, !pinned.isEmpty {
+            guard let actual = actor.codeSignature.cdHash, actual == pinned else {
+                return false
+            }
         }
         if let expectedTeam = teamID, !expectedTeam.isEmpty {
             if actor.codeSignature.teamID != expectedTeam {

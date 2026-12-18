@@ -100,10 +100,13 @@ public final class CodeSignatureInspector: @unchecked Sendable {
         var staticCode: SecStaticCode?
         let createStatus = SecStaticCodeCreateWithPath(url as CFURL, [], &staticCode)
         guard createStatus == errSecSuccess, let code = staticCode else {
+            // Unsigned binary: derive a code identity from the file digest so approvals can still be pinned
+            let fileDigest = Self.sha256Hex(forFileAt: Self.resolveMainExecutable(for: path))
             let fallback = CodeSignatureSummary(
                 isSigned: false,
                 isValid: false,
-                sha256: computeHash ? Self.sha256Hex(forFileAt: path) : nil
+                sha256: computeHash ? fileDigest : nil,
+                cdHash: fileDigest.map { "sha256:" + $0 }
             )
             if let stamp = currentStamp {
                 storeCache(path: path, stamp: stamp, summary: fallback)
@@ -170,6 +173,9 @@ public final class CodeSignatureInspector: @unchecked Sendable {
         }
 
         let isSigned = (bundleID != nil) || (authority != nil) || isAdHoc
+        let cdHash: String? = (dict[kSecCodeInfoUnique as String] as? Data).flatMap { data in
+            data.isEmpty ? nil : data.map { String(format: "%02x", $0) }.joined()
+        }
         return CodeSignatureSummary(
             isSigned: isSigned,
             isValid: isValid && isSigned,
@@ -178,7 +184,8 @@ public final class CodeSignatureInspector: @unchecked Sendable {
             bundleID: bundleID,
             teamID: teamID,
             signingAuthority: authority,
-            sha256: sha256
+            sha256: sha256,
+            cdHash: cdHash
         )
     }
 

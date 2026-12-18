@@ -213,6 +213,15 @@ public final class PolicyEngine: @unchecked Sendable {
                 threatKind: .supplyChainScript,
                 reason: "Package manager run (\(pkgManager)) spawned \(actor.processName) reaching for \(vault.name)."
             )
+        case .unverifiedUserWritableOwner(let reason):
+            return PolicyDecision(
+                vault: vault,
+                touchedPath: touchedPath,
+                operation: operation,
+                verdict: Self.unauthorizedVerdict(for: effectiveMode),
+                threatKind: .unauthorizedVaultAccess,
+                reason: reason
+            )
         case .notOwner:
             break
         }
@@ -1069,6 +1078,15 @@ public final class PolicyEngine: @unchecked Sendable {
                 threatKind: .sshAgentAbuse,
                 reason: "Supply-chain package run (\(pkgManager) › \(actor.processName)) attempted to use \(touchedTarget)."
             )
+        case .unverifiedUserWritableOwner(let reason):
+            return PolicyDecision(
+                vault: sshVault,
+                touchedPath: touchedTarget,
+                operation: operation,
+                verdict: Self.unauthorizedVerdict(for: effectiveMode),
+                threatKind: .sshAgentAbuse,
+                reason: reason
+            )
         case .notOwner:
             return PolicyDecision(
                 vault: sshVault,
@@ -1140,6 +1158,9 @@ public final class PolicyEngine: @unchecked Sendable {
         case authorizedOwner(String)
         case hijackedImpersonator(String)
         case supplyChainAbuse(String)
+        /// Owner-named CLI that is unsigned/ad-hoc AND lives in a user-writable directory: it could have been planted
+        /// by any same-user process, so it must be approved explicitly (approval is pinned to its code hash).
+        case unverifiedUserWritableOwner(String)
         case notOwner
     }
 
@@ -1293,6 +1314,14 @@ public final class PolicyEngine: @unchecked Sendable {
                         "Docker CLI at \(actor.executablePath) failed Docker Inc. Team ID verification (9BNSXJN65R)."
                     )
                 }
+            } else if !actor.codeSignature.hasVerifiedDeveloperTeam,
+                      !Self.isRootProtectedExecutablePath(actor.executablePath) {
+                // Homebrew (`/opt/homebrew`, user-owned) and similar prefixes are writable by any same-user process,
+                // and their bottles are only ad-hoc signed. A binary there merely NAMED like an owner tool is not proof
+                // of identity, so require an explicit approval pinned to this binary's code hash.
+                return .unverifiedUserWritableOwner(
+                    "Unsigned or ad-hoc signed '\(actor.processName)' in user-writable location \(actor.executablePath) is not yet approved for \(vault.name). Allowing it pins approval to this exact binary."
+                )
             }
             // Enforce per-tool credential scoping inside multi-tool vaults (`shell.tokens` & `shell.cloudkube`)
             // so e.g. `docker` cannot read `~/.npmrc` or `~/.pgpass`, and `kubectl` cannot read `~/.config/gcloud`.
@@ -1313,6 +1342,30 @@ public final class PolicyEngine: @unchecked Sendable {
     public static func isAppleSystemBinaryPath(_ execPath: String) -> Bool {
         let appleRoots = ["/bin/", "/usr/bin/", "/sbin/", "/usr/sbin/", "/usr/libexec/", "/System/"]
         return appleRoots.contains { execPath.hasPrefix($0) }
+    }
+
+    /// Returns `true` only when the executable AND every parent directory up to `/` are regular (non-symlink) entries
+    /// owned by root and not group/world-writable — i.e. a non-root process cannot have planted or replaced it
+    /// (e.g. `/usr/local/MacGPG2/bin/gpg`, `/opt/local/bin/*`, `/nix/store/*`). Homebrew under `/opt/homebrew` is user-owned.
+    public static func isRootProtectedExecutablePath(_ execPath: String) -> Bool {
+        guard execPath.hasPrefix("/"), !execPath.contains("/../") else { return false }
+        var current = execPath
+        var isLeaf = true
+        while true {
+            var st = stat()
+            guard lstat(current, &st) == 0 else { return false }
+            let fmt = st.st_mode & S_IFMT
+            if isLeaf {
+                guard fmt == S_IFREG else { return false }
+            } else {
+                guard fmt == S_IFDIR else { return false }
+            }
+            guard st.st_uid == 0, (st.st_mode & mode_t(0o022)) == 0 else { return false }
+            if current == "/" { return true }
+            current = (current as NSString).deletingLastPathComponent
+            if current.isEmpty { return false }
+            isLeaf = false
+        }
     }
 
     public static func isTrustedCLIInstallLocation(_ execPath: String, processName: String) -> Bool {

@@ -182,7 +182,8 @@ final class PolicyEngineTests: XCTestCase {
         let awsClient = ProcessInfoRecord(
             pid: 3200,
             executablePath: "/opt/homebrew/bin/aws",
-            processName: "aws"
+            processName: "aws",
+            codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, bundleID: "aws", teamID: "AMZNTEAM01")
         )
         XCTAssertEqual(
             engine.evaluateFileAccess(actor: awsClient, touchedPath: "\(home)/.aws/credentials", vaults: vaults, rules: [], homeDirectory: home)?.verdict,
@@ -192,7 +193,8 @@ final class PolicyEngineTests: XCTestCase {
         let azureClient = ProcessInfoRecord(
             pid: 3300,
             executablePath: "/opt/homebrew/bin/az",
-            processName: "az"
+            processName: "az",
+            codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, bundleID: "az", teamID: "UBF8T346G9")
         )
         XCTAssertEqual(
             engine.evaluateFileAccess(actor: azureClient, touchedPath: "\(home)/.azure/msal_token_cache.json", vaults: vaults, rules: [], homeDirectory: home)?.verdict,
@@ -1306,16 +1308,55 @@ final class PolicyEngineTests: XCTestCase {
             .held
         )
 
-        // `kubectl` owns `~/.kube`, but MUST BE HELD if it reaches into `~/.config/gcloud`
-        let homebrewKubectl = ProcessInfoRecord(pid: 81005, executablePath: "/opt/homebrew/bin/kubectl", processName: "kubectl")
+        // `kubectl` owns `~/.kube`, but MUST BE HELD if it reaches into `~/.config/gcloud`.
+        // Homebrew binaries live in a user-writable prefix and are only ad-hoc signed, so an unapproved one is held;
+        // an approval pinned to its code hash (cdHash) authorizes exactly that binary.
+        let adhocSig = CodeSignatureSummary(isSigned: true, isValid: true, isAdHoc: true, bundleID: "kubectl", cdHash: "aa11")
+        let homebrewKubectl = ProcessInfoRecord(
+            pid: 81005, executablePath: "/opt/homebrew/bin/kubectl", processName: "kubectl", codeSignature: adhocSig
+        )
+        let unapproved = engine.evaluateFileAccess(actor: homebrewKubectl, touchedPath: "\(home)/.kube/config", vaults: vaults, rules: [], homeDirectory: home)
+        XCTAssertEqual(unapproved?.verdict, .held)
+        XCTAssertEqual(unapproved?.threatKind, .unauthorizedVaultAccess)
+        XCTAssertTrue(unapproved?.reason.contains("user-writable") == true)
+
+        let pinnedApproval = TrustRule(
+            executablePath: "/opt/homebrew/bin/kubectl", processName: "kubectl", bundleID: "kubectl",
+            vaultID: "shell.cloudkube", action: .allow, executableCDHash: "aa11"
+        )
         XCTAssertEqual(
-            engine.evaluateFileAccess(actor: homebrewKubectl, touchedPath: "\(home)/.kube/config", vaults: vaults, rules: [], homeDirectory: home)?.verdict,
+            engine.evaluateFileAccess(actor: homebrewKubectl, touchedPath: "\(home)/.kube/config", vaults: vaults, rules: [pinnedApproval], homeDirectory: home)?.verdict,
+            .allowed
+        )
+        // Same path, same identifier, but a REPLACED binary (different cdHash) must not inherit the approval
+        var replacedKubectl = homebrewKubectl
+        replacedKubectl.codeSignature.cdHash = "bb22"
+        XCTAssertEqual(
+            engine.evaluateFileAccess(actor: replacedKubectl, touchedPath: "\(home)/.kube/config", vaults: vaults, rules: [pinnedApproval], homeDirectory: home)?.verdict,
+            .held
+        )
+        // A vendor Team-signed CLI in the same prefix is trusted by signature
+        var teamSignedKubectl = homebrewKubectl
+        teamSignedKubectl.codeSignature = CodeSignatureSummary(isSigned: true, isValid: true, bundleID: "kubectl", teamID: "K8STEAM001")
+        XCTAssertEqual(
+            engine.evaluateFileAccess(actor: teamSignedKubectl, touchedPath: "\(home)/.kube/config", vaults: vaults, rules: [], homeDirectory: home)?.verdict,
             .allowed
         )
         XCTAssertEqual(
-            engine.evaluateFileAccess(actor: homebrewKubectl, touchedPath: "\(home)/.config/gcloud/credentials.db", vaults: vaults, rules: [], homeDirectory: home)?.verdict,
+            engine.evaluateFileAccess(actor: teamSignedKubectl, touchedPath: "\(home)/.config/gcloud/credentials.db", vaults: vaults, rules: [], homeDirectory: home)?.verdict,
             .held
         )
+
+        // Root-protected path check: system dirs qualify, a user-owned temp file never does
+        XCTAssertTrue(PolicyEngine.isRootProtectedExecutablePath("/bin/ls"))
+        let userFile = FileManager.default.temporaryDirectory.appendingPathComponent("tb-rootcheck-\(UUID().uuidString)")
+        FileManager.default.createFile(atPath: userFile.path, contents: Data("x".utf8))
+        defer { try? FileManager.default.removeItem(at: userFile) }
+        XCTAssertFalse(PolicyEngine.isRootProtectedExecutablePath(userFile.path))
+        XCTAssertFalse(PolicyEngine.isRootProtectedExecutablePath("/nonexistent/tool"))
+
+        // Approvals created from an alert for an ad-hoc binary are pinned to its cdHash
+        XCTAssertFalse(pinnedApproval.matches(actor: replacedKubectl, targetVaultID: "shell.cloudkube"))
 
         // 4. Fail-Closed Unidentified EndpointSecurity Open Policy
         let protectedKey = "\(home)/.ssh/id_ed25519"

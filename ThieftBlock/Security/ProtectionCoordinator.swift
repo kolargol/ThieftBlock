@@ -720,6 +720,12 @@ public final class ProtectionCoordinator: ObservableObject {
             }
         }
 
+        // Unsigned / ad-hoc binaries cannot be identified by signer, so pin the approval to their exact code identity
+        let actorSig = event.actor.codeSignature
+        let codeIdentityPin: String? = (!actorSig.isApplePlatformBinary && !actorSig.hasVerifiedDeveloperTeam)
+            ? actorSig.cdHash
+            : nil
+
         let rule = TrustRule(
             executablePath: event.actor.executablePath,
             processName: event.actor.processName,
@@ -733,7 +739,8 @@ public final class ProtectionCoordinator: ObservableObject {
             remainingUses: remainingUses,
             allowedPID: pinnedPID,
             allowedSuspiciousFlags: approvedFlags,
-            note: "Approved from alert (\(duration.rawValue))"
+            note: "Approved from alert (\(duration.rawValue))",
+            executableCDHash: codeIdentityPin
         )
         trustRules.insert(rule, at: 0)
 

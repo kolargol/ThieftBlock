@@ -25,6 +25,9 @@ public struct CodeSignatureSummary: Codable, Equatable, Sendable {
     public var teamID: String?
     public var signingAuthority: String?
     public var sha256: String?
+    /// Stable code identity of the executable: the CodeDirectory hash (`kSecCodeInfoUnique`) for signed/ad-hoc code,
+    /// or `sha256:<file digest>` for unsigned binaries. Used to pin user approvals to one exact binary.
+    public var cdHash: String?
 
     public init(
         isSigned: Bool = false,
@@ -34,7 +37,8 @@ public struct CodeSignatureSummary: Codable, Equatable, Sendable {
         bundleID: String? = nil,
         teamID: String? = nil,
         signingAuthority: String? = nil,
-        sha256: String? = nil
+        sha256: String? = nil,
+        cdHash: String? = nil
     ) {
         self.isSigned = isSigned
         self.isValid = isValid
@@ -44,6 +48,12 @@ public struct CodeSignatureSummary: Codable, Equatable, Sendable {
         self.teamID = teamID
         self.signingAuthority = signingAuthority
         self.sha256 = sha256
+        self.cdHash = cdHash
+    }
+
+    /// `true` when the code carries a valid, non-ad-hoc signature from a third-party Apple Developer team.
+    public var hasVerifiedDeveloperTeam: Bool {
+        isSigned && isValid && !isAdHoc && !(teamID ?? "").isEmpty
     }
 
     public var statusBadge: String {
