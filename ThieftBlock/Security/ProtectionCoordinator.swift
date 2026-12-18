@@ -355,7 +355,7 @@ public final class ProtectionCoordinator: ObservableObject {
         endpointSecurityStatus = .disabled
     }
 
-    private func makePreExecFreezeCallback() -> ProcessLifecycleMonitor.PreExecFreezeCheck {
+    func makePreExecFreezeCallback() -> ProcessLifecycleMonitor.PreExecFreezeCheck {
         let engine = self.policyEngine
         let procInterceptor = self.interceptor
         let box = self.snapshotBox
@@ -371,12 +371,8 @@ public final class ProtectionCoordinator: ObservableObject {
             guard !ProcessInterceptor.isInteractiveShellSession(executablePath: executablePath, arguments: arguments) else {
                 return false
             }
-            // Skip installed GUI .app bundles in /Applications and Apple Signed System Volume services
-            // (never exempt CLI runtimes like Homebrew Python.framework/.../Python.app/Contents/MacOS/Python!)
-            let normHome = PolicyEngine.normalizePath(snap.homeDirectory, homeDirectory: snap.homeDirectory)
-            if executablePath.hasPrefix("/System/")
-                || executablePath.hasPrefix("/Applications/")
-                || executablePath.hasPrefix(normHome + "/Applications/") {
+            // The writable Data volume is not part of the sealed system volume.
+            if executablePath.hasPrefix("/System/") && PolicyEngine.isAppleSystemBinaryPath(executablePath) {
                 return false
             }
 
@@ -389,8 +385,6 @@ public final class ProtectionCoordinator: ObservableObject {
             ) {
                 return false
             }
-
-            let now = Date()
 
             // Check vault targets first to minimize the race between exec and SIGSTOP.
             for path in matchedVaultPaths {
@@ -410,27 +404,13 @@ public final class ProtectionCoordinator: ObservableObject {
                     continue
                 }
 
-                let hasActiveDenyRule = snap.rules.contains { rule in
-                    rule.action == .deny
-                        && !rule.isExpired(at: now)
-                        && (rule.vaultID == nil || rule.vaultID == vault.id)
-                        && rule.executablePath == executablePath
-                }
-                if hasActiveDenyRule {
-                    return true
-                }
-
-                let hasActiveAllowRule = snap.rules.contains { rule in
-                    rule.action == .allow
-                        && !rule.isExpired(at: now)
-                        && (rule.allowedPID == nil || rule.allowedPID == pid)
-                        && (rule.vaultID == nil || rule.vaultID == vault.id)
-                        && rule.executablePath == executablePath
-                }
-                if hasActiveAllowRule {
-                    continue
-                }
-
+                // A path cannot validate an app's signer or an approval's code hash. Hold until
+                // full policy evaluation, which resumes verified owners and matching approvals.
+                guard PolicyEngine.isAppleSystemBinaryPath(executablePath),
+                      !snap.rules.contains(where: {
+                          $0.action == .deny && !$0.isExpired() && ($0.vaultID == nil || $0.vaultID == vault.id)
+                              && $0.executablePath == executablePath
+                      }) else { return true }
                 let isCandidateCLI = vault.ownerMatcher.allowedExecutableNames.contains(processName)
                     || vault.ownerMatcher.allowedAppleProcessNames.contains(processName)
                 if isCandidateCLI && PolicyEngine.isTrustedCLIInstallLocation(executablePath, processName: processName) {
@@ -506,23 +486,7 @@ public final class ProtectionCoordinator: ObservableObject {
                 } else {
                     return false
                 }
-                let hasDenyRule = snap.rules.contains { rule in
-                    rule.action == .deny
-                        && !rule.isExpired(at: now)
-                        && (rule.vaultID == nil || rule.vaultID == targetVaultID)
-                        && rule.executablePath == executablePath
-                }
-                if hasDenyRule {
-                    return true
-                }
-                let hasAllowRule = snap.rules.contains { rule in
-                    rule.action == .allow
-                        && !rule.isExpired(at: now)
-                        && (rule.allowedPID == nil || rule.allowedPID == pid)
-                        && (rule.vaultID == nil || rule.vaultID == targetVaultID)
-                        && rule.executablePath == executablePath
-                }
-                return !hasAllowRule
+                return true
             }
 
             return false

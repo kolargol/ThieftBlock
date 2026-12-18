@@ -510,6 +510,32 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertFalse(normalizedCandidates.contains("/private/etc/hosts"))
     }
 
+    func testEarlyHoldsRequireVerificationOutsideSealedSystemLocations() {
+        let coordinator = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: tempRoot.appendingPathComponent("holds"),
+                                                autoStartMonitoring: false)
+        let freeze = coordinator.makePreExecFreezeCallback()
+        let key = tempRoot.path + "/.ssh/id_ed25519"
+        let aws = tempRoot.path + "/.aws/credentials"
+        let pid: Int32 = 999_991
+        for path in ["/Applications/Reader.app/Contents/MacOS/Reader",
+                     tempRoot.path + "/Applications/Reader.app/Contents/MacOS/Reader",
+                     "/System/Volumes/Data/Applications/Reader.app/Contents/MacOS/Reader",
+                     "/Applications/Xcode.app/Contents/Developer/usr/bin/python3"] {
+            let name = ProcessInspector.fastLastPathComponent(path)
+            XCTAssertTrue(freeze(pid, path, name, [name, key], [key]), path)
+            XCTAssertFalse(freeze(pid, path, name, [name], []), path)
+        }
+        let tool = "/Applications/Client.app/Contents/MacOS/aws"
+        coordinator.trustRules = [TrustRule(executablePath: tool, processName: "aws", action: .allow, executableCDHash: "old")]
+        XCTAssertTrue(freeze(pid, tool, "aws", ["aws", aws], [aws]))
+        XCTAssertTrue(freeze(pid, "/opt/homebrew/bin/aws", "aws", ["aws", aws], [aws]))
+        XCTAssertFalse(freeze(pid, "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder", "Finder", ["Finder", key], [key]))
+        coordinator.setVaultMode(vaultID: "shell.aws", mode: .watchOnly)
+        XCTAssertFalse(freeze(pid, tool, "aws", ["aws", aws], [aws]))
+        coordinator.globalMode = .disabled
+        XCTAssertFalse(freeze(pid, tool, "aws", ["aws", key], [key]))
+    }
+
     func testInterpreterPermanentApprovalKeepsHoldUntilExplicitTemporaryDecision() throws {
         let coordinator = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: tempRoot.appendingPathComponent("rules"),
                                                 autoStartMonitoring: false)

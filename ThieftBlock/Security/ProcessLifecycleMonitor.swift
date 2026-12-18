@@ -257,13 +257,15 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         }
     }
 
-    private func registerProcWatcher(kq: Int32, pid: Int32) {
-        guard kq >= 0, pid > 1, pid != getpid() else { return }
+    /// Returns whether the child needs first inspection, even if the kernel rejected its watcher.
+    @discardableResult
+    private func registerProcWatcher(kq: Int32, pid: Int32) -> Bool {
+        guard kq >= 0, pid > 1, pid != getpid() else { return false }
 
         stateLock.lock()
         let inserted = watchedPIDs.insert(pid).inserted
         stateLock.unlock()
-        guard inserted else { return }
+        guard inserted else { return false }
 
         var kev = kevent64_s(
             ident: UInt64(pid),
@@ -280,6 +282,7 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
             watchedPIDs.remove(pid)
             stateLock.unlock()
         }
+        return true
     }
 
     private func runKeventLoop(
@@ -324,11 +327,17 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
                 let fflags = ev.fflags
 
                 if (fflags & noteFork) != 0 {
-                    // Register EVFILT_PROC on ALL newly forked children immediately (<5 µs) before inspecting,
-                    // ensuring XNU queues NOTE_EXEC even if the child calls execve() microseconds later.
-                    let children = ProcessInspector.listChildPIDs(of: pid)
-                    for childPID in children {
-                        registerProcWatcher(kq: kq, pid: childPID)
+                    // NOTE_FORK identifies the parent. Do not poll an older interactive shell
+                    // sibling for an exec while the newly forked reader runs uninspected.
+                    var children = ProcessInspector.listChildPIDs(of: pid).filter {
+                        registerProcWatcher(kq: kq, pid: $0)
+                    }
+                    if children.isEmpty {
+                        // Child publication and the periodic watcher resync can race NOTE_FORK.
+                        // Retry once, including children already registered by the resync.
+                        let visible = ProcessInspector.listChildPIDs(of: pid)
+                        children = visible.filter { registerProcWatcher(kq: kq, pid: $0) }
+                        if children.isEmpty { children = visible }
                     }
                     for childPID in children {
                         inspectLiveProcess(
@@ -386,20 +395,18 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
 
         var fastArgs = ProcessInspector.argumentsOnly(for: pid)
 
-        // Hot-core fork->execve micro-handoff:
-        // When an interactive shell (zsh/bash/sh) calls fork(), the child executes post-fork setup for ~40-120 µs
-        // and then calls execve("/bin/cat", ...). Polling proc_pidpath every 12 µs on our already-awake .userInteractive
-        // thread can catch the new executable during dyld startup, but does not block exec.
-        // Skip spin-polling for GUI app bundles / system XPC daemons, which rely on NOTE_EXEC with zero CPU spin.
+        // A shell child may still have its parent's image, or exec may be publishing argv.
+        // Retry immediately before yielding. Only poll longer for a shell fork handoff.
         let needsShellForkHandoff = isForkEvent && (
             ProcessInterceptor.isInteractiveShellSession(executablePath: fastExecPath, arguments: fastArgs)
             || (fastArgs.isEmpty && !Self.isGUIBundleOrSystemDaemonPath(fastExecPath))
         )
-        if needsShellForkHandoff {
+        if needsShellForkHandoff || (!isForkEvent && fastArgs.isEmpty) {
             let initialForkPath = fastExecPath
             var transitionedToCommand = false
-            for _ in 0..<32 {
-                usleep(12)
+            let attempts = needsShellForkHandoff ? 32 : 2
+            for attempt in 0..<attempts {
+                if attempt >= 2 { usleep(12) }
                 guard var updatedPath = ProcessInspector.executablePath(for: pid), !updatedPath.isEmpty else {
                     return
                 }
@@ -421,7 +428,7 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
                     break
                 }
             }
-            if !transitionedToCommand {
+            if needsShellForkHandoff && !transitionedToCommand {
                 return
             }
         }
@@ -440,8 +447,22 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         let home = homeDirectory
         stateLock.unlock()
 
-        // Phase 2: Extract targeted vault paths & pre-emptively SIGSTOP unauthorized CLI readers BEFORE signature check
+        // Phase 2: Stop direct readers before realpath, script loading and signature inspection.
         let cwd = ProcessInspector.currentWorkingDirectory(for: pid)
+        func tryFreeze(_ paths: [String]) -> Bool {
+            guard let freezeCheck = shouldPreemptivelyFreeze,
+                  freezeCheck(pid, fastExecPath, fastProcName, fastArgs, paths) else { return false }
+            return ProcessInterceptor.shared.holdProcess(
+                pid: pid, processName: fastProcName, executablePath: fastExecPath
+            ) == .held
+        }
+        var didPreFreeze = false
+        if shouldPreemptivelyFreeze != nil, Self.explicitOperandFileUtilities.contains(fastProcName),
+           let target = CommandPayloadAnalyzer.directVaultOperand(
+               processName: fastProcName, arguments: fastArgs, cwd: cwd, watchedPrefixes: prefixes, homeDirectory: home
+           ) {
+            didPreFreeze = tryFreeze([target])
+        }
         let matches = CommandPayloadAnalyzer.extractTargetedVaultPaths(
             processName: fastProcName,
             arguments: fastArgs,
@@ -450,18 +471,8 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
             homeDirectory: home
         )
 
-        var didPreFreeze = false
-        if let freezeCheck = shouldPreemptivelyFreeze {
-            let matchedPaths = matches.map(\.matchedPath)
-            if (!matchedPaths.isEmpty || Self.preFreezeCLICandidateNames.contains(fastProcName.lowercased())),
-               freezeCheck(pid, fastExecPath, fastProcName, fastArgs, matchedPaths) {
-                let outcome = ProcessInterceptor.shared.holdProcess(
-                    pid: pid,
-                    processName: fastProcName,
-                    executablePath: fastExecPath
-                )
-                didPreFreeze = (outcome == .held)
-            }
+        if !didPreFreeze && (!matches.isEmpty || Self.preFreezeCLICandidateNames.contains(fastProcName.lowercased())) {
+            didPreFreeze = tryFreeze(matches.map(\.matchedPath))
         }
 
         // Phase 3: Full cryptographic identity & process-ancestry inspection (safe from race once pre-frozen)
@@ -476,7 +487,7 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         // re-evaluate command payload targets against the actual executed binary so non-interpreter commands
         // like `less log.json` never inherit transient shell-interpreter script-body matches.
         let effectiveMatches: [PayloadTargetMatch]
-        if actor.executablePath != fastExecPath || actor.processName != fastProcName {
+        if actor.executablePath != fastExecPath || actor.processName != fastProcName || actor.arguments != fastArgs {
             effectiveMatches = CommandPayloadAnalyzer.extractTargetedVaultPaths(
                 actor: actor,
                 cwd: ProcessInspector.currentWorkingDirectory(for: pid) ?? cwd,

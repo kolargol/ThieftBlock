@@ -98,6 +98,26 @@ public enum CommandPayloadAnalyzer {
         ("Messages/chat.db", "Library/Messages")
     ]
 
+    /// Cheap positive hint only. Full analysis still resolves symlinks, flags and script contents.
+    static func directVaultOperand(
+        processName: String, arguments: [String], cwd: String?, watchedPrefixes: [String], homeDirectory: String
+    ) -> String? {
+        guard !metadataListingOnlyTools.contains(processName) else { return nil }
+        for operand in arguments.dropFirst() where !operand.isEmpty && !operand.hasPrefix("-") {
+            let path: String
+            if operand.hasPrefix("/") || operand.hasPrefix("~/") {
+                path = operand
+            } else if let cwd {
+                path = cwd + "/" + operand
+            } else {
+                continue
+            }
+            let normalized = PolicyEngine.normalizePath(standardizePosixPathLexically(path), homeDirectory: homeDirectory)
+            if matchesAnyPrefix(normalized, prefixes: watchedPrefixes) { return normalized }
+        }
+        return nil
+    }
+
     public static func extractTargetedVaultPaths(
         actor: ProcessInfoRecord,
         cwd: String?,
@@ -441,11 +461,10 @@ public enum CommandPayloadAnalyzer {
     ]
 
     private static func isInspectableUserScriptFile(atPath path: String) -> Bool {
-        if path.hasPrefix("/System/")
+        if (path.hasPrefix("/System/") && !path.hasPrefix(PolicyEngine.dataVolumeRoot + "/"))
             || (path.hasPrefix("/usr/") && !path.hasPrefix("/usr/local/"))
             || path.hasPrefix("/bin/")
-            || path.hasPrefix("/sbin/")
-            || path.hasPrefix("/Applications/") {
+            || path.hasPrefix("/sbin/") {
             return false
         }
         let ext = (path as NSString).pathExtension.lowercased()

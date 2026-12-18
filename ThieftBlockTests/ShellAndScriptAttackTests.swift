@@ -300,6 +300,20 @@ final class ShellAndScriptAttackTests: XCTestCase {
         )
     }
 
+    func testDirectOperandHintRecognizesRelativePathsWithoutFollowingLinks() {
+        let home = "/Users/test"
+        func hint(_ tool: String, _ operand: String) -> String? {
+            CommandPayloadAnalyzer.directVaultOperand(
+                processName: tool, arguments: [tool, "--", operand], cwd: home + "/work",
+                watchedPrefixes: [home + "/.ssh"], homeDirectory: home
+            )
+        }
+        XCTAssertEqual(hint("cat", "../.ssh/key"), home + "/.ssh/key")
+        XCTAssertEqual(hint("head", "/System/Volumes/Data/Users/test/.ssh/key"), home + "/.ssh/key")
+        XCTAssertNil(hint("cat", "../.ssh-copy/key"))
+        XCTAssertNil(hint("ls", "../.ssh"))
+    }
+
     func testLiveSubMillisecondTerminalCatOnSSHKeyIsCaughtEndToEnd() async throws {
         let fm = FileManager.default
         let sshDir = tempHome.appendingPathComponent(".ssh", isDirectory: true)

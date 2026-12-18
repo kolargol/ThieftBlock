@@ -1353,6 +1353,7 @@ public final class PolicyEngine: @unchecked Sendable {
     }
 
     public static func isAppleSystemBinaryPath(_ execPath: String) -> Bool {
+        guard !execPath.hasPrefix(dataVolumeRoot + "/") else { return false }
         let appleRoots = ["/bin/", "/usr/bin/", "/sbin/", "/usr/sbin/", "/usr/libexec/", "/System/"]
         return appleRoots.contains { execPath.hasPrefix($0) }
     }
@@ -1383,6 +1384,7 @@ public final class PolicyEngine: @unchecked Sendable {
 
     public static func isTrustedCLIInstallLocation(_ execPath: String, processName: String) -> Bool {
         guard !processName.isEmpty,
+              !execPath.hasPrefix(dataVolumeRoot + "/"),
               !processName.contains("/"),
               !execPath.contains("/../"),
               ProcessInspector.fastLastPathComponent(execPath) == processName else {
