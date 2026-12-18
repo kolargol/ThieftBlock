@@ -1212,12 +1212,15 @@ final class PolicyEngineTests: XCTestCase {
         XCTAssertTrue(authgateDecision?.reason.contains("authgate@72.246.96.52") == true)
 
         // 3. `ssh` and `gpg-agent --enable-ssh` touching `S.gpg-agent.ssh` & `launchd` `SSH_AUTH_SOCK` are authorized under `shell.ssh`
+        // Avoid inheriting trust from a real root-owned MacGPG installation on the test host.
+        let agentPath = "/usr/local/ThieftBlockTests-\(UUID().uuidString)/bin/gpg-agent"
         let macGPGAgent = ProcessInfoRecord(
             pid: 32370,
             ppid: 1,
-            executablePath: "/usr/local/MacGPG2/bin/gpg-agent",
+            executablePath: agentPath,
             processName: "gpg-agent",
-            arguments: ["/usr/local/MacGPG2/bin/gpg-agent", "--daemon", "--enable-ssh"]
+            arguments: [agentPath, "--daemon", "--enable-ssh"],
+            codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, teamID: "TESTTEAM01")
         )
         XCTAssertFalse(ProcessInterceptor.shared.isSafeToSignal(pid: 32370, processName: "gpg-agent"))
         XCTAssertEqual(
@@ -1227,6 +1230,12 @@ final class PolicyEngineTests: XCTestCase {
         XCTAssertEqual(
             engine.evaluateFileAccess(actor: macGPGAgent, touchedPath: gpgSSHSock, operation: "connects", vaults: vaults, rules: [], homeDirectory: home)?.verdict,
             .allowed
+        )
+        var unsignedAgent = macGPGAgent
+        unsignedAgent.codeSignature = CodeSignatureSummary()
+        XCTAssertEqual(
+            engine.evaluateFileAccess(actor: unsignedAgent, touchedPath: gpgSSHSock, operation: "connects", vaults: vaults, rules: [], homeDirectory: home)?.verdict,
+            .held
         )
 
         // 4. Unauthorized process connecting to `SSH_AUTH_SOCK` (via AF_UNIX socket or CLI/script) is HELD as `.sshAgentAbuse`!
