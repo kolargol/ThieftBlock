@@ -101,7 +101,7 @@ Policy tests check decisions for known inputs. Live tests also depend on macOS s
 
 ## Code Signing, Packaging & Notarization
 
-[`scripts/sign-and-package.sh`](scripts/sign-and-package.sh) builds a Universal (`arm64` + `x86_64`) Release binary with Hardened Runtime, signs with `Developer ID Application` (`Zbigniew Zolkiewski`, Team `74K56878JF`) using an explicitly pinned canonical Designated Requirement (preserving TCC Full Disk Access across updates), generates `dist/thieftblock-latest.json` and `dist/SHA256SUMS.txt`, and updates download links in `site/`:
+[`scripts/sign-and-package.sh`](scripts/sign-and-package.sh) builds a Universal (`arm64` + `x86_64`) Release binary with Hardened Runtime, signs with `Developer ID Application` (`Zbigniew Zolkiewski`, Team `74K56878JF`) using an explicitly pinned canonical Designated Requirement (preserving TCC Full Disk Access across updates), generates `dist/thieftblock-latest.json` and `dist/SHA256SUMS.txt`, and updates download links in `docs/`:
 
 ```bash
 # Build Universal Release, sign with Developer ID Application, and package DMG + ZIP + manifest
@@ -110,7 +110,7 @@ Policy tests check decisions for known inputs. Live tests also depend on macOS s
 # Sign, submit to Apple Notary Service, staple ticket, and generate manifest
 ./scripts/sign-and-package.sh --notarize --keychain-profile "THIEFTBLOCK_NOTARY"
 
-# Skip updating site/ download links during local test packaging
+# Skip updating docs/ download links during local test packaging
 ./scripts/sign-and-package.sh --no-site-update
 
 # Sign with Apple Development certificate (local testing)
@@ -143,7 +143,7 @@ Policy tests check decisions for known inputs. Live tests also depend on macOS s
 
 ### Versioning & CI/CD
 
-`Info.plist` reads `$(MARKETING_VERSION)` and `$(CURRENT_PROJECT_VERSION)` from Xcode settings, managed with [`scripts/bump-version.sh`](scripts/bump-version.sh):
+`Info.plist` reads `$(MARKETING_VERSION)` and `$(CURRENT_PROJECT_VERSION)` from Xcode settings, managed with [`scripts/bump-version.sh`](scripts/bump-version.sh). Version bumps also synchronize the website's DMG links and English and Polish labels in `docs/`. Both `--commit` and `--tag` include these files. Set `UPDATE_BASE_URL` to override the existing download location.
 
 ```bash
 ./scripts/bump-version.sh --show                 # Show current version and build
@@ -185,7 +185,7 @@ ThieftBlock/
                        # HardeningAndIdentityView, RulesAndSettingsView, CriticalAlertCardView
 ThieftBlockTests/      # XCTest policy, integration and live SIGSTOP interception tests
 scripts/               # sign-and-package.sh (Developer ID signing, notarization, manifest, site sync), bump-version.sh
-site/                  # Static bilingual (EN/PL) single-page website (index.html, styles.css, app.js, assets/)
+docs/                  # Static bilingual (EN/PL) single-page website (index.html, styles.css, app.js, assets/)
 docs/                  # Security review notes and icon assets
 ```
 

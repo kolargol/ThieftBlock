@@ -44,7 +44,7 @@ Commands:
 
 Options:
   --build <N>              Set explicit integer/CI build number instead of auto-incrementing
-  --commit                 Commit updated VERSION and ThieftBlock.xcodeproj
+  --commit                 Commit updated VERSION, Xcode project and website downloads
   --tag                    Create annotated git tag v<VERSION> (implies --commit)
   -h, --help               Show this help message
 EOF
@@ -151,7 +151,10 @@ else
   fi
 fi
 
-# Atomically update MARKETING_VERSION and CURRENT_PROJECT_VERSION across Xcode project configurations
+UPDATE_BASE_URL="${UPDATE_BASE_URL:-}"
+perl "${SCRIPT_DIR}/update-website.pl" "${NEW_VERSION}" "${UPDATE_BASE_URL%/}"
+
+# Update MARKETING_VERSION and CURRENT_PROJECT_VERSION across Xcode project configurations
 perl -pi -e "s/MARKETING_VERSION = [^;]+;/MARKETING_VERSION = ${NEW_VERSION};/g" "${PBXPROJ}"
 perl -pi -e "s/CURRENT_PROJECT_VERSION = [^;]+;/CURRENT_PROJECT_VERSION = ${NEW_BUILD};/g" "${PBXPROJ}"
 printf '%s\n' "${NEW_VERSION}" > "${VERSION_FILE}"
@@ -159,8 +162,9 @@ printf '%s\n' "${NEW_VERSION}" > "${VERSION_FILE}"
 echo "==> Bumped ThieftBlock version: ${CURRENT_VERSION} (build ${CURRENT_BUILD}) -> ${NEW_VERSION} (build ${NEW_BUILD})"
 
 if [[ "${DO_COMMIT}" -eq 1 ]]; then
-  git -C "${PROJECT_ROOT}" add "${VERSION_FILE}" "${PBXPROJ}"
-  git -C "${PROJECT_ROOT}" commit -m "Bump version to ${NEW_VERSION} (build ${NEW_BUILD})"
+  release_files=("${VERSION_FILE}" "${PBXPROJ}" docs/index.html docs/app.js)
+  git -C "${PROJECT_ROOT}" add -- "${release_files[@]}"
+  git -C "${PROJECT_ROOT}" commit -m "Bump version to ${NEW_VERSION} (build ${NEW_BUILD})" -- "${release_files[@]}"
   echo "==> Committed version bump."
 fi
 
