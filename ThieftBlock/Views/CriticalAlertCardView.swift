@@ -171,11 +171,16 @@ public struct CriticalAlertCardView: View {
                         onAllow(.oneHour, false)
                     }
                     Divider()
-                    Button(L10n.tr("Always Trust \(event.actor.processName) for \(localizedVault)", "Zawsze ufaj \(event.actor.processName) dla \(localizedVault)", lang: lang)) {
-                        onAllow(.forever, false)
-                    }
-                    Button(L10n.tr("Always Trust \(event.actor.processName) for All Vaults", "Zawsze ufaj \(event.actor.processName) dla wszystkich sejfów", lang: lang)) {
-                        onAllow(.forever, true)
+                    if event.actor.isScriptRunner {
+                        Text(L10n.tr("Always Trust unavailable: it would cover every script",
+                                     "Stałe zaufanie niedostępne: objęłoby wszystkie skrypty", lang: lang))
+                    } else {
+                        Button(L10n.tr("Always Trust \(event.actor.processName) for \(localizedVault)", "Zawsze ufaj \(event.actor.processName) dla \(localizedVault)", lang: lang)) {
+                            onAllow(.forever, false)
+                        }
+                        Button(L10n.tr("Always Trust \(event.actor.processName) for All Vaults", "Zawsze ufaj \(event.actor.processName) dla wszystkich sejfów", lang: lang)) {
+                            onAllow(.forever, true)
+                        }
                     }
                 } label: {
                     HStack(spacing: 5) {

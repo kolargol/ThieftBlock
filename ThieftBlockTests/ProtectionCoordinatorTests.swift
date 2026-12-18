@@ -510,6 +510,26 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertFalse(normalizedCandidates.contains("/private/etc/hosts"))
     }
 
+    func testInterpreterPermanentApprovalKeepsHoldUntilExplicitTemporaryDecision() throws {
+        let coordinator = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: tempRoot.appendingPathComponent("rules"),
+                                                autoStartMonitoring: false)
+        let actor = ProcessInfoRecord(pid: 999_991, executablePath: "/bin/bash", processName: "bash")
+        let event = AccessEvent(actor: actor, vaultID: "shell.ssh", vaultName: "SSH", vaultCategory: .shellCredential,
+                                touchedPath: "~/.ssh", verdict: .held, threatKind: .shellOrScriptSecretAccess,
+                                reason: "Test", isProcessCurrentlyHeld: true)
+        coordinator.ingestDetectedEvent(event)
+        for allVaults in [false, true] {
+            coordinator.allowEvent(event, duration: .forever, applyToAllVaults: allVaults)
+            XCTAssertTrue(coordinator.trustRules.isEmpty)
+            XCTAssertEqual(coordinator.pendingHeldEvents, [event])
+        }
+        coordinator.allowEvent(event, duration: .once)
+        XCTAssertTrue(coordinator.pendingHeldEvents.isEmpty)
+        let approval = try XCTUnwrap(coordinator.trustRules.first)
+        XCTAssertEqual(approval.allowedPID, actor.pid)
+        XCTAssertTrue(approval.matches(actor: actor, targetVaultID: event.vaultID))
+    }
+
     func testAlwaysAllowResolvesAllQueuedMatchingHeldEventsAndPersistsApprovedFlags() throws {
         let storageDir = tempRoot.appendingPathComponent("batch-allow-storage", isDirectory: true)
         let coordinator = ProtectionCoordinator(

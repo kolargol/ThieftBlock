@@ -43,6 +43,8 @@
   <em>Floating alert displayed when an unauthorized process is suspended. Shows process ancestry, PID, target path, threat category, and code-signing status, with controls for <strong>ALLOW</strong> (Once / 5m / 1h / Always), <strong>DENY</strong> (Kill / Permanent Block), and <strong>DETAILS</strong>.</em>
 </p>
 
+For recognized shells and interpreters, **Always Trust** is unavailable because it would cover every script run by that executable. Prefer **Allow Once**. A timed approval can also cover other scripts during its lifetime. Existing permanent interpreter approvals are inactive and can be removed in **Rules & Engine**.
+
 ## Capabilities
 
 - **Menu-Bar Application (`LSUIElement = true`)**: Runs without a Dock icon. Provides a Tray Popover, a 4-tab Control Center that opens centered in the active macOS Space while preserving user window dimensions, a floating Critical Alert Card synced with tray actions, English and Polish localization (defaults to macOS system language with live switching), quit confirmation, and `LaunchAgent` login autostart.

@@ -13,7 +13,8 @@ private struct PolicySnapshot: Sendable {
 
     init(vaults: [ProtectedVault], rules: [TrustRule], globalMode: VaultProtectionMode, homeDirectory: String) {
         self.vaults = vaults
-        self.rules = rules
+        // Pre-freeze checks consult the snapshot directly, before full rule matching.
+        self.rules = rules.filter { !$0.isBlockedInterpreterAllow }
         self.globalMode = globalMode
         self.homeDirectory = homeDirectory
         // Avoid normalizing the entire catalog between exec notification and SIGSTOP.
@@ -758,6 +759,10 @@ public final class ProtectionCoordinator: ObservableObject {
         duration: RuleDuration,
         applyToAllVaults: Bool = false
     ) {
+        guard duration != .forever || !event.actor.isScriptRunner else {
+            NSLog("Rejected permanent interpreter approval for PID %d", event.actor.pid)
+            return
+        }
         let now = Date()
         let isResumingFrozenPID = event.isProcessCurrentlyHeld || interceptor.currentlyHeldPIDs().contains(event.actor.pid)
 

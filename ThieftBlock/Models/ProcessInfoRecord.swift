@@ -117,8 +117,27 @@ public struct ProcessInfoRecord: Codable, Equatable, Sendable {
 
     private static let scriptRunnerNames: Set<String> = [
         "python", "python3", "python3.11", "python3.12", "python3.13", "python3.14",
-        "node", "bun", "deno", "ruby", "perl", "php", "sh", "bash", "zsh", "dash"
+        "node", "nodejs", "bun", "deno", "ruby", "perl", "php", "sh", "bash", "zsh", "dash",
+        "ksh", "fish", "csh", "tcsh", "pwsh", "osascript", "awk", "gawk", "nawk", "lua", "tclsh", "pypy"
     ]
+
+    static func isScriptRunner(executablePath: String, processName: String) -> Bool {
+        func recognized(_ name: String) -> Bool {
+            let lower = name.lowercased()
+            if scriptRunnerNames.contains(lower) { return true }
+            // Versioned runtimes such as python3.15, python3.13t and perl5.34.
+            let base = lower.prefix { !$0.isNumber }
+            guard base.count < lower.count, scriptRunnerNames.contains(String(base)) else { return false }
+            let suffix = lower.dropFirst(base.count)
+            let version = base == "python" && suffix.last == "t" ? suffix.dropLast() : suffix
+            return version.allSatisfy { $0.isNumber || $0 == "." }
+        }
+        return recognized(ProcessInspector.fastLastPathComponent(executablePath)) || recognized(processName)
+    }
+
+    var isScriptRunner: Bool {
+        Self.isScriptRunner(executablePath: executablePath, processName: processName)
+    }
 
     /// Displays `Python (s3cmd)` or `bash (steal.sh)` when an interpreter is executing a script file in `argv`.
     public var effectiveDisplayName: String {

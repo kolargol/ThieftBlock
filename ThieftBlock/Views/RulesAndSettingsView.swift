@@ -559,7 +559,11 @@ public struct RulesAndSettingsView: View {
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
 
-                        if let exp = rule.expiresAt {
+                        if rule.isBlockedInterpreterAllow {
+                            Text(L10n.tr("Inactive: interpreter", "Nieaktywna: interpreter", lang: lang))
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(TBTheme.warning)
+                        } else if let exp = rule.expiresAt {
                             Text(
                                 L10n.tr(
                                     "Expires \(exp.formatted(date: .omitted, time: .shortened))",

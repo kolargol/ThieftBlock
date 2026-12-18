@@ -135,6 +135,14 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
         self.executableCDHash = try c.decodeIfPresent(String.self, forKey: .executableCDHash)
     }
 
+    private var isPermanentAllow: Bool {
+        action == .allow && expiresAt == nil && remainingUses == nil && allowedPID == nil
+    }
+
+    var isBlockedInterpreterAllow: Bool {
+        isPermanentAllow && ProcessInfoRecord.isScriptRunner(executablePath: executablePath, processName: processName)
+    }
+
     public func isExpired(at now: Date = Date()) -> Bool {
         if let remaining = remainingUses, remaining <= 0 {
             return true
@@ -179,11 +187,11 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
                 // Missing signer bundle ID cannot satisfy a bundle-pinned Allow rule; retain path-based Deny enforcement.
                 return action == .deny && executablePath == actor.executablePath
             }
-            if let expectedTeam = teamID, !expectedTeam.isEmpty {
-                return expectedBundle == actualBundle
-            }
-            return expectedBundle == actualBundle && executablePath == actor.executablePath
+            guard expectedBundle == actualBundle else { return false }
         }
-        return executablePath == actor.executablePath
+        // Team + bundle rules can also match a different executable path.
+        let bundlePinned = bundleID?.isEmpty == false && teamID?.isEmpty == false
+        guard bundlePinned || executablePath == actor.executablePath else { return false }
+        return !isPermanentAllow || (!isBlockedInterpreterAllow && !actor.isScriptRunner)
     }
 }

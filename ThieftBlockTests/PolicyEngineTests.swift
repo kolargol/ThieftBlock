@@ -57,6 +57,25 @@ final class PolicyEngineTests: XCTestCase {
         XCTAssertNil(check(["mount_apfs", "/dev/disk1s1", "/Volumes/Test"]))
     }
 
+    func testPermanentInterpreterGrantsDoNotAuthorizeOtherScripts() throws {
+        for name in ["bash", "zsh", "fish", "Python", "python3.15", "python3.13t", "node", "osascript", "perl5.34"] {
+            let actor = ProcessInfoRecord(pid: 123, executablePath: "/opt/tools/\(name)", processName: "alias")
+            let rule = TrustRule(executablePath: actor.executablePath, processName: actor.processName, action: .allow)
+            var restored = try JSONDecoder().decode(TrustRule.self, from: JSONEncoder().encode(rule))
+            XCTAssertFalse(restored.matches(actor: actor, targetVaultID: "shell.ssh"), name)
+            restored.vaultID = "shell.ssh"
+            XCTAssertFalse(restored.matches(actor: actor, targetVaultID: "shell.ssh"), name)
+            restored.action = .deny
+            XCTAssertTrue(restored.matches(actor: actor, targetVaultID: "shell.ssh"), name)
+        }
+        let node = ProcessInfoRecord(pid: 124, executablePath: "/opt/bin/node", processName: "node",
+                                     codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, bundleID: "app", teamID: "TEAM"))
+        var rule = TrustRule(executablePath: "/opt/bin/tool", processName: "tool", bundleID: "app", teamID: "TEAM", action: .allow)
+        XCTAssertFalse(rule.matches(actor: node, targetVaultID: "shell.ssh"))
+        rule.expiresAt = Date().addingTimeInterval(300)
+        XCTAssertTrue(rule.matches(actor: node, targetVaultID: "shell.ssh"))
+    }
+
     func testGenuineSignedBrowserAndPasswordManagerOwnersAreAllowed() {
         let chromeActor = ProcessInfoRecord(
             pid: 2100,
