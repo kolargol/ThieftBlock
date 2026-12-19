@@ -876,6 +876,10 @@ a {
   align-items: start;
 }
 
+.shot-wide {
+  grid-column: 1 / -1;
+}
+
 .shot-card {
   margin: 0;
   overflow: hidden;

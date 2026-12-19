@@ -19,6 +19,19 @@ ThieftBlock is a macOS menu bar app that watches for access to files such as SSH
 
 Adding a vault does not change permissions. **Harden Permissions** also applies to nested files and folders, including hidden items not listed. An immutable lock limits changes, not reads.
 
+## Reviewing an alert
+
+In **Armed** mode, a **Held** alert means ThieftBlock has paused a process. Here, the command suggests that `cat` is trying to read an SSH private key. Choose **Details** in the popup or the menu bar to investigate before deciding.
+
+<p>
+  <img src="docs/assets/popup.png" width="58%" alt="Held alert showing the command, target SSH key and signing information" />
+  <img src="docs/assets/menu-alert.png" width="38%" alt="Menu bar showing the pending decision and recent activity" />
+</p>
+
+In **Activity**, select the event to review the evidence. **Allow Once & Resume** lets the process continue without creating a permanent rule. **Deny & Terminate** ends it.
+
+![Activity grouped by app, with a held command selected and its decision options visible](docs/assets/activity-log.png)
+
 ## Build and test
 
 Open `ThieftBlock.xcodeproj` in Xcode, or run the tests from the project directory:
@@ -27,4 +40,4 @@ Open `ThieftBlock.xcodeproj` in Xcode, or run the tests from the project directo
 xcodebuild -project ThieftBlock.xcodeproj -scheme ThieftBlock -destination 'platform=macOS' test
 ```
 
-[Screenshots](docs/assets/) · [Security and limitations](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [MIT license](LICENSE)
+[Security and limitations](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [MIT license](LICENSE)
