@@ -22,7 +22,9 @@
 
 **Protection is best effort.** The shipped app runs in user space. A process can read data before suspension or between scans. Full Disk Access improves visibility but does not enable kernel authorization. A privileged EndpointSecurity extension is [planned, not shipped](SECURITY.md#planned-endpointsecurity-system-extension).
 
-**Custom vaults:** Browse for a file or folder (including hidden files), or type a path. Leave owners empty to reject even globally trusted apps and system services unless explicitly approved for that vault. Armed holds and Strict stops confirmed readers where safe; Watch only logs. Short GUI reads can escape detection. A changed access time alone is logged as an unknown reader, never proof of a block. File permissions are unchanged.
+**Custom vaults:** Browse for a file or folder (including hidden files), or type a path. Leave owners empty to reject even globally trusted apps and system services unless explicitly approved for that vault. Armed holds and Strict stops confirmed readers where safe; Watch only logs. Short GUI reads can escape detection. A changed access time alone is logged as an unknown reader, never proof of a block. Adding a vault does not change permissions.
+
+**Credential file permissions** includes custom files, folders and their nested contents. Use **Re-Scan System** to refresh modes and immutable flags. **Harden Permissions** includes listed insecure custom items after confirmation (0700 for directories, 0600 for files, preserving owner execute). Immutable locks apply individually and do not prevent reads. Symlinks are skipped; hard-linked files are flagged but not modified.
 
 - **Download (signed Universal DMG):** https://saturn.onefellow.com/d/ThieftBlock-1.3.0-macOS.dmg
 - **Source repository:** https://github.com/kolargol/ThieftBlock

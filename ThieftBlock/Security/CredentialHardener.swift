@@ -1,6 +1,7 @@
 import CryptoKit
 import Darwin
 import Foundation
+import OSLog
 
 public final class CredentialHardener: @unchecked Sendable {
     private let signatureInspector: CodeSignatureInspector
@@ -78,10 +79,72 @@ public final class CredentialHardener: @unchecked Sendable {
         }
     }
 
-    // MARK: - 2. Shell Credential Permissions & BSD Immutable Flag Hardening
+    // MARK: - 2. Credential Permissions & BSD Immutable Flag Hardening
+
+    private static let logger = Logger(subsystem: "pro.thieftblock.macos", category: "credential-permissions")
+
+    // macOS exposes these system directories through symlinks. Never resolve arbitrary user links.
+    private static func physicalPath(_ path: String) -> String {
+        if path.hasPrefix("/var/") || path.hasPrefix("/tmp/") || path.hasPrefix("/etc/") {
+            return "/private" + path
+        }
+        return path
+    }
+
+    private func customTargets(vaults: [ProtectedVault], homeDirectory: String, excluding: Set<String>)
+        -> [(id: String, label: String, path: String, isDirectory: Bool)] {
+        var seen: Set<String> = []
+        var targets: [(String, String, String, Bool)] = []
+        for vault in vaults where vault.category == .custom {
+            for raw in vault.resolvedPaths(homeDirectory: homeDirectory) {
+                guard raw.hasPrefix("/") else {
+                    Self.logger.error("Custom credential path must be absolute: \(raw, privacy: .private)")
+                    continue
+                }
+                let root = URL(fileURLWithPath: raw)
+                let fd = open(Self.physicalPath(root.path), O_EVTONLY | O_NOFOLLOW_ANY | O_NONBLOCK)
+                guard fd >= 0 else {
+                    Self.logger.error("Cannot open custom credential: \(raw, privacy: .private), errno \(errno)")
+                    continue
+                }
+                close(fd)
+                func visit(_ url: URL) -> Bool {
+                    let path = url.path
+                    let physical = Self.physicalPath(path)
+                    guard seen.insert(physical).inserted else { return false }
+                    var st = stat()
+                    guard lstat(path, &st) == 0 else {
+                        Self.logger.error("Cannot inspect custom credential: \(path, privacy: .private), errno \(errno)")
+                        return false
+                    }
+                    let directory = (st.st_mode & S_IFMT) == S_IFDIR
+                    guard directory || (st.st_mode & S_IFMT) == S_IFREG else { return false }
+                    guard !excluding.contains(physical) else { return directory }
+                    let label = url == root ? vault.name : "\(vault.name) · \(url.lastPathComponent)"
+                    targets.append(("custom:" + path, label, path, directory))
+                    return directory
+                }
+                guard visit(root) else { continue }
+                guard let entries = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [],
+                    errorHandler: { url, error in
+                        Self.logger.error("Cannot scan \(url.path, privacy: .private): \(error.localizedDescription, privacy: .private)")
+                        return true
+                    }) else {
+                    Self.logger.error("Cannot enumerate custom vault: \(raw, privacy: .private)")
+                    continue
+                }
+                for case let url as URL in entries {
+                    if Task.isCancelled { return [] }
+                    if !visit(url) { entries.skipDescendants() }
+                }
+            }
+        }
+        return targets.sorted { $0.2 < $1.2 }
+    }
 
     public func auditShellCredentials(
-        homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
+        homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path,
+        vaults: [ProtectedVault] = []
     ) -> [CredentialAuditItem] {
         let targets: [(id: String, label: String, relPath: String, isDirectory: Bool)] = [
             ("ssh.dir", "SSH Directory (~/.ssh)", ".ssh", true),
@@ -103,8 +166,13 @@ public final class CredentialHardener: @unchecked Sendable {
             ("mycnf", "MySQL Client Config (~/.my.cnf)", ".my.cnf", false)
         ]
 
-        return targets.map { target in
-            let fullPath = (homeDirectory as NSString).appendingPathComponent(target.relPath)
+        let builtIns = targets.map {
+            (id: $0.id, label: $0.label, path: (homeDirectory as NSString).appendingPathComponent($0.relPath), isDirectory: $0.isDirectory)
+        }
+        let builtInPaths = Set(builtIns.map { Self.physicalPath($0.path) })
+        let custom = customTargets(vaults: vaults, homeDirectory: homeDirectory, excluding: builtInPaths)
+        return (builtIns + custom).map { target in
+            let fullPath = target.path
             var st = stat()
             guard lstat(fullPath, &st) == 0 else {
                 return CredentialAuditItem(
@@ -184,7 +252,7 @@ public final class CredentialHardener: @unchecked Sendable {
     }
 
     /// Enforces strict `0700` on secret directories and owner-only permissions (`0600`, preserving owner `0100` execute bit if set)
-    /// on secret files inside `homeDirectory`, using `O_SYMLINK` + `fchmod` so symlinks can never be followed outside the vault.
+    /// on secret files inside `homeDirectory`, using `O_NOFOLLOW_ANY` + `fchmod` to avoid following symlinks.
     @discardableResult
     public func hardenPermissions(
         homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
@@ -228,19 +296,32 @@ public final class CredentialHardener: @unchecked Sendable {
         return hardenedCount
     }
 
-    private static func applyNoFollowMode(atPath path: String, expectDirectory: Bool) -> Bool {
-        let fd = open(path, O_RDONLY | O_SYMLINK)
+    func hardenCustomCredentials(_ items: [CredentialAuditItem]) -> (hardened: Int, failed: Int) {
+        var hardened = 0
+        var failed = 0
+        for item in items where item.isCustom && item.exists && !item.isSecure {
+            if Self.applyNoFollowMode(atPath: item.path, expectDirectory: nil) {
+                hardened += 1
+            } else {
+                failed += 1
+            }
+        }
+        return (hardened, failed)
+    }
+
+    private static func applyNoFollowMode(atPath path: String, expectDirectory: Bool?) -> Bool {
+        let fd = open(physicalPath(path), O_RDONLY | O_NONBLOCK | O_NOFOLLOW_ANY)
         guard fd >= 0 else { return false }
         defer { close(fd) }
 
         var st = stat()
         guard fstat(fd, &st) == 0, st.st_uid == getuid() else { return false }
         let fmt = st.st_mode & S_IFMT
-        if expectDirectory {
-            guard fmt == S_IFDIR else { return false }
+        if fmt == S_IFDIR {
+            guard expectDirectory != false else { return false }
             return fchmod(fd, mode_t(0o700)) == 0
         } else {
-            guard fmt == S_IFREG else { return false }
+            guard expectDirectory != true, fmt == S_IFREG, st.st_nlink == 1 else { return false }
             let preservedOwnerExec = st.st_mode & mode_t(0o100)
             return fchmod(fd, mode_t(0o600) | preservedOwnerExec) == 0
         }
@@ -248,14 +329,14 @@ public final class CredentialHardener: @unchecked Sendable {
 
     /// Toggles macOS BSD `UF_IMMUTABLE` flag (`chflags uchg` / `nouchg`) on a credential file without following symlinks.
     public func setImmutableLock(atPath path: String, locked: Bool) -> Bool {
-        let fd = open(path, O_RDONLY | O_SYMLINK)
+        let fd = open(Self.physicalPath(path), O_RDONLY | O_NONBLOCK | O_NOFOLLOW_ANY)
         guard fd >= 0 else { return false }
         defer { close(fd) }
 
         var st = stat()
         guard fstat(fd, &st) == 0,
               st.st_uid == getuid(),
-              (st.st_mode & S_IFMT) != S_IFLNK else {
+              (st.st_mode & S_IFMT) == S_IFDIR || ((st.st_mode & S_IFMT) == S_IFREG && st.st_nlink == 1) else {
             return false
         }
         var newFlags = st.st_flags

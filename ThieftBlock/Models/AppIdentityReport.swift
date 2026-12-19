@@ -53,6 +53,7 @@ public struct AppIdentityReport: Codable, Identifiable, Equatable, Sendable {
 }
 
 public struct CredentialAuditItem: Codable, Identifiable, Equatable, Sendable {
+    var isCustom: Bool { id.hasPrefix("custom:") }
     public var id: String
     public var label: String
     public var path: String

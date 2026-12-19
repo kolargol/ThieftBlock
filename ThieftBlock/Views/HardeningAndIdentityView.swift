@@ -4,6 +4,7 @@ public struct HardeningAndIdentityView: View {
     @ObservedObject var coordinator: ProtectionCoordinator
     @ObservedObject private var l10n = LocalizationManager.shared
     @State private var lastHardenedCount: Int?
+    @State private var confirmHardening = false
     @State private var showAllPersistenceEntries = false
 
     public init(coordinator: ProtectionCoordinator) {
@@ -37,7 +38,6 @@ public struct HardeningAndIdentityView: View {
                 // 2. Installed Browser & Password Manager Cryptographic Identity Check
                 identityCard(lang: lang)
 
-                // 3. Shell & Cloud Credential Hardening (.ssh, .aws, .azure, .gnupg, .kube)
                 credentialHardeningCard(lang: lang)
 
                 // 4. macOS LaunchAgents & Shell Profile Persistence Watch
@@ -222,7 +222,11 @@ public struct HardeningAndIdentityView: View {
                 }
 
                 Button {
-                    lastHardenedCount = coordinator.hardenAllShellCredentials()
+                    if coordinator.credentialAuditItems.contains(where: { $0.isCustom && !$0.isSecure }) {
+                        confirmHardening = true
+                    } else {
+                        hardenCredentials()
+                    }
                 } label: {
                     Label(
                         L10n.tr("Harden Permissions (0700/0600)", "Utwardź uprawnienia (0700/0600)", lang: lang),
@@ -234,14 +238,32 @@ public struct HardeningAndIdentityView: View {
                 .buttonStyle(.borderedProminent)
                 .tint(TBTheme.accent)
                 .fixedSize(horizontal: true, vertical: false)
+                .disabled(coordinator.isScanningCredentials || coordinator.isHardeningCredentials)
+                .confirmationDialog(
+                    L10n.tr("Harden credentials and all nested custom vault items?",
+                            "Zabezpieczyć poświadczenia i całą zawartość własnych sejfów?", lang: lang),
+                    isPresented: $confirmHardening, titleVisibility: .visible
+                ) {
+                    Button(L10n.tr("Harden Permissions", "Utwardź uprawnienia", lang: lang)) {
+                        hardenCredentials()
+                    }
+                } message: {
+                    Text(L10n.tr("This removes group and other access to the listed custom files and folders.",
+                                 "Usunie to dostęp grupy i innych użytkowników do wymienionych plików i katalogów sejfów.", lang: lang))
+                }
             }
 
+            if let error = coordinator.credentialActionError {
+                Text(error).foregroundStyle(TBTheme.warning)
+            }
             let existingItems = coordinator.credentialAuditItems.filter(\.exists)
-            if existingItems.isEmpty {
+            if coordinator.isScanningCredentials || coordinator.isHardeningCredentials {
+                ProgressView().controlSize(.small)
+            } else if existingItems.isEmpty {
                 Text(
                     L10n.tr(
-                        "No local shell credential files (~/.ssh, ~/.aws, ~/.azure, ~/.kube, ~/.gnupg) detected yet.",
-                        "Nie wykryto jeszcze lokalnych plików poświadczeń powłoki (~/.ssh, ~/.aws, ~/.azure, ~/.kube, ~/.gnupg).",
+                        "No local credentials or custom vault files detected.",
+                        "Nie wykryto lokalnych poświadczeń ani plików własnych sejfów.",
                         lang: lang
                     )
                 )
@@ -249,7 +271,7 @@ public struct HardeningAndIdentityView: View {
                     .foregroundStyle(TBTheme.textSecondary)
                     .padding(.vertical, 8)
             } else {
-                VStack(spacing: 0) {
+                LazyVStack(spacing: 0) {
                     ForEach(Array(existingItems.enumerated()), id: \.element.id) { idx, item in
                         HStack(spacing: 12) {
                             Image(systemName: item.isSecure ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
@@ -306,6 +328,10 @@ public struct HardeningAndIdentityView: View {
         }
         .padding(18)
         .tbGlassCard(cornerRadius: 14)
+    }
+
+    private func hardenCredentials() {
+        Task { lastHardenedCount = await coordinator.hardenAllShellCredentials() }
     }
 
     private func persistenceWatchCard(lang: ResolvedLanguage) -> some View {

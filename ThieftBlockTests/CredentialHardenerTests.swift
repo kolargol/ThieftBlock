@@ -79,6 +79,32 @@ final class CredentialHardenerTests: XCTestCase {
         XCTAssertEqual(unlockedAudit?.isImmutableLocked, false)
     }
 
+    func testCustomAuditDoesNotModifyLinkedTargets() throws {
+        let fm = FileManager.default
+        let root = tempHome.appendingPathComponent("vault")
+        let outside = tempHome.appendingPathComponent("outside")
+        let alias = tempHome.appendingPathComponent("alias")
+        try fm.createDirectory(at: root, withIntermediateDirectories: false)
+        try fm.createDirectory(at: outside, withIntermediateDirectories: false)
+        let file = outside.appendingPathComponent("shared")
+        try Data().write(to: file)
+        XCTAssertEqual(chmod(file.path, 0o644), 0)
+        try fm.linkItem(at: file, to: root.appendingPathComponent("link"))
+        try fm.createSymbolicLink(at: alias, withDestinationURL: outside)
+        let vault = ProtectedVault(id: "custom.test", name: "Test", vendor: "", category: .custom,
+                                   iconSymbol: "", accentHex: "", monitoredPaths: ["~/vault", "~/alias", "~/alias/shared"],
+                                   ownerMatcher: OwnerMatcher())
+        let items = hardener.auditShellCredentials(homeDirectory: tempHome.path, vaults: [vault]).filter(\.isCustom)
+        XCTAssertEqual(items.count, 2)
+        let link = try XCTUnwrap(items.first { $0.path.hasSuffix("/link") })
+        XCTAssertFalse(link.isSecure)
+        XCTAssertEqual(hardener.hardenCustomCredentials([link]).failed, 1)
+        XCTAssertFalse(hardener.setImmutableLock(atPath: link.path, locked: true))
+        var st = stat()
+        XCTAssertEqual(stat(file.path, &st), 0)
+        XCTAssertEqual(st.st_mode & 0o777, 0o644)
+    }
+
     func testCanaryTrapDeploymentAndRemoval() throws {
         let canaryVault = try hardener.deployCanaryTrap(homeDirectory: tempHome.path)
         XCTAssertEqual(canaryVault.category, .canaryTrap)

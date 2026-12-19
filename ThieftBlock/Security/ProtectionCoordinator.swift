@@ -162,6 +162,10 @@ public final class ProtectionCoordinator: ObservableObject {
     @Published public private(set) var pendingHeldEvents: [AccessEvent] = []
     @Published public private(set) var identityReports: [AppIdentityReport] = []
     @Published public private(set) var credentialAuditItems: [CredentialAuditItem] = []
+    @Published public private(set) var credentialActionError: String?
+    @Published public private(set) var isHardeningCredentials = false
+    @Published public private(set) var isScanningCredentials = false
+    private var credentialScan: Task<Void, Never>?
     @Published public private(set) var persistenceEntries: [PersistenceWatchEntry] = []
     @Published public private(set) var endpointSecurityStatus: EndpointSecurityStatus = .disabled
     @Published public private(set) var hasFullDiskAccess: Bool = false
@@ -1054,11 +1058,13 @@ public final class ProtectionCoordinator: ObservableObject {
             mode: .armedHold
         )
         vaults.append(custom)
+        refreshCredentialAudit()
         monitor.updateVaults(vaults, homeDirectory: homeDirectory, onDetection: makeDetectionCallback())
     }
 
     public func removeCustomVault(id: String) {
         vaults.removeAll { $0.id == id && ($0.category == .custom || $0.category == .canaryTrap) }
+        refreshCredentialAudit()
         monitor.updateVaults(vaults, homeDirectory: homeDirectory, onDetection: makeDetectionCallback())
     }
 
@@ -1180,6 +1186,7 @@ public final class ProtectionCoordinator: ObservableObject {
     // MARK: - Hardening, Canary & Persistence Controls
 
     public func refreshSecurityPosture() {
+        refreshCredentialAudit()
         let currentVaults = self.vaults
         let home = self.homeDirectory
         let baseline = baselineInitialized ? persistenceBaselineHashes : nil
@@ -1189,14 +1196,12 @@ public final class ProtectionCoordinator: ObservableObject {
         Task.detached(priority: .utility) { [weak self] in
             let fda = monitorRef.refreshFullDiskAccessStatus()
             let reports = hardenerRef.verifyProtectedAppIdentities(vaults: currentVaults, homeDirectory: home)
-            let audits = hardenerRef.auditShellCredentials(homeDirectory: home)
             let scanned = hardenerRef.scanPersistenceEntries(homeDirectory: home, baselineHashes: baseline)
 
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.hasFullDiskAccess = fda
                 self.identityReports = reports
-                self.credentialAuditItems = audits
                 guard baseline == (self.baselineInitialized ? self.persistenceBaselineHashes : nil) else { return }
                 if !self.baselineInitialized {
                     var initial: [String: String] = [:]
@@ -1213,16 +1218,41 @@ public final class ProtectionCoordinator: ObservableObject {
         }
     }
 
-    @discardableResult
-    public func hardenAllShellCredentials() -> Int {
-        let count = hardener.hardenPermissions(homeDirectory: homeDirectory)
-        credentialAuditItems = hardener.auditShellCredentials(homeDirectory: homeDirectory)
-        return count
+    private func refreshCredentialAudit() {
+        credentialScan?.cancel()
+        isScanningCredentials = true
+        credentialScan = Task.detached(priority: .utility) { [weak self, hardener, homeDirectory, vaults] in
+            let items = hardener.auditShellCredentials(homeDirectory: homeDirectory, vaults: vaults)
+            await MainActor.run { [weak self] in
+                guard !Task.isCancelled else { return }
+                self?.credentialAuditItems = items
+                self?.isScanningCredentials = false
+            }
+        }
+    }
+
+    public func hardenAllShellCredentials() async -> Int {
+        isHardeningCredentials = true
+        defer { isHardeningCredentials = false }
+        let result = await Task.detached(priority: .userInitiated) { [hardener, homeDirectory, credentialAuditItems] in
+            let custom = hardener.hardenCustomCredentials(credentialAuditItems)
+            return (count: custom.hardened + hardener.hardenPermissions(homeDirectory: homeDirectory), failed: custom.failed)
+        }.value
+        credentialActionError = result.failed == 0 ? nil : L10n.tr(
+            "Could not harden \(result.failed) custom vault items. Check ownership, links and immutable locks.",
+            "Nie udało się zabezpieczyć elementów sejfu: \(result.failed). Sprawdź właściciela, dowiązania i blokady."
+        )
+        refreshCredentialAudit()
+        return result.count
     }
 
     public func toggleImmutableLock(for item: CredentialAuditItem) {
-        _ = hardener.setImmutableLock(atPath: item.path, locked: !item.isImmutableLocked)
-        credentialAuditItems = hardener.auditShellCredentials(homeDirectory: homeDirectory)
+        let changed = hardener.setImmutableLock(atPath: item.path, locked: !item.isImmutableLocked)
+        credentialActionError = changed ? nil : L10n.tr(
+            "Could not change the immutable lock: \(item.path)",
+            "Nie udało się zmienić blokady niezmienności: \(item.path)"
+        )
+        refreshCredentialAudit()
     }
 
     public func setCanaryTrapEnabled(_ enabled: Bool) {

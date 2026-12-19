@@ -223,6 +223,57 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertNil(coordinator.canaryStatus, "The previous probe should no longer be pending")
     }
 
+    func testRecursiveCustomCredentialAuditHardeningAndLock() async throws {
+        let fm = FileManager.default
+        let root = tempRoot.appendingPathComponent("TestVault")
+        let nested = root.appendingPathComponent("nested")
+        try fm.createDirectory(at: nested, withIntermediateDirectories: true)
+        let secret = nested.appendingPathComponent(".secret")
+        let outside = tempRoot.appendingPathComponent("outside")
+        try Data().write(to: secret)
+        try Data().write(to: outside)
+        try fm.createSymbolicLink(at: root.appendingPathComponent("alias"), withDestinationURL: outside)
+        XCTAssertEqual(chmod(nested.path, 0o755), 0)
+        XCTAssertEqual(chmod(secret.path, 0o644), 0)
+        XCTAssertEqual(chmod(outside.path, 0o644), 0)
+        let coordinator = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: tempRoot.appendingPathComponent("settings"),
+                                                autoStartMonitoring: false)
+        func scan() async throws -> [CredentialAuditItem] {
+            for _ in 0..<100 where coordinator.isScanningCredentials {
+                try await Task.sleep(nanoseconds: 20_000_000)
+            }
+            XCTAssertFalse(coordinator.isScanningCredentials)
+            return coordinator.credentialAuditItems.filter(\.isCustom)
+        }
+        coordinator.addCustomVault(name: "TestVault", path: "~/TestVault", allowedExecutables: [])
+        coordinator.addCustomVault(name: "Single", path: secret.path, allowedExecutables: [])
+        let before = try await scan()
+        XCTAssertEqual(before.count, 3)
+        XCTAssertEqual(before.first { $0.path.hasSuffix("/.secret") }?.posixPermissionsOctal, "0644")
+        XCTAssertEqual(before.first { $0.path.hasSuffix("/nested") }?.isSecure, false)
+        _ = await coordinator.hardenAllShellCredentials()
+        let after = try await scan()
+        XCTAssertTrue(after.allSatisfy(\.isSecure))
+        XCTAssertEqual(after.first { $0.path.hasSuffix("/nested") }?.posixPermissionsOctal, "0700")
+        let file = try XCTUnwrap(after.first { $0.path.hasSuffix("/.secret") })
+        XCTAssertEqual(file.posixPermissionsOctal, "0600")
+        var st = stat()
+        XCTAssertEqual(stat(outside.path, &st), 0)
+        XCTAssertEqual(st.st_mode & 0o777, 0o644)
+        defer { _ = CredentialHardener().setImmutableLock(atPath: file.path, locked: false) }
+        coordinator.toggleImmutableLock(for: file)
+        let locked = try await scan()
+        let lockedFile = try XCTUnwrap(locked.first { $0.id == file.id })
+        XCTAssertTrue(lockedFile.isImmutableLocked)
+        coordinator.toggleImmutableLock(for: lockedFile)
+        let folderID = try XCTUnwrap(coordinator.vaults.first { $0.name == "TestVault" }?.id)
+        coordinator.removeCustomVault(id: folderID)
+        let remaining = try await scan()
+        XCTAssertEqual(remaining.count, 1)
+        XCTAssertEqual(remaining.first?.isImmutableLocked, false)
+        XCTAssertNil(coordinator.credentialActionError)
+    }
+
     func testOwnerlessCustomVaultRejectsGlobalTrustAndAutomaticOwners() throws {
         let coordinator = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: tempRoot.appendingPathComponent("settings"),
                                                 autoStartMonitoring: false)
