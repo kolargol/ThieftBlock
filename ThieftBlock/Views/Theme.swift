@@ -90,6 +90,7 @@ public struct VerdictChip: View {
         case .held: return ("pause.circle.fill", TBTheme.warning)
         case .stopped: return ("xmark.circle", TBTheme.critical)
         case .watched: return ("eye", .secondary)
+        case .alertOnly: return ("exclamationmark.triangle.fill", TBTheme.warning)
         }
     }
 

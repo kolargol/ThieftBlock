@@ -91,7 +91,7 @@ public final class CredentialHardener: @unchecked Sendable {
         return path
     }
 
-    private func customTargets(vaults: [ProtectedVault], homeDirectory: String, excluding: Set<String>)
+    private func customTargets(vaults: [ProtectedVault], homeDirectory: String, excluding: Set<String>, recursive: Bool)
         -> [(id: String, label: String, path: String, isDirectory: Bool)] {
         var seen: Set<String> = []
         var targets: [(String, String, String, Bool)] = []
@@ -124,7 +124,7 @@ public final class CredentialHardener: @unchecked Sendable {
                     targets.append(("custom:" + path, label, path, directory))
                     return directory
                 }
-                guard visit(root) else { continue }
+                guard visit(root), recursive else { continue }
                 guard let entries = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [],
                     errorHandler: { url, error in
                         Self.logger.error("Cannot scan \(url.path, privacy: .private): \(error.localizedDescription, privacy: .private)")
@@ -135,7 +135,7 @@ public final class CredentialHardener: @unchecked Sendable {
                 }
                 for case let url as URL in entries {
                     if Task.isCancelled { return [] }
-                    if !visit(url) { entries.skipDescendants() }
+                    if !visit(url) && url.hasDirectoryPath { entries.skipDescendants() }
                 }
             }
         }
@@ -144,7 +144,8 @@ public final class CredentialHardener: @unchecked Sendable {
 
     public func auditShellCredentials(
         homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path,
-        vaults: [ProtectedVault] = []
+        vaults: [ProtectedVault] = [],
+        includeCustomDescendants: Bool = false
     ) -> [CredentialAuditItem] {
         let targets: [(id: String, label: String, relPath: String, isDirectory: Bool)] = [
             ("ssh.dir", "SSH Directory (~/.ssh)", ".ssh", true),
@@ -170,7 +171,8 @@ public final class CredentialHardener: @unchecked Sendable {
             (id: $0.id, label: $0.label, path: (homeDirectory as NSString).appendingPathComponent($0.relPath), isDirectory: $0.isDirectory)
         }
         let builtInPaths = Set(builtIns.map { Self.physicalPath($0.path) })
-        let custom = customTargets(vaults: vaults, homeDirectory: homeDirectory, excluding: builtInPaths)
+        let custom = customTargets(vaults: vaults, homeDirectory: homeDirectory, excluding: builtInPaths,
+                                   recursive: includeCustomDescendants)
         return (builtIns + custom).map { target in
             let fullPath = target.path
             var st = stat()

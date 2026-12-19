@@ -611,7 +611,7 @@ public final class ProtectionCoordinator: ObservableObject {
                         executablePath: actor.executablePath
                     )
                     intervention = InterventionOutcome(outcome)
-                case .allowed, .watched:
+                case .allowed, .watched, .alertOnly:
                     break
                 }
             } else if isKernelPreOpen {
@@ -663,7 +663,7 @@ public final class ProtectionCoordinator: ObservableObject {
             }
         }
 
-        if event.verdict == .held || event.verdict == .stopped {
+        if event.verdict.isThreat {
             // Avoid re-logging or re-alerting if this exact PID + vault is already awaiting user resolution
             if event.verdict == .held,
                pendingHeldEvents.contains(where: { $0.actor.pid == event.actor.pid && $0.vaultID == event.vaultID }) {
@@ -691,7 +691,7 @@ public final class ProtectionCoordinator: ObservableObject {
         accessLog.insert(event, at: 0)
         pruneAccessLog()
 
-        if event.verdict == .held || event.verdict == .stopped {
+        if event.verdict.isThreat {
             if event.isProcessCurrentlyHeld {
                 pendingHeldEvents.removeAll { $0.actor.pid == event.actor.pid && $0.vaultID == event.vaultID }
                 pendingHeldEvents.insert(event, at: 0)
@@ -1234,8 +1234,9 @@ public final class ProtectionCoordinator: ObservableObject {
     public func hardenAllShellCredentials() async -> Int {
         isHardeningCredentials = true
         defer { isHardeningCredentials = false }
-        let result = await Task.detached(priority: .userInitiated) { [hardener, homeDirectory, credentialAuditItems] in
-            let custom = hardener.hardenCustomCredentials(credentialAuditItems)
+        let result = await Task.detached(priority: .userInitiated) { [hardener, homeDirectory, vaults] in
+            let items = hardener.auditShellCredentials(homeDirectory: homeDirectory, vaults: vaults, includeCustomDescendants: true)
+            let custom = hardener.hardenCustomCredentials(items)
             return (count: custom.hardened + hardener.hardenPermissions(homeDirectory: homeDirectory), failed: custom.failed)
         }.value
         credentialActionError = result.failed == 0 ? nil : L10n.tr(

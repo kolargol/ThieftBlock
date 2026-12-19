@@ -222,7 +222,7 @@ public struct HardeningAndIdentityView: View {
                 }
 
                 Button {
-                    if coordinator.credentialAuditItems.contains(where: { $0.isCustom && !$0.isSecure }) {
+                    if coordinator.vaults.contains(where: { $0.category == .custom }) {
                         confirmHardening = true
                     } else {
                         hardenCredentials()
@@ -248,8 +248,8 @@ public struct HardeningAndIdentityView: View {
                         hardenCredentials()
                     }
                 } message: {
-                    Text(L10n.tr("This removes group and other access to the listed custom files and folders.",
-                                 "Usunie to dostęp grupy i innych użytkowników do wymienionych plików i katalogów sejfów.", lang: lang))
+                    Text(L10n.tr("This removes group and other access to custom vaults, including all nested files and folders, even hidden items not shown in this list.",
+                                 "Usunie to dostęp grupy i innych użytkowników do własnych sejfów oraz wszystkich plików i podkatalogów, także ukrytych i niewidocznych na liście.", lang: lang))
                 }
             }
 

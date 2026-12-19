@@ -5,27 +5,29 @@ public enum AccessVerdict: String, Codable, CaseIterable, Identifiable, Sendable
     case held = "held"
     case stopped = "stopped"
     case watched = "watched"
+    case alertOnly = "alertOnly"
 
     public var id: String { rawValue }
 
     public var isThreat: Bool {
         switch self {
-        case .held, .stopped: return true
+        case .held, .stopped, .alertOnly: return true
         case .allowed, .watched: return false
         }
     }
 
     public var badgeText: String {
-        rawValue
+        self == .alertOnly ? "alert only" : rawValue
     }
 
     public func localizedBadgeText(lang: ResolvedLanguage = L10n.current) -> String {
-        guard lang == .polish else { return rawValue }
+        guard lang == .polish else { return badgeText }
         switch self {
         case .allowed: return "dozwolono"
         case .held: return "wstrzymano"
         case .stopped: return "zablokowano"
         case .watched: return "nadzór"
+        case .alertOnly: return "tylko alert"
         }
     }
 }
@@ -166,8 +168,9 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
         self.targetSummary = targetSummary ?? Self.summarizeTarget(vaultName: vaultName, path: touchedPath)
         self.operation = detectionLayer == "VNode/libproc" && operation == "reads" ? "open file observed" : operation
         self.observedOnInitialScan = observedOnInitialScan
-        self.verdict = verdict
-        self.initialVerdict = verdict
+        let recordedVerdict: AccessVerdict = intervention == .alertOnly ? .alertOnly : verdict
+        self.verdict = recordedVerdict
+        self.initialVerdict = recordedVerdict
         self.threatKind = threatKind
         self.reason = reason
         self.detectionLayer = detectionLayer
@@ -314,7 +317,7 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
             "ThieftBlock Event Forensics",
             "────────────────────────────────────────",
             "Timestamp       : \(iso.string(from: timestamp))",
-            "Policy verdict  : \((initialVerdict ?? verdict).rawValue.uppercased())",
+            "Policy verdict  : \((initialVerdict ?? verdict).badgeText.uppercased())",
             "Outcome         : \(statusLabel(lang))",
             "Evidence        : \(evidenceLabel(lang))",
             "Headline        : \(alertHeadline)",

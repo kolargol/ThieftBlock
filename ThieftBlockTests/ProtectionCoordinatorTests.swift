@@ -175,6 +175,9 @@ final class ProtectionCoordinatorTests: XCTestCase {
         await Task.yield()
         let hint = try XCTUnwrap(coordinator.accessLog.first)
         XCTAssertEqual(hint.intervention, .alertOnly)
+        XCTAssertEqual(hint.verdict, .alertOnly)
+        XCTAssertEqual(hint.initialVerdict, .alertOnly)
+        XCTAssertTrue(hint.formattedForensicReport().contains("ALERT ONLY"))
         XCTAssertTrue(hint.formattedForensicReport().contains("reader unknown"))
         XCTAssertTrue(hint.localizedAlertHeadline(lang: .polish).contains("nieznany"))
         XCTAssertTrue(try XCTUnwrap(hint.singleEventJSONString()).contains("alertOnly"))
@@ -223,7 +226,7 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertNil(coordinator.canaryStatus, "The previous probe should no longer be pending")
     }
 
-    func testRecursiveCustomCredentialAuditHardeningAndLock() async throws {
+    func testCustomCredentialAuditShowsOnlyRootsButHardensRecursively() async throws {
         let fm = FileManager.default
         let root = tempRoot.appendingPathComponent("TestVault")
         let nested = root.appendingPathComponent("nested")
@@ -233,6 +236,7 @@ final class ProtectionCoordinatorTests: XCTestCase {
         try Data().write(to: secret)
         try Data().write(to: outside)
         try fm.createSymbolicLink(at: root.appendingPathComponent("alias"), withDestinationURL: outside)
+        XCTAssertEqual(chmod(root.path, 0o700), 0)
         XCTAssertEqual(chmod(nested.path, 0o755), 0)
         XCTAssertEqual(chmod(secret.path, 0o644), 0)
         XCTAssertEqual(chmod(outside.path, 0o644), 0)
@@ -246,18 +250,21 @@ final class ProtectionCoordinatorTests: XCTestCase {
             return coordinator.credentialAuditItems.filter(\.isCustom)
         }
         coordinator.addCustomVault(name: "TestVault", path: "~/TestVault", allowedExecutables: [])
-        coordinator.addCustomVault(name: "Single", path: secret.path, allowedExecutables: [])
         let before = try await scan()
-        XCTAssertEqual(before.count, 3)
-        XCTAssertEqual(before.first { $0.path.hasSuffix("/.secret") }?.posixPermissionsOctal, "0644")
-        XCTAssertEqual(before.first { $0.path.hasSuffix("/nested") }?.isSecure, false)
+        XCTAssertEqual(before.map(\.label), ["TestVault"])
+        XCTAssertEqual(before.first?.isSecure, true)
         _ = await coordinator.hardenAllShellCredentials()
+        var st = stat()
+        XCTAssertEqual(stat(nested.path, &st), 0)
+        XCTAssertEqual(st.st_mode & 0o777, 0o700)
+        XCTAssertEqual(stat(secret.path, &st), 0)
+        XCTAssertEqual(st.st_mode & 0o777, 0o600)
+        coordinator.addCustomVault(name: "Single", path: secret.path, allowedExecutables: [])
         let after = try await scan()
+        XCTAssertEqual(after.count, 2)
         XCTAssertTrue(after.allSatisfy(\.isSecure))
-        XCTAssertEqual(after.first { $0.path.hasSuffix("/nested") }?.posixPermissionsOctal, "0700")
         let file = try XCTUnwrap(after.first { $0.path.hasSuffix("/.secret") })
         XCTAssertEqual(file.posixPermissionsOctal, "0600")
-        var st = stat()
         XCTAssertEqual(stat(outside.path, &st), 0)
         XCTAssertEqual(st.st_mode & 0o777, 0o644)
         defer { _ = CredentialHardener().setImmutableLock(atPath: file.path, locked: false) }
@@ -321,6 +328,9 @@ final class ProtectionCoordinatorTests: XCTestCase {
         let coordinator = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: tempRoot.appendingPathComponent("settings"),
                                                 autoStartMonitoring: false)
         coordinator.addCustomVault(name: "TestVault", path: folder.path, allowedExecutables: [])
+        coordinator.globalMode = .strictStop
+        var alert: AccessEvent?
+        coordinator.onCriticalAlert = { alert = $0 }
         coordinator.startMonitoring()
         defer { coordinator.stopMonitoring() }
         for _ in 0..<40 where coordinator.monitorSnapshot().lastScan == nil {
@@ -337,6 +347,13 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertEqual(event.actor.pid, 0)
         XCTAssertEqual(event.intervention, .alertOnly)
         XCTAssertFalse(event.isProcessCurrentlyHeld)
+        XCTAssertEqual(alert?.verdict, .alertOnly)
+        XCTAssertTrue(coordinator.pendingHeldEvents.isEmpty)
+        let data = try XCTUnwrap(coordinator.exportAccessLogJSON())
+        let log = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [[String: Any]])
+        let entry = try XCTUnwrap(log.first { $0["id"] as? String == event.id.uuidString })
+        XCTAssertEqual(entry["initialVerdict"] as? String, "alertOnly")
+        XCTAssertEqual(entry["verdict"] as? String, "alertOnly")
     }
 
     func testWatcherReattachesAfterFileReplacement() async throws {

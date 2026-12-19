@@ -94,7 +94,8 @@ final class CredentialHardenerTests: XCTestCase {
         let vault = ProtectedVault(id: "custom.test", name: "Test", vendor: "", category: .custom,
                                    iconSymbol: "", accentHex: "", monitoredPaths: ["~/vault", "~/alias", "~/alias/shared"],
                                    ownerMatcher: OwnerMatcher())
-        let items = hardener.auditShellCredentials(homeDirectory: tempHome.path, vaults: [vault]).filter(\.isCustom)
+        let items = hardener.auditShellCredentials(homeDirectory: tempHome.path, vaults: [vault],
+                                                   includeCustomDescendants: true).filter(\.isCustom)
         XCTAssertEqual(items.count, 2)
         let link = try XCTUnwrap(items.first { $0.path.hasSuffix("/link") })
         XCTAssertFalse(link.isSecure)

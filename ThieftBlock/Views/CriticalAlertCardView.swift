@@ -26,7 +26,7 @@ public struct CriticalAlertCardView: View {
     }
 
     private var severityColor: Color {
-        event.verdict == .held ? TBTheme.warning : TBTheme.critical
+        event.verdict == .stopped ? TBTheme.critical : TBTheme.warning
     }
 
     private var severityLabel: String {
