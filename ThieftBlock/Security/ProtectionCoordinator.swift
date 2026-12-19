@@ -391,7 +391,15 @@ public final class ProtectionCoordinator: ObservableObject {
             }
             // The writable Data volume is not part of the sealed system volume.
             if executablePath.hasPrefix("/System/") && PolicyEngine.isAppleSystemBinaryPath(executablePath) {
-                return false
+                // Only pre-freeze a system app for an explicit, enforcing ownerless custom target.
+                guard executablePath.hasPrefix("/System/Applications/") else { return false }
+                return matchedVaultPaths.contains { path in
+                    guard let vault = engine.matchingVault(
+                        forPath: path, in: snap.vaults, homeDirectory: snap.homeDirectory,
+                        normalizedPrefixes: snap.normalizedPrefixes
+                    ) else { return false }
+                    return vault.isOwnerlessCustomVault && (vault.mode == .armedHold || vault.mode == .strictStop)
+                }
             }
 
             // Allow macOS Terminal's built-in session history manager (`/etc/zshrc_Apple_Terminal` & `/etc/bashrc_Apple_Terminal`)
@@ -619,7 +627,9 @@ public final class ProtectionCoordinator: ObservableObject {
                 operation: isHeuristicAtimeOnly ? "access time changed" : resolvedDecision.operation,
                 verdict: finalVerdict,
                 threatKind: resolvedDecision.threatKind,
-                reason: isHeuristicAtimeOnly
+                reason: isHeuristicAtimeOnly && actor.pid == 0
+                    ? L10n.tr("Access time changed. Reader unknown.", "Zmienił się czas dostępu. Nieznany czytelnik.")
+                    : isHeuristicAtimeOnly
                     ? L10n.tr("Access time changed. The displayed process is only a possible reader.",
                               "Zmienił się czas dostępu. Nie potwierdzono odczytu przez wskazany proces.")
                     : resolvedDecision.reason,

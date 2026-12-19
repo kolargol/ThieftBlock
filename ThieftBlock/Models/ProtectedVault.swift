@@ -117,6 +117,11 @@ public struct ProtectedVault: Codable, Identifiable, Equatable, Sendable {
     /// Keychain service labels associated with this vault (e.g., "Chrome Safe Storage").
     public var keychainServiceLabels: [String]
 
+    var isOwnerlessCustomVault: Bool {
+        category == .custom && ownerMatcher.allowedExecutableNames.isEmpty
+            && ownerMatcher.allowedBundleIDPrefixes.isEmpty && ownerMatcher.allowedAppleProcessNames.isEmpty
+    }
+
     public init(
         id: String,
         name: String,

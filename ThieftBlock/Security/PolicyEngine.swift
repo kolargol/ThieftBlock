@@ -49,30 +49,33 @@ public final class PolicyEngine: @unchecked Sendable {
     ) -> ProtectedVault? {
         let normalized = Self.normalizePath(rawPath, homeDirectory: homeDirectory)
         guard !normalized.isEmpty else { return nil }
-        if Self.isNonSecretRuntimeCachePath(normalized) {
-            return nil
-        }
+        let isRuntimeCache = Self.isNonSecretRuntimeCachePath(normalized)
 
         // Map active `SSH_AUTH_SOCK` UNIX domain sockets (`launchd` ssh-agent, `/tmp/ssh-*/agent.*`,
         // `gpg-agent --enable-ssh` `S.gpg-agent.ssh`, 1Password `agent.sock`, Secretive `socket.ssh`) directly to `shell.ssh`
         // so legitimate SSH clients (`ssh`, `ssh-add`, `scp`, `sftp`, `git`) are audited as authorized owners while
         // unauthorized processes connecting to `SSH_AUTH_SOCK` are caught as `.sshAgentAbuse`.
-        if ProcessInspector.isSSHAgentSocketPath(normalized, homeDirectory: homeDirectory),
-           let sshVault = vaults.first(where: { $0.id == "shell.ssh" && $0.mode != .disabled }) {
-            return sshVault
-        }
+        let isAgentSocket = ProcessInspector.isSSHAgentSocketPath(normalized, homeDirectory: homeDirectory)
 
-        // Prefer most specific path match (longest prefix), with canary traps prioritized.
-        var bestMatch: (vault: ProtectedVault, length: Int)?
+        // Explicit ownerless protection overrides overlapping catalog owners, but not canaries.
+        var bestMatch: (vault: ProtectedVault, score: (Int, Int))?
 
         for (index, vault) in vaults.enumerated() where vault.mode != .disabled {
+            if isRuntimeCache && vault.category != .custom { continue }
+            if isAgentSocket && vault.id == "shell.ssh" {
+                if bestMatch == nil || bestMatch!.score.0 < 1 {
+                    bestMatch = (vault, (1, 0))
+                }
+                continue
+            }
             let prefixes = normalizedPrefixes?[index] ?? vault.resolvedPaths(homeDirectory: homeDirectory).map {
                 Self.normalizePath($0, homeDirectory: homeDirectory)
             }
             for normCandidate in prefixes {
                 if Self.pathMatchesVaultPrefix(normalized, vaultPrefix: normCandidate) {
-                    let score = normCandidate.count + (vault.category == .canaryTrap ? 10_000 : 0)
-                    if bestMatch == nil || score > bestMatch!.length {
+                    let priority = vault.category == .canaryTrap ? 3 : (vault.isOwnerlessCustomVault ? 2 : 0)
+                    let score = (priority, normCandidate.count)
+                    if bestMatch == nil || score > bestMatch!.score {
                         bestMatch = (vault, score)
                     }
                 }
@@ -138,7 +141,7 @@ public final class PolicyEngine: @unchecked Sendable {
         guard effectiveMode != .disabled else { return nil }
 
         // 0. Verified ThieftBlock self-handoff during in-place update restart (strictly pinned to Apple Developer ID Team 74K56878JF, zero injection flags)
-        if actor.suspiciousFlags.isEmpty,
+        if !vault.isOwnerlessCustomVault, actor.suspiciousFlags.isEmpty,
            actor.codeSignature.isValid,
            !actor.codeSignature.isAdHoc,
            actor.codeSignature.teamID == AutoUpdateSecurityPolicy.expectedTeamID,
@@ -160,7 +163,9 @@ public final class PolicyEngine: @unchecked Sendable {
                 matchedRuleID: denyRule.id
             )
         }
-        if let allowRule = matchingRules.first(where: { $0.action == .allow }) {
+        if let allowRule = matchingRules.first(where: {
+            $0.action == .allow && (!vault.isOwnerlessCustomVault || $0.vaultID == vault.id)
+        }) {
             return PolicyDecision(
                 vault: vault,
                 touchedPath: touchedPath,
@@ -1275,7 +1280,7 @@ public final class PolicyEngine: @unchecked Sendable {
         }
 
         // 3f. Core macOS launchd-managed OS indexers, preference daemons (`cfprefsd` on `Library/Preferences`) & system file daemons
-        if Self.isVerifiedMacOSSystemFileDaemon(actor, touchedPath: touchedPath) {
+        if !vault.isOwnerlessCustomVault && Self.isVerifiedMacOSSystemFileDaemon(actor, touchedPath: touchedPath) {
             return .authorizedOwner("Verified macOS system service (\(actor.processName)) indexing/scanning metadata.")
         }
 

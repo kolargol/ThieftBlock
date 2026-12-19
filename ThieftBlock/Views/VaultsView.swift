@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 public struct VaultsView: View {
@@ -6,8 +7,8 @@ public struct VaultsView: View {
     @State private var searchText = ""
     @State private var showingAddCustomSheet = false
     @State private var customName = ""
-    @State private var customPath = "~/Projects/.env"
-    @State private var customOwners = "node, python3"
+    @State private var customPath = ""
+    @State private var customOwners = ""
 
     public init(coordinator: ProtectionCoordinator) {
         self.coordinator = coordinator
@@ -91,7 +92,11 @@ public struct VaultsView: View {
             .tbGlassCard(cornerRadius: 14)
         }
         .padding(24)
-        .sheet(isPresented: $showingAddCustomSheet) {
+        .sheet(isPresented: $showingAddCustomSheet, onDismiss: {
+            customName = ""
+            customPath = ""
+            customOwners = ""
+        }) {
             addCustomVaultSheet
         }
     }
@@ -300,8 +305,20 @@ public struct VaultsView: View {
                 Text(L10n.tr("PATH (SUPPORTS ~/ EXPANSION)", "ŚCIEŻKA (OBSŁUGUJE ROZWINIĘCIE ~/)", lang: lang))
                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                     .foregroundStyle(TBTheme.textMuted)
-                TextField(L10n.tr("e.g. ~/Work/myapp/.env", "np. ~/Work/aplikacja/.env", lang: lang), text: $customPath)
-                    .textFieldStyle(.roundedBorder)
+                HStack {
+                    TextField(L10n.tr("e.g. ~/Work/myapp/.env", "np. ~/Work/aplikacja/.env", lang: lang), text: $customPath)
+                        .textFieldStyle(.roundedBorder)
+                    Button(L10n.tr("Browse…", "Wybierz…", lang: lang)) {
+                        let panel = NSOpenPanel()
+                        panel.canChooseFiles = true
+                        panel.canChooseDirectories = true
+                        panel.allowsMultipleSelection = false
+                        panel.showsHiddenFiles = true
+                        if panel.runModal() == .OK, let url = panel.url {
+                            customPath = url.path
+                        }
+                    }
+                }
             }
 
             VStack(alignment: .leading, spacing: 6) {
@@ -326,7 +343,6 @@ public struct VaultsView: View {
                 Button(L10n.tr("Add Protected Secret", "Dodaj chroniony sekret", lang: lang)) {
                     let owners = customOwners.components(separatedBy: ",")
                     coordinator.addCustomVault(name: customName, path: customPath, allowedExecutables: owners)
-                    customName = ""
                     showingAddCustomSheet = false
                 }
                 .buttonStyle(.borderedProminent)

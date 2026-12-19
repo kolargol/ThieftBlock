@@ -223,6 +223,71 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertNil(coordinator.canaryStatus, "The previous probe should no longer be pending")
     }
 
+    func testOwnerlessCustomVaultRejectsGlobalTrustAndAutomaticOwners() throws {
+        let coordinator = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: tempRoot.appendingPathComponent("settings"),
+                                                autoStartMonitoring: false)
+        coordinator.addCustomVault(name: "TestVault", path: "~/TestVault", allowedExecutables: [" ", ""])
+        let vault = try XCTUnwrap(coordinator.vaults.first { $0.name == "TestVault" })
+        let path = tempRoot.appendingPathComponent("TestVault/secrets.txt").path
+        let editor = ProcessInfoRecord(pid: 999_997, executablePath: "/System/Applications/TextEdit.app/Contents/MacOS/TextEdit",
+                                       processName: "TextEdit", codeSignature: .init(isSigned: true, isValid: true,
+                                                                                   isApplePlatformBinary: true, bundleID: "com.apple.TextEdit"))
+        var rule = TrustRule(executablePath: editor.executablePath, processName: editor.processName, action: .allow)
+        coordinator.trustRules = [rule]
+        let freeze = coordinator.makePreExecFreezeCallback()
+        XCTAssertTrue(freeze(editor.pid, editor.executablePath, editor.processName, ["TextEdit", path], [path]))
+        XCTAssertFalse(freeze(editor.pid, editor.executablePath, editor.processName, ["TextEdit"], []))
+        func evaluate(_ actor: ProcessInfoRecord, mode: VaultProtectionMode) -> PolicyDecision? {
+            PolicyEngine().evaluateFileAccess(actor: actor, touchedPath: path, vaults: coordinator.vaults,
+                                              rules: [rule], globalMode: mode, homeDirectory: tempRoot.path)
+        }
+        XCTAssertEqual(evaluate(editor, mode: .armedHold)?.verdict, .held)
+        XCTAssertEqual(evaluate(editor, mode: .strictStop)?.verdict, .stopped)
+        XCTAssertEqual(evaluate(editor, mode: .watchOnly)?.verdict, .watched)
+        var service = editor
+        service.ppid = 1
+        service.processName = "syspolicyd"
+        service.executablePath = "/usr/libexec/syspolicyd"
+        service.codeSignature.bundleID = "com.apple.syspolicyd"
+        XCTAssertEqual(evaluate(service, mode: .armedHold)?.verdict, .held)
+        coordinator.addCustomVault(name: "SSH override", path: "~/.ssh", allowedExecutables: [])
+        let ssh = ProcessInfoRecord(pid: 999_998, executablePath: "/usr/bin/ssh", processName: "ssh")
+        let decision = PolicyEngine().evaluateFileAccess(
+            actor: ssh, touchedPath: "~/.ssh/id_ed25519", vaults: coordinator.vaults,
+            rules: [], homeDirectory: tempRoot.path
+        )
+        XCTAssertEqual(decision?.vault.name, "SSH override")
+        XCTAssertEqual(decision?.verdict, .held)
+        rule.vaultID = vault.id
+        XCTAssertEqual(evaluate(editor, mode: .armedHold)?.verdict, .allowed)
+    }
+
+    func testCustomFolderAtimeChangeLogsUnknownReader() async throws {
+        let folder = tempRoot.appendingPathComponent("TestVault")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let file = folder.appendingPathComponent("secrets.txt")
+        try Data().write(to: file)
+        let coordinator = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: tempRoot.appendingPathComponent("settings"),
+                                                autoStartMonitoring: false)
+        coordinator.addCustomVault(name: "TestVault", path: folder.path, allowedExecutables: [])
+        coordinator.startMonitoring()
+        defer { coordinator.stopMonitoring() }
+        for _ in 0..<40 where coordinator.monitorSnapshot().lastScan == nil {
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        XCTAssertNotNil(coordinator.monitorSnapshot().lastScan)
+        var times = [timeval(tv_sec: time(nil) + 5, tv_usec: 0), timeval(tv_sec: time(nil), tv_usec: 0)]
+        XCTAssertEqual(utimes(file.path, &times), 0)
+        for _ in 0..<40 where !coordinator.accessLog.contains(where: { $0.readerUnconfirmed }) {
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        let event = try XCTUnwrap(coordinator.accessLog.first { $0.readerUnconfirmed })
+        XCTAssertEqual(event.touchedPath, PolicyEngine.normalizePath(file.path, homeDirectory: tempRoot.path))
+        XCTAssertEqual(event.actor.pid, 0)
+        XCTAssertEqual(event.intervention, .alertOnly)
+        XCTAssertFalse(event.isProcessCurrentlyHeld)
+    }
+
     func testWatcherReattachesAfterFileReplacement() async throws {
         let file = tempRoot.appendingPathComponent("test-vault")
         try Data().write(to: file)

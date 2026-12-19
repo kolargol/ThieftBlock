@@ -61,6 +61,7 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
 
     // APFS nanosecond access-time tracking for discrete shell/canary/custom secret files
     private var trackedAtimeFiles: [String] = []
+    private var customAtimeFiles: Set<String> = []
     private var lastObservedAtimeNS: [String: Int64] = [:]
     private var recentlyHandledPaths: [String: Date] = [:]
     private var recentExecRing: [RecentExecEntry] = []
@@ -187,6 +188,7 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         recentlyHandledPaths.removeAll()
         lastObservedAtimeNS.removeAll()
         trackedAtimeFiles.removeAll()
+        customAtimeFiles.removeAll()
         stateLock.unlock()
 
         atimeTimer?.cancel()
@@ -554,6 +556,7 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
     private func updateVaultConfigLocked(vaults: [ProtectedVault], homeDirectory: String) {
         var prefixes: [String] = []
         var discreteFiles: [String] = []
+        customAtimeFiles.removeAll()
         let fm = FileManager.default
         let realUserHome = PolicyEngine.normalizePath(fm.homeDirectoryForCurrentUser.path, homeDirectory: "/")
         let normalizedActiveHome = PolicyEngine.normalizePath(homeDirectory, homeDirectory: "/")
@@ -581,19 +584,23 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
 
                 var isDir: ObjCBool = false
                 guard fm.fileExists(atPath: norm, isDirectory: &isDir) else { continue }
-                if !isDir.boolValue {
-                    if Self.isTrackableSecretFile(norm) {
-                        discreteFiles.append(norm)
+                func trackFile(_ path: String) {
+                    if vault.category == .custom {
+                        customAtimeFiles.insert(path)
+                    } else if !Self.isTrackableSecretFile(path) {
+                        return
                     }
+                    discreteFiles.append(path)
+                }
+                if !isDir.boolValue {
+                    trackFile(norm)
                 } else if let children = try? fm.contentsOfDirectory(atPath: norm) {
                     for child in children.prefix(64) {
                         let full = (norm as NSString).appendingPathComponent(child)
                         var childDir: ObjCBool = false
                         guard fm.fileExists(atPath: full, isDirectory: &childDir) else { continue }
                         if !childDir.boolValue {
-                            if Self.isTrackableSecretFile(full) {
-                                discreteFiles.append(full)
-                            }
+                            trackFile(full)
                         } else if !child.hasSuffix("_sessions"),
                                   let grandchildren = try? fm.contentsOfDirectory(atPath: full) {
                             // Also track 1-level nested secret directories such as `~/.gnupg/private-keys-v1.d/*.key`
@@ -601,9 +608,8 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
                                 let grandFull = (full as NSString).appendingPathComponent(grand)
                                 var grandDir: ObjCBool = false
                                 if fm.fileExists(atPath: grandFull, isDirectory: &grandDir),
-                                   !grandDir.boolValue,
-                                   Self.isTrackableSecretFile(grandFull) {
-                                    discreteFiles.append(grandFull)
+                                   !grandDir.boolValue {
+                                    trackFile(grandFull)
                                 }
                             }
                         }
@@ -659,6 +665,12 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
                 continue
             }
             recentlyHandledPaths[file] = now
+            // A GUI reader may have been running for hours. A recent shell is not evidence of its identity.
+            if customAtimeFiles.contains(file) {
+                stateLock.unlock()
+                onAtimeSecretRead(ProcessInfoRecord(pid: 0, executablePath: "", processName: "Unknown reader"), file)
+                continue
+            }
             let candidates = recentExecRing.filter { now.timeIntervalSince($0.timestamp) <= 2.0 }
             stateLock.unlock()
 
