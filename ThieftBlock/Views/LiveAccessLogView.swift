@@ -410,20 +410,32 @@ public struct LiveAccessLogView: View {
 
     private func markerRow(_ marker: ActivityMarker) -> some View {
         let lang = l10n.activeLanguage
+        let isModeChange = marker.kind == .modeChanged
+        let tint = Color(nsColor: isModeChange ? .systemTeal : .systemIndigo)
         return HStack(spacing: 12) {
             Text(marker.timestamp.formatted(date: .abbreviated, time: .standard))
                 .font(.system(size: 10.5, design: .monospaced))
                 .foregroundStyle(TBTheme.textMuted)
-            Label(marker.title(lang: lang), systemImage: marker.kind == .modeChanged ? "shield" : "arrow.clockwise")
-                .font(.system(size: 11.5, weight: .semibold))
-                .foregroundStyle(TBTheme.accent)
+            Label {
+                Text(marker.title(lang: lang))
+                    .foregroundStyle(TBTheme.textPrimary)
+            } icon: {
+                Image(systemName: isModeChange ? "shield.lefthalf.filled" : "arrow.clockwise.circle.fill")
+                    .foregroundStyle(tint)
+            }
+            .font(.system(size: 12, weight: .bold))
             Text(marker.modeDescription(lang: lang))
                 .font(.system(size: 11.5))
                 .foregroundStyle(TBTheme.textSecondary)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 16)
-        .padding(.vertical, 8)
+        .padding(.vertical, 10)
+        .background(tint.opacity(0.13))
+        .overlay(alignment: .leading) {
+            Rectangle().fill(tint).frame(width: 3)
+        }
+        .accessibilityElement(children: .combine)
     }
 
     private func eventRow<Content: View>(_ event: AccessEvent, isSelected: Bool, background: Color,
