@@ -91,7 +91,7 @@ public enum ThreatKind: String, Codable, CaseIterable, Sendable {
 }
 
 public enum InterventionOutcome: String, Codable, Sendable {
-    case alertOnly, stopSent, suspended, killSent, exited, recycled, failed, resumeSent, openDenied
+    case alertOnly, stopSent, suspended, killSent, exited, recycled, failed, resumeSent, openDenied, previousSession
 
     init(_ outcome: InterceptOutcome) {
         switch outcome {
@@ -115,6 +115,7 @@ public enum InterventionOutcome: String, Codable, Sendable {
         case .recycled: return L10n.tr("PID reused", "PID zmieniony", lang: lang)
         case .failed: return L10n.tr("Action failed", "Błąd działania", lang: lang)
         case .openDenied: return L10n.tr("Open denied", "Odmowa otwarcia", lang: lang)
+        case .previousSession: return L10n.tr("Hold from a previous session", "Wstrzymanie z poprzedniej sesji", lang: lang)
         }
     }
 }
@@ -468,9 +469,44 @@ public struct AllowedAccessGroup: Identifiable, Equatable, Sendable {
     }
 }
 
+public struct ActivityMarker: Identifiable, Codable, Equatable, Sendable {
+    public enum Kind: String, Codable, Sendable {
+        case started, restarted, modeChanged
+    }
+
+    public let id: UUID
+    public let timestamp: Date
+    public let kind: Kind
+    public let mode: VaultProtectionMode
+    public let previousMode: VaultProtectionMode?
+
+    init(_ kind: Kind, mode: VaultProtectionMode, previousMode: VaultProtectionMode? = nil, timestamp: Date = Date()) {
+        self.id = UUID()
+        self.timestamp = timestamp
+        self.kind = kind
+        self.mode = mode
+        self.previousMode = previousMode
+    }
+
+    func title(lang: ResolvedLanguage) -> String {
+        switch kind {
+        case .started: L10n.tr("App started", "Uruchomiono aplikację", lang: lang)
+        case .restarted: L10n.tr("App restarted", "Ponownie uruchomiono aplikację", lang: lang)
+        case .modeChanged: L10n.tr("Protection mode changed", "Zmieniono tryb ochrony", lang: lang)
+        }
+    }
+
+    func modeDescription(lang: ResolvedLanguage) -> String {
+        let current = mode.localizedTitle(lang: lang)
+        guard let previousMode else { return current }
+        return "\(previousMode.localizedTitle(lang: lang)) → \(current)"
+    }
+}
+
 public enum AccessLogDisplayItem: Identifiable, Equatable, Sendable {
     case single(AccessEvent)
     case allowedFolder(AllowedAccessGroup)
+    case marker(ActivityMarker)
 
     public var id: String {
         switch self {
@@ -478,20 +514,48 @@ public enum AccessLogDisplayItem: Identifiable, Equatable, Sendable {
             return "event-\(event.id.uuidString)"
         case .allowedFolder(let group):
             return "folder-\(group.id)"
+        case .marker(let marker):
+            return "marker-\(marker.id.uuidString)"
         }
     }
 
-    public var representativeEvent: AccessEvent {
+    public var representativeEvent: AccessEvent? {
         switch self {
         case .single(let event):
             return event
         case .allowedFolder(let group):
             return group.latestEvent
+        case .marker:
+            return nil
         }
     }
 }
 
 public enum AccessLogGrouping {
+    static func timeline(events: [AccessEvent], markers: [ActivityMarker], groupByApp: Bool) -> [AccessLogDisplayItem] {
+        func items(in span: ArraySlice<AccessEvent>) -> [AccessLogDisplayItem] {
+            groupByApp ? group(events: Array(span)) : span.map { .single($0) }
+        }
+
+        guard !markers.isEmpty else {
+            return groupByApp ? group(events: events) : events.map { .single($0) }
+        }
+
+        var result: [AccessLogDisplayItem] = []
+        var start = events.startIndex
+        for marker in markers {
+            var end = start
+            while end < events.endIndex && events[end].timestamp > marker.timestamp {
+                end += 1
+            }
+            if end > start { result.append(contentsOf: items(in: events[start..<end])) }
+            result.append(.marker(marker))
+            start = end
+        }
+        if start < events.endIndex { result.append(contentsOf: items(in: events[start...])) }
+        return result
+    }
+
     /// The log is newest first. Skip repeats before applying the popover's five-row limit.
     static func recentActivity(events: [AccessEvent]) -> [AccessEvent] {
         struct Key: Hashable {

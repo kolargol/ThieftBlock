@@ -101,6 +101,9 @@ public final class ProtectionCoordinator: ObservableObject {
         didSet {
             syncSnapshot()
             persistConfiguration()
+            if activitySessionStarted, oldValue != globalMode {
+                recordActivityMarker(ActivityMarker(.modeChanged, mode: globalMode, previousMode: oldValue))
+            }
         }
     }
     @Published public var vaults: [ProtectedVault] {
@@ -158,7 +161,13 @@ public final class ProtectionCoordinator: ObservableObject {
     @Published public private(set) var isRestartingForVerifiedUpdate: Bool = false
     @Published public private(set) var launchAtLoginEnabled: Bool = false
     @Published public private(set) var launchAtLoginStatusNote: String = ""
-    @Published public private(set) var accessLog: [AccessEvent] = []
+    @Published public private(set) var accessLog: [AccessEvent] = [] {
+        didSet { scheduleActivityHistorySave() }
+    }
+    @Published private(set) var activityMarkers: [ActivityMarker] = [] {
+        didSet { scheduleActivityHistorySave() }
+    }
+    @Published private(set) var activityHistoryError: String?
     @Published public private(set) var pendingHeldEvents: [AccessEvent] = []
     @Published public private(set) var identityReports: [AppIdentityReport] = []
     @Published public private(set) var credentialAuditItems: [CredentialAuditItem] = []
@@ -197,6 +206,12 @@ public final class ProtectionCoordinator: ObservableObject {
     private var appActiveObserver: NSObjectProtocol?
     private var isUpdateCheckInFlight: Bool = false
     private let allowBackgroundUpdateSchedule: Bool
+    private var activitySessionStarted = false
+    private var historyStore: ActivityHistoryStore?
+    private var historyNeedsClear = false
+    private var historySaveTask: Task<Void, Never>?
+    private var historySaveGeneration = 0
+    private var restoredEventIDs: Set<UUID> = []
 
     private struct PersistedConfig: Codable {
         var globalMode: VaultProtectionMode
@@ -253,6 +268,7 @@ public final class ProtectionCoordinator: ObservableObject {
 
         loadConfigurationIfPresent()
         LocalizationManager.shared.setPreference(self.appLanguage)
+        restoreActivityHistory()
         if autoStartManager.refreshExecutablePathIfNeeded(homeDirectory: homeDirectory),
            !persistenceBaselineHashes.isEmpty {
             let plistPath = autoStartManager.launchAgentPlistURL(homeDirectory: homeDirectory).path
@@ -673,7 +689,8 @@ public final class ProtectionCoordinator: ObservableObject {
             // Deduplicate overlapping multi-layer detections for the exact same allowed PID & vault within 3s
             // (e.g. `ssh` audited at CLI Guard exec and simultaneously connecting to `SSH_AUTH_SOCK`).
             let isDuplicateAllowed = accessLog.prefix(16).contains { existing in
-                existing.verdict == .allowed
+                !restoredEventIDs.contains(existing.id)
+                    && existing.verdict == .allowed
                     && existing.resolutionNote == nil
                     && existing.observedOnInitialScan == event.observedOnInitialScan
                     && existing.actor.pid == event.actor.pid
@@ -765,7 +782,7 @@ public final class ProtectionCoordinator: ObservableObject {
         guard let lookup = KeychainLookupScope(event.actor) else { return 0 }
         let cutoff = now.addingTimeInterval(-60)
         return accessLog.reduce(into: 0) { count, entry in
-            guard entry.timestamp > cutoff, entry.timestamp <= now,
+            guard !restoredEventIDs.contains(entry.id), entry.timestamp > cutoff, entry.timestamp <= now,
                   entry.vaultID == event.vaultID, entry.detectionLayer == "CLI Guard",
                   entry.actor.ppid == event.actor.ppid, KeychainLookupScope(entry.actor) == lookup else { return }
             count += 1
@@ -1082,15 +1099,21 @@ public final class ProtectionCoordinator: ObservableObject {
     public func clearAccessLog() {
         snapshotBox.clearOwnerLogCooldown()
         accessLog.removeAll { !$0.isProcessCurrentlyHeld }
+        activityMarkers.removeAll()
+        historyNeedsClear = false
+        flushActivityHistory()
     }
 
     /// Enforces Activity Log retention: keeps events for at most 3 days (`maxAccessLogAgeSeconds`)
     /// and caps total stored events at `maxAccessLogEvents`, overwriting/evicting oldest resolved entries
     /// while never dropping an active currently-held (`isProcessCurrentlyHeld == true`) process prompt.
     public func pruneAccessLog(now: Date = Date()) {
-        guard !accessLog.isEmpty else { return }
         let cutoff = now.addingTimeInterval(-Self.maxAccessLogAgeSeconds)
         let cap = max(10, maxAccessLogEvents)
+        if activityMarkers.count > cap || activityMarkers.last.map({ $0.timestamp < cutoff }) == true {
+            activityMarkers = Array(activityMarkers.prefix(cap).prefix { $0.timestamp >= cutoff })
+        }
+        guard !accessLog.isEmpty else { return }
 
         let hasExpiredByAge = accessLog.contains { !$0.isProcessCurrentlyHeld && $0.timestamp < cutoff }
         let exceedsCountCap = accessLog.count > cap
@@ -1115,6 +1138,97 @@ public final class ProtectionCoordinator: ObservableObject {
         if updated.count != accessLog.count {
             accessLog = updated
         }
+    }
+
+    private func restoreActivityHistory() {
+        var launchKind = ActivityMarker.Kind.started
+        if let configurationKey {
+            let url = configFileURL.deletingLastPathComponent().appendingPathComponent("activity-history.enc")
+            let store = ActivityHistoryStore(url: url, configurationKey: configurationKey)
+            historyStore = store
+            do {
+                if let history = try store.load() {
+                    launchKind = .restarted
+                    accessLog = history.events.map { event in
+                        guard event.isProcessCurrentlyHeld else { return event }
+                        var historical = event
+                        historical.isProcessCurrentlyHeld = false
+                        historical.intervention = .previousSession
+                        return historical
+                    }
+                    activityMarkers = history.markers
+                    pruneAccessLog()
+                    restoredEventIDs = Set(accessLog.map(\.id))
+                }
+            } catch {
+                historyNeedsClear = true
+                reportActivityHistoryError(L10n.tr(
+                    "Cannot read Activity history. Clear Activity to start a new history: ",
+                    "Nie można odczytać historii aktywności. Wyczyść aktywność, aby rozpocząć nową historię: "
+                ) + error.localizedDescription)
+            }
+        } else {
+            reportActivityHistoryError(L10n.tr(
+                "Activity history cannot be saved because its encryption key is unavailable.",
+                "Nie można zapisać historii aktywności, ponieważ klucz szyfrowania jest niedostępny."
+            ))
+        }
+        activitySessionStarted = true
+        recordActivityMarker(ActivityMarker(launchKind, mode: globalMode))
+    }
+
+    private func recordActivityMarker(_ marker: ActivityMarker) {
+        let index = activityMarkers.firstIndex { $0.timestamp <= marker.timestamp } ?? activityMarkers.endIndex
+        activityMarkers.insert(marker, at: index)
+        pruneAccessLog()
+    }
+
+    private var activityHistorySnapshot: ActivityHistory {
+        ActivityHistory(events: accessLog, markers: activityMarkers)
+    }
+
+    private func scheduleActivityHistorySave() {
+        guard activitySessionStarted, let historyStore, !historyNeedsClear,
+              !isRestartingForVerifiedUpdate, historySaveTask == nil else { return }
+        historySaveTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.historySaveTask = nil
+            self.historySaveGeneration += 1
+            let generation = self.historySaveGeneration
+            historyStore.save(self.activityHistorySnapshot) { [weak self] result in
+                Task { @MainActor in
+                    guard let self, self.historySaveGeneration == generation else { return }
+                    switch result {
+                    case .success: self.activityHistoryError = nil
+                    case .failure(let error): self.reportActivityHistoryWriteError(error)
+                    }
+                }
+            }
+        }
+    }
+
+    func flushActivityHistory() {
+        guard let historyStore, !historyNeedsClear else { return }
+        historySaveTask?.cancel()
+        historySaveTask = nil
+        historySaveGeneration += 1
+        do {
+            try historyStore.flush(activityHistorySnapshot)
+            activityHistoryError = nil
+        } catch {
+            reportActivityHistoryWriteError(error)
+        }
+    }
+
+    private func reportActivityHistoryWriteError(_ error: Error) {
+        reportActivityHistoryError(L10n.tr("Cannot save Activity history: ", "Nie można zapisać historii aktywności: ")
+                                   + error.localizedDescription)
+    }
+
+    private func reportActivityHistoryError(_ message: String) {
+        activityHistoryError = message
+        NSLog("%@", message)
     }
 
     private func configureLogRetentionMaintenance() {
@@ -1341,7 +1455,9 @@ public final class ProtectionCoordinator: ObservableObject {
                 if probe.isRunning && kill(pid, SIGKILL) != 0 && errno != ESRCH {
                     self.selfTestProcesses[pid] = probe
                     self.canaryStatus = L10n.tr("Cannot stop the self-test process.", "Nie można zakończyć procesu autotestu.")
-                } else if !self.accessLog.contains(where: { $0.actor.pid == pid && $0.intervention == .killSent }) {
+                } else if !self.accessLog.contains(where: {
+                    !self.restoredEventIDs.contains($0.id) && $0.actor.pid == pid && $0.intervention == .killSent
+                }) {
                     self.canaryStatus = L10n.tr("Self-test: no intervention observed within 5 seconds.",
                                                 "Autotest: nie wykryto interwencji w ciągu 5 sekund.")
                 } else {
@@ -1708,6 +1824,8 @@ public final class ProtectionCoordinator: ObservableObject {
                     guard let self else { return }
                     self.isRestartingForVerifiedUpdate = true
                     self.stopMonitoring()
+                    // The replacement can open the archive before this process terminates.
+                    self.flushActivityHistory()
                 },
                 relaunchHandler: relaunchHandler,
                 triggerCleanTermination: { [weak self] in
@@ -1723,6 +1841,7 @@ public final class ProtectionCoordinator: ObservableObject {
             )
         } catch {
             self.isRestartingForVerifiedUpdate = false
+            self.scheduleActivityHistorySave()
             if self.allowBackgroundUpdateSchedule {
                 if wasMonitoringBeforeInstall { self.startMonitoring() }
                 self.configurePeriodicAutoUpdateTimer()

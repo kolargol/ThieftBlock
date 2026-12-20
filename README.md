@@ -32,7 +32,9 @@ In **Activity**, select the event to review the evidence. **Allow Once & Resume*
 
 ![Activity grouped by app, with a held command selected and its decision options visible](docs/assets/activity-log.png)
 
-Activity keeps the newest recorded events for up to three days, subject to the **Activity limit** in Settings. Pending decisions stay available until resolved. The stored event count includes records in collapsed groups and records hidden by filters. Expand a group to scroll through all its entries, or turn off **Group by app** to see an ungrouped feed. Activity is an in-memory log, not a record of every file read.
+Activity keeps the newest recorded events for up to three days, subject to the **Activity limit** in Settings. History is encrypted locally and restored when the app restarts. The timeline marks app launches and global protection mode changes. Pending decisions stay available during the current session; after a restart they are shown only as historical records. **Clear** removes saved history except for any currently held decisions.
+
+The stored event count includes records in collapsed groups and records hidden by filters. Expand a group to scroll through all its entries, or turn off **Group by app** to see an ungrouped feed. Activity is not a record of every file read.
 
 ## Build and test
 

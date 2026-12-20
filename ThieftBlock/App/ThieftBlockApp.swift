@@ -64,6 +64,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
     public func applicationWillTerminate(_ notification: Notification) {
         coordinator?.stopMonitoring()
+        if coordinator?.isRestartingForVerifiedUpdate == false {
+            coordinator?.flushActivityHistory()
+        }
     }
 
     public func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {

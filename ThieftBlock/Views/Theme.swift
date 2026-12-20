@@ -81,7 +81,7 @@ public struct VerdictChip: View {
         switch intervention {
         case .failed: return ("exclamationmark.triangle.fill", TBTheme.critical)
         case .killSent, .openDenied: return ("xmark.circle.fill", TBTheme.critical)
-        case .exited, .recycled: return ("minus.circle", .secondary)
+        case .exited, .recycled, .previousSession: return ("minus.circle", .secondary)
         case .alertOnly: return ("exclamationmark.triangle.fill", TBTheme.warning)
         default: break
         }

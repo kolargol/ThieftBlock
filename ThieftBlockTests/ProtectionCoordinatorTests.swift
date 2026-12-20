@@ -1260,6 +1260,80 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertEqual(reloaded.maxAccessLogEvents, 1000)
     }
 
+    func testActivityHistoryRestoresEventsAndModeMarkersWithoutRestoringActiveHolds() throws {
+        let storage = tempRoot.appendingPathComponent("activity-history")
+        let first = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: storage, autoStartMonitoring: false)
+        let actor = ProcessInfoRecord(pid: 700_001, executablePath: "/usr/bin/ssh", processName: "ssh")
+        let event = AccessEvent(actor: actor, vaultID: "shell.ssh", vaultName: "SSH Keys",
+                                vaultCategory: .shellCredential, touchedPath: "/Users/test/.ssh/config",
+                                verdict: .allowed, threatKind: .ownerAccess, reason: "Test-only private event detail")
+        first.ingestDetectedEvent(event)
+        first.globalMode = .watchOnly
+        first.globalMode = .watchOnly
+        first.globalMode = .strictStop
+        var held = AccessEvent(actor: actor, vaultID: "shell.ssh", vaultName: "SSH Keys",
+                               vaultCategory: .shellCredential, touchedPath: "/Users/test/.ssh/id_test",
+                               verdict: .held, threatKind: .unauthorizedVaultAccess, reason: "Pending",
+                               isProcessCurrentlyHeld: true, intervention: .suspended)
+        first.ingestDetectedEvent(held)
+        let heldID = held.id
+        held.id = UUID()
+        held.actor.pid += 1
+        held.timestamp = Date().addingTimeInterval(-4 * 24 * 3600)
+        first.ingestDetectedEvent(held)
+        first.globalMode = .disabled
+        first.flushActivityHistory()
+        XCTAssertNil(first.activityHistoryError)
+        let archive = try Data(contentsOf: storage.appendingPathComponent("Config/activity-history.enc"))
+        XCTAssertNil(archive.range(of: Data(event.reason.utf8)))
+
+        let second = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: storage, autoStartMonitoring: false)
+        XCTAssertNil(second.activityHistoryError)
+        XCTAssertEqual(second.accessLog.map(\.id), [heldID, event.id])
+        XCTAssertEqual(second.accessLog.first?.intervention, .previousSession)
+        XCTAssertEqual(second.accessLog.first?.isProcessCurrentlyHeld, false)
+        XCTAssertTrue(second.pendingHeldEvents.isEmpty)
+        XCTAssertEqual(second.activityMarkers.map(\.kind), [.restarted, .modeChanged, .modeChanged, .modeChanged, .started])
+        XCTAssertEqual(second.activityMarkers.map(\.mode), [.disabled, .disabled, .strictStop, .watchOnly, .armedHold])
+        XCTAssertEqual(second.activityMarkers.map(\.previousMode), [nil, .strictStop, .watchOnly, .armedHold, nil])
+
+        second.clearAccessLog()
+        let third = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: storage, autoStartMonitoring: false)
+        XCTAssertTrue(third.accessLog.isEmpty)
+        XCTAssertEqual(third.activityMarkers.map(\.kind), [.restarted])
+    }
+
+    func testActivityHistorySavesWhileAppIsStillRunning() async throws {
+        let storage = tempRoot.appendingPathComponent("background-activity-history")
+        let first = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: storage, autoStartMonitoring: false)
+        first.globalMode = .watchOnly
+        let archive = storage.appendingPathComponent("Config/activity-history.enc")
+        for _ in 0..<60 where !FileManager.default.fileExists(atPath: archive.path) {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: archive.path))
+        let second = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: storage, autoStartMonitoring: false)
+        XCTAssertEqual(second.activityMarkers.map(\.kind), [.restarted, .modeChanged, .started])
+    }
+
+    func testUnreadableActivityHistoryIsNotOverwrittenWithoutClear() throws {
+        let storage = tempRoot.appendingPathComponent("corrupt-history")
+        let first = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: storage, autoStartMonitoring: false)
+        first.flushActivityHistory()
+        let path = storage.appendingPathComponent("Config/activity-history.enc")
+        let invalid = Data("invalid archive".utf8)
+        try invalid.write(to: path, options: .atomic)
+
+        let second = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: storage, autoStartMonitoring: false)
+        XCTAssertNotNil(second.activityHistoryError)
+        second.flushActivityHistory()
+        XCTAssertEqual(try Data(contentsOf: path), invalid)
+
+        second.clearAccessLog()
+        XCTAssertNil(second.activityHistoryError)
+        XCTAssertNotEqual(try Data(contentsOf: path), invalid)
+    }
+
     func testLargeActivityFolderExposesEachEventAsAnIndividuallyAddressableRow() throws {
         let actor = ProcessInfoRecord(pid: 700_001, executablePath: "/usr/bin/ssh", processName: "ssh")
         let now = Date()
@@ -1299,6 +1373,18 @@ final class ProtectionCoordinatorTests: XCTestCase {
 
         let expandedRows = AccessLogFeedRow.rows(for: items, expandedFolderIDs: [folder.id])
         XCTAssertEqual(expandedRows.map(\.id), [folderID] + events.map { .event($0.id) } + [alertID])
+
+        let marker = ActivityMarker(.modeChanged, mode: .watchOnly, previousMode: .armedHold,
+                                    timestamp: now.addingTimeInterval(-999.5))
+        let timeline = AccessLogGrouping.timeline(events: events + [alert], markers: [marker], groupByApp: true)
+        XCTAssertEqual(timeline.count, 4)
+        guard case .allowedFolder(let newer) = timeline[0],
+              case .allowedFolder(let older) = timeline[2] else {
+            return XCTFail("Expected separate folders on either side of the mode change")
+        }
+        XCTAssertEqual(timeline[1], .marker(marker))
+        XCTAssertEqual(newer.events.map(\.id), events.prefix(1_000).map(\.id))
+        XCTAssertEqual(older.events.map(\.id), events.dropFirst(1_000).map(\.id))
     }
 
     func testAccessLogKeepsNewestEventsByTimestampWhenDetectionsArriveOutOfOrder() {

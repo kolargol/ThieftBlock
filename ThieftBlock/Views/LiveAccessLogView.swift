@@ -29,22 +29,25 @@ enum AccessLogFeedRow: Identifiable {
     enum ID: Hashable {
         case event(UUID)
         case folder(String)
+        case marker(UUID)
     }
 
     case event(AccessEvent)
     case folder(AllowedAccessGroup, isExpanded: Bool)
     case child(AccessEvent, isLast: Bool)
+    case marker(ActivityMarker)
 
     var id: ID {
         switch self {
         case .event(let event), .child(let event, _): .event(event.id)
         case .folder(let group, _): .folder(group.id)
+        case .marker(let marker): .marker(marker.id)
         }
     }
 
     var endsItem: Bool {
         switch self {
-        case .event: true
+        case .event, .marker: true
         case .folder(_, let isExpanded): !isExpanded
         case .child(_, let isLast): isLast
         }
@@ -57,6 +60,8 @@ enum AccessLogFeedRow: Identifiable {
             switch item {
             case .single(let event):
                 rows.append(.event(event))
+            case .marker(let marker):
+                rows.append(.marker(marker))
             case .allowedFolder(let group):
                 let isExpanded = expandedFolderIDs.contains(group.id)
                 rows.append(.folder(group, isExpanded: isExpanded))
@@ -121,11 +126,19 @@ public struct LiveAccessLogView: View {
         }
     }
 
-    private func displayItems(for events: [AccessEvent]) -> [AccessLogDisplayItem] {
-        if groupAllowedFolders {
-            return AccessLogGrouping.group(events: events)
+    private var filteredMarkers: [ActivityMarker] {
+        guard filter == .all else { return [] }
+        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return coordinator.activityMarkers }
+        let lang = l10n.activeLanguage
+        return coordinator.activityMarkers.filter {
+            $0.title(lang: lang).localizedCaseInsensitiveContains(query)
+                || $0.modeDescription(lang: lang).localizedCaseInsensitiveContains(query)
         }
-        return events.map { .single($0) }
+    }
+
+    private func displayItems(for events: [AccessEvent], markers: [ActivityMarker]) -> [AccessLogDisplayItem] {
+        AccessLogGrouping.timeline(events: events, markers: markers, groupByApp: groupAllowedFolders)
     }
 
     private func selectedEvent(in filteredEvents: [AccessEvent]) -> AccessEvent? {
@@ -151,11 +164,16 @@ public struct LiveAccessLogView: View {
         let count = coordinator.alertsTodayCount
         let subtitleText = L10n.tr("Alerts logged today: \(count)", "Dzisiejsze alerty w dzienniku: \(count)", lang: lang)
         let events = filteredEvents
-        let items = displayItems(for: events)
+        let items = displayItems(for: events, markers: filteredMarkers)
         let rows = AccessLogFeedRow.rows(for: items, expandedFolderIDs: expandedFolderIDs)
         let inspected = selectedEvent(in: events)
 
         return VStack(alignment: .leading, spacing: 16) {
+            if let error = coordinator.activityHistoryError {
+                Label(error, systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(TBTheme.critical)
+            }
+
             HStack(alignment: .center, spacing: 14) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(ControlCenterTab.accessLog.localizedTitle(lang: lang))
@@ -264,7 +282,8 @@ public struct LiveAccessLogView: View {
                     } label: {
                         Label(L10n.tr("Clear", "Wyczyść", lang: lang), systemImage: "trash")
                     }
-                    .disabled(coordinator.accessLog.isEmpty)
+                    .disabled(coordinator.accessLog.isEmpty && coordinator.activityMarkers.isEmpty
+                              && coordinator.activityHistoryError == nil)
                 }
                 .fixedSize(horizontal: true, vertical: false)
             }
@@ -326,7 +345,8 @@ public struct LiveAccessLogView: View {
 
         // If the event sits inside a grouped allowed folder, expand that folder so the exact row is visible
         if groupAllowedFolders {
-            let currentGroups = isFilteredOut ? displayItems(for: coordinator.accessLog) : items
+            let currentGroups = isFilteredOut
+                ? displayItems(for: coordinator.accessLog, markers: coordinator.activityMarkers) : items
             for item in currentGroups {
                 if case .allowedFolder(let folder) = item,
                    folder.events.contains(where: { $0.id == targetID }) {
@@ -346,6 +366,8 @@ public struct LiveAccessLogView: View {
     @ViewBuilder
     private func feedRow(_ row: AccessLogFeedRow, selectedID: UUID?) -> some View {
         switch row {
+        case .marker(let marker):
+            markerRow(marker)
         case .folder(let group, let isExpanded):
             folderGroupView(group, isExpanded: isExpanded, selectedID: selectedID)
         case .event(let event):
@@ -358,6 +380,24 @@ public struct LiveAccessLogView: View {
                 folderChildRow(event, isLast: isLast)
             }
         }
+    }
+
+    private func markerRow(_ marker: ActivityMarker) -> some View {
+        let lang = l10n.activeLanguage
+        return HStack(spacing: 12) {
+            Text(marker.timestamp.formatted(date: .abbreviated, time: .standard))
+                .font(.system(size: 10.5, design: .monospaced))
+                .foregroundStyle(TBTheme.textMuted)
+            Label(marker.title(lang: lang), systemImage: marker.kind == .modeChanged ? "shield" : "arrow.clockwise")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(TBTheme.accent)
+            Text(marker.modeDescription(lang: lang))
+                .font(.system(size: 11.5))
+                .foregroundStyle(TBTheme.textSecondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
     }
 
     private func eventRow<Content: View>(_ event: AccessEvent, isSelected: Bool, background: Color,

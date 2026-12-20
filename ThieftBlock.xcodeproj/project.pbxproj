@@ -30,6 +30,7 @@
 		B82C5D83E9F45021A7BC43D5 /* AutoUpdateManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = A91B4C72D8E34F1096AB32C4 /* AutoUpdateManager.swift */; };
 		55FEA3B34F496173F4A2D698 /* FileAccessMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6F58628E3779B1C64CC59E25 /* FileAccessMonitor.swift */; };
 		335C4C1150FBF44A8F81F1F7 /* ProtectionCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = A8E6EBFEC9767628E2F424F3 /* ProtectionCoordinator.swift */; };
+		AC771C1A7FE0412BA4C01401 /* ActivityHistoryStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC771C1A7FE0412BA4C01402 /* ActivityHistoryStore.swift */; };
 		3440B5F329C36B00AEC12474 /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 76F2FA898F305D1CE11F1324 /* Theme.swift */; };
 		E400B019B0E30AA1F00F9EBE /* CriticalAlertCardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49C7172A5CD647673F16748E /* CriticalAlertCardView.swift */; };
 		AC97D004DA1AD0FD60AC95A0 /* TrayPopoverView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 35543103B64A8A52BC626B2A /* TrayPopoverView.swift */; };
@@ -85,6 +86,7 @@
 		A91B4C72D8E34F1096AB32C4 /* AutoUpdateManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "AutoUpdateManager.swift"; path = "ThieftBlock/Security/AutoUpdateManager.swift"; sourceTree = "<group>"; };
 		6F58628E3779B1C64CC59E25 /* FileAccessMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "FileAccessMonitor.swift"; path = "ThieftBlock/Security/FileAccessMonitor.swift"; sourceTree = "<group>"; };
 		A8E6EBFEC9767628E2F424F3 /* ProtectionCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ProtectionCoordinator.swift"; path = "ThieftBlock/Security/ProtectionCoordinator.swift"; sourceTree = "<group>"; };
+		AC771C1A7FE0412BA4C01402 /* ActivityHistoryStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ActivityHistoryStore.swift"; path = "ThieftBlock/Security/ActivityHistoryStore.swift"; sourceTree = "<group>"; };
 		76F2FA898F305D1CE11F1324 /* Theme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "Theme.swift"; path = "ThieftBlock/Views/Theme.swift"; sourceTree = "<group>"; };
 		49C7172A5CD647673F16748E /* CriticalAlertCardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CriticalAlertCardView.swift"; path = "ThieftBlock/Views/CriticalAlertCardView.swift"; sourceTree = "<group>"; };
 		35543103B64A8A52BC626B2A /* TrayPopoverView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "TrayPopoverView.swift"; path = "ThieftBlock/Views/TrayPopoverView.swift"; sourceTree = "<group>"; };
@@ -163,6 +165,7 @@
 				A91B4C72D8E34F1096AB32C4 /* AutoUpdateManager.swift */,
 				6F58628E3779B1C64CC59E25 /* FileAccessMonitor.swift */,
 				A8E6EBFEC9767628E2F424F3 /* ProtectionCoordinator.swift */,
+				AC771C1A7FE0412BA4C01402 /* ActivityHistoryStore.swift */,
 				76F2FA898F305D1CE11F1324 /* Theme.swift */,
 				49C7172A5CD647673F16748E /* CriticalAlertCardView.swift */,
 				35543103B64A8A52BC626B2A /* TrayPopoverView.swift */,
@@ -327,6 +330,7 @@
 				B82C5D83E9F45021A7BC43D5 /* AutoUpdateManager.swift in Sources */,
 				55FEA3B34F496173F4A2D698 /* FileAccessMonitor.swift in Sources */,
 				335C4C1150FBF44A8F81F1F7 /* ProtectionCoordinator.swift in Sources */,
+				AC771C1A7FE0412BA4C01401 /* ActivityHistoryStore.swift in Sources */,
 				3440B5F329C36B00AEC12474 /* Theme.swift in Sources */,
 				E400B019B0E30AA1F00F9EBE /* CriticalAlertCardView.swift in Sources */,
 				AC97D004DA1AD0FD60AC95A0 /* TrayPopoverView.swift in Sources */,
