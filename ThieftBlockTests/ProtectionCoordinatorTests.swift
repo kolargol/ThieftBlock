@@ -1260,6 +1260,47 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertEqual(reloaded.maxAccessLogEvents, 1000)
     }
 
+    func testLargeActivityFolderExposesEachEventAsAnIndividuallyAddressableRow() throws {
+        let actor = ProcessInfoRecord(pid: 700_001, executablePath: "/usr/bin/ssh", processName: "ssh")
+        let now = Date()
+        let events = (0..<1_999).map { index in
+            AccessEvent(
+                timestamp: now.addingTimeInterval(-Double(index)),
+                actor: actor,
+                vaultID: "shell.ssh",
+                vaultName: "SSH Keys",
+                vaultCategory: .shellCredential,
+                touchedPath: "/Users/test/.ssh/config",
+                verdict: .allowed,
+                threatKind: .ownerAccess,
+                reason: "Owner access"
+            )
+        }
+        let alert = AccessEvent(
+            timestamp: now.addingTimeInterval(-1_999),
+            actor: actor,
+            vaultID: "shell.ssh",
+            vaultName: "SSH Keys",
+            vaultCategory: .shellCredential,
+            touchedPath: "/Users/test/.ssh/id_ed25519",
+            verdict: .watched,
+            threatKind: .unauthorizedVaultAccess,
+            reason: "Watch Only"
+        )
+        let items = AccessLogGrouping.group(events: events + [alert])
+        guard case .allowedFolder(let folder) = try XCTUnwrap(items.first) else {
+            return XCTFail("Expected allowed events to share a folder")
+        }
+        let folderID = AccessLogFeedRow.ID.folder(folder.id)
+        let alertID = AccessLogFeedRow.ID.event(alert.id)
+
+        let collapsedRows = AccessLogFeedRow.rows(for: items, expandedFolderIDs: [])
+        XCTAssertEqual(collapsedRows.map(\.id), [folderID, alertID])
+
+        let expandedRows = AccessLogFeedRow.rows(for: items, expandedFolderIDs: [folder.id])
+        XCTAssertEqual(expandedRows.map(\.id), [folderID] + events.map { .event($0.id) } + [alertID])
+    }
+
     func testAccessLogKeepsNewestEventsByTimestampWhenDetectionsArriveOutOfOrder() {
         let coordinator = ProtectionCoordinator(
             homeDirectory: tempRoot.path,

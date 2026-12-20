@@ -25,6 +25,52 @@ public enum LogFilterKind: String, CaseIterable, Identifiable {
     }
 }
 
+enum AccessLogFeedRow: Identifiable {
+    enum ID: Hashable {
+        case event(UUID)
+        case folder(String)
+    }
+
+    case event(AccessEvent)
+    case folder(AllowedAccessGroup, isExpanded: Bool)
+    case child(AccessEvent, isLast: Bool)
+
+    var id: ID {
+        switch self {
+        case .event(let event), .child(let event, _): .event(event.id)
+        case .folder(let group, _): .folder(group.id)
+        }
+    }
+
+    var endsItem: Bool {
+        switch self {
+        case .event: true
+        case .folder(_, let isExpanded): !isExpanded
+        case .child(_, let isLast): isLast
+        }
+    }
+
+    static func rows(for items: [AccessLogDisplayItem], expandedFolderIDs: Set<String>) -> [Self] {
+        var rows: [Self] = []
+        rows.reserveCapacity(items.count)
+        for item in items {
+            switch item {
+            case .single(let event):
+                rows.append(.event(event))
+            case .allowedFolder(let group):
+                let isExpanded = expandedFolderIDs.contains(group.id)
+                rows.append(.folder(group, isExpanded: isExpanded))
+                if isExpanded {
+                    for (index, event) in group.events.enumerated() {
+                        rows.append(.child(event, isLast: index == group.events.count - 1))
+                    }
+                }
+            }
+        }
+        return rows
+    }
+}
+
 public struct LiveAccessLogView: View {
     @ObservedObject var coordinator: ProtectionCoordinator
     @ObservedObject private var l10n = LocalizationManager.shared
@@ -40,7 +86,10 @@ public struct LiveAccessLogView: View {
     }
 
     private var filteredEvents: [AccessEvent] {
-        coordinator.accessLog.filter { entry in
+        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if filter == .all && q.isEmpty { return coordinator.accessLog }
+        let lang = l10n.activeLanguage
+        return coordinator.accessLog.filter { entry in
             let matchesFilter: Bool
             switch filter {
             case .all:
@@ -58,9 +107,7 @@ public struct LiveAccessLogView: View {
             }
             guard matchesFilter else { return false }
 
-            let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             guard !q.isEmpty else { return true }
-            let lang = l10n.activeLanguage
             return entry.actor.processName.lowercased().contains(q)
                 || entry.backgroundServiceName(lang)?.lowercased().contains(q) == true
                 || entry.actor.displayChain.lowercased().contains(q)
@@ -74,14 +121,14 @@ public struct LiveAccessLogView: View {
         }
     }
 
-    private var displayItems: [AccessLogDisplayItem] {
+    private func displayItems(for events: [AccessEvent]) -> [AccessLogDisplayItem] {
         if groupAllowedFolders {
-            return AccessLogGrouping.group(events: filteredEvents)
+            return AccessLogGrouping.group(events: events)
         }
-        return filteredEvents.map { .single($0) }
+        return events.map { .single($0) }
     }
 
-    private var selectedEvent: AccessEvent? {
+    private func selectedEvent(in filteredEvents: [AccessEvent]) -> AccessEvent? {
         if let focused = coordinator.focusedEventID,
            let match = coordinator.accessLog.first(where: { $0.id == focused }) {
             return match
@@ -103,6 +150,10 @@ public struct LiveAccessLogView: View {
         let lang = l10n.activeLanguage
         let count = coordinator.alertsTodayCount
         let subtitleText = L10n.tr("Alerts logged today: \(count)", "Dzisiejsze alerty w dzienniku: \(count)", lang: lang)
+        let events = filteredEvents
+        let items = displayItems(for: events)
+        let rows = AccessLogFeedRow.rows(for: items, expandedFolderIDs: expandedFolderIDs)
+        let inspected = selectedEvent(in: events)
 
         return VStack(alignment: .leading, spacing: 16) {
             HStack(alignment: .center, spacing: 14) {
@@ -191,9 +242,7 @@ public struct LiveAccessLogView: View {
 
                     if !expandedFolderIDs.isEmpty && groupAllowedFolders {
                         Button(L10n.tr("Collapse All", "Zwiń", lang: lang)) {
-                            withAnimation(.snappy(duration: 0.18)) {
-                                expandedFolderIDs.removeAll()
-                            }
+                            expandedFolderIDs.removeAll()
                         }
                         .buttonStyle(.plain)
                         .font(.system(size: 11, design: .monospaced))
@@ -225,39 +274,17 @@ public struct LiveAccessLogView: View {
                 // Left: Live Feed Panel (.aw-panel--log)
                 ScrollViewReader { scrollProxy in
                     Group {
-                        if displayItems.isEmpty {
+                        if rows.isEmpty {
                             emptyFeedPlaceholder
                         } else {
                             ScrollView {
                                 LazyVStack(spacing: 0) {
-                                    ForEach(Array(displayItems.enumerated()), id: \.element.id) { index, item in
-                                        switch item {
-                                        case .single(let event):
-                                            logRow(event)
-                                                .id(event.id)
-                                                .background(rowBackground(for: event))
-                                                .overlay(alignment: .leading) {
-                                                    if selectedEvent?.id == event.id {
-                                                        Rectangle()
-                                                            .fill(TBTheme.accent)
-                                                            .frame(width: 3)
-                                                    }
-                                                }
-                                                .contentShape(Rectangle())
-                                                .onTapGesture {
-                                                    selectedEventID = event.id
-                                                    coordinator.focusedEventID = nil
-                                                }
-                                                .contextMenu {
-                                                    eventContextMenu(for: event)
-                                                }
-
-                                        case .allowedFolder(let group):
-                                            folderGroupView(group)
-                                        }
-
-                                        if index < displayItems.count - 1 {
-                                            Divider().overlay(TBTheme.hairline)
+                                    ForEach(rows) { row in
+                                        VStack(spacing: 0) {
+                                            feedRow(row, selectedID: inspected?.id)
+                                            if row.endsItem && row.id != rows.last?.id {
+                                                Divider().overlay(TBTheme.hairline)
+                                            }
                                         }
                                     }
                                 }
@@ -267,7 +294,7 @@ public struct LiveAccessLogView: View {
                     }
                     .onChange(of: coordinator.focusedEventID, initial: true) { _, targetID in
                         if let targetID {
-                            applyFocusAndScroll(to: targetID, proxy: scrollProxy)
+                            applyFocusAndScroll(to: targetID, filteredEvents: events, items: items, proxy: scrollProxy)
                         }
                     }
                 }
@@ -275,7 +302,7 @@ public struct LiveAccessLogView: View {
                 .tbGlassCard(cornerRadius: 14)
 
                 // Right: Forensic Event Inspector
-                if let inspected = selectedEvent {
+                if let inspected {
                     forensicInspector(for: inspected)
                         .id(inspected.id)
                         .frame(width: 340)
@@ -287,18 +314,19 @@ public struct LiveAccessLogView: View {
         .padding(24)
     }
 
-    private func applyFocusAndScroll(to targetID: UUID, proxy: ScrollViewProxy) {
+    private func applyFocusAndScroll(to targetID: UUID, filteredEvents: [AccessEvent],
+                                     items: [AccessLogDisplayItem], proxy: ScrollViewProxy) {
         guard coordinator.accessLog.contains(where: { $0.id == targetID }) else { return }
 
-        // Ensure active filter/search does not hide the event requested by the alert popup's DETAILS button
-        if !filteredEvents.contains(where: { $0.id == targetID }) {
+        let isFilteredOut = !filteredEvents.contains(where: { $0.id == targetID })
+        if isFilteredOut {
             filter = .all
             searchQuery = ""
         }
 
         // If the event sits inside a grouped allowed folder, expand that folder so the exact row is visible
         if groupAllowedFolders {
-            let currentGroups = AccessLogGrouping.group(events: coordinator.accessLog)
+            let currentGroups = isFilteredOut ? displayItems(for: coordinator.accessLog) : items
             for item in currentGroups {
                 if case .allowedFolder(let folder) = item,
                    folder.events.contains(where: { $0.id == targetID }) {
@@ -311,20 +339,44 @@ public struct LiveAccessLogView: View {
         selectedEventID = targetID
         coordinator.focusedEventID = nil
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-            withAnimation(.snappy(duration: 0.24)) {
-                proxy.scrollTo(targetID, anchor: .center)
+            proxy.scrollTo(AccessLogFeedRow.ID.event(targetID), anchor: .center)
+        }
+    }
+
+    @ViewBuilder
+    private func feedRow(_ row: AccessLogFeedRow, selectedID: UUID?) -> some View {
+        switch row {
+        case .folder(let group, let isExpanded):
+            folderGroupView(group, isExpanded: isExpanded, selectedID: selectedID)
+        case .event(let event):
+            eventRow(event, isSelected: selectedID == event.id,
+                     background: event.verdict.isThreat ? TBTheme.critical.opacity(0.05) : .clear) {
+                logRow(event)
+            }
+        case .child(let event, let isLast):
+            eventRow(event, isSelected: selectedID == event.id, background: Color.secondary.opacity(0.05)) {
+                folderChildRow(event, isLast: isLast)
             }
         }
     }
 
-    private func rowBackground(for event: AccessEvent) -> Color {
-        if selectedEvent?.id == event.id {
-            return TBTheme.accent.opacity(0.16)
-        }
-        if event.verdict.isThreat {
-            return TBTheme.critical.opacity(0.05)
-        }
-        return Color.clear
+    private func eventRow<Content: View>(_ event: AccessEvent, isSelected: Bool, background: Color,
+                                         @ViewBuilder content: () -> Content) -> some View {
+        content()
+            .background(isSelected ? TBTheme.accent.opacity(0.16) : background)
+            .overlay(alignment: .leading) {
+                if isSelected {
+                    Rectangle().fill(TBTheme.accent).frame(width: 3)
+                }
+            }
+            .contentShape(Rectangle())
+            .onTapGesture {
+                selectedEventID = event.id
+                coordinator.focusedEventID = nil
+            }
+            .contextMenu {
+                eventContextMenu(for: event)
+            }
     }
 
     // MARK: - Clipboard Copy Helpers
@@ -381,9 +433,8 @@ public struct LiveAccessLogView: View {
 
     // MARK: - Collapsible Folder Row for Grouped Allowed Application Accesses
 
-    private func folderGroupView(_ group: AllowedAccessGroup) -> some View {
-        let isExpanded = expandedFolderIDs.contains(group.id)
-        let isGroupSelected = group.events.contains { $0.id == selectedEvent?.id }
+    private func folderGroupView(_ group: AllowedAccessGroup, isExpanded: Bool, selectedID: UUID?) -> some View {
+        let isGroupSelected = !isExpanded && group.events.contains { $0.id == selectedID }
 
         return VStack(alignment: .leading, spacing: 0) {
             // Folder Header Row
@@ -457,51 +508,17 @@ public struct LiveAccessLogView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
             .background(
-                isGroupSelected && !isExpanded
-                    ? TBTheme.accent.opacity(0.10)
-                    : Color.clear
+                isGroupSelected ? TBTheme.accent.opacity(0.10) : Color.clear
             )
             .contentShape(Rectangle())
             .onTapGesture {
-                withAnimation(.snappy(duration: 0.18)) {
-                    if isExpanded {
-                        expandedFolderIDs.remove(group.id)
-                    } else {
-                        expandedFolderIDs.insert(group.id)
-                    }
+                if isExpanded {
+                    expandedFolderIDs.remove(group.id)
+                } else {
+                    expandedFolderIDs.insert(group.id)
                 }
                 selectedEventID = group.latestEvent.id
                 coordinator.focusedEventID = nil
-            }
-
-            // Expanded Child File Rows inside Folder
-            if isExpanded {
-                VStack(spacing: 0) {
-                    ForEach(Array(group.events.enumerated()), id: \.element.id) { childIdx, childEvent in
-                        folderChildRow(childEvent, isLast: childIdx == group.events.count - 1)
-                            .id(childEvent.id)
-                            .background(
-                                selectedEvent?.id == childEvent.id
-                                    ? TBTheme.accent.opacity(0.16)
-                                    : Color.secondary.opacity(0.05)
-                            )
-                            .overlay(alignment: .leading) {
-                                if selectedEvent?.id == childEvent.id {
-                                    Rectangle()
-                                        .fill(TBTheme.accent)
-                                        .frame(width: 3)
-                                }
-                            }
-                            .contentShape(Rectangle())
-                            .onTapGesture {
-                                selectedEventID = childEvent.id
-                                coordinator.focusedEventID = nil
-                            }
-                            .contextMenu {
-                                eventContextMenu(for: childEvent)
-                            }
-                    }
-                }
             }
         }
     }
@@ -835,9 +852,14 @@ public struct LiveAccessLogView: View {
         }
     }
 
-    private static func clockString(_ date: Date) -> String {
+    private static let clockFormatter: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "HH:mm:ss"
-        return f.string(from: date)
+        f.timeZone = .autoupdatingCurrent
+        return f
+    }()
+
+    private static func clockString(_ date: Date) -> String {
+        clockFormatter.string(from: date)
     }
 }
