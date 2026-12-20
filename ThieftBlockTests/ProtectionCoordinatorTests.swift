@@ -1260,6 +1260,39 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertEqual(reloaded.maxAccessLogEvents, 1000)
     }
 
+    func testAccessLogKeepsNewestEventsByTimestampWhenDetectionsArriveOutOfOrder() {
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: tempRoot.path,
+            storageDirectory: tempRoot.appendingPathComponent("out-of-order-log"),
+            autoStartMonitoring: false
+        )
+        coordinator.maxAccessLogEvents = 10
+        let now = Date()
+
+        func ingestEvent(secondsAgo: TimeInterval) -> UUID {
+            let event = AccessEvent(
+                timestamp: now.addingTimeInterval(-secondsAgo),
+                actor: ProcessInfoRecord(pid: 700_001, executablePath: "/usr/bin/ssh", processName: "ssh"),
+                vaultID: "shell.ssh",
+                vaultName: "SSH Keys",
+                vaultCategory: .shellCredential,
+                touchedPath: "/Users/test/.ssh/config",
+                verdict: .watched,
+                threatKind: .unauthorizedVaultAccess,
+                reason: "Watch Only"
+            )
+            coordinator.ingestDetectedEvent(event)
+            return event.id
+        }
+
+        let newestIDs = (1...10).map { ingestEvent(secondsAgo: Double($0)) }
+        _ = ingestEvent(secondsAgo: 60)
+        XCTAssertEqual(coordinator.accessLog.map(\.id), newestIDs)
+
+        let newestID = ingestEvent(secondsAgo: 0)
+        XCTAssertEqual(coordinator.accessLog.map(\.id), [newestID] + Array(newestIDs.dropLast()))
+    }
+
     func testDismissedHoldSurvivesLogClearAndCanBeReopenedAndResumed() async throws {
         let interceptor = ProcessInterceptor()
         let coordinator = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: tempRoot.appendingPathComponent("deferred"),

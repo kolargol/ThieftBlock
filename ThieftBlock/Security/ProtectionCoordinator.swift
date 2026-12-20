@@ -688,7 +688,9 @@ public final class ProtectionCoordinator: ObservableObject {
             }
         }
 
-        accessLog.insert(event, at: 0)
+        // Detection callbacks can reach the main actor out of timestamp order.
+        let insertionIndex = accessLog.firstIndex { $0.timestamp <= event.timestamp } ?? accessLog.endIndex
+        accessLog.insert(event, at: insertionIndex)
         pruneAccessLog()
 
         if event.verdict.isThreat {

@@ -32,6 +32,8 @@ In **Activity**, select the event to review the evidence. **Allow Once & Resume*
 
 ![Activity grouped by app, with a held command selected and its decision options visible](docs/assets/activity-log.png)
 
+Activity keeps the newest recorded events for up to three days, subject to the **Activity limit** in Settings. Pending decisions stay available until resolved. The stored event count includes records in collapsed groups and records hidden by filters. Turn off **Group by app** to see individual entries. Activity is an in-memory log, not a record of every file read.
+
 ## Build and test
 
 Open `ThieftBlock.xcodeproj` in Xcode, or run the tests from the project directory:

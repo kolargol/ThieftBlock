@@ -116,6 +116,10 @@ public struct LiveAccessLogView: View {
                         .foregroundStyle(TBTheme.textSecondary)
                         .lineLimit(1)
                         .minimumScaleFactor(0.88)
+                    Text(L10n.tr("Stored events: \(coordinator.accessLog.count)",
+                                 "Zapisane zdarzenia: \(coordinator.accessLog.count)", lang: lang))
+                        .font(.callout)
+                        .foregroundStyle(TBTheme.textSecondary)
                 }
 
                 Spacer(minLength: 8)

@@ -246,8 +246,8 @@ public struct RulesAndSettingsView: View {
                         .foregroundStyle(TBTheme.textPrimary)
                     Text(
                         L10n.tr(
-                            "Keeps events for at most 3 days or up to the chosen limit, automatically overwriting oldest entries.",
-                            "Przechowuje zdarzenia maksymalnie przez 3 dni lub do wybranego limitu, nadpisując najstarsze wpisy.",
+                            "Keeps the newest events for up to 3 days and up to the chosen limit. Pending decisions are kept until resolved.",
+                            "Przechowuje najnowsze zdarzenia do 3 dni i do wybranego limitu. Oczekujące decyzje pozostają w dzienniku do rozstrzygnięcia.",
                             lang: lang
                         )
                     )
