@@ -469,6 +469,24 @@ public struct AllowedAccessGroup: Identifiable, Equatable, Sendable {
     }
 }
 
+public enum ActivityLogRetention: Int, CaseIterable, Codable, Sendable {
+    case oneDay = 1
+    case threeDays = 3
+    case sevenDays = 7
+    case forever = 0
+
+    var maxAge: TimeInterval? {
+        self == .forever ? nil : TimeInterval(rawValue * 24 * 60 * 60)
+    }
+
+    func title(lang: ResolvedLanguage) -> String {
+        if self == .forever { return L10n.tr("Forever", "Bezterminowo", lang: lang) }
+        let days = rawValue
+        let polish = L10n.polishPlural(days, one: "dzień", few: "dni", many: "dni")
+        return L10n.tr(days == 1 ? "1 day" : "\(days) days", "\(days) \(polish)", lang: lang)
+    }
+}
+
 public struct ActivityMarker: Identifiable, Codable, Equatable, Sendable {
     public enum Kind: String, Codable, Sendable {
         case started, restarted, modeChanged

@@ -76,6 +76,37 @@ enum AccessLogFeedRow: Identifiable {
     }
 }
 
+struct ActivityLogPurgeButton: View {
+    @ObservedObject var coordinator: ProtectionCoordinator
+    let lang: ResolvedLanguage
+    var onPurge: () -> Void = {}
+    @State private var confirmsPurge = false
+
+    var body: some View {
+        let title = L10n.tr("Purge Activity Log", "Wyczyść dziennik aktywności", lang: lang)
+        Button(role: .destructive) {
+            confirmsPurge = true
+        } label: {
+            Label(title, systemImage: "trash")
+        }
+        .disabled(coordinator.accessLog.isEmpty && coordinator.activityMarkers.isEmpty
+                  && coordinator.activityHistoryError == nil)
+        .alert(title, isPresented: $confirmsPurge) {
+            Button(L10n.tr("Purge", "Wyczyść", lang: lang), role: .destructive) {
+                coordinator.purgeActivityLog()
+                onPurge()
+            }
+            Button(L10n.tr("Cancel", "Anuluj", lang: lang), role: .cancel) {}
+        } message: {
+            Text(L10n.tr(
+                "Permanently delete recorded events and app markers? Pending decisions will stay available.",
+                "Trwale usunąć zapisane zdarzenia i znaczniki aplikacji? Oczekujące decyzje pozostaną dostępne.",
+                lang: lang
+            ))
+        }
+    }
+}
+
 public struct LiveAccessLogView: View {
     @ObservedObject var coordinator: ProtectionCoordinator
     @ObservedObject private var l10n = LocalizationManager.shared
@@ -276,14 +307,9 @@ public struct LiveAccessLogView: View {
                     }
                     .disabled(coordinator.accessLog.isEmpty)
 
-                    Button(role: .destructive) {
-                        coordinator.clearAccessLog()
+                    ActivityLogPurgeButton(coordinator: coordinator, lang: lang) {
                         expandedFolderIDs.removeAll()
-                    } label: {
-                        Label(L10n.tr("Clear", "Wyczyść", lang: lang), systemImage: "trash")
                     }
-                    .disabled(coordinator.accessLog.isEmpty && coordinator.activityMarkers.isEmpty
-                              && coordinator.activityHistoryError == nil)
                 }
                 .fixedSize(horizontal: true, vertical: false)
             }

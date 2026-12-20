@@ -46,9 +46,13 @@ final class ProtectionCoordinatorTests: XCTestCase {
 
         let legacy = tempRoot.appendingPathComponent("legacy")
         try FileManager.default.createDirectory(at: legacy, withIntermediateDirectories: true)
-        try payload.write(to: legacy.appendingPathComponent("config.json"))
+        var oldConfig = try XCTUnwrap(JSONSerialization.jsonObject(with: payload) as? [String: Any])
+        oldConfig.removeValue(forKey: "activityLogRetention")
+        oldConfig["maxAccessLogEvents"] = 2_000
+        try JSONSerialization.data(withJSONObject: oldConfig).write(to: legacy.appendingPathComponent("config.json"))
         let migrated = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: legacy, autoStartMonitoring: false)
         XCTAssertEqual(migrated.globalMode, .disabled)
+        XCTAssertEqual(migrated.activityLogRetention, .threeDays)
         XCTAssertNil(migrated.configurationError)
         XCTAssertTrue(FileManager.default.fileExists(atPath: legacy.appendingPathComponent("Config/config.json").path))
     }
@@ -891,7 +895,7 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertNotNil(s3Event.singleEventJSONString())
         coordinator.allowEvent(s3Event, duration: .once)
         XCTAssertEqual(coordinator.latestVaultAlert?.id, s3Event.id)
-        coordinator.clearAccessLog()
+        coordinator.purgeActivityLog()
         XCTAssertNil(coordinator.latestVaultAlert)
     }
 
@@ -1159,18 +1163,17 @@ final class ProtectionCoordinatorTests: XCTestCase {
         }
     }
 
-    func testAccessLogRetentionEnforcesThreeDayAgeLimitAndMaxEventCapWhilePreservingHeldProcesses() {
+    func testActivityRetentionUsesSelectedAgeAndPreservesLiveHolds() {
         let storageDir = tempRoot.appendingPathComponent("retention-storage", isDirectory: true)
         let coordinator = ProtectionCoordinator(
             homeDirectory: tempRoot.path,
             storageDirectory: storageDir,
             autoStartMonitoring: false
         )
-        XCTAssertEqual(coordinator.maxAccessLogEvents, 500)
+        XCTAssertEqual(coordinator.activityLogRetention, .threeDays)
 
         let now = Date()
 
-        // 1. Ingest a >3-day-old resolved event (4 days old) and a within-window event (2 days 23 hours old)
         let staleEvent = AccessEvent(
             timestamp: now.addingTimeInterval(-4 * 24 * 3600),
             actor: ProcessInfoRecord(pid: 700_001, executablePath: "/usr/bin/git", processName: "git"),
@@ -1193,7 +1196,6 @@ final class ProtectionCoordinatorTests: XCTestCase {
             threatKind: .ownerAccess,
             reason: "Owner access"
         )
-        // Active held process must never be dropped even if older than 3 days or past count cap
         let unresolvedHeldEvent = AccessEvent(
             timestamp: now.addingTimeInterval(-5 * 24 * 3600),
             actor: ProcessInfoRecord(pid: 700_999, executablePath: "/tmp/stealer", processName: "stealer"),
@@ -1211,53 +1213,44 @@ final class ProtectionCoordinatorTests: XCTestCase {
         coordinator.ingestDetectedEvent(staleEvent)
         coordinator.ingestDetectedEvent(recentTwoDayEvent)
 
-        // Stale >3-day resolved event is automatically pruned, while 2d23h event and active held process remain
         XCTAssertFalse(coordinator.accessLog.contains { $0.id == staleEvent.id })
         XCTAssertTrue(coordinator.accessLog.contains { $0.id == recentTwoDayEvent.id })
         XCTAssertTrue(coordinator.accessLog.contains { $0.id == unresolvedHeldEvent.id })
 
-        // 2. Configure N-event limit (`maxAccessLogEvents = 12`) and ingest 18 distinct fresh events
-        coordinator.maxAccessLogEvents = 12
-        var newestIDs: [UUID] = []
-        for i in 0..<18 {
-            let ev = AccessEvent(
-                timestamp: now.addingTimeInterval(TimeInterval(i)),
-                actor: ProcessInfoRecord(pid: Int32(710_000 + i), executablePath: "/usr/bin/curl", processName: "curl"),
-                vaultID: "shell.aws",
-                vaultName: "AWS & S3 Credentials (.aws / .s3cfg)",
-                vaultCategory: .shellCredential,
-                touchedPath: "/Users/test/.aws/credentials-\(i)",
-                verdict: .stopped,
-                threatKind: .unauthorizedVaultAccess,
-                reason: "Blocked curl #\(i)"
-            )
-            newestIDs.append(ev.id)
-            coordinator.ingestDetectedEvent(ev)
-        }
+        coordinator.activityLogRetention = .sevenDays
+        coordinator.ingestDetectedEvent(staleEvent)
+        let day: TimeInterval = 24 * 3600
+        var eightDayEvent = staleEvent
+        eightDayEvent.id = UUID()
+        eightDayEvent.timestamp = now.addingTimeInterval(-8 * day)
+        coordinator.ingestDetectedEvent(eightDayEvent)
+        XCTAssertEqual(coordinator.accessLog.map(\.id), [recentTwoDayEvent.id, staleEvent.id, unresolvedHeldEvent.id])
 
-        // Total count is strictly capped at 12, preserving the 1 unresolved held event + 11 newest stopped events
-        XCTAssertEqual(coordinator.accessLog.count, 12)
-        XCTAssertTrue(coordinator.accessLog.contains { $0.id == unresolvedHeldEvent.id })
-        for keptID in newestIDs.suffix(11) {
-            XCTAssertTrue(coordinator.accessLog.contains { $0.id == keptID })
-        }
-        for overwrittenID in newestIDs.prefix(7) {
-            XCTAssertFalse(coordinator.accessLog.contains { $0.id == overwrittenID })
-        }
+        coordinator.activityLogRetention = .forever
+        coordinator.ingestDetectedEvent(eightDayEvent)
+        coordinator.pruneAccessLog(now: now.addingTimeInterval(365 * day))
+        XCTAssertEqual(coordinator.accessLog.last?.id, eightDayEvent.id)
+        XCTAssertEqual(coordinator.activityMarkers.count, 1)
 
-        // Resolving the 5-day-old held event allows pruneAccessLog() to evict it by age immediately
+        coordinator.activityLogRetention = .oneDay
+        var recentEvent = staleEvent
+        recentEvent.id = UUID()
+        recentEvent.timestamp = now.addingTimeInterval(-3600)
+        coordinator.ingestDetectedEvent(recentEvent)
+        XCTAssertEqual(coordinator.accessLog.map(\.id), [recentEvent.id, unresolvedHeldEvent.id])
+
         coordinator.denyAndKillEvent(unresolvedHeldEvent, createPermanentBlockRule: false)
-        XCTAssertFalse(coordinator.accessLog.contains { $0.id == unresolvedHeldEvent.id })
-        XCTAssertEqual(coordinator.accessLog.count, 11)
+        XCTAssertEqual(coordinator.accessLog.map(\.id), [recentEvent.id])
+        coordinator.pruneAccessLog(now: now.addingTimeInterval(25 * 3600))
+        XCTAssertTrue(coordinator.accessLog.isEmpty)
+        XCTAssertTrue(coordinator.activityMarkers.isEmpty)
 
-        // 3. Verify persistence of custom maxAccessLogEvents across reload
-        coordinator.maxAccessLogEvents = 1000
         let reloaded = ProtectionCoordinator(
             homeDirectory: tempRoot.path,
             storageDirectory: storageDir,
             autoStartMonitoring: false
         )
-        XCTAssertEqual(reloaded.maxAccessLogEvents, 1000)
+        XCTAssertEqual(reloaded.activityLogRetention, .oneDay)
     }
 
     func testActivityHistoryRestoresEventsAndModeMarkersWithoutRestoringActiveHolds() throws {
@@ -1297,7 +1290,7 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertEqual(second.activityMarkers.map(\.mode), [.disabled, .disabled, .strictStop, .watchOnly, .armedHold])
         XCTAssertEqual(second.activityMarkers.map(\.previousMode), [nil, .strictStop, .watchOnly, .armedHold, nil])
 
-        second.clearAccessLog()
+        second.purgeActivityLog()
         let third = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: storage, autoStartMonitoring: false)
         XCTAssertTrue(third.accessLog.isEmpty)
         XCTAssertEqual(third.activityMarkers.map(\.kind), [.restarted])
@@ -1329,7 +1322,7 @@ final class ProtectionCoordinatorTests: XCTestCase {
         second.flushActivityHistory()
         XCTAssertEqual(try Data(contentsOf: path), invalid)
 
-        second.clearAccessLog()
+        second.purgeActivityLog()
         XCTAssertNil(second.activityHistoryError)
         XCTAssertNotEqual(try Data(contentsOf: path), invalid)
     }
@@ -1387,13 +1380,14 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertEqual(older.events.map(\.id), events.dropFirst(1_000).map(\.id))
     }
 
-    func testAccessLogKeepsNewestEventsByTimestampWhenDetectionsArriveOutOfOrder() {
+    func testActivityLogPersistsMoreThanTheFormerEventLimitInTimestampOrder() {
+        let storage = tempRoot.appendingPathComponent("large-log")
         let coordinator = ProtectionCoordinator(
             homeDirectory: tempRoot.path,
-            storageDirectory: tempRoot.appendingPathComponent("out-of-order-log"),
+            storageDirectory: storage,
             autoStartMonitoring: false
         )
-        coordinator.maxAccessLogEvents = 10
+        coordinator.activityLogRetention = .forever
         let now = Date()
 
         func ingestEvent(secondsAgo: TimeInterval) -> UUID {
@@ -1412,15 +1406,19 @@ final class ProtectionCoordinatorTests: XCTestCase {
             return event.id
         }
 
-        let newestIDs = (1...10).map { ingestEvent(secondsAgo: Double($0)) }
-        _ = ingestEvent(secondsAgo: 60)
-        XCTAssertEqual(coordinator.accessLog.map(\.id), newestIDs)
+        let oldID = ingestEvent(secondsAgo: 30 * 24 * 3600)
+        let newestIDs = (1...2_001).reversed().map { ingestEvent(secondsAgo: Double($0)) }.reversed()
+        let delayedID = ingestEvent(secondsAgo: 2_002)
+        let expected = Array(newestIDs) + [delayedID, oldID]
+        XCTAssertEqual(coordinator.accessLog.map(\.id), expected)
 
-        let newestID = ingestEvent(secondsAgo: 0)
-        XCTAssertEqual(coordinator.accessLog.map(\.id), [newestID] + Array(newestIDs.dropLast()))
+        coordinator.flushActivityHistory()
+        let reloaded = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: storage, autoStartMonitoring: false)
+        XCTAssertEqual(reloaded.activityLogRetention, .forever)
+        XCTAssertEqual(reloaded.accessLog.map(\.id), expected)
     }
 
-    func testDismissedHoldSurvivesLogClearAndCanBeReopenedAndResumed() async throws {
+    func testDismissedHoldSurvivesLogPurgeAndCanBeReopenedAndResumed() async throws {
         let interceptor = ProcessInterceptor()
         let coordinator = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: tempRoot.appendingPathComponent("deferred"),
                                                 interceptor: interceptor, autoStartMonitoring: false)
@@ -1444,7 +1442,7 @@ final class ProtectionCoordinatorTests: XCTestCase {
         coordinator.selectedTab = .settings
         coordinator.ingestDetectedEvent(event)
         panel.deferDecision()
-        coordinator.clearAccessLog()
+        coordinator.purgeActivityLog()
         try await Task.sleep(nanoseconds: 350_000_000)
         XCTAssertFalse(panel.isPanelVisible)
         XCTAssertEqual(coordinator.selectedTab, .settings)

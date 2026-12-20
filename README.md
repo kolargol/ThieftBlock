@@ -32,7 +32,7 @@ In **Activity**, select the event to review the evidence. **Allow Once & Resume*
 
 ![Activity grouped by app, with a held command selected and its decision options visible](docs/assets/activity-log.png)
 
-Activity keeps the newest recorded events for up to three days, subject to the **Activity limit** in Settings. History is encrypted locally and restored when the app restarts. The timeline marks app launches and global protection mode changes. Pending decisions stay available during the current session; after a restart they are shown only as historical records. **Clear** removes saved history except for any currently held decisions.
+In Settings, **Activity Log Retention** can be set to **1 day**, **3 days** (default), **7 days**, or **Forever**. There is no event-count limit. Shortening retention deletes older history; with **Forever**, memory and disk usage can grow over time. History is encrypted locally and restored when the app restarts. The timeline marks app launches and global protection mode changes. **Purge Activity Log**, available in Activity and Settings, removes saved events and markers after confirmation but keeps live pending decisions. After a restart, past holds are shown only as historical records.
 
 The stored event count includes records in collapsed groups and records hidden by filters. Expand a group to scroll through all its entries, or turn off **Group by app** to see an ungrouped feed. Activity is not a record of every file read.
 

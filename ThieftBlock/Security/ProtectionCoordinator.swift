@@ -90,11 +90,6 @@ private final class SynchronizedSnapshotBox: @unchecked Sendable {
 
 @MainActor
 public final class ProtectionCoordinator: ObservableObject {
-    public static let maxAccessLogRetentionDays: Int = 3
-    public static let maxAccessLogAgeSeconds: TimeInterval = TimeInterval(3 * 24 * 60 * 60)
-    public static let defaultMaxAccessLogEvents: Int = 500
-    public static let supportedMaxAccessLogEventLimits: [Int] = [200, 500, 1000, 2000]
-
     @Published public var selectedTab: ControlCenterTab = .accessLog
     @Published public var focusedEventID: UUID?
     @Published public var globalMode: VaultProtectionMode {
@@ -143,15 +138,11 @@ public final class ProtectionCoordinator: ObservableObject {
             persistConfiguration()
         }
     }
-    @Published public var maxAccessLogEvents: Int {
+    @Published public var activityLogRetention: ActivityLogRetention {
         didSet {
-            let clamped = max(10, maxAccessLogEvents)
-            if maxAccessLogEvents != clamped {
-                maxAccessLogEvents = clamped
-                return
-            }
-            pruneAccessLog()
+            guard oldValue != activityLogRetention else { return }
             persistConfiguration()
+            pruneAccessLog()
         }
     }
     @Published public private(set) var autoUpdateStatus: AutoUpdateStatus = .idle
@@ -211,6 +202,8 @@ public final class ProtectionCoordinator: ObservableObject {
     private var historyNeedsClear = false
     private var historySaveTask: Task<Void, Never>?
     private var historySaveGeneration = 0
+    private var historySaveInProgress = false
+    private var historySaveNeeded = false
     private var restoredEventIDs: Set<UUID> = []
 
     private struct PersistedConfig: Codable {
@@ -222,7 +215,7 @@ public final class ProtectionCoordinator: ObservableObject {
         var confirmBeforeQuit: Bool?
         var autoUpdateEnabled: Bool?
         var appLanguage: AppLanguage?
-        var maxAccessLogEvents: Int?
+        var activityLogRetention: ActivityLogRetention?
     }
 
     public init(
@@ -256,7 +249,7 @@ public final class ProtectionCoordinator: ObservableObject {
         self.confirmBeforeQuit = true
         self.autoUpdateEnabled = true
         self.appLanguage = .system
-        self.maxAccessLogEvents = Self.defaultMaxAccessLogEvents
+        self.activityLogRetention = .threeDays
         self.snapshotBox = SynchronizedSnapshotBox(
             PolicySnapshot(
                 vaults: initialVaults,
@@ -1096,7 +1089,7 @@ public final class ProtectionCoordinator: ObservableObject {
         trustRules.removeAll { $0.isExpired(at: now) }
     }
 
-    public func clearAccessLog() {
+    public func purgeActivityLog() {
         snapshotBox.clearOwnerLogCooldown()
         accessLog.removeAll { !$0.isProcessCurrentlyHeld }
         activityMarkers.removeAll()
@@ -1104,39 +1097,20 @@ public final class ProtectionCoordinator: ObservableObject {
         flushActivityHistory()
     }
 
-    /// Enforces Activity Log retention: keeps events for at most 3 days (`maxAccessLogAgeSeconds`)
-    /// and caps total stored events at `maxAccessLogEvents`, overwriting/evicting oldest resolved entries
-    /// while never dropping an active currently-held (`isProcessCurrentlyHeld == true`) process prompt.
     public func pruneAccessLog(now: Date = Date()) {
-        let cutoff = now.addingTimeInterval(-Self.maxAccessLogAgeSeconds)
-        let cap = max(10, maxAccessLogEvents)
-        if activityMarkers.count > cap || activityMarkers.last.map({ $0.timestamp < cutoff }) == true {
-            activityMarkers = Array(activityMarkers.prefix(cap).prefix { $0.timestamp >= cutoff })
-        }
-        guard !accessLog.isEmpty else { return }
-
-        let hasExpiredByAge = accessLog.contains { !$0.isProcessCurrentlyHeld && $0.timestamp < cutoff }
-        let exceedsCountCap = accessLog.count > cap
-        guard hasExpiredByAge || exceedsCountCap else { return }
-
-        var updated = hasExpiredByAge
-            ? accessLog.filter { $0.isProcessCurrentlyHeld || $0.timestamp >= cutoff }
-            : accessLog
-
-        if updated.count > cap {
-            var excess = updated.count - cap
-            var idx = updated.count - 1
-            while excess > 0 && idx >= 0 {
-                if !updated[idx].isProcessCurrentlyHeld {
-                    updated.remove(at: idx)
-                    excess -= 1
-                }
-                idx -= 1
-            }
+        guard let maxAge = activityLogRetention.maxAge else { return }
+        let cutoff = now.addingTimeInterval(-maxAge)
+        if activityMarkers.last.map({ $0.timestamp < cutoff }) == true {
+            let firstExpired = activityMarkers.lastIndex { $0.timestamp >= cutoff }.map { $0 + 1 } ?? 0
+            activityMarkers.removeSubrange(firstExpired...)
         }
 
-        if updated.count != accessLog.count {
-            accessLog = updated
+        guard accessLog.last.map({ $0.timestamp < cutoff }) == true else { return }
+        let firstExpired = accessLog.lastIndex { $0.timestamp >= cutoff }.map { $0 + 1 } ?? 0
+        let expired = accessLog[firstExpired...]
+        let held = expired.filter(\.isProcessCurrentlyHeld)
+        if held.count != expired.count {
+            accessLog.replaceSubrange(firstExpired..., with: held)
         }
     }
 
@@ -1163,8 +1137,8 @@ public final class ProtectionCoordinator: ObservableObject {
             } catch {
                 historyNeedsClear = true
                 reportActivityHistoryError(L10n.tr(
-                    "Cannot read Activity history. Clear Activity to start a new history: ",
-                    "Nie można odczytać historii aktywności. Wyczyść aktywność, aby rozpocząć nową historię: "
+                    "Cannot read Activity history. Purge the Activity log to start a new history: ",
+                    "Nie można odczytać historii aktywności. Wyczyść dziennik, aby rozpocząć nową historię: "
                 ) + error.localizedDescription)
             }
         } else {
@@ -1188,21 +1162,27 @@ public final class ProtectionCoordinator: ObservableObject {
     }
 
     private func scheduleActivityHistorySave() {
-        guard activitySessionStarted, let historyStore, !historyNeedsClear,
-              !isRestartingForVerifiedUpdate, historySaveTask == nil else { return }
+        guard activitySessionStarted, let historyStore, !historyNeedsClear, !isRestartingForVerifiedUpdate else { return }
+        historySaveNeeded = true
+        // Keep only one snapshot in flight, even if a large archive takes longer than the save interval.
+        guard historySaveTask == nil, !historySaveInProgress else { return }
         historySaveTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 1_000_000_000)
             guard !Task.isCancelled, let self else { return }
             self.historySaveTask = nil
+            self.historySaveInProgress = true
+            self.historySaveNeeded = false
             self.historySaveGeneration += 1
             let generation = self.historySaveGeneration
             historyStore.save(self.activityHistorySnapshot) { [weak self] result in
                 Task { @MainActor in
                     guard let self, self.historySaveGeneration == generation else { return }
+                    self.historySaveInProgress = false
                     switch result {
                     case .success: self.activityHistoryError = nil
                     case .failure(let error): self.reportActivityHistoryWriteError(error)
                     }
+                    if self.historySaveNeeded { self.scheduleActivityHistorySave() }
                 }
             }
         }
@@ -1213,6 +1193,8 @@ public final class ProtectionCoordinator: ObservableObject {
         historySaveTask?.cancel()
         historySaveTask = nil
         historySaveGeneration += 1
+        historySaveInProgress = false
+        historySaveNeeded = false
         do {
             try historyStore.flush(activityHistorySnapshot)
             activityHistoryError = nil
@@ -1932,7 +1914,7 @@ public final class ProtectionCoordinator: ObservableObject {
             confirmBeforeQuit: confirmBeforeQuit,
             autoUpdateEnabled: autoUpdateEnabled,
             appLanguage: appLanguage,
-            maxAccessLogEvents: maxAccessLogEvents
+            activityLogRetention: activityLogRetention
         )
         do {
             let data = try JSONEncoder().encode(payload)
@@ -2012,6 +1994,6 @@ public final class ProtectionCoordinator: ObservableObject {
         self.confirmBeforeQuit = decoded.confirmBeforeQuit ?? true
         self.autoUpdateEnabled = decoded.autoUpdateEnabled ?? true
         self.appLanguage = decoded.appLanguage ?? .system
-        self.maxAccessLogEvents = max(10, decoded.maxAccessLogEvents ?? Self.defaultMaxAccessLogEvents)
+        self.activityLogRetention = decoded.activityLogRetention ?? .threeDays
     }
 }

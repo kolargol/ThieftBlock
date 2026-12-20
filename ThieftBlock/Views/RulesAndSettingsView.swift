@@ -198,11 +198,6 @@ public struct RulesAndSettingsView: View {
 
     private func preferencesCard(lang: ResolvedLanguage) -> some View {
         let systemDetected = LocalizationManager.detectSystemLanguage()
-        var logCapChoices = ProtectionCoordinator.supportedMaxAccessLogEventLimits
-        if !logCapChoices.contains(coordinator.maxAccessLogEvents) {
-            logCapChoices.append(coordinator.maxAccessLogEvents)
-            logCapChoices.sort()
-        }
 
         return VStack(alignment: .leading, spacing: 14) {
             // Interface Language Selector (defaults to Automatic macOS System Language)
@@ -238,16 +233,15 @@ public struct RulesAndSettingsView: View {
 
             Divider().overlay(TBTheme.hairline)
 
-            // Activity Log Retention Limit (max 3 days or N events, ring-buffer overwrite)
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(L10n.tr("Activity Log Retention Limit", "Limit pamięci dziennika dostępu", lang: lang))
+                    Text(L10n.tr("Activity Log Retention", "Przechowywanie dziennika aktywności", lang: lang))
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(TBTheme.textPrimary)
                     Text(
                         L10n.tr(
-                            "Keeps the newest events for up to 3 days and up to the chosen limit. Pending decisions are kept until resolved.",
-                            "Przechowuje najnowsze zdarzenia do 3 dni i do wybranego limitu. Oczekujące decyzje pozostają w dzienniku do rozstrzygnięcia.",
+                            "Shortening retention deletes older history. Pending decisions are kept until resolved.",
+                            "Skrócenie okresu usuwa starszą historię. Oczekujące decyzje pozostają w dzienniku do rozstrzygnięcia.",
                             lang: lang
                         )
                     )
@@ -258,19 +252,16 @@ public struct RulesAndSettingsView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-                Picker(L10n.tr("Activity limit", "Limit zdarzeń", lang: lang), selection: $coordinator.maxAccessLogEvents) {
-                    ForEach(logCapChoices, id: \.self) { limit in
-                        Text(
-                            L10n.tr(
-                                "\(limit) events · max 3 days",
-                                "\(limit) zdarzeń · maks. 3 dni",
-                                lang: lang
-                            )
-                        )
-                        .tag(limit)
+                VStack(alignment: .trailing, spacing: 6) {
+                    Picker(L10n.tr("Activity retention", "Okres przechowywania aktywności", lang: lang),
+                           selection: $coordinator.activityLogRetention) {
+                        ForEach(ActivityLogRetention.allCases, id: \.self) { retention in
+                            Text(retention.title(lang: lang)).tag(retention)
+                        }
                     }
+                    .labelsHidden()
+                    ActivityLogPurgeButton(coordinator: coordinator, lang: lang)
                 }
-                .labelsHidden()
                 .frame(width: 265)
                 .layoutPriority(1)
             }
