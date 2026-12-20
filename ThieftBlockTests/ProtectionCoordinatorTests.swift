@@ -785,6 +785,8 @@ final class ProtectionCoordinatorTests: XCTestCase {
             XCTAssertEqual(protonFolder.primaryProcessName, "Proton Pass")
             XCTAssertEqual(protonFolder.events.count, 4)
             XCTAssertEqual(protonFolder.actorTitle, "Proton Pass +1 helper")
+            XCTAssertEqual(protonFolder.localizedActorSubtitle(lang: .english), "Unsigned")
+            XCTAssertEqual(protonFolder.localizedActorSubtitle(lang: .polish), "Brak podpisu")
         } else {
             XCTFail("Expected index 0 to be a Proton Pass allowedFolder")
         }

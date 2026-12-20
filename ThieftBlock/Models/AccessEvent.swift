@@ -422,17 +422,9 @@ public struct AllowedAccessGroup: Identifiable, Equatable, Sendable {
         return "\(primaryProcessName) +\(extra) \(L10n.polishPlural(extra, one: "pomocniczy", few: "pomocnicze", many: "pomocniczych"))"
     }
 
-    public var actorSubtitle: String {
-        let sig = latestEvent.actor.codeSignature.statusBadge
-        return "\(events.count) allowed accesses · \(sig)"
-    }
-
     public func localizedActorSubtitle(lang: ResolvedLanguage = L10n.current) -> String {
         if latestEvent.isRoutineInitialObservation { return latestEvent.evidenceLabel(lang) }
-        guard lang == .polish else { return actorSubtitle }
-        let sig = latestEvent.actor.codeSignature.localizedStatusBadge(lang: lang)
-        let noun = L10n.polishPlural(events.count, one: "dozwolony dostęp", few: "dozwolone dostępy", many: "dozwolonych dostępów")
-        return "\(events.count) \(noun) · \(sig)"
+        return latestEvent.actor.codeSignature.localizedStatusBadge(lang: lang)
     }
 
     public var distinctFileNames: [String] {
