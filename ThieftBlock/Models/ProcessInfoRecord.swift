@@ -6,16 +6,18 @@ public struct AncestorProcess: Codable, Equatable, Sendable, Identifiable {
     public var executablePath: String
     public var scriptPath: String?
     public var startTimeMicroseconds: UInt64?
+    public var isInteractiveShell: Bool?
 
     public var id: String { "\(pid):\(name)" }
 
     public init(pid: Int32, name: String, executablePath: String, scriptPath: String? = nil,
-                startTimeMicroseconds: UInt64? = nil) {
+                startTimeMicroseconds: UInt64? = nil, isInteractiveShell: Bool? = nil) {
         self.pid = pid
         self.name = name
         self.executablePath = executablePath
         self.scriptPath = scriptPath
         self.startTimeMicroseconds = startTimeMicroseconds
+        self.isInteractiveShell = isInteractiveShell
     }
 }
 
@@ -91,6 +93,7 @@ public struct ProcessInfoRecord: Codable, Equatable, Sendable {
     public var codeSignature: CodeSignatureSummary
     public var supplyChainManager: String?
     public var sshAuthSockPath: String?
+    public var startTimeMicroseconds: UInt64?
 
     var isKeychainPasswordLookup: Bool {
         executablePath == "/usr/bin/security" && arguments.contains {
@@ -122,7 +125,8 @@ public struct ProcessInfoRecord: Codable, Equatable, Sendable {
         ancestry: [AncestorProcess] = [],
         codeSignature: CodeSignatureSummary = CodeSignatureSummary(),
         supplyChainManager: String? = nil,
-        sshAuthSockPath: String? = nil
+        sshAuthSockPath: String? = nil,
+        startTimeMicroseconds: UInt64? = nil
     ) {
         self.pid = pid
         self.ppid = ppid
@@ -135,6 +139,7 @@ public struct ProcessInfoRecord: Codable, Equatable, Sendable {
         self.codeSignature = codeSignature
         self.supplyChainManager = supplyChainManager
         self.sshAuthSockPath = sshAuthSockPath
+        self.startTimeMicroseconds = startTimeMicroseconds
     }
 
     private static let scriptRunnerNames: Set<String> = [

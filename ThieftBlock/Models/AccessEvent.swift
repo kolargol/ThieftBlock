@@ -572,6 +572,7 @@ public struct ActivityMarker: Identifiable, Codable, Equatable, Sendable {
 public enum AccessLogDisplayItem: Identifiable, Equatable, Sendable {
     case single(AccessEvent)
     case allowedFolder(AllowedAccessGroup)
+    case incident(BehavioralIncident)
     case marker(ActivityMarker)
 
     public var id: String {
@@ -580,6 +581,8 @@ public enum AccessLogDisplayItem: Identifiable, Equatable, Sendable {
             return "event-\(event.id.uuidString)"
         case .allowedFolder(let group):
             return "folder-\(group.id)"
+        case .incident(let incident):
+            return "incident-\(incident.id)"
         case .marker(let marker):
             return "marker-\(marker.id.uuidString)"
         }
@@ -591,6 +594,8 @@ public enum AccessLogDisplayItem: Identifiable, Equatable, Sendable {
             return event
         case .allowedFolder(let group):
             return group.latestEvent
+        case .incident(let incident):
+            return incident.primaryEvent
         case .marker:
             return nil
         }
@@ -598,13 +603,18 @@ public enum AccessLogDisplayItem: Identifiable, Equatable, Sendable {
 }
 
 public enum AccessLogGrouping {
-    static func timeline(events: [AccessEvent], markers: [ActivityMarker], groupByApp: Bool) -> [AccessLogDisplayItem] {
+    static func timeline(
+        events: [AccessEvent],
+        markers: [ActivityMarker],
+        groupByApp: Bool,
+        correlateIncidents: Bool = true
+    ) -> [AccessLogDisplayItem] {
         func items(in span: ArraySlice<AccessEvent>) -> [AccessLogDisplayItem] {
-            groupByApp ? group(events: Array(span)) : span.map { .single($0) }
+            groupSpan(events: Array(span), groupByApp: groupByApp, correlateIncidents: correlateIncidents)
         }
 
         guard !markers.isEmpty else {
-            return groupByApp ? group(events: events) : events.map { .single($0) }
+            return groupSpan(events: events, groupByApp: groupByApp, correlateIncidents: correlateIncidents)
         }
 
         var result: [AccessLogDisplayItem] = []
@@ -620,6 +630,56 @@ public enum AccessLogGrouping {
         }
         if start < events.endIndex { result.append(contentsOf: items(in: events[start...])) }
         return result
+    }
+
+    public static func groupSpan(
+        events: [AccessEvent],
+        groupByApp: Bool,
+        correlateIncidents: Bool
+    ) -> [AccessLogDisplayItem] {
+        guard !events.isEmpty else { return [] }
+        if !groupByApp && !correlateIncidents {
+            return events.map { .single($0) }
+        }
+        if !correlateIncidents {
+            return group(events: events)
+        }
+
+        let (incidentsByLead, consumedIndices) = IncidentCorrelator.correlateIndexed(events: events)
+        if incidentsByLead.isEmpty {
+            return groupByApp ? group(events: events) : events.map { .single($0) }
+        }
+
+        var output: [AccessLogDisplayItem] = []
+        var currentAllowedSpan: [AccessEvent] = []
+
+        func flushAllowed() {
+            guard !currentAllowedSpan.isEmpty else { return }
+            if groupByApp {
+                output.append(contentsOf: group(events: currentAllowedSpan))
+            } else {
+                output.append(contentsOf: currentAllowedSpan.map { .single($0) })
+            }
+            currentAllowedSpan.removeAll(keepingCapacity: true)
+        }
+
+        for (index, event) in events.enumerated() {
+            if consumedIndices.contains(index) {
+                continue
+            }
+            if let incident = incidentsByLead[index] {
+                flushAllowed()
+                output.append(.incident(incident))
+            } else if groupByApp && isGroupableRoutineAllowedEvent(event) {
+                currentAllowedSpan.append(event)
+            } else {
+                flushAllowed()
+                output.append(.single(event))
+            }
+        }
+        flushAllowed()
+
+        return output
     }
 
     /// The log is newest first. Skip repeats before applying the popover's five-row limit.
