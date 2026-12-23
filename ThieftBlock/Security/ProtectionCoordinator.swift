@@ -152,11 +152,18 @@ public final class ProtectionCoordinator: ObservableObject {
     @Published public private(set) var isRestartingForVerifiedUpdate: Bool = false
     @Published public private(set) var launchAtLoginEnabled: Bool = false
     @Published public private(set) var launchAtLoginStatusNote: String = ""
+    private(set) var activityRevision: UInt64 = 0
     @Published public private(set) var accessLog: [AccessEvent] = [] {
-        didSet { scheduleActivityHistorySave() }
+        didSet {
+            activityRevision &+= 1
+            scheduleActivityHistorySave()
+        }
     }
     @Published private(set) var activityMarkers: [ActivityMarker] = [] {
-        didSet { scheduleActivityHistorySave() }
+        didSet {
+            activityRevision &+= 1
+            scheduleActivityHistorySave()
+        }
     }
     @Published private(set) var activityHistoryError: String?
     @Published public private(set) var pendingHeldEvents: [AccessEvent] = []
@@ -174,6 +181,16 @@ public final class ProtectionCoordinator: ObservableObject {
     @Published public private(set) var hasFullDiskAccess: Bool = false
     @Published public private(set) var isCanaryDeployed: Bool = false
     @Published private var viewedVaultAlertID: UUID? {
+        didSet { scheduleActivityHistorySave() }
+    }
+    @Published public private(set) var resolvedIncidentEvents: [UUID: Date] = [:] {
+        didSet {
+            resolutionRevision &+= 1
+            scheduleActivityHistorySave()
+        }
+    }
+    private(set) var resolutionRevision: UInt64 = 0
+    @Published private(set) var recoveryChecks: [UUID: Set<String>] = [:] {
         didSet { scheduleActivityHistorySave() }
     }
 
@@ -1115,6 +1132,10 @@ public final class ProtectionCoordinator: ObservableObject {
         snapshotBox.clearOwnerLogCooldown()
         accessLog.removeAll { !$0.isProcessCurrentlyHeld }
         activityMarkers.removeAll()
+        if !resolvedIncidentEvents.isEmpty {
+            resolvedIncidentEvents.removeAll()
+        }
+        recoveryChecks.removeAll()
         historyNeedsClear = false
         flushActivityHistory()
     }
@@ -1132,7 +1153,57 @@ public final class ProtectionCoordinator: ObservableObject {
         let expired = accessLog[firstExpired...]
         let held = expired.filter(\.isProcessCurrentlyHeld)
         if held.count != expired.count {
+            let droppedIDs = Set(expired.lazy.filter { !$0.isProcessCurrentlyHeld }.map(\.id))
             accessLog.replaceSubrange(firstExpired..., with: held)
+            if !recoveryChecks.isEmpty {
+                recoveryChecks = recoveryChecks.filter { !droppedIDs.contains($0.key) }
+            }
+            if !resolvedIncidentEvents.isEmpty, resolvedIncidentEvents.keys.contains(where: { droppedIDs.contains($0) }) {
+                resolvedIncidentEvents = resolvedIncidentEvents.filter { !droppedIDs.contains($0.key) }
+            }
+        }
+    }
+
+    func retains(_ incident: BehavioralIncident) -> Bool {
+        guard !incident.events.isEmpty else { return false }
+        var missing = Set(incident.events.map(\.id))
+        for event in accessLog {
+            if missing.remove(event.id) != nil && missing.isEmpty { return true }
+        }
+        return false
+    }
+
+    func setRecoveryCheck(_ step: String, completed: Bool, for incident: BehavioralIncident) {
+        guard retains(incident) else { return }
+        let key = incident.latestEvent.id
+        var checks = recoveryChecks[key] ?? []
+        if completed { checks.insert(step) } else { checks.remove(step) }
+        recoveryChecks[key] = checks.isEmpty ? nil : checks
+    }
+
+    /// Marks the supporting observations in `incident` as reviewed/resolved for investigation tracking
+    /// WITHOUT creating any trust rules, sending process signals, or altering active holds.
+    public func markIncidentResolved(_ incident: BehavioralIncident, at resolvedAt: Date = Date()) {
+        guard retains(incident) else { return }
+        var updated = resolvedIncidentEvents
+        for event in incident.events {
+            updated[event.id] = resolvedAt
+        }
+        if updated != resolvedIncidentEvents {
+            resolvedIncidentEvents = updated
+        }
+    }
+
+    /// Reopens a previously resolved incident without altering rules, verdicts, or active holds.
+    public func reopenIncident(_ incident: BehavioralIncident) {
+        guard !resolvedIncidentEvents.isEmpty, retains(incident) else { return }
+        var updated = resolvedIncidentEvents
+        var changed = false
+        for event in incident.events where updated.removeValue(forKey: event.id) != nil {
+            changed = true
+        }
+        if changed {
+            resolvedIncidentEvents = updated
         }
     }
 
@@ -1155,7 +1226,11 @@ public final class ProtectionCoordinator: ObservableObject {
                     activityMarkers = history.markers
                     viewedVaultAlertID = history.viewedVaultAlertID
                     pruneAccessLog()
-                    restoredEventIDs = Set(accessLog.map(\.id))
+                    let survivingIDs = Set(accessLog.map(\.id))
+                    resolvedIncidentEvents = (history.resolvedIncidentEvents ?? [:])
+                        .filter { survivingIDs.contains($0.key) }
+                    recoveryChecks = (history.recoveryChecks ?? [:]).filter { survivingIDs.contains($0.key) }
+                    restoredEventIDs = survivingIDs
                 }
             } catch {
                 historyNeedsClear = true
@@ -1181,7 +1256,13 @@ public final class ProtectionCoordinator: ObservableObject {
     }
 
     private var activityHistorySnapshot: ActivityHistory {
-        ActivityHistory(events: accessLog, markers: activityMarkers, viewedVaultAlertID: viewedVaultAlertID)
+        ActivityHistory(
+            events: accessLog,
+            markers: activityMarkers,
+            viewedVaultAlertID: viewedVaultAlertID,
+            resolvedIncidentEvents: resolvedIncidentEvents.isEmpty ? nil : resolvedIncidentEvents,
+            recoveryChecks: recoveryChecks.isEmpty ? nil : recoveryChecks
+        )
     }
 
     private func scheduleActivityHistorySave() {

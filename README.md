@@ -34,11 +34,25 @@ In **Armed** mode, a **Held** alert means ThieftBlock has paused a process. Here
 
 In **Activity**, select the event to review the evidence. **Allow Once & Resume** lets the process continue without creating a permanent rule. **Deny & Terminate** ends it.
 
+### Investigating incidents (1.6.0 and later)
+
+**Grouping** lets you group routine activity by app and related security observations independently. The preferences are remembered. Related events share a process identity or coordinating ancestor, with at most 45 seconds between observations and 180 seconds per group. App restarts and mode changes separate groups. Older records without process birth times remain separate.
+
+**Incidents** shows elevated and high-priority groups; **High-priority incidents** shows only the latter. Low-priority repeats appear as related activity in the regular feed. Expand a group to inspect individual events. Search and filters narrow the visible rows without changing the group's severity, detailed evidence or copied summary. A summary can include events hidden by the filter. Correlation never signals processes or changes decisions. Command intent is not proof of a transfer, and a suspension request is not a confirmed suspension.
+
+Select a group and choose **Investigate…** to review pending decisions, affected vaults, a recovery checklist, the chronological timeline, signatures and process ancestry. **Review pending process** jumps to the decision in Activity. Only paths with unresolved observations are flagged for review. A denied open does not rule out a different read of the same file.
+
+**Mark Resolved** records a review, not a safety verdict. It never approves an app, changes severity or releases a held process. Use **Unresolved incidents**, **Resolved incidents** or **New activity since review** to follow up. New events joining a reviewed group require another review. Checklist progress is independent of resolution and follows the newest supporting event. Progress and reviews are stored in encrypted history and removed with their events or on purge.
+
+**Export Report** creates a redacted JSON or text report for the complete group, including events hidden by filters. Incident reports omit raw arguments, personal paths, custom vault names and free-form notes. They retain timestamps, PIDs, built-in vault identifiers, recognized system tools and selected signing metadata. Review these details before sharing. The separate Activity-wide JSON export is not this redacted report.
+
 ![Activity grouped by app, with a held command selected and its decision options visible](docs/assets/activity-log.png)
+
+### Activity history
 
 In Settings, **Activity Log Retention** can be set to **1 day**, **3 days** (default), **7 days**, or **Forever**. There is no event-count limit. Shortening retention deletes older history; with **Forever**, memory and disk usage can grow over time. History is encrypted locally and restored when the app restarts. The timeline marks app launches and global protection mode changes. **Purge Activity Log**, available in Activity and Settings, removes saved events and markers after confirmation but keeps live pending decisions. After a restart, past holds are shown only as historical records.
 
-The stored event count includes records in collapsed groups and records hidden by filters. Expand a group to scroll through all its entries, or turn off **Group by app** to see an ungrouped feed. Activity is not a record of every file read.
+The stored event count includes records in collapsed groups and records hidden by filters. Select **All Activity** and turn off both options in **Grouping** to see an ungrouped feed. Activity is not a record of every file read.
 
 ## Build and test
 

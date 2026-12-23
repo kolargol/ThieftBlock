@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import ThieftBlock
 
@@ -26,6 +27,211 @@ final class BehavioralIncidentTests: XCTestCase {
         teamID: "BMM5U3QVKW",
         cdHash: "cdhash:python312"
     )
+
+    private func observation(_ second: Double, pid: Int32 = 100, vault: String = "shell.ssh",
+                             ancestry: [AncestorProcess] = [], command: [String] = ["cat", "test"]) -> AccessEvent {
+        let tool = command[0]
+        return AccessEvent(
+            timestamp: Date(timeIntervalSince1970: 1_766_500_000 + second),
+            actor: ProcessInfoRecord(pid: pid, ppid: ancestry.last?.pid ?? 1, executablePath: "/usr/bin/" + tool,
+                                     processName: tool, arguments: command, ancestry: ancestry, codeSignature: appleSig,
+                                     startTimeMicroseconds: UInt64(pid) * 10),
+            vaultID: vault, vaultName: vault, vaultCategory: .shellCredential, touchedPath: "/" + vault,
+            verdict: .watched, threatKind: .unauthorizedVaultAccess, reason: "Test", detectionLayer: "VNode/libproc"
+        )
+    }
+
+    func testSharedOuterProcessCannotCrossSessionOrUnknownGeneration() {
+        let parent = AncestorProcess(pid: 5, name: "wrapper", executablePath: "/opt/wrapper", startTimeMicroseconds: 1)
+        for boundary in [
+            AncestorProcess(pid: 6, name: "zsh", executablePath: "/bin/zsh", startTimeMicroseconds: 2, isInteractiveShell: true),
+            AncestorProcess(pid: 6, name: "Terminal", executablePath: "/Applications/Terminal", startTimeMicroseconds: 2),
+            AncestorProcess(pid: 6, name: "Code", executablePath: "/Applications/Code", startTimeMicroseconds: 2),
+            AncestorProcess(pid: 6, name: "unknown", executablePath: "/opt/unknown")
+        ] {
+            var other = boundary
+            other.pid += 1
+            let events = [observation(2, ancestry: [parent, boundary]),
+                          observation(1, pid: 101, ancestry: [parent, other])]
+            XCTAssertTrue(IncidentCorrelator.correlate(events: events).isEmpty, boundary.name)
+        }
+    }
+
+    func testChangedAppleOrVendorIdentitySplitsRootAndChildLifetimes() {
+        let root = AncestorProcess(pid: 5, name: "worker", executablePath: "/opt/worker", startTimeMicroseconds: 1)
+        for chain in [[], [root]] {
+            for signature in [appleSig, pythonSig] {
+                var before = observation(1, ancestry: chain)
+                before.actor.codeSignature = signature
+                before.actor.codeSignature.cdHash = "a"
+                var after = before
+                after.id = UUID()
+                after.timestamp.addTimeInterval(1)
+                after.actor.codeSignature.cdHash = "b"
+                XCTAssertTrue(IncidentCorrelator.correlate(events: [after, before]).isEmpty)
+                after.actor.pid += 1
+                XCTAssertTrue(IncidentCorrelator.correlate(events: [after, before]).isEmpty)
+                after.actor.pid = before.actor.pid
+                after.actor.codeSignature = before.actor.codeSignature
+                after.actor.startTimeMicroseconds = 5000
+                XCTAssertTrue(IncidentCorrelator.correlate(events: [after, before]).isEmpty)
+                after.actor.startTimeMicroseconds = nil
+                XCTAssertTrue(IncidentCorrelator.correlate(events: [after, before]).isEmpty)
+            }
+        }
+    }
+
+    func testInclusiveWindowsAndStableIDsOnAppendLateArrivalAndPruning() throws {
+        let history = [180, 135, 90, 45, 0].map { observation(Double($0)) }
+        let first = IncidentCorrelator.index(events: history)
+        let original = try XCTUnwrap(first.incident(for: history[0].id))
+        XCTAssertEqual(original.events.count, 5)
+        let next = [observation(182), observation(181)] + history
+        let extended = IncidentCorrelator.index(events: next, previous: first)
+        XCTAssertEqual(extended.incidents.count, 2)
+        XCTAssertEqual(extended.rebuiltCount, 1)
+        XCTAssertEqual(extended.incident(for: history[0].id)?.id, original.id)
+        let pruned = IncidentCorrelator.index(events: Array(history.dropLast()), previous: first)
+        XCTAssertEqual(pruned.incident(for: history[0].id)?.id, original.id)
+        let late = IncidentCorrelator.index(events: history, previous: pruned)
+        XCTAssertEqual(late.incident(for: history[0].id)?.id, original.id)
+        XCTAssertTrue(IncidentCorrelator.correlate(events: [observation(45.01), observation(0)]).isEmpty)
+    }
+
+    func testSearchKeepsFullSeverityAndRestartBoundariesAfterRestoration() async throws {
+        let events = [observation(10), observation(9), observation(8, vault: "shell.aws"),
+                      observation(4), observation(3), observation(2, vault: "shell.aws"), observation(1, vault: "shell.tokens")]
+        let marker = ActivityMarker(.restarted, mode: .watchOnly, timestamp: events[2].timestamp.addingTimeInterval(-1))
+        let history = ActivityHistory(events: events, markers: [marker])
+        let restored = try JSONDecoder().decode(ActivityHistory.self, from: JSONEncoder().encode(history))
+        let worker = ActivityTimeline()
+        var query = ActivityQuery(revision: 1)
+        let full = await worker.page(for: query, events: restored.events, markers: restored.markers)
+        query.searchQuery = "shell.ssh"
+        let filtered = await worker.page(for: query, events: restored.events, markers: restored.markers)
+        XCTAssertEqual(filtered.items.count, 2)
+        guard case .incident(let group) = filtered.items.first else { return XCTFail("Expected related observations") }
+        XCTAssertEqual(group.id, full.index.incident(for: events[0].id)?.id)
+        XCTAssertEqual(group.severity, .elevated)
+        XCTAssertEqual(group.events.count, 3)
+        XCTAssertEqual(filtered.matches(group).count, 2)
+        let rows = AccessLogFeedRow.rows(for: filtered.items, expandedFolderIDs: [], expandedIncidentIDs: [group.id],
+                                         matchingIDs: filtered.matchingIDs)
+        XCTAssertEqual(rows.count, 4)
+        XCTAssertFalse(rows.contains { $0.id == .event(events[2].id) })
+        query.filter = .high
+        query.correlateIncidents = false
+        let high = await worker.page(for: query, events: events, markers: [marker])
+        XCTAssertEqual(high.items.count, 1)
+        XCTAssertEqual(high.positions.count, 2)
+        let purged = await worker.page(for: ActivityQuery(revision: 2), events: [], markers: [])
+        XCTAssertTrue(purged.index.incidents.isEmpty)
+    }
+
+    func testEvidenceDoesNotConflateStopRequestsWithSuspensionOrOtherOutcomes() throws {
+        let actions: [InterventionOutcome] = [.stopSent, .suspended, .killSent, .openDenied, .resumeSent, .failed, .previousSession]
+        let events = actions.enumerated().map { i, action -> AccessEvent in
+            var event = observation(-Double(i))
+            event.intervention = action
+            event.isProcessCurrentlyHeld = action == .stopSent || action == .suspended
+            return event
+        }
+        let first = IncidentCorrelator.index(events: events)
+        let group = try XCTUnwrap(first.incident(for: events[0].id))
+        let text = try XCTUnwrap(group.signals.first { $0.kind == .evidenceBreakdown }?.detail(lang: .english))
+        for phrase in ["1 suspension confirmed", "1 unconfirmed", "SIGKILL", "SIGCONT", "Open denied", "Action failed",
+                       "previous session", "do not prove a read was prevented"] {
+            XCTAssertTrue(text.contains(phrase), text)
+        }
+        var resolved = events
+        resolved[0].intervention = .resumeSent
+        resolved[0].isProcessCurrentlyHeld = false
+        let update = IncidentCorrelator.index(events: resolved, previous: first)
+        XCTAssertEqual(update.incidents[group.id]?.pendingHeldCount, 1)
+        XCTAssertEqual(update.rebuiltCount, 1)
+    }
+
+    func testArchiveIntentRequiresCreationAndDoesNotInterpretFilenamesAsOptions() {
+        let cases: [([String], Bool)] = [
+            (["tar", "-czf", "test.tar", "x.txt"], true), (["tar", "cf", "test.tar", "data"], true),
+            (["tar", "-xzf", "test.tar", "-C", "tmp"], false), (["tar", "-tf", "archive"], false),
+            (["gzip", "-dc", "backup.gz"], false), (["zip", "-T", "test.zip"], false),
+            (["python3", "-c", "zipfile.ZipFile('test.zip', 'r')"], false),
+            (["pax", "-rw", "source", "destination"], false), (["ditto", "-c", "file", "file.zip"], true)
+        ]
+        for (args, expected) in cases {
+            let group = IncidentCorrelator.correlate(events: [observation(2, command: args), observation(1, command: args)])
+            XCTAssertEqual(group.first?.hasArchiveActivity, expected, args.joined(separator: " "))
+        }
+    }
+
+    func testIncrementalTimelineMatchesColdBuildAcrossMarkersAndReplacements() async {
+        var events = [observation(4), observation(3, pid: 101), observation(2), observation(1, pid: 101)]
+        let marker = ActivityMarker(.modeChanged, mode: .watchOnly, timestamp: events[1].timestamp)
+        let worker = ActivityTimeline()
+        _ = await worker.page(for: ActivityQuery(revision: 1), events: events, markers: [marker])
+        var changed = observation(7)
+        changed.actor.codeSignature.cdHash = "updated"
+        events.insert(contentsOf: [changed, observation(6, pid: 101), observation(5)], at: 0)
+        let incremental = await worker.page(for: ActivityQuery(revision: 4), events: events, markers: [marker])
+        let cold = await ActivityTimeline().page(for: ActivityQuery(revision: 4), events: events, markers: [marker])
+        XCTAssertEqual(incremental.items, cold.items)
+        XCTAssertNil(incremental.index.incident(for: changed.id))
+        XCTAssertNil(incremental.index.incident(for: events[1].id))
+    }
+
+    @MainActor
+    func testActivityViewConsumesFocusOnInitialAndLiveIncidentRows() async throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let coordinator = ProtectionCoordinator(homeDirectory: home.path, storageDirectory: home.appendingPathComponent("settings"),
+                                                autoStartMonitoring: false)
+        defer { coordinator.stopMonitoring() }
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 950, height: 600),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        defer { window.contentView = nil }
+        let base = Date()
+        func add(_ offset: Double) -> UUID {
+            var event = observation(offset)
+            event.timestamp = base.addingTimeInterval(offset)
+            coordinator.ingestDetectedEvent(event)
+            return event.id
+        }
+        let first = add(1)
+        _ = add(2)
+        coordinator.focusEventInAccessLog(first)
+        let host = NSHostingView(rootView: LiveAccessLogView(coordinator: coordinator))
+        window.contentView = host
+        for pass in 0..<2 {
+            if pass == 1 { coordinator.focusEventInAccessLog(add(3)) }
+            for _ in 0..<100 where coordinator.focusedEventID != nil {
+                host.layoutSubtreeIfNeeded()
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertNil(coordinator.focusedEventID)
+        }
+        XCTAssertEqual(coordinator.accessLog.count, 3)
+    }
+
+    func testLargeHistoryReusesUnchangedIncidentsAndUpdatesOnlyLiveBurst() async {
+        let events = (0..<10_000).map { observation(-Double($0), pid: Int32(100 + $0 / 2)) }
+        let worker = ActivityTimeline()
+        let start = ContinuousClock.now
+        let first = await worker.page(for: ActivityQuery(revision: 1), events: events, markers: [])
+        let loaded = ContinuousClock.now
+        XCTAssertEqual(first.index.incidents.count, 5000)
+        let updated = await worker.page(for: ActivityQuery(revision: 2), events: [observation(1)] + events, markers: [])
+        let refreshed = ContinuousClock.now
+        XCTAssertEqual(updated.index.rebuiltCount, 1)
+        XCTAssertEqual(updated.index.incident(for: events[0].id)?.events.count, 3)
+        let burst = (0..<10_000).map { observation(-Double($0) / 100) }
+        let burstStart = ContinuousClock.now
+        let single = await worker.page(for: ActivityQuery(revision: 3), events: burst, markers: [])
+        XCTAssertEqual(single.index.incidents.count, 1)
+        XCTAssertEqual(single.index.incident(for: burst[0].id)?.events.count, burst.count)
+        print("INC 10k: pairs \(start.duration(to: loaded)), append \(loaded.duration(to: refreshed)), burst \(burstStart.duration(to: .now))")
+    }
 
     func testMultiVaultArchiveDecoyAndNetworkBurstProducesSingleExpandableIncident() throws {
         let base = Date(timeIntervalSince1970: 1_766_500_000)
@@ -217,8 +423,9 @@ final class BehavioralIncidentTests: XCTestCase {
         for lang in [ResolvedLanguage.english, .polish] {
             let report = incident.formattedIncidentReport(lang: lang)
             XCTAssertFalse(report.contains("super-secret-live-token"), "Report must respect secret redaction")
-            XCTAssertTrue(report.contains("<REDACTED>"))
-            XCTAssertTrue(report.contains("collect.sh"))
+            XCTAssertFalse(report.contains("collect.sh"))
+            XCTAssertFalse(report.contains("/Users/"))
+            XCTAssertTrue(report.contains("PID \(incident.anchor.anchorPID)"))
         }
         let netDetailEN = try XCTUnwrap(incident.signals.first { $0.kind == .networkObservation }?.detail(lang: .english))
         XCTAssertTrue(netDetailEN.contains("do not confirm data left the Mac"))
@@ -645,6 +852,7 @@ final class BehavioralIncidentTests: XCTestCase {
         XCTAssertTrue(backupIncident.isVerifiedSystemService)
         XCTAssertEqual(backupIncident.severity, .low, "Verified macOS backup service must not inflate severity")
         XCTAssertTrue(backupIncident.signals.contains { $0.kind == .systemServiceContext })
+        XCTAssertEqual(IncidentInvestigation(incident: backupIncident).recoverySteps.map(\.kind), [.verifyActivity])
 
         // 3. Local rsync copy to /Volumes/ExternalBackup and tar extraction (`-xf`) do not trigger network or archive creation signals
         let backupScriptAnc = AncestorProcess(

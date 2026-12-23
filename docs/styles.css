@@ -387,6 +387,7 @@ a {
 
 .alert-head-left {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 10px;
 }
@@ -526,9 +527,7 @@ a {
   font-family: var(--font-mono);
   font-size: 11.5px;
   color: var(--text-primary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .fact-val-warn {
@@ -541,6 +540,11 @@ a {
 
 .alert-card[data-state="allowed"] .fact-val-warn {
   color: var(--good);
+}
+
+.alert-actions[hidden],
+.demo-result[hidden] {
+  display: none;
 }
 
 .alert-actions {
@@ -1060,7 +1064,7 @@ a {
   }
 
   .hero-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     gap: 34px;
   }
 
@@ -1078,6 +1082,12 @@ a {
 }
 
 @media (max-width: 720px) {
+  .btn-lg {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    text-align: center;
+  }
+
   .hero {
     padding: 46px 0 44px;
   }
@@ -1108,5 +1118,19 @@ a {
 
   .cta-banner {
     padding: 32px 20px;
+  }
+}
+
+@media (max-width: 420px) {
+  .nav-actions .btn-sm {
+    display: none;
+  }
+
+  .demo-result {
+    flex-wrap: wrap;
+  }
+
+  .fact-key {
+    width: 48px;
   }
 }

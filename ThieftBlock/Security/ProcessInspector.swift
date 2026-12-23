@@ -967,7 +967,8 @@ public final class ProcessInspector: @unchecked Sendable {
             let lowerName = name.lowercased()
             if ["bash", "sh", "zsh", "fish", "dash", "ksh", "csh", "tcsh", "pwsh"].contains(lowerName) {
                 let ancArgs = argumentsOnly(for: current)
-                interactiveShell = ProcessInterceptor.isInteractiveShellSession(executablePath: path, arguments: ancArgs)
+                // Unknown shell paths must not turn an interactive session into a shared coordinator.
+                interactiveShell = ProcessInterceptor.hasInteractiveShellArguments(ancArgs)
                 if !ancArgs.contains("-c"),
                    let firstScript = ancArgs.dropFirst().first(where: { !$0.hasPrefix("-") && $0.hasPrefix("/") }) {
                     resolvedScript = firstScript

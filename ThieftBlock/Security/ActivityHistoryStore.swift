@@ -5,6 +5,8 @@ struct ActivityHistory: Codable, Sendable {
     var events: [AccessEvent]
     var markers: [ActivityMarker]
     var viewedVaultAlertID: UUID?
+    var resolvedIncidentEvents: [UUID: Date]?
+    var recoveryChecks: [UUID: Set<String>]?
 }
 
 struct ActivityHistoryStore: Sendable {

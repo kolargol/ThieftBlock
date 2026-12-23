@@ -12,9 +12,9 @@ public enum IncidentSeverity: Int, Codable, Comparable, Equatable, Sendable {
     public func badgeText(lang: ResolvedLanguage = L10n.current) -> String {
         switch self {
         case .low:
-            return L10n.tr("Correlated", "Powiązane", lang: lang)
+            return L10n.tr("Related", "Powiązane", lang: lang)
         case .elevated:
-            return L10n.tr("Multi-signal", "Wiele sygnałów", lang: lang)
+            return L10n.tr("Elevated", "Podwyższony", lang: lang)
         case .high:
             return L10n.tr("High attention", "Wysoka uwaga", lang: lang)
         }
@@ -23,9 +23,9 @@ public enum IncidentSeverity: Int, Codable, Comparable, Equatable, Sendable {
     public func detailTitle(lang: ResolvedLanguage = L10n.current) -> String {
         switch self {
         case .low:
-            return L10n.tr("Single-scope burst", "Seria w jednym zakresie", lang: lang)
+            return L10n.tr("Related activity", "Powiązana aktywność", lang: lang)
         case .elevated:
-            return L10n.tr("Multi-signal burst", "Seria wielosygnałowa", lang: lang)
+            return L10n.tr("Elevated attention", "Podwyższony poziom uwagi", lang: lang)
         case .high:
             return L10n.tr("High-attention burst", "Seria wysokiej uwagi", lang: lang)
         }
@@ -104,6 +104,7 @@ public struct IncidentSignal: Identifiable, Equatable, Sendable {
         case singleVaultRepeat
         case decoyHit
         case archiveActivity
+        case archiveTool
         case networkObservation
         case injectionOrTampering
         case supplyChainContext
@@ -134,7 +135,15 @@ public struct BehavioralIncident: Identifiable, Equatable, Sendable {
     public let severity: IncidentSeverity
     public let signals: [IncidentSignal]
     /// Original correlated events in newest-first order (never mutated or dropped).
-    public let events: [AccessEvent]
+    public var events: [AccessEvent] { evidence.events }
+    // The index reuses this immutable snapshot until membership or intervention evidence changes.
+    final class Evidence: Equatable, Sendable {
+        let events: [AccessEvent]
+        init(_ events: [AccessEvent]) { self.events = events }
+        static func == (lhs: Evidence, rhs: Evidence) -> Bool { lhs === rhs || lhs.events == rhs.events }
+    }
+    let evidence: Evidence
+    let unresolvedVaultCount: Int
     public let distinctVaultIDs: [String]
     public let distinctPIDs: [Int32]
     public let hasDecoyHit: Bool
@@ -151,11 +160,7 @@ public struct BehavioralIncident: Identifiable, Equatable, Sendable {
         max(0, latestTimestamp.timeIntervalSince(earliestTimestamp))
     }
 
-    public var pendingHeldCount: Int {
-        events.reduce(into: 0) { count, ev in
-            if ev.isProcessCurrentlyHeld { count += 1 }
-        }
-    }
+    public let pendingHeldCount: Int
 
     /// Selects the newest currently held event first so pending decisions remain immediately actionable,
     /// falling back to the newest event in the burst.
@@ -235,7 +240,13 @@ public struct BehavioralIncident: Identifiable, Equatable, Sendable {
             tags.append(L10n.tr("Archive command", "Archiwizacja", lang: lang))
         }
         if hasNetworkObservation {
-            tags.append(L10n.tr("Network command", "Polecenie sieciowe", lang: lang))
+            tags.append(L10n.tr("Network signal", "Sygnał sieciowy", lang: lang))
+        }
+        if signals.contains(where: { $0.kind == .injectionOrTampering }) {
+            tags.append(L10n.tr("Code integrity or injection flag", "Integralność kodu lub wstrzyknięcie", lang: lang))
+        }
+        if signals.contains(where: { $0.kind == .supplyChainContext }) {
+            tags.append(L10n.tr("Package manager context", "Kontekst menedżera pakietów", lang: lang))
         }
         if tags.isEmpty {
             return L10n.tr(
@@ -256,46 +267,29 @@ public struct BehavioralIncident: Identifiable, Equatable, Sendable {
             lines.append("────────────────────────────────────────")
             lines.append("Zakres czasu    : \(iso.string(from: earliestTimestamp)) → \(iso.string(from: latestTimestamp)) (\(spanText))")
             lines.append("Poziom uwagi    : \(severity.detailTitle(lang: .polish))")
-            lines.append("Koordynator     : \(actorTitle(lang: .polish)) (PID \(anchor.anchorPID))")
+            lines.append("Koordynator     : PID \(anchor.anchorPID)")
             lines.append("Liczba zdarzeń  : \(events.count) (unikalne PID: \(distinctPIDs.count), sejfy: \(distinctVaultIDs.count))")
-            lines.append("Cel             : \(targetHeadline(lang: .polish))")
             lines.append("")
             lines.append("Sygnały składowe:")
             for sig in signals {
-                lines.append("  • \(sig.title(lang: .polish)): \(sig.detail(lang: .polish))")
+                lines.append("  • \(sig.title(lang: .polish))")
             }
             lines.append("")
-            lines.append("Zdarzenia źródłowe (od najnowszego):")
-            for (idx, ev) in events.enumerated() {
-                lines.append("  [\(idx + 1)] \(iso.string(from: ev.timestamp)) · PID \(ev.actor.pid) · \(ev.localizedAlertHeadline(lang: .polish))")
-                lines.append("      Ścieżka: \(ev.touchedPath) | Obserwacja: \(ev.evidenceLabel(.polish))")
-                if !ev.actor.arguments.isEmpty {
-                    lines.append("      Polecenie: \(ev.redactedCommandLine)")
-                }
-            }
         } else {
             lines.append("ThieftBlock Correlated Behavioral Incident")
             lines.append("────────────────────────────────────────")
             lines.append("Time Window     : \(iso.string(from: earliestTimestamp)) → \(iso.string(from: latestTimestamp)) (\(spanText))")
             lines.append("Attention Level : \(severity.detailTitle(lang: .english))")
-            lines.append("Coordinator     : \(actorTitle(lang: .english)) (PID \(anchor.anchorPID))")
+            lines.append("Coordinator     : PID \(anchor.anchorPID)")
             lines.append("Event Count     : \(events.count) (distinct PIDs: \(distinctPIDs.count), distinct vaults: \(distinctVaultIDs.count))")
-            lines.append("Targets         : \(targetHeadline(lang: .english))")
             lines.append("")
             lines.append("Contributing Signals:")
             for sig in signals {
-                lines.append("  • \(sig.title(lang: .english)): \(sig.detail(lang: .english))")
+                lines.append("  • \(sig.title(lang: .english))")
             }
             lines.append("")
-            lines.append("Original Events (newest first):")
-            for (idx, ev) in events.enumerated() {
-                lines.append("  [\(idx + 1)] \(iso.string(from: ev.timestamp)) · PID \(ev.actor.pid) · \(ev.alertHeadline)")
-                lines.append("      Path: \(ev.touchedPath) | Evidence: \(ev.evidenceLabel(.english))")
-                if !ev.actor.arguments.isEmpty {
-                    lines.append("      Command: \(ev.redactedCommandLine)")
-                }
-            }
         }
+        lines.append(IncidentInvestigation.UnresolvedExposure.headline(count: unresolvedVaultCount, hasDecoyTouch: hasDecoyHit, lang: lang))
         return lines.joined(separator: "\n")
     }
 }
@@ -309,23 +303,15 @@ public enum IncidentCorrelator {
     /// Maximum total duration of a single correlated incident burst.
     public static let defaultMaxTotalSpanSeconds: TimeInterval = 180.0
 
-    fileprivate enum CorrelationKey: Hashable {
+    fileprivate enum CorrelationKey: Hashable, Sendable {
         case executionRoot(pid: Int32, startTimeMicroseconds: UInt64, executablePath: String, scriptPath: String?)
         case hostHelper(parentPID: Int32, parentStartMicroseconds: UInt64, parentExecutablePath: String, helperCodeIdentity: String)
-
-        var stableKeyString: String {
-            switch self {
-            case .executionRoot(let pid, let start, let exec, let script):
-                return "root:\(pid):\(start):\(exec):\(script ?? "")"
-            case .hostHelper(let ppid, let pstart, let pexec, let helper):
-                return "helper:\(ppid):\(pstart):\(pexec):\(helper)"
-            }
-        }
     }
 
-    private struct ResolvedKey {
+    fileprivate struct ResolvedKey: Sendable {
         let key: CorrelationKey
         let anchor: IncidentAnchor
+        let code: String
     }
 
     private static let sessionBoundaryNames: Set<String> = [
@@ -364,102 +350,149 @@ public enum IncidentCorrelator {
         return event.wasAlerted || event.verdict == .watched
     }
 
-    /// Groups newest-first `events` into a map of anchor index -> `BehavioralIncident` and a set of consumed child indices.
-    static func correlateIndexed(
-        events: [AccessEvent],
-        maxEventGapSeconds: TimeInterval = defaultMaxEventGapSeconds,
-        maxTotalSpanSeconds: TimeInterval = defaultMaxTotalSpanSeconds
-    ) -> (incidentsByLeadIndex: [Int: BehavioralIncident], consumedIndices: Set<Int>) {
-        guard events.count >= 2 else { return ([:], []) }
+    struct Index: Sendable {
+        fileprivate var identities: [UUID: ResolvedKey] = [:]
+        private var membership: [UUID: String] = [:]
+        private(set) var incidents: [String: BehavioralIncident] = [:]
+        private(set) var rebuiltCount = 0
 
-        struct ActiveBucket {
-            let leadIndex: Int
-            var anchor: IncidentAnchor
-            let key: CorrelationKey
-            var rootDirectCodeIdentity: String?
-            var indices: [Int]
-            var latestTimestamp: Date
-            var earliestTimestamp: Date
+        func incident(for id: UUID) -> BehavioralIncident? {
+            membership[id].flatMap { incidents[$0] }
         }
 
-        var activeByKey: [CorrelationKey: ActiveBucket] = [:]
-        var finalizedBuckets: [ActiveBucket] = []
+        fileprivate mutating func insert(_ incident: BehavioralIncident, rebuilt: Bool) {
+            if rebuilt { rebuiltCount += 1 }
+            incidents[incident.id] = incident
+            for event in incident.events { membership[event.id] = incident.id }
+        }
 
-        for (index, event) in events.enumerated() {
-            guard isEligibleForCorrelation(event),
-                  let actorCodeID = verifiedCodeIdentity(for: event.actor),
-                  let resolved = resolveCorrelationKey(for: event.actor, actorCodeID: actorCodeID) else {
-                continue
+        // A chronological append can extend only the most recent burst for each incoming
+        // identity. Replay those complete bursts, not the whole retained history.
+        func prepending(_ count: Int, in events: [AccessEvent], after marker: Date?) -> Index {
+            var next = self
+            next.rebuiltCount = 0
+            var affected: [AccessEvent] = []
+            var keys = Set<CorrelationKey>()
+            for event in events.prefix(count) where isEligibleForCorrelation(event) {
+                guard let identity = resolveCorrelationKey(for: event.actor) else { continue }
+                next.identities[event.id] = identity
+                keys.insert(identity.key)
+                affected.append(event)
             }
-
-            let isRootActor = (event.actor.pid == resolved.anchor.anchorPID)
-
-            if var existing = activeByKey[resolved.key] {
-                let gap = existing.earliestTimestamp.timeIntervalSince(event.timestamp)
-                let totalSpan = existing.latestTimestamp.timeIntervalSince(event.timestamp)
-                let codeConsistent: Bool = {
-                    guard isRootActor, let prevRootCode = existing.rootDirectCodeIdentity else { return true }
-                    return prevRootCode == actorCodeID
-                }()
-                if codeConsistent && gap >= -1.0 && gap <= maxEventGapSeconds && abs(totalSpan) <= maxTotalSpanSeconds {
-                    existing.indices.append(index)
-                    if isRootActor && existing.rootDirectCodeIdentity == nil {
-                        existing.rootDirectCodeIdentity = actorCodeID
-                    }
-                    if event.timestamp > existing.latestTimestamp {
-                        existing.latestTimestamp = event.timestamp
-                    }
-                    if event.timestamp < existing.earliestTimestamp {
-                        existing.earliestTimestamp = event.timestamp
-                    }
-                    // Prefer coordinator ancestor label when parent and children share the same execution root
-                    if case .sameProcessInstance = existing.anchor,
-                       case .sharedCoordinatorAncestor = resolved.anchor {
-                        existing.anchor = resolved.anchor
-                    }
-                    activeByKey[resolved.key] = existing
-                    continue
+            guard let oldestNew = affected.last else { return next }
+            for event in events.dropFirst(count) {
+                guard !keys.isEmpty,
+                      event.timestamp > (marker ?? .distantPast),
+                      oldestNew.timestamp.timeIntervalSince(event.timestamp) <= defaultMaxEventGapSeconds else { break }
+                guard let identity = identities[event.id], keys.remove(identity.key) != nil else { continue }
+                if let prior = incident(for: event.id) {
+                    affected.append(contentsOf: prior.events)
                 } else {
-                    if existing.indices.count >= 2 {
-                        finalizedBuckets.append(existing)
-                    }
+                    affected.append(event)
                 }
             }
-
-            activeByKey[resolved.key] = ActiveBucket(
-                leadIndex: index,
-                anchor: resolved.anchor,
-                key: resolved.key,
-                rootDirectCodeIdentity: isRootActor ? actorCodeID : nil,
-                indices: [index],
-                latestTimestamp: event.timestamp,
-                earliestTimestamp: event.timestamp
-            )
+            // Preserve ordering for equal timestamps when merging interleaved helpers.
+            if affected.count > 1 { affected.sort { $0.timestamp > $1.timestamp } }
+            let delta = IncidentCorrelator.index(events: affected, previous: next)
+            for group in delta.incidents.values { next.insert(group, rebuilt: false) }
+            next.rebuiltCount = delta.rebuiltCount
+            return next
         }
+    }
 
-        for bucket in activeByKey.values where bucket.indices.count >= 2 {
-            finalizedBuckets.append(bucket)
-        }
+    private final class Bucket {
+        var anchor: IncidentAnchor
+        var instances: [Int32: (birth: UInt64, code: String)] = [:]
+        var codeByPath: [String: String] = [:]
+        var indices: [Int] = []
 
-        guard !finalizedBuckets.isEmpty else { return ([:], []) }
+        init(anchor: IncidentAnchor) { self.anchor = anchor }
+    }
 
-        var byLead: [Int: BehavioralIncident] = [:]
-        var consumed = Set<Int>()
+    // Event IDs identify immutable observations. Only dispositions and hold evidence change in place.
+    static func index(
+        events: [AccessEvent],
+        markers: [ActivityMarker] = [],
+        previous: Index = Index(),
+        maxEventGapSeconds: TimeInterval = defaultMaxEventGapSeconds,
+        maxTotalSpanSeconds: TimeInterval = defaultMaxTotalSpanSeconds
+    ) -> Index {
+        var result = Index()
+        var active: [CorrelationKey: Bucket] = [:]
+        var marker = markers.count
+        var lastSweep: Date?
 
-        for bucket in finalizedBuckets {
-            let groupedEvents = bucket.indices.map { events[$0] }
-            let incident = buildIncident(
-                key: bucket.key,
-                anchor: bucket.anchor,
-                events: groupedEvents
-            )
-            byLead[bucket.leadIndex] = incident
-            for idx in bucket.indices.dropFirst() {
-                consumed.insert(idx)
+        func finish(_ bucket: Bucket) {
+            guard bucket.indices.count >= 2 else { return }
+            // Keep the previous ID across late delivery and retention. After a split only one
+            // surviving group may inherit it. Do not expose paths in SwiftUI row identifiers.
+            let old = bucket.indices.lazy.compactMap { previous.incident(for: events[$0].id) }
+                .first { result.incidents[$0.id] == nil }
+            if let old, old.events.count == bucket.indices.count,
+               zip(old.events, bucket.indices.reversed()).allSatisfy({ pair in
+                   let (prior, position) = pair
+                   let current = events[position]
+                   return prior.id == current.id && prior.verdict == current.verdict
+                       && prior.intervention == current.intervention && prior.holdEvidence == current.holdEvidence
+                       && prior.isProcessCurrentlyHeld == current.isProcessCurrentlyHeld
+                       && prior.resolutionNote == current.resolutionNote
+               }) {
+                result.insert(old, rebuilt: false)
+                return
             }
+            let grouped = bucket.indices.reversed().map { events[$0] }
+            var id = old?.id ?? grouped[grouped.count - 1].id.uuidString
+            if result.incidents[id] != nil || (old == nil && previous.incidents[id] != nil) {
+                id = UUID().uuidString
+            }
+            result.insert(buildIncident(id: id, anchor: bucket.anchor, events: grouped), rebuilt: true)
         }
 
-        return (byLead, consumed)
+        // Build oldest first so appending a new event never shifts an earlier 180s window.
+        for i in events.indices.reversed() {
+            let event = events[i]
+            while marker > 0 && event.timestamp > markers[marker - 1].timestamp {
+                for bucket in active.values { finish(bucket) }
+                active.removeAll(keepingCapacity: true)
+                marker -= 1
+            }
+            guard isEligibleForCorrelation(event), let birth = event.actor.startTimeMicroseconds,
+                  let resolved = previous.identities[event.id] ?? resolveCorrelationKey(for: event.actor) else { continue }
+            if let sweep = lastSweep, event.timestamp.timeIntervalSince(sweep) > maxEventGapSeconds {
+                let expired = active.compactMap { key, bucket -> CorrelationKey? in
+                    guard let last = bucket.indices.last,
+                          event.timestamp.timeIntervalSince(events[last].timestamp) > maxEventGapSeconds else { return nil }
+                    return key
+                }
+                for key in expired {
+                    if let bucket = active.removeValue(forKey: key) { finish(bucket) }
+                }
+                lastSweep = event.timestamp
+            } else if lastSweep == nil {
+                lastSweep = event.timestamp
+            }
+            result.identities[event.id] = resolved
+            let pid = event.actor.pid
+            let path = event.actor.executablePath
+            var bucket = active[resolved.key] ?? Bucket(anchor: resolved.anchor)
+            if let first = bucket.indices.first, let last = bucket.indices.last {
+                let changedIdentity = bucket.instances[pid].map { $0.birth != birth || $0.code != resolved.code } ?? false
+                let replacedHelper = bucket.codeByPath[path].map { $0 != resolved.code } ?? false
+                if event.timestamp.timeIntervalSince(events[last].timestamp) > maxEventGapSeconds
+                    || event.timestamp.timeIntervalSince(events[first].timestamp) > maxTotalSpanSeconds
+                    || changedIdentity || replacedHelper {
+                    finish(bucket)
+                    bucket = Bucket(anchor: resolved.anchor)
+                }
+            }
+            if bucket.indices.isEmpty { active[resolved.key] = bucket }
+            if case .sharedCoordinatorAncestor = resolved.anchor { bucket.anchor = resolved.anchor }
+            bucket.indices.append(i)
+            bucket.instances[pid] = (birth, resolved.code)
+            bucket.codeByPath[path] = resolved.code
+        }
+        for bucket in active.values { finish(bucket) }
+        return result
     }
 
     public static func correlate(
@@ -467,12 +500,15 @@ public enum IncidentCorrelator {
         maxEventGapSeconds: TimeInterval = defaultMaxEventGapSeconds,
         maxTotalSpanSeconds: TimeInterval = defaultMaxTotalSpanSeconds
     ) -> [BehavioralIncident] {
-        let (byLead, _) = correlateIndexed(
+        let snapshot = index(
             events: events,
             maxEventGapSeconds: maxEventGapSeconds,
             maxTotalSpanSeconds: maxTotalSpanSeconds
         )
-        return byLead.keys.sorted().compactMap { byLead[$0] }
+        return events.compactMap { event in
+            guard let incident = snapshot.incident(for: event.id), incident.latestEvent.id == event.id else { return nil }
+            return incident
+        }
     }
 
     // MARK: - Verified Identity & Ancestry Resolution
@@ -481,16 +517,15 @@ public enum IncidentCorrelator {
         guard actor.pid > 0, !actor.executablePath.isEmpty else { return nil }
         let sig = actor.codeSignature
         if sig.isSigned && sig.isValid {
+            let digest = sig.cdHash ?? sig.sha256 ?? ""
             if sig.isApplePlatformBinary && !sig.isAdHoc {
-                return "apple:\(sig.bundleID ?? ""):\(actor.executablePath)"
+                return "apple:\(sig.bundleID ?? ""):\(actor.executablePath):\(digest)"
             }
             if sig.hasVerifiedDeveloperTeam {
-                return "team:\(sig.teamID ?? ""):\(sig.bundleID ?? ""):\(sig.cdHash ?? actor.executablePath)"
+                return "team:\(sig.teamID ?? ""):\(sig.bundleID ?? ""):\(actor.executablePath):\(digest)"
             }
-            if let cdHash = sig.cdHash, !cdHash.isEmpty {
-                return "cdhash:\(cdHash):\(actor.executablePath)"
-            }
-            return "signed:\(sig.bundleID ?? ""):\(actor.executablePath)"
+            guard !digest.isEmpty else { return nil }
+            return "cdhash:\(digest):\(actor.executablePath)"
         }
         if let digest = sig.cdHash ?? sig.sha256, !digest.isEmpty {
             return "digest:\(digest):\(actor.executablePath)"
@@ -530,18 +565,16 @@ public enum IncidentCorrelator {
         return multiTenantIDEHostNames.contains(lowerName) || multiTenantIDEHostNames.contains(baseLower)
     }
 
-    private static func resolveCorrelationKey(for actor: ProcessInfoRecord, actorCodeID: String) -> ResolvedKey? {
-
-        // Walk ancestry top-down: skip terminal/launcher/IDE/interactive-shell boundaries and find the highest
-        // verified non-boundary execution root (e.g. a script with `scriptPath`, `sh -c` subshell, package manager,
-        // Python/Node orchestrator, or app daemon such as `com.docker.backend` spawning helper bursts).
-        for anc in actor.ancestry {
-            if isSessionBoundary(anc) {
-                continue
-            }
-            guard let ancStart = anc.startTimeMicroseconds, ancStart > 0 else {
-                continue
-            }
+    private static func resolveCorrelationKey(for actor: ProcessInfoRecord) -> ResolvedKey? {
+        guard let actorStart = actor.startTimeMicroseconds, actorStart > 0,
+              let actorCodeID = verifiedCodeIdentity(for: actor) else { return nil }
+        // Ancestry is root-first. An unknown generation is as much a boundary as a login shell.
+        var root: AncestorProcess?
+        for ancestor in actor.ancestry.reversed() {
+            guard !isSessionBoundary(ancestor), (ancestor.startTimeMicroseconds ?? 0) > 0 else { break }
+            root = ancestor
+        }
+        if let anc = root, let ancStart = anc.startTimeMicroseconds {
             let key = CorrelationKey.executionRoot(
                 pid: anc.pid,
                 startTimeMicroseconds: ancStart,
@@ -555,12 +588,13 @@ public enum IncidentCorrelator {
                 scriptPath: anc.scriptPath,
                 startTimeMicroseconds: ancStart
             )
-            return ResolvedKey(key: key, anchor: anchor)
+            return ResolvedKey(key: key, anchor: anchor, code: actorCodeID)
         }
 
         // If the immediate parent is a multi-tenant IDE host with verified birth time, only group bursts of the
         // exact same helper executable identity (e.g. repeated `/usr/bin/security` lookups), never unrelated tools.
         if let immediateParent = actor.ancestry.last,
+           !actor.isScriptRunner,
            immediateParent.pid > 1,
            !immediateParent.executablePath.isEmpty,
            let parentStart = immediateParent.startTimeMicroseconds,
@@ -578,14 +612,11 @@ public enum IncidentCorrelator {
                 helperName: actor.processName,
                 parentStartTimeMicroseconds: parentStart
             )
-            return ResolvedKey(key: key, anchor: anchor)
+            return ResolvedKey(key: key, anchor: anchor, code: actorCodeID)
         }
 
         // Direct process correlation requires a verified birth timestamp (`startTimeMicroseconds > 0`)
         // so kernel PID reuse can never merge two distinct process lifetimes.
-        guard let actorStart = actor.startTimeMicroseconds, actorStart > 0 else {
-            return nil
-        }
         let scriptPath = actorScriptOperandIfPresent(actor)
         let key = CorrelationKey.executionRoot(
             pid: actor.pid,
@@ -599,7 +630,7 @@ public enum IncidentCorrelator {
             executablePath: actor.executablePath,
             startTimeMicroseconds: actorStart
         )
-        return ResolvedKey(key: key, anchor: anchor)
+        return ResolvedKey(key: key, anchor: anchor, code: actorCodeID)
     }
 
     private static func actorScriptOperandIfPresent(_ actor: ProcessInfoRecord) -> String? {
@@ -611,7 +642,7 @@ public enum IncidentCorrelator {
     // MARK: - Signal Extraction & Severity Classification
 
     private static func buildIncident(
-        key: CorrelationKey,
+        id: String,
         anchor: IncidentAnchor,
         events: [AccessEvent]
     ) -> BehavioralIncident {
@@ -619,14 +650,17 @@ public enum IncidentCorrelator {
         var seenVaults = Set<String>()
         var nonCanaryVaultIDs: [String] = []
         var seenNonCanaryVaults = Set<String>()
+        var unresolvedVaults = Set<String>()
         var distinctPIDs: [Int32] = []
         var seenPIDs = Set<Int32>()
 
         var decoyEvents: [AccessEvent] = []
         var archiveCommands: [String] = []
         var seenArchiveTools = Set<String>()
+        var otherArchiveTools = Set<String>()
         var networkDescriptions: [(tool: String, isObservedSocket: Bool)] = []
         var seenNetworkTools = Set<String>()
+        var lastCommand: AccessEvent?
         var injectionFlags = Set<String>()
         var hasTamperedApp = false
         var supplyChainManagers: [String] = []
@@ -635,8 +669,8 @@ public enum IncidentCorrelator {
             if seenVaults.insert(ev.vaultID).inserted {
                 distinctVaultIDs.append(ev.vaultID)
             }
-            let isDecoy = ev.threatKind == .canaryTripwire || ev.vaultCategory == .canaryTrap || ev.vaultID == "canary.honeypot"
-            if isDecoy {
+            if ev.hasUnresolvedReadExposure { unresolvedVaults.insert(ev.vaultID) }
+            if ev.isDecoyObservation {
                 decoyEvents.append(ev)
             } else if seenNonCanaryVaults.insert(ev.vaultID).inserted {
                 nonCanaryVaultIDs.append(ev.vaultID)
@@ -646,14 +680,21 @@ public enum IncidentCorrelator {
                 distinctPIDs.append(ev.actor.pid)
             }
 
-            if let archiveTool = detectArchiveCommandTool(for: ev),
-               seenArchiveTools.insert(archiveTool).inserted {
-                archiveCommands.append(archiveTool)
-            }
-
-            if let netHit = detectNetworkObservation(for: ev),
-               seenNetworkTools.insert(netHit.tool).inserted {
-                networkDescriptions.append(netHit)
+            // Repeated opens and sibling helpers commonly carry the exact same command.
+            if lastCommand?.actor.arguments != ev.actor.arguments || lastCommand?.actor.processName != ev.actor.processName
+                || lastCommand?.operation != ev.operation || lastCommand?.detectionLayer != ev.detectionLayer
+                || lastCommand?.threatKind != ev.threatKind {
+                lastCommand = ev
+                if let archiveTool = detectArchiveCommandTool(for: ev),
+                   seenArchiveTools.insert(archiveTool).inserted {
+                    archiveCommands.append(archiveTool)
+                } else if archiveBinaries.contains(ev.actor.processName.lowercased()) {
+                    otherArchiveTools.insert(ev.actor.processName.lowercased())
+                }
+                if let netHit = detectNetworkObservation(for: ev),
+                   seenNetworkTools.insert("\(netHit.isObservedSocket):\(netHit.tool)").inserted {
+                    networkDescriptions.append(netHit)
+                }
             }
 
             if ev.threatKind == .hijackedOrTamperedApp {
@@ -778,15 +819,28 @@ public enum IncidentCorrelator {
             )
         }
 
+        let unclassified = otherArchiveTools.subtracting(seenArchiveTools)
+        if !unclassified.isEmpty {
+            let tools = unclassified.sorted().joined(separator: ", ")
+            signals.append(IncidentSignal(
+                kind: .archiveTool, symbolName: "archivebox",
+                englishTitle: "Archive tool observed", polishTitle: "Wykryto narzędzie archiwizacji",
+                englishDetail: "\(tools): no clear creation command. This does not increase severity.",
+                polishDetail: "\(tools): brak jednoznacznego polecenia utworzenia archiwum. Nie podnosi poziomu zagrożenia."
+            ))
+        }
+
         if hasNetwork {
-            let tools = networkDescriptions.map(\.tool).joined(separator: ", ")
-            let hasSocket = networkDescriptions.contains(where: \.isObservedSocket)
-            let enDetail = hasSocket
-                ? "Observed socket/network activity (\(tools)) in the same execution burst."
-                : "Outbound network transfer command intent (\(tools)) observed in the same burst; command arguments alone do not confirm data left the Mac."
-            let plDetail = hasSocket
-                ? "Zaobserwowano aktywność gniazda/sieci (\(tools)) w tej samej serii wykonań."
-                : "Zaobserwowano zamiar polecenia transferu sieciowego (\(tools)) w tej samej serii; same argumenty nie potwierdzają wysłania danych poza Maca."
+            let sockets = networkDescriptions.filter(\.isObservedSocket).map(\.tool).joined(separator: ", ")
+            let commands = networkDescriptions.filter { !$0.isObservedSocket }.map(\.tool).joined(separator: ", ")
+            let enDetail = [
+                sockets.isEmpty ? nil : "Network activity observed (\(sockets)); transferred content unknown.",
+                commands.isEmpty ? nil : "Outbound command intent (\(commands)); arguments do not confirm data left the Mac."
+            ].compactMap { $0 }.joined(separator: " ")
+            let plDetail = [
+                sockets.isEmpty ? nil : "Aktywność sieciowa (\(sockets)); przesyłana treść nieznana.",
+                commands.isEmpty ? nil : "Polecenie transferu (\(commands)); argumenty nie potwierdzają wysłania danych poza Maca."
+            ].compactMap { $0 }.joined(separator: " ")
             signals.append(
                 IncidentSignal(
                     kind: .networkObservation,
@@ -835,21 +889,20 @@ public enum IncidentCorrelator {
 
         signals.append(buildEvidenceBreakdownSignal(for: events))
 
-        let anchorEvent = events.last ?? events[0]
-        let stableID = "\(key.stableKeyString)-\(anchorEvent.id.uuidString)"
-
         return BehavioralIncident(
-            id: stableID,
+            id: id,
             anchor: anchor,
             severity: severity,
             signals: signals,
-            events: events,
+            evidence: .init(events),
+            unresolvedVaultCount: unresolvedVaults.count,
             distinctVaultIDs: distinctVaultIDs,
             distinctPIDs: distinctPIDs,
             hasDecoyHit: hasDecoy,
             hasArchiveActivity: hasArchive,
             hasNetworkObservation: hasNetwork,
-            isVerifiedSystemService: isSystemBackupOrIndexer
+            isVerifiedSystemService: isSystemBackupOrIndexer,
+            pendingHeldCount: events.reduce(0) { $0 + ($1.isProcessCurrentlyHeld ? 1 : 0) }
         )
     }
 
@@ -892,66 +945,40 @@ public enum IncidentCorrelator {
 
     private static func detectArchiveCommandTool(for event: AccessEvent) -> String? {
         let lowerName = event.actor.processName.lowercased()
-        let args = event.actor.arguments
-        let lowerArgs = args.dropFirst().map { $0.lowercased() }
-
-        if archiveBinaries.contains(lowerName) {
-            switch lowerName {
-            case "tar", "bsdtar", "gnutar":
-                let isExtractOrList = lowerArgs.contains {
-                    $0 == "-x" || $0 == "--extract" || $0 == "-t" || $0 == "--list"
-                        || (!$0.hasPrefix("--") && ($0.hasPrefix("-x") || $0.hasPrefix("x") || $0.hasPrefix("-t") || $0.hasPrefix("t")))
+        guard archiveBinaries.contains(lowerName) else { return nil }
+        let args = event.actor.arguments.dropFirst().prefix { $0 != "--" }
+        guard let first = args.first else { return nil }
+        let options = args.filter { $0.hasPrefix("-") }
+        let short = options.filter { !$0.hasPrefix("--") }.flatMap { $0.dropFirst() }
+        let creates: Bool
+        switch lowerName {
+        case "tar", "bsdtar", "gnutar":
+            // Only parse the mode, never filenames, option arguments or script text.
+            for arg in args {
+                if ["--create", "--append", "--update"].contains(arg) { return lowerName }
+                if arg.hasPrefix("--") { return nil }
+                guard arg.hasPrefix("-") || arg == first else { return nil }
+                for flag in arg.drop(while: { $0 == "-" }) {
+                    if "cru".contains(flag) { return lowerName }
+                    if !"vzjJp".contains(flag) { return nil }
                 }
-                if isExtractOrList { return nil }
-                if lowerArgs.isEmpty { return nil }
-                let hasCreate = lowerArgs.enumerated().contains { idx, tok in
-                    tok == "-c" || tok == "--create" || tok == "-r" || tok == "--append" || tok == "-u" || tok == "--update"
-                        || (!tok.hasPrefix("--") && tok.hasPrefix("-") && tok.contains("c"))
-                        || (idx == 0 && !tok.hasPrefix("-") && tok.contains("c") && tok.contains("f"))
-                }
-                return hasCreate ? event.actor.processName : nil
-
-            case "ditto":
-                let createsArchive = lowerArgs.contains { $0 == "-c" || $0 == "--c" || (!$0.hasPrefix("--") && $0.hasPrefix("-c")) }
-                return createsArchive ? "ditto" : nil
-
-            case "zip":
-                let testOnly = lowerArgs.contains("-t") || lowerArgs.contains("--test")
-                return (!lowerArgs.isEmpty && !testOnly) ? "zip" : nil
-
-            case "7z", "7za", "7zr", "rar":
-                let creates = lowerArgs.first == "a" || lowerArgs.first == "u"
-                return creates ? event.actor.processName : nil
-
-            case "pax":
-                return lowerArgs.contains(where: { $0 == "-w" || ($0.hasPrefix("-") && !$0.hasPrefix("--") && $0.contains("w")) }) ? "pax" : nil
-
-            case "cpio":
-                return lowerArgs.contains(where: { $0 == "-o" || $0 == "--create" || ($0.hasPrefix("-") && !$0.hasPrefix("--") && $0.contains("o")) }) ? "cpio" : nil
-
-            case "hdiutil":
-                return lowerArgs.contains(where: { $0 == "create" || $0 == "makehybrid" }) ? "hdiutil" : nil
-
-            case "gzip", "bzip2", "xz", "zstd":
-                let decompressOnly = lowerArgs.contains { $0 == "-d" || $0 == "--decompress" || $0 == "-l" || $0 == "--list" }
-                return (!lowerArgs.isEmpty && !decompressOnly) ? event.actor.processName : nil
-
-            default:
-                return nil
             }
+            return nil
+        case "ditto": creates = options.contains("-c") && !options.contains("-x")
+        case "zip":
+            creates = !short.contains(where: { "Tdhv".contains($0) }) && !options.contains("--test")
+                && args.filter { !$0.hasPrefix("-") }.count >= 2
+        case "7z", "7za", "7zr", "rar": creates = ["a", "u"].contains(first)
+        case "pax": creates = short.contains("w") && !short.contains("r")
+        case "cpio": creates = options.contains("--create") || short.contains("o")
+        case "hdiutil": creates = ["create", "makehybrid"].contains(first)
+        case "gzip", "bzip2", "xz", "zstd":
+            creates = !short.contains(where: { "dltVh".contains($0) })
+                && !options.contains(where: { $0.hasPrefix("--") && $0 != "--compress" })
+                && args.contains { !$0.hasPrefix("-") }
+        default: return nil
         }
-
-        if event.actor.isScriptRunner {
-            let joined = lowerArgs.joined(separator: " ")
-            if joined.contains("tar -c") || joined.contains("tar cz") || joined.contains("tar cf")
-                || joined.contains("zip -r") || joined.contains("ditto -c")
-                || joined.contains("zipfile.zipfile") || joined.contains("tarfile.open")
-                || joined.contains("shutil.make_archive") {
-                return event.actor.processName
-            }
-        }
-
-        return nil
+        return creates ? lowerName : nil
     }
 
     private static func detectNetworkObservation(for event: AccessEvent) -> (tool: String, isObservedSocket: Bool)? {
@@ -1004,30 +1031,32 @@ public enum IncidentCorrelator {
         var commandIntentCount = 0
         var openObservedCount = 0
         var socketObservedCount = 0
-        var heldCount = 0
-        var killSentCount = 0
-        var openDeniedCount = 0
-        var alertOrWatchCount = 0
+        var otherCount = 0
+        var outcomes: [InterventionOutcome: Int] = [:]
+        var confirmed = 0
+        var requested = 0
+        var observedOnly = 0
 
         for ev in events {
             switch ev.detectionLayer {
             case "CLI Guard", "EVFILT_PROC/Exec":
                 commandIntentCount += 1
-            case "UNIX Socket/libproc":
+            case "UNIX Socket/libproc", "NetworkExtension":
                 socketObservedCount += 1
-            default:
+            case "VNode/libproc":
                 openObservedCount += 1
+            default:
+                otherCount += 1
             }
 
-            if ev.isProcessCurrentlyHeld || ev.intervention == .suspended || ev.intervention == .stopSent {
-                heldCount += 1
-            } else if ev.intervention == .killSent {
-                killSentCount += 1
-            } else if ev.intervention == .openDenied {
-                openDeniedCount += 1
-            } else {
-                alertOrWatchCount += 1
+            if ev.suspensionConfirmed {
+                confirmed += 1
+                requested += 1
+            } else if ev.suspensionRequested {
+                requested += 1
             }
+            if let outcome = ev.intervention { outcomes[outcome, default: 0] += 1 }
+            else { observedOnly += 1 }
         }
 
         var enParts: [String] = []
@@ -1045,30 +1074,32 @@ public enum IncidentCorrelator {
             plParts.append("wykryte gniazdo: \(socketObservedCount)")
         }
 
+        if otherCount > 0 {
+            enParts.append("\(otherCount) other observations")
+            plParts.append("inne obserwacje: \(otherCount)")
+        }
         var enOutcomes: [String] = []
         var plOutcomes: [String] = []
-        if heldCount > 0 {
-            enOutcomes.append("\(heldCount) held")
-            plOutcomes.append("wstrzymane: \(heldCount)")
+        if requested > 0 {
+            enOutcomes.append("\(requested) events with SIGSTOP: \(confirmed) suspension confirmed, \(requested - confirmed) unconfirmed")
+            plOutcomes.append("zdarzenia z SIGSTOP: \(requested), potwierdzone wstrzymanie: \(confirmed), niepotwierdzone: \(requested - confirmed)")
         }
-        if killSentCount > 0 {
-            enOutcomes.append("\(killSentCount) SIGKILL sent")
-            plOutcomes.append("wysłano SIGKILL: \(killSentCount)")
+        let actions: [InterventionOutcome] = [.killSent, .resumeSent, .openDenied, .failed, .exited, .recycled, .previousSession, .alertOnly]
+        for action in actions {
+            guard let count = outcomes[action] else { continue }
+            enOutcomes.append("\(count) \(action.label(.english))")
+            plOutcomes.append("\(action.label(.polish)): \(count)")
         }
-        if openDeniedCount > 0 {
-            enOutcomes.append("\(openDeniedCount) open denied")
-            plOutcomes.append("odmowa otwarcia: \(openDeniedCount)")
-        }
-        if alertOrWatchCount > 0 {
-            enOutcomes.append("\(alertOrWatchCount) observed/alerted")
-            plOutcomes.append("obserwacja/alert: \(alertOrWatchCount)")
+        if observedOnly > 0 {
+            enOutcomes.append("\(observedOnly) no recorded intervention")
+            plOutcomes.append("bez zarejestrowanej interwencji: \(observedOnly)")
         }
 
-        let hasUserSpaceSignalOnly = (heldCount > 0 || killSentCount > 0) && openDeniedCount == 0
-        let enCaveat = hasUserSpaceSignalOnly
+        let hasSignals = requested > 0 || outcomes[.killSent] != nil || outcomes[.resumeSent] != nil
+        let enCaveat = hasSignals
             ? " Signals occur after execution starts and do not prove a read was prevented."
             : ""
-        let plCaveat = hasUserSpaceSignalOnly
+        let plCaveat = hasSignals
             ? " Sygnały działają po starcie procesu i nie dowodzą zablokowania odczytu."
             : ""
 
