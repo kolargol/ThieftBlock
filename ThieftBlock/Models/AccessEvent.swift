@@ -275,7 +275,37 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
         }
     }
 
+    var isDecoyObservation: Bool {
+        threatKind == .canaryTripwire || vaultCategory == .canaryTrap || vaultID == "canary.honeypot"
+    }
+
+    var hasUnresolvedReadExposure: Bool { !isDecoyObservation && intervention != .openDenied }
+    var suspensionConfirmed: Bool { intervention == .suspended || holdEvidence?.suspensionConfirmedAtMs != nil }
+    var suspensionRequested: Bool { suspensionConfirmed || intervention == .stopSent || holdEvidence != nil }
+
+    func interventionExplanation(_ lang: ResolvedLanguage) -> String {
+        switch intervention {
+        case .openDenied:
+            return L10n.tr("Open denied before descriptor return", "Odmowa otwarcia przed zwróceniem deskryptora", lang: lang)
+        case .stopSent, .suspended:
+            return suspensionConfirmed
+                ? L10n.tr("Suspension confirmed (SSTOP); prior read not ruled out", "Potwierdzono SSTOP; wcześniejszy odczyt niewykluczony", lang: lang)
+                : L10n.tr("SIGSTOP sent; suspension unconfirmed", "Wysłano SIGSTOP; brak potwierdzenia wstrzymania", lang: lang)
+        case .killSent:
+            return suspensionConfirmed
+                ? L10n.tr("SIGKILL sent after confirmed suspension", "Wysłano SIGKILL po potwierdzonym wstrzymaniu", lang: lang)
+                : L10n.tr("SIGKILL sent; prior read not ruled out", "Wysłano SIGKILL; wcześniejszy odczyt niewykluczony", lang: lang)
+        default: return statusLabel(lang)
+        }
+    }
+
     func statusLabel(_ lang: ResolvedLanguage) -> String {
+        if intervention == .failed && isProcessCurrentlyHeld {
+            return L10n.tr("Signal failed; decision still pending", "Błąd sygnału; decyzja nadal oczekuje", lang: lang)
+        }
+        if intervention == .stopSent && suspensionConfirmed {
+            return L10n.tr("Suspension confirmed", "Potwierdzono wstrzymanie", lang: lang)
+        }
         if let intervention { return intervention.label(lang) }
         if verdict.isThreat { return L10n.tr("Unverified", "Niepotwierdzone", lang: lang) }
         return verdict.localizedBadgeText(lang: lang)
@@ -607,14 +637,16 @@ public enum AccessLogGrouping {
         events: [AccessEvent],
         markers: [ActivityMarker],
         groupByApp: Bool,
-        correlateIncidents: Bool = true
+        correlateIncidents: Bool = true,
+        index: IncidentCorrelator.Index? = nil
     ) -> [AccessLogDisplayItem] {
+        let snapshot = correlateIncidents ? (index ?? IncidentCorrelator.index(events: events, markers: markers)) : nil
         func items(in span: ArraySlice<AccessEvent>) -> [AccessLogDisplayItem] {
-            groupSpan(events: Array(span), groupByApp: groupByApp, correlateIncidents: correlateIncidents)
+            groupSpan(events: Array(span), groupByApp: groupByApp, index: snapshot)
         }
 
         guard !markers.isEmpty else {
-            return groupSpan(events: events, groupByApp: groupByApp, correlateIncidents: correlateIncidents)
+            return groupSpan(events: events, groupByApp: groupByApp, index: snapshot)
         }
 
         var result: [AccessLogDisplayItem] = []
@@ -632,25 +664,18 @@ public enum AccessLogGrouping {
         return result
     }
 
-    public static func groupSpan(
+    private static func groupSpan(
         events: [AccessEvent],
         groupByApp: Bool,
-        correlateIncidents: Bool
+        index: IncidentCorrelator.Index?
     ) -> [AccessLogDisplayItem] {
         guard !events.isEmpty else { return [] }
-        if !groupByApp && !correlateIncidents {
-            return events.map { .single($0) }
-        }
-        if !correlateIncidents {
-            return group(events: events)
-        }
-
-        let (incidentsByLead, consumedIndices) = IncidentCorrelator.correlateIndexed(events: events)
-        if incidentsByLead.isEmpty {
+        guard let index, !index.incidents.isEmpty else {
             return groupByApp ? group(events: events) : events.map { .single($0) }
         }
 
         var output: [AccessLogDisplayItem] = []
+        var shown = Set<String>()
         var currentAllowedSpan: [AccessEvent] = []
 
         func flushAllowed() {
@@ -663,13 +688,10 @@ public enum AccessLogGrouping {
             currentAllowedSpan.removeAll(keepingCapacity: true)
         }
 
-        for (index, event) in events.enumerated() {
-            if consumedIndices.contains(index) {
-                continue
-            }
-            if let incident = incidentsByLead[index] {
+        for event in events {
+            if let incident = index.incident(for: event.id) {
                 flushAllowed()
-                output.append(.incident(incident))
+                if shown.insert(incident.id).inserted { output.append(.incident(incident)) }
             } else if groupByApp && isGroupableRoutineAllowedEvent(event) {
                 currentAllowedSpan.append(event)
             } else {

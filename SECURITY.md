@@ -1,18 +1,15 @@
 # Security Policy
 
-## Supported Versions
+## Release scope
 
-| Version | Supported |
-| ------- | --------- |
-| 1.3.x   | Yes       |
-| < 1.3.0 | No        |
+Use the [latest published release](https://github.com/kolargol/ThieftBlock/releases/latest) and include the version and build number when reporting a problem. This document describes the current source tree. Incident grouping, investigation and recovery require 1.6.0 or later; they are not in 1.5.8.
 
 ## Threat Model & Scope
 
 ThieftBlock is a user-space credential monitor for macOS. The shipped app has neither the managed `com.apple.developer.endpoint-security.client` entitlement nor a privileged system extension. It cannot deny an open before the kernel returns a file descriptor. The in-process EndpointSecurity bridge is a prototype, not a fail-closed protection layer.
 
 ### What ThieftBlock Defends Against
-- **User-space credential harvesters and rogue scripts**: Detects and suspends (`SIGSTOP`) unauthorized binaries, scripts, package-manager hooks (`npm`/`pip`/`brew`/`cargo`), and CLI agents attempting to read browser stores (Safari, Chrome, Firefox), password manager vaults (1Password, Proton Pass), macOS Keychain, Apple Notes, Messages (`chat.db`), or shell/cloud credentials (`~/.ssh`, `SSH_AUTH_SOCK`, `~/.aws`, `~/.s3cfg`, `~/.azure`, `~/.kube`, `~/.gnupg`, `~/.npmrc`, `~/.netrc`, `~/.git-credentials`, custom paths).
+- **User-space credential harvesters and rogue scripts**: In Armed mode, ThieftBlock can request suspension (`SIGSTOP`) of unauthorized binaries, scripts, package-manager hooks and CLI agents targeting browser stores, password managers, macOS Keychain, Apple Notes, Messages, shell and cloud credentials, or custom paths. A successful signal request is not proof that the process stopped or that a read was prevented.
 - **Short-lived CLI reads & obfuscated payloads**: On `EVFILT_PROC` fork and exec notifications, the monitor checks command arguments, script bodies, symlink targets and Base64 payloads. It can request an early hold for commands such as `cat ~/.ssh/id_ed25519` or `security find-generic-password`.
 - **Process impersonation & runtime injection**: Verifies live `Security.framework` code signatures (`SecCodeCopyGuestWithAttributes`), Apple platform binary provenance, vendor Team IDs, and trusted CLI installation directories. Flags `DYLD_INSERT_LIBRARIES`, `ELECTRON_RUN_AS_NODE`, `--remote-debugging-port`, `SSLKEYLOGFILE`, untrusted `PYTHONPATH`/`NODE_OPTIONS`/`GIT_ASKPASS`/`SSH_ASKPASS` hooks, and debugger attaches (`lldb`, `gcore`, `frida`).
 - **Update supply-chain tampering**: Enforces HTTPS host pinning (`saturn.onefellow.com`), redirect blocking, strict semantic-version/build anti-downgrade checks, `0700` `lstat`-verified staging, pre-mount SHA-256 and byte-size checks, strict `SecRequirement` Developer ID Team `74K56878JF` verification (`kSecCSCheckAllArchitectures | kSecCSCheckNestedCode | kSecCSStrictValidate`), `Info.plist` anti-replay matching, and explicit user confirmation before installation.
@@ -21,7 +18,7 @@ ThieftBlock is a user-space credential monitor for macOS. The shipped app has ne
 
 - Vault matching recognizes `/System/Volumes/Data/` firmlink paths and local Time Machine mounts under `/Volumes/com.apple.TimeMachine.localsnapshots/` (standard `Backups.backupdb` layouts or `Data` / `… - Data` volume names). The CLI guard also checks `mount_apfs -s` and `tmutil restore` from local snapshots as possible access to historical credentials. These checks do not identify arbitrary mounts, external backup layouts or copies by file identity.
 
-- While a decision is pending, a watchdog checks held processes about every 250 ms. After a 100 ms grace period, a runnable or sleeping process triggers birth-time and executable safety checks before `SIGKILL`. Only a prior `SSTOP` observation confirms suspension; otherwise the alert reports an unconfirmed suspension. Exported `holdEvidence` records the BSD state, observation time, `SIGSTOP` time and, when applicable, first suspension confirmation and `SIGKILL` or `SIGCONT` times (Unix milliseconds). It cannot identify who resumed a process or prevent activity between checks.
+- While a decision is pending, a watchdog checks held processes about every 250 ms. After a 100 ms grace period, a runnable or sleeping process triggers birth-time and executable safety checks before `SIGKILL`. Only a prior `SSTOP` observation confirms suspension; otherwise the alert reports an unconfirmed suspension. In the Activity log JSON, `holdEvidence` records the BSD state, observation time, `SIGSTOP` time and, when applicable, first suspension confirmation and `SIGKILL` or `SIGCONT` times (Unix milliseconds). It cannot identify who resumed a process or prevent activity between checks.
 - Docker Desktop's `com.docker.backend` is recognized only for `~/.docker/config.json` at its standard `/Applications/Docker.app/Contents/MacOS/com.docker.backend` location with a valid Docker Inc. signature (team `9BNSXJN65R`, bundle `com.docker.docker`). This does not authorize other registry or Git credentials.
 - `~/Library/Application Support/ThieftBlock/Config/` is a vault separate from update staging. On first use, the app trusts an existing legacy `config.json` in the parent directory once, migrates it, and stores a random HMAC-SHA256 key in the login Keychain. Subsequent launches verify the signed payload before applying any settings. Missing or invalid signed settings or an inaccessible key leave armed defaults and no user rules, with a Control Center warning and saving disabled. Restore the matching signed file and Keychain item, then restart. Integrity protection does not prevent rollback to an older authenticated file or an attack with access to the key.
 - **Trust rule pinning**: User allow/deny rules bind executable path, bundle ID, and Team ID; `Allow Once` is restricted to the specific held PID or a single-use 30-second window.
@@ -30,7 +27,23 @@ ThieftBlock is a user-space credential monitor for macOS. The shipped app has ne
 - **Application profiles**: Brave, Edge, Arc, Opera, Vivaldi, Discord and Telegram Desktop use bundle prefixes and vendor signing teams (see [Installomator package metadata](https://github.com/Installomator/Installomator/tree/main/fragments/labels)). Wallet data for Bitcoin Core, Electrum and Exodus has no implicit owner. Coverage is path-based and does not include every release channel, portable profile or custom wallet location.
 - **Signal safety**: Critical system PIDs (`PID <= 1`, `launchd`, `WindowServer`, `tccd`, `securityd`, `loginwindow`, etc.) are never signaled, and signal delivery outcomes are checked.
 - **Symlink-safe hardening**: Permission hardening (`0700`/`0600`) and BSD `UF_IMMUTABLE` (`chflags uchg`) operations open paths with `O_SYMLINK` and operate via `fstat`/`fchmod`/`fchflags` to avoid symlink-following attacks.
-- **Log export redaction**: Saved and copied JSON, forensic reports and copied command lines use the same argument filter for recognized password flags, bearer credentials, private key blocks and common API token formats. This is best effort, not a guarantee that arbitrary scripts, paths or free text contain no secrets. Review before sharing.
+
+### Incident evidence and recovery (1.6.0+)
+
+- **Correlation is observation-only.** Activity groups non-routine observations, including Watch Only events, using process identity, birth time and coordinating ancestry. The limits are 45 seconds between events and 180 seconds per group. Restarts and global mode changes separate groups. Events without an attributed reader or actor birth time stay separate. A group can miss related activity or include unrelated work; severity is a review priority, not a finding of compromise.
+- **Evidence has limits.** Command arguments show intent. An observed open does not establish that bytes were read, and a socket does not prove a transfer. The investigation flags a path if any non-decoy observation leaves read exposure unresolved. A pre-open denial applies only to that attempt; the current user-space monitor cannot enforce such denials.
+- **Review is not enforcement.** Checking a recovery step, marking an investigation resolved or reopening it never changes rules, process decisions or severity. A failed signal can leave a decision pending. New observations joining a reviewed group require another review. Recovery suggestions are not executed automatically.
+- **Local history.** Incident groups are derived from retained events. Review timestamps and checklist progress are stored with encrypted Activity history, not in trust rules. Reviews follow supporting event IDs; the checklist follows the newest event. Retention removes associated records as events expire. Purge clears reviews and checklists but keeps live pending decisions. It does not erase exported files or clipboard copies.
+
+### Sharing diagnostic information
+
+| Action | What leaves the app |
+| --- | --- |
+| **Export Report** (JSON schema 2 or text) / **Copy Investigation Report** | An allowlisted projection of the entire group, including events hidden by filters. It omits raw arguments, file and script paths, custom vault names and free-form notes. It can still reveal timestamps, process and ancestor PIDs, built-in vault IDs, recognized system tools, signing metadata, outcomes and recovery recommendations. |
+| **Copy Incident Summary** | A shorter overview with timing, coordinator PID, counts, severity, signal titles and exposure summary, without command lines or paths. |
+| **Activity → Export JSON**, individual forensic reports and copied commands | Detailed diagnostics. Best-effort filtering covers recognized password flags, bearer credentials, private key blocks and common token formats. Arbitrary arguments, scripts, paths and free text can still contain secrets. |
+
+Prefer the incident report when sharing a group. **Redacted does not mean anonymous or encrypted.** Inspect the output before sending it, and do not attach sensitive logs to public issues.
 
 ### Limitations (What ThieftBlock Cannot Stop Alone)
 - **Monitor tampering**: A process running as the same user can stop or kill the app, unload its LaunchAgent or resume a held process. Root and kernel-level attackers are outside the threat model.

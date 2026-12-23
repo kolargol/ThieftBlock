@@ -128,7 +128,10 @@ public final class ProcessInterceptor: @unchecked Sendable {
     }
 
     public static func isInteractiveShellSession(executablePath: String, arguments: [String]) -> Bool {
-        guard loginShellPaths.contains(executablePath) else { return false }
+        loginShellPaths.contains(executablePath) && hasInteractiveShellArguments(arguments)
+    }
+
+    static func hasInteractiveShellArguments(_ arguments: [String]) -> Bool {
         if arguments.contains("-c") {
             return false
         }
