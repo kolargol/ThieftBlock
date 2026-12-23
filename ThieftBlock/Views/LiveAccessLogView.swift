@@ -450,6 +450,7 @@ public struct LiveAccessLogView: View {
             .contentShape(Rectangle())
             .onTapGesture {
                 selectedEventID = event.id
+                if event.wasAlerted { coordinator.markVaultAlertViewed(event.id) }
                 coordinator.focusedEventID = nil
             }
             .contextMenu {

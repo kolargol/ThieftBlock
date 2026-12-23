@@ -4,6 +4,7 @@ import Foundation
 struct ActivityHistory: Codable, Sendable {
     var events: [AccessEvent]
     var markers: [ActivityMarker]
+    var viewedVaultAlertID: UUID?
 }
 
 struct ActivityHistoryStore: Sendable {

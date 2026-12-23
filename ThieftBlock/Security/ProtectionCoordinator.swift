@@ -170,7 +170,15 @@ public final class ProtectionCoordinator: ObservableObject {
     @Published public private(set) var endpointSecurityStatus: EndpointSecurityStatus = .disabled
     @Published public private(set) var hasFullDiskAccess: Bool = false
     @Published public private(set) var isCanaryDeployed: Bool = false
-    var latestVaultAlert: AccessEvent? { accessLog.first(where: \.wasAlerted) }
+    @Published private var viewedVaultAlertID: UUID? {
+        didSet { scheduleActivityHistorySave() }
+    }
+
+    var latestVaultAlert: AccessEvent? {
+        // Only the newest alert gets a badge. Never surface a backlog after viewing it.
+        guard let latest = accessLog.first(where: \.wasAlerted), latest.id != viewedVaultAlertID else { return nil }
+        return latest
+    }
     @Published public private(set) var configurationError: String?
     @Published public private(set) var canaryStatus: String?
 
@@ -1000,8 +1008,14 @@ public final class ProtectionCoordinator: ObservableObject {
     }
 
     public func focusEventInAccessLog(_ eventID: UUID) {
+        markVaultAlertViewed(eventID)
         selectedTab = .accessLog
         focusedEventID = eventID
+    }
+
+    func markVaultAlertViewed(_ eventID: UUID) {
+        guard latestVaultAlert?.id == eventID else { return }
+        viewedVaultAlertID = eventID
     }
 
     private func updateEventState(
@@ -1134,6 +1148,7 @@ public final class ProtectionCoordinator: ObservableObject {
                         return historical
                     }
                     activityMarkers = history.markers
+                    viewedVaultAlertID = history.viewedVaultAlertID
                     pruneAccessLog()
                     restoredEventIDs = Set(accessLog.map(\.id))
                 }
@@ -1161,7 +1176,7 @@ public final class ProtectionCoordinator: ObservableObject {
     }
 
     private var activityHistorySnapshot: ActivityHistory {
-        ActivityHistory(events: accessLog, markers: activityMarkers)
+        ActivityHistory(events: accessLog, markers: activityMarkers, viewedVaultAlertID: viewedVaultAlertID)
     }
 
     private func scheduleActivityHistorySave() {

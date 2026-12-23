@@ -906,6 +906,8 @@ final class ProtectionCoordinatorTests: XCTestCase {
         coordinator.focusEventInAccessLog(highlighted.id)
         XCTAssertEqual(coordinator.selectedTab, .accessLog)
         XCTAssertEqual(coordinator.focusedEventID, s3Event.id)
+        XCTAssertNil(coordinator.latestVaultAlert)
+        XCTAssertEqual(coordinator.pendingHeldEvents.first?.id, s3Event.id)
 
         // Verify formatted forensic report contains paste-ready fields
         let report = s3Event.formattedForensicReport()
@@ -916,7 +918,16 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertTrue(report.contains("/opt/homebrew/bin/s3cmd ls"))
         XCTAssertNotNil(s3Event.singleEventJSONString())
         coordinator.allowEvent(s3Event, duration: .once)
-        XCTAssertEqual(coordinator.latestVaultAlert?.id, s3Event.id)
+        XCTAssertNil(coordinator.latestVaultAlert)
+        var next = s3Event
+        next.id = UUID()
+        next.timestamp = Date()
+        next.isProcessCurrentlyHeld = false
+        coordinator.ingestDetectedEvent(next)
+        coordinator.focusEventInAccessLog(s3Event.id)
+        XCTAssertEqual(coordinator.latestVaultAlert?.id, next.id)
+        coordinator.focusEventInAccessLog(next.id)
+        XCTAssertNil(coordinator.latestVaultAlert)
         coordinator.purgeActivityLog()
         XCTAssertNil(coordinator.latestVaultAlert)
     }
@@ -1292,6 +1303,7 @@ final class ProtectionCoordinatorTests: XCTestCase {
                                isProcessCurrentlyHeld: true, intervention: .suspended)
         first.ingestDetectedEvent(held)
         let heldID = held.id
+        first.focusEventInAccessLog(heldID)
         held.id = UUID()
         held.actor.pid += 1
         held.timestamp = Date().addingTimeInterval(-4 * 24 * 3600)
@@ -1305,6 +1317,7 @@ final class ProtectionCoordinatorTests: XCTestCase {
         let second = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: storage, autoStartMonitoring: false)
         XCTAssertNil(second.activityHistoryError)
         XCTAssertEqual(second.accessLog.map(\.id), [heldID, event.id])
+        XCTAssertNil(second.latestVaultAlert)
         XCTAssertEqual(second.accessLog.first?.intervention, .previousSession)
         XCTAssertEqual(second.accessLog.first?.isProcessCurrentlyHeld, false)
         XCTAssertTrue(second.pendingHeldEvents.isEmpty)
