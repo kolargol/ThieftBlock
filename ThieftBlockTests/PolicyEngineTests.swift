@@ -13,6 +13,29 @@ final class PolicyEngineTests: XCTestCase {
         vaults.append(CredentialHardener.makeCanaryVault(homeDirectory: home))
     }
 
+    func testDockerDesktopBackendOwnsOnlyItsConfigWithVerifiedIdentity() {
+        var backend = ProcessInfoRecord(
+            pid: 89969, executablePath: "/Applications/Docker.app/Contents/MacOS/com.docker.backend",
+            processName: "com.docker.backend", arguments: ["com.docker.backend", "services"],
+            codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, bundleID: "com.docker.docker", teamID: "9BNSXJN65R")
+        )
+        func verdict(_ path: String) -> AccessVerdict? {
+            engine.evaluateFileAccess(actor: backend, touchedPath: "\(home)/\(path)", vaults: vaults,
+                                      rules: [], homeDirectory: home)?.verdict
+        }
+        XCTAssertEqual(verdict(".docker/config.json"), .allowed)
+        XCTAssertEqual(verdict(".npmrc"), .held)
+        XCTAssertEqual(verdict(".netrc"), .held)
+        backend.codeSignature.teamID = "OTHERTEAM1"
+        XCTAssertEqual(verdict(".docker/config.json"), .held)
+        backend.codeSignature.teamID = "9BNSXJN65R"
+        backend.codeSignature.isValid = false
+        XCTAssertEqual(verdict(".docker/config.json"), .held)
+        backend.codeSignature.isValid = true
+        backend.executablePath = "/tmp/com.docker.backend"
+        XCTAssertEqual(verdict(".docker/config.json"), .held)
+    }
+
     func testVaultAliasesMatchAcrossPolicyAndCommandArguments() {
         let snapshots = "/Volumes/com.apple.TimeMachine.localsnapshots"
         let secret = "\(home)/.ssh/id_ed25519"

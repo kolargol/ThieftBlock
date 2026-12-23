@@ -19,6 +19,7 @@ public final class ProcessInterceptor: @unchecked Sendable {
         let startSec: UInt64
         let startUsec: UInt64
         let executablePath: String
+        var evidence: HoldEvidence?
         let recordedAt = DispatchTime.now()
     }
 
@@ -150,7 +151,9 @@ public final class ProcessInterceptor: @unchecked Sendable {
         }
         // Keep identity lookup after SIGSTOP: even one extra proc call can lose the exec race.
         if kill(pid, SIGSTOP) == 0 {
-            guard let stamp = Self.queryBirthIdentity(for: pid, fallbackPath: executablePath ?? ""), stamp.startSec > 0 else {
+            let sentAt = HoldEvidence.nowMs
+            guard let stamp = Self.queryBirthIdentity(for: pid, fallbackPath: executablePath ?? "", stopSentAtMs: sentAt),
+                  stamp.startSec > 0 else {
                 if kill(pid, SIGCONT) == -1 && errno == ESRCH { return .processAlreadyExited }
                 return .permissionDenied(EPERM)
             }
@@ -215,30 +218,40 @@ public final class ProcessInterceptor: @unchecked Sendable {
         return terminateLocked(pid: pid, processName: "", executablePath: expected.executablePath)
     }
 
-    /// Serialize the status check and decision with approval, shutdown and replacement holds.
-    func checkHold(pid: Int32) -> InterceptOutcome {
+    func holdEvidence(pid: Int32) -> HoldEvidence? {
         lock.lock()
         defer { lock.unlock() }
-        guard let expected = heldProcesses[pid] else { return .processAlreadyExited }
+        return heldProcesses[pid]?.evidence
+    }
+
+    /// Serialize the status check and decision with approval, shutdown and replacement holds.
+    func checkHold(pid: Int32) -> (outcome: InterceptOutcome, evidence: HoldEvidence?) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let expected = heldProcesses[pid], var evidence = expected.evidence else { return (.processAlreadyExited, nil) }
         // A timer already running for another hold can fire before the new SIGSTOP is delivered.
-        guard DispatchTime.now() >= expected.recordedAt + .milliseconds(100) else { return .held }
+        guard DispatchTime.now() >= expected.recordedAt + .milliseconds(100) else { return (.held, evidence) }
         var info = proc_bsdinfo()
         let size = Int32(MemoryLayout<proc_bsdinfo>.size)
         guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else {
-            if errno != ESRCH { return .permissionDenied(errno) }
+            if errno != ESRCH { return (.permissionDenied(errno), evidence) }
             heldProcesses.removeValue(forKey: pid)
-            return .processAlreadyExited
+            return (.processAlreadyExited, evidence)
         }
         guard expected.startSec == info.pbi_start_tvsec, expected.startUsec == info.pbi_start_tvusec else {
             heldProcesses.removeValue(forKey: pid)
-            return .targetProcessRecycled
+            return (.targetProcessRecycled, evidence)
         }
+        evidence.observe(status: info.pbi_status)
+        heldProcesses[pid]?.evidence = evidence
         if info.pbi_status == 5 { // SZOMB
             heldProcesses.removeValue(forKey: pid)
-            return .processAlreadyExited
+            return (.processAlreadyExited, evidence)
         }
-        guard info.pbi_status == 2 || info.pbi_status == 3 else { return .held } // SRUN or SSLEEP
-        return terminateLocked(pid: pid, processName: "", executablePath: expected.executablePath)
+        guard info.pbi_status == 2 || info.pbi_status == 3 else { return (.held, evidence) } // SRUN or SSLEEP
+        let outcome = terminateLocked(pid: pid, processName: "", executablePath: expected.executablePath)
+        if outcome == .stopped { evidence.killSentAtMs = HoldEvidence.nowMs }
+        return (outcome, evidence)
     }
 
     private func terminateLocked(pid: Int32, processName: String, executablePath: String?) -> InterceptOutcome {
@@ -318,17 +331,19 @@ public final class ProcessInterceptor: @unchecked Sendable {
         }
     }
 
-    private static func queryBirthIdentity(for pid: Int32, fallbackPath: String) -> HeldProcessIdentity? {
+    private static func queryBirthIdentity(for pid: Int32, fallbackPath: String, stopSentAtMs: Int64? = nil) -> HeldProcessIdentity? {
         var bsd = proc_bsdinfo()
         let sz = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, Int32(MemoryLayout<proc_bsdinfo>.size))
         guard sz == Int32(MemoryLayout<proc_bsdinfo>.size) else {
             return nil
         }
+        let evidence = stopSentAtMs.map { HoldEvidence(stopSentAtMs: $0, status: bsd.pbi_status) }
         let path = ProcessInspector.executablePath(for: pid) ?? fallbackPath
         return HeldProcessIdentity(
             startSec: bsd.pbi_start_tvsec,
             startUsec: bsd.pbi_start_tvusec,
-            executablePath: path
+            executablePath: path,
+            evidence: evidence
         )
     }
 }

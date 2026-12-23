@@ -420,6 +420,14 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertEqual(coordinator.monitorSnapshot().scannerHealth(), .paused)
     }
 
+    func testWatchdogDoesNotClaimResumeWithoutObservedSuspension() {
+        var evidence = HoldEvidence(stopSentAtMs: HoldEvidence.nowMs, status: 2)
+        evidence.observe(status: 3)
+        XCTAssertNil(evidence.suspensionConfirmedAtMs)
+        XCTAssertEqual(evidence.watchdogKillNote, L10n.tr("Suspension could not be confirmed; watchdog sent SIGKILL.",
+                                                        "Nie potwierdzono wstrzymania procesu; strażnik wysłał SIGKILL."))
+    }
+
     func testWatchdogTerminatesOnlyUnapprovedResumeAndAlerts() async throws {
         let interceptor = ProcessInterceptor()
         let coordinator = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: tempRoot.appendingPathComponent("settings"),
@@ -453,6 +461,18 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertEqual(child.terminationStatus, SIGKILL)
         XCTAssertEqual(alert?.verdict, .stopped)
         XCTAssertEqual(alert?.intervention, .killSent)
+        let evidence = try XCTUnwrap(alert?.holdEvidence)
+        let confirmed = try XCTUnwrap(evidence.suspensionConfirmedAtMs)
+        XCTAssertGreaterThanOrEqual(confirmed, evidence.stopSentAtMs)
+        XCTAssertGreaterThanOrEqual(evidence.observedAtMs, confirmed)
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(evidence.killSentAtMs), evidence.observedAtMs)
+        XCTAssertTrue(["SRUN", "SSLEEP"].contains(evidence.observedState))
+        XCTAssertEqual(alert?.resolutionNote, L10n.tr("Process resumed without approval after confirmed suspension; watchdog sent SIGKILL.",
+                                                      "Proces wznowiono bez zgody po potwierdzonym wstrzymaniu; strażnik wysłał SIGKILL."))
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let exported = try decoder.decode([AccessEvent].self, from: XCTUnwrap(coordinator.exportAccessLogJSON()))
+        XCTAssertEqual(exported.first?.holdEvidence, evidence)
         XCTAssertFalse(try XCTUnwrap(alert).isProcessCurrentlyHeld)
         XCTAssertTrue(coordinator.pendingHeldEvents.isEmpty)
         XCTAssertTrue(interceptor.currentlyHeldPIDs().isEmpty)
@@ -1459,6 +1479,8 @@ final class ProtectionCoordinatorTests: XCTestCase {
         coordinator.allowEvent(pending, duration: .once)
         XCTAssertTrue(coordinator.pendingHeldEvents.isEmpty)
         XCTAssertEqual(coordinator.accessLog.first?.intervention, .resumeSent)
+        XCTAssertNotNil(coordinator.accessLog.first?.holdEvidence?.resumeSentAtMs)
+        XCTAssertNil(coordinator.accessLog.first?.holdEvidence?.killSentAtMs)
         coordinator.reopenPendingAlert(id: event.id)
         XCTAssertFalse(panel.isPanelVisible)
     }

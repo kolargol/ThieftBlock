@@ -1301,6 +1301,17 @@ public final class PolicyEngine: @unchecked Sendable {
             }
         }
 
+        if vault.id == "shell.tokens",
+           actor.processName == "com.docker.backend",
+           actor.executablePath == "/Applications/Docker.app/Contents/MacOS/com.docker.backend",
+           actor.codeSignature.hasVerifiedDeveloperTeam,
+           actor.codeSignature.teamID == "9BNSXJN65R",
+           actor.codeSignature.bundleID == "com.docker.docker",
+           actor.supplyChainManager == nil,
+           touchedPath == "\(homeDirectory)/.docker/config.json" {
+            return .authorizedOwner("Verified Docker Desktop backend accessing its own configuration.")
+        }
+
         // 4. Check CLI tool executable names (e.g. `ssh`, `aws`, `az`, `git`, `kubectl`, `docker`, `gpg`)
         if matcher.allowedExecutableNames.contains(actor.processName) {
             // Guard against a poisoned npm/pip/cargo install running `aws` or `ssh` in a postinstall hook!

@@ -378,7 +378,7 @@ public final class ProtectionCoordinator: ObservableObject {
         }
         for idx in accessLog.indices where accessLog[idx].isProcessCurrentlyHeld {
             let pid = accessLog[idx].actor.pid
-            accessLog[idx].intervention = InterventionOutcome(outcomes[pid] ?? .processAlreadyExited)
+            accessLog[idx].recordIntervention(outcomes[pid] ?? .processAlreadyExited)
             accessLog[idx].isProcessCurrentlyHeld = unresolved.contains(pid)
         }
         if !pendingHeldEvents.isEmpty { startHoldWatchdog() }
@@ -594,6 +594,7 @@ public final class ProtectionCoordinator: ObservableObject {
 
             var finalVerdict = resolvedDecision.verdict
             var intervention: InterventionOutcome? = finalVerdict.isThreat ? .alertOnly : nil
+            var holdEvidence: HoldEvidence?
             let isTopLevelInteractiveShell = ProcessInterceptor.isInteractiveShellSession(actor)
             // Post-hoc APFS atime heuristics lack direct causal FD/argv proof, so alert without signaling a bystander PID
 
@@ -610,8 +611,9 @@ public final class ProtectionCoordinator: ObservableObject {
                         )
                         intervention = InterventionOutcome(outcome)
                     }
-                    if intervention == .stopSent && procInterceptor.isProcessSuspended(pid: actor.pid) {
-                        intervention = .suspended
+                    if intervention == .stopSent {
+                        holdEvidence = procInterceptor.holdEvidence(pid: actor.pid)
+                        if holdEvidence?.observedState == "SSTOP" { intervention = .suspended }
                     }
                 case .stopped:
                     let outcome = procInterceptor.terminateProcess(
@@ -631,7 +633,7 @@ public final class ProtectionCoordinator: ObservableObject {
                 }
             }
 
-            let event = AccessEvent(
+            var event = AccessEvent(
                 actor: actor,
                 vaultID: resolvedDecision.vault.id,
                 vaultName: resolvedDecision.vault.name,
@@ -651,6 +653,7 @@ public final class ProtectionCoordinator: ObservableObject {
                 intervention: intervention,
                 observedOnInitialScan: initialScan ? true : nil
             )
+            event.holdEvidence = holdEvidence
 
             Task { @MainActor [weak self] in
                 self?.ingestDetectedEvent(event, matchedRuleID: matchedRuleID)
@@ -729,22 +732,22 @@ public final class ProtectionCoordinator: ObservableObject {
         for event in accessLog where event.isProcessCurrentlyHeld {
             let pid = event.actor.pid
             guard checked.insert(pid).inserted else { continue }
-            let outcome = interceptor.checkHold(pid: pid)
+            let (outcome, evidence) = interceptor.checkHold(pid: pid)
+            // Do not republish and persist the entire log on every unchanged watchdog tick.
+            if let evidence, outcome != .held || event.holdEvidence?.observedState != evidence.observedState {
+                for index in accessLog.indices where accessLog[index].actor.pid == pid && accessLog[index].isProcessCurrentlyHeld {
+                    accessLog[index].recordHoldObservation(evidence, outcome: outcome)
+                }
+                for index in pendingHeldEvents.indices where pendingHeldEvents[index].actor.pid == pid {
+                    pendingHeldEvents[index].recordHoldObservation(evidence, outcome: outcome)
+                }
+            }
             let note: String
             switch outcome {
             case .held:
-                if event.intervention == .stopSent && interceptor.isProcessSuspended(pid: pid) {
-                    for index in accessLog.indices where accessLog[index].actor.pid == pid && accessLog[index].isProcessCurrentlyHeld {
-                        accessLog[index].intervention = .suspended
-                    }
-                    for index in pendingHeldEvents.indices where pendingHeldEvents[index].actor.pid == pid {
-                        pendingHeldEvents[index].intervention = .suspended
-                    }
-                }
                 continue
             case .stopped:
-                note = L10n.tr("Resumed without approval; watchdog sent SIGKILL.",
-                               "Wznowiono bez zgody; strażnik wysłał SIGKILL.")
+                note = evidence?.watchdogKillNote ?? L10n.tr("Watchdog sent SIGKILL.", "Strażnik wysłał SIGKILL.")
             case .permissionDenied(let code):
                 note = L10n.tr("Watchdog could not verify or enforce hold (\(code)).",
                                "Strażnik nie mógł sprawdzić lub wymusić wstrzymania (\(code)).")
@@ -1024,7 +1027,7 @@ public final class ProtectionCoordinator: ObservableObject {
             accessLog[idx].verdict = newVerdict
             accessLog[idx].isProcessCurrentlyHeld = false
             accessLog[idx].resolutionNote = note
-            if let outcome { accessLog[idx].intervention = InterventionOutcome(outcome) }
+            if let outcome { accessLog[idx].recordIntervention(outcome) }
         }
         pruneAccessLog()
         if pendingHeldEvents.isEmpty, case .deferredPendingHeldAlerts(let ver, let stagedPath) = autoUpdateStatus {

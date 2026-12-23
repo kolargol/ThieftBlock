@@ -120,6 +120,50 @@ public enum InterventionOutcome: String, Codable, Sendable {
     }
 }
 
+struct HoldEvidence: Codable, Equatable, Sendable {
+    let stopSentAtMs: Int64
+    var suspensionConfirmedAtMs: Int64?
+    private(set) var observedState: String
+    private(set) var observedAtMs: Int64
+    var killSentAtMs: Int64?
+    var resumeSentAtMs: Int64?
+
+    // ISO 8601 exports otherwise drop subsecond timing between watchdog checks.
+    static var nowMs: Int64 { Int64(Date().timeIntervalSince1970 * 1000) }
+
+    init(stopSentAtMs: Int64, status: UInt32) {
+        self.stopSentAtMs = stopSentAtMs
+        observedAtMs = Self.nowMs
+        observedState = Self.stateName(status)
+        if status == 4 { suspensionConfirmedAtMs = observedAtMs }
+    }
+
+    mutating func observe(status: UInt32) {
+        observedAtMs = Self.nowMs
+        observedState = Self.stateName(status)
+        if status == 4 && suspensionConfirmedAtMs == nil { suspensionConfirmedAtMs = observedAtMs }
+    }
+
+    private static func stateName(_ status: UInt32) -> String {
+        switch status {
+        case 2: return "SRUN"
+        case 3: return "SSLEEP"
+        case 4: return "SSTOP"
+        case 5: return "SZOMB"
+        default: return "BSD(\(status))"
+        }
+    }
+
+    var watchdogKillNote: String {
+        if suspensionConfirmedAtMs != nil {
+            return L10n.tr("Process resumed without approval after confirmed suspension; watchdog sent SIGKILL.",
+                           "Proces wznowiono bez zgody po potwierdzonym wstrzymaniu; strażnik wysłał SIGKILL.")
+        }
+        return L10n.tr("Suspension could not be confirmed; watchdog sent SIGKILL.",
+                       "Nie potwierdzono wstrzymania procesu; strażnik wysłał SIGKILL.")
+    }
+}
+
 public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
     public var id: UUID
     public var timestamp: Date
@@ -138,7 +182,19 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
     public var isProcessCurrentlyHeld: Bool
     public var resolutionNote: String?
     public var intervention: InterventionOutcome?
+    var holdEvidence: HoldEvidence?
     public var observedOnInitialScan: Bool?
+
+    mutating func recordHoldObservation(_ evidence: HoldEvidence, outcome: InterceptOutcome) {
+        holdEvidence = evidence
+        if outcome == .held && evidence.observedState == "SSTOP" { intervention = .suspended }
+    }
+
+    mutating func recordIntervention(_ outcome: InterceptOutcome) {
+        intervention = InterventionOutcome(outcome)
+        if outcome == .resumed { holdEvidence?.resumeSentAtMs = HoldEvidence.nowMs }
+        if outcome == .stopped, holdEvidence?.killSentAtMs == nil { holdEvidence?.killSentAtMs = HoldEvidence.nowMs }
+    }
 
     public init(
         id: UUID = UUID(),
