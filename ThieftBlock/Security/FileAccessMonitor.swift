@@ -60,6 +60,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
 
     private var vnodeSources: [String: DispatchSourceFileSystemObject] = [:]
     private var unavailablePaths: Set<String> = []
+    private var notYetInstalledPaths: Set<String> = []
     private var scanTimer: DispatchSourceTimer?
     private var watchedPrefixes: [String] = []
     private var watchedCPrefixes: [[UInt8]] = []
@@ -236,6 +237,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
         }
         vnodeSources.removeAll()
         unavailablePaths.removeAll()
+        notYetInstalledPaths.removeAll()
 
         esBridge.stop()
         lifecycleMonitor.stop()
@@ -262,6 +264,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
         }
         vnodeSources.removeAll()
         unavailablePaths.removeAll()
+        notYetInstalledPaths.removeAll()
 
         activeHomeDirectory = homeDirectory
         sshVaultEnabled = vaults.contains { $0.id == "shell.ssh" && $0.mode != .disabled }
@@ -285,12 +288,15 @@ public final class FileAccessMonitor: @unchecked Sendable {
                 }
                 if fm.fileExists(atPath: resolved) {
                     attachVNodeWatcherLocked(path: resolved, onDetection: onDetection)
-                    // GnuPG 2.x stores secret keys inside `~/.gnupg/private-keys-v1.d/`
-                    if resolved.hasSuffix("/.gnupg") {
-                        let privKeysDir = (resolved as NSString).appendingPathComponent("private-keys-v1.d")
-                        if fm.fileExists(atPath: privKeysDir) {
-                            attachVNodeWatcherLocked(path: privKeysDir, onDetection: onDetection)
-                        }
+                } else {
+                    notYetInstalledPaths.insert(resolved)
+                }
+                if resolved.hasSuffix("/.gnupg") {
+                    let keys = (resolved as NSString).appendingPathComponent("private-keys-v1.d")
+                    if fm.fileExists(atPath: keys) {
+                        attachVNodeWatcherLocked(path: keys, onDetection: onDetection)
+                    } else {
+                        notYetInstalledPaths.insert(keys)
                     }
                 }
             }
@@ -311,6 +317,13 @@ public final class FileAccessMonitor: @unchecked Sendable {
         // Force a fresh FD & policy pass across all user PIDs whenever watched vaults or modes change
         pidStateCache.removeAll()
         activeOpenProcessFiles.removeAll()
+    }
+
+    private func attachNewVaultPathsLocked(onDetection: @escaping DetectionCallback) {
+        for path in notYetInstalledPaths where FileManager.default.fileExists(atPath: path) {
+            notYetInstalledPaths.remove(path)
+            attachVNodeWatcherLocked(path: path, onDetection: onDetection)
+        }
     }
 
     private func publishWatcherCounts() {
@@ -375,6 +388,10 @@ public final class FileAccessMonitor: @unchecked Sendable {
         guard isRunning, !watchedPrefixes.isEmpty else { return }
         lastScanUptimeNS = DispatchTime.now().uptimeNanoseconds
         scanTickCounter &+= 1
+        if !notYetInstalledPaths.isEmpty && (scanTickCounter & 15) == 0 {
+            attachNewVaultPathsLocked(onDetection: onDetection)
+            publishWatcherCounts()
+        }
 
         // Periodically refresh active `SSH_AUTH_SOCK` sockets (~14s) in case `ssh-agent` or `gpg-agent --enable-ssh` started mid-session
         if sshVaultEnabled && (scanTickCounter & 15) == 0 {

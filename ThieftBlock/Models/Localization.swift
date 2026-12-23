@@ -233,6 +233,7 @@ public enum L10n {
         switch rawType {
         case "User LaunchAgent": return "LaunchAgent użytkownika"
         case "System LaunchAgent": return "LaunchAgent systemowy"
+        case "System LaunchDaemon": return "LaunchDaemon systemowy"
         case "Shell Profile": return "Profil powłoki"
         case "Baseline": return "Baza odniesienia"
         default: return rawType
@@ -300,6 +301,10 @@ public enum L10n {
             return "Brak pliku na dysku"
         }
         return raw
+            .replacingOccurrences(of: "Cannot verify permissions or safely follow this path.", with: "Nie można sprawdzić uprawnień ani bezpiecznie otworzyć ścieżki.")
+            .replacingOccurrences(of: "Not owned by the current user", with: "Właścicielem jest inny użytkownik")
+            .replacingOccurrences(of: "Unexpected file type", with: "Nieoczekiwany typ pliku")
+            .replacingOccurrences(of: "Cannot read configuration", with: "Nie można odczytać konfiguracji")
             .replacingOccurrences(of: "Group/world readable", with: "Odczyt dla grupy/innych")
             .replacingOccurrences(of: "— harden to", with: "— ustaw")
             .replacingOccurrences(of: "Suspicious hardlink count", with: "Podejrzana liczba dowiązań twardych")
@@ -324,6 +329,9 @@ public enum L10n {
         case "Missing Apple Developer Team ID on third-party vault application.":
             return "Brak identyfikatora Apple Developer Team ID w aplikacji sejfu."
         default:
+            if raw.hasPrefix("Unexpected signing identifier: ") {
+                return raw.replacingOccurrences(of: "Unexpected signing identifier: ", with: "Nieoczekiwany identyfikator podpisu: ")
+            }
             if raw.hasPrefix("Team ID mismatch: found ") {
                 return raw
                     .replacingOccurrences(of: "Team ID mismatch: found ", with: "Niezgodny Team ID: wykryto ")

@@ -360,6 +360,23 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertEqual(entry["verdict"] as? String, "alertOnly")
     }
 
+    func testWatcherAttachesWhenCredentialAppearsAfterStartup() async throws {
+        let coordinator = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: tempRoot.appendingPathComponent("settings"),
+                                                autoStartMonitoring: false)
+        coordinator.startMonitoring()
+        defer { coordinator.stopMonitoring() }
+        for _ in 0..<30 where coordinator.monitorSnapshot().lastScan == nil {
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        XCTAssertNotNil(coordinator.monitorSnapshot().lastScan)
+        let initial = coordinator.monitorSnapshot().watcherCount
+        try Data().write(to: tempRoot.appendingPathComponent(".pypirc"))
+        for _ in 0..<100 where coordinator.monitorSnapshot().watcherCount == initial {
+            try await Task.sleep(nanoseconds: 200_000_000)
+        }
+        XCTAssertGreaterThan(coordinator.monitorSnapshot().watcherCount, initial)
+    }
+
     func testWatcherReattachesAfterFileReplacement() async throws {
         let file = tempRoot.appendingPathComponent("test-vault")
         try Data().write(to: file)

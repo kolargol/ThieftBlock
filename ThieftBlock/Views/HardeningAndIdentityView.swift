@@ -35,7 +35,6 @@ public struct HardeningAndIdentityView: View {
                 EngineStatusView(coordinator: coordinator)
                 canaryCard(lang: lang)
 
-                // 2. Installed Browser & Password Manager Cryptographic Identity Check
                 identityCard(lang: lang)
 
                 credentialHardeningCard(lang: lang)
@@ -45,6 +44,7 @@ public struct HardeningAndIdentityView: View {
             }
             .padding(24)
         }
+        .onAppear { coordinator.refreshSecurityPosture() }
     }
 
     private func protectionControls(lang: ResolvedLanguage) -> some View {
@@ -137,6 +137,16 @@ public struct HardeningAndIdentityView: View {
                     systemImage: "checkmark.seal.fill"
                 )
                     .font(.headline)
+                Spacer()
+                if coordinator.isCheckingSignatures {
+                    ProgressView().controlSize(.small)
+                    Text(L10n.tr("Checking signatures…", "Sprawdzanie podpisów…", lang: lang))
+                        .font(.caption)
+                } else if let checked = coordinator.lastSignatureCheck {
+                    Text(L10n.tr("Checked", "Sprawdzono", lang: lang) + " " + checked.formatted(date: .abbreviated, time: .shortened))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
 
             VStack(spacing: 0) {
@@ -352,8 +362,8 @@ public struct HardeningAndIdentityView: View {
             HStack(spacing: 10) {
                 Label(
                     L10n.tr(
-                        "Launch agents and shell profiles",
-                        "Agenty uruchamiania i profile powłoki",
+                        "Launch agents, daemons and shell profiles",
+                        "Agenty, demony i profile powłoki",
                         lang: lang
                     ),
                     systemImage: "clock.badge.checkmark.fill"

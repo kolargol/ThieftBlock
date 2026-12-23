@@ -114,7 +114,10 @@ public final class CodeSignatureInspector: @unchecked Sendable {
             return fallback
         }
 
-        let validStatus = SecStaticCodeCheckValidity(code, SecCSFlags(rawValue: kSecCSDoNotValidateResources), nil)
+        let validation: SecCSFlags = computeHash && path.hasSuffix(".app")
+            ? SecCSFlags(rawValue: kSecCSCheckNestedCode)
+            : SecCSFlags(rawValue: kSecCSDoNotValidateResources)
+        let validStatus = SecStaticCodeCheckValidity(code, validation, nil)
         let isValid = (validStatus == errSecSuccess)
 
         var infoRef: CFDictionary?

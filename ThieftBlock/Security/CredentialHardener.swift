@@ -10,21 +10,22 @@ public final class CredentialHardener: @unchecked Sendable {
         self.signatureInspector = signatureInspector
     }
 
-    // MARK: - 1. Installed Browser & Password Manager Anti-Hijack Verification
+    // MARK: - 1. Protected Application Verification
 
     public func verifyProtectedAppIdentities(
         vaults: [ProtectedVault],
         homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
     ) -> [AppIdentityReport] {
         let fm = FileManager.default
-        let appVaults = vaults.filter { !$0.appBundlePaths.isEmpty && ($0.category == .browser || $0.category == .passwordManager) }
+        let appVaults = vaults.filter { !$0.appBundlePaths.isEmpty }
 
-        return appVaults.map { vault in
+        return appVaults.flatMap { vault -> [AppIdentityReport] in
             let resolvedBundles = vault.appBundlePaths.map { p in
                 p.hasPrefix("~/") ? homeDirectory + String(p.dropFirst(1)) : p
             }
-            guard let foundPath = resolvedBundles.first(where: { fm.fileExists(atPath: $0) }) else {
-                return AppIdentityReport(
+            let installed = resolvedBundles.filter { fm.fileExists(atPath: $0) }
+            guard !installed.isEmpty else {
+                return [AppIdentityReport(
                     id: vault.id,
                     vaultName: vault.name,
                     vendor: vault.vendor,
@@ -33,12 +34,19 @@ public final class CredentialHardener: @unchecked Sendable {
                     health: .notInstalled,
                     signature: CodeSignatureSummary(),
                     expectedTeamIDs: vault.ownerMatcher.allowedTeamIDs
-                )
+                )]
             }
+            return installed.enumerated().map { index, path in
+                var report = verifyApp(at: path, vault: vault)
+                if index > 0 { report.id += ":" + path }
+                return report
+            }
+        }
+    }
 
-            let sig = autoreleasepool {
-                signatureInspector.inspect(executableOrBundlePath: foundPath, computeHash: true)
-            }
+    private func verifyApp(at foundPath: String, vault: ProtectedVault) -> AppIdentityReport {
+        autoreleasepool {
+            let sig = signatureInspector.inspect(executableOrBundlePath: foundPath, computeHash: true)
             var issues: [String] = []
 
             if !sig.isSigned {
@@ -54,7 +62,11 @@ public final class CredentialHardener: @unchecked Sendable {
                !sig.isApplePlatformBinary {
                 issues.append("Expected an Apple-signed platform application.")
             }
-            if !vault.ownerMatcher.allowedTeamIDs.isEmpty && !sig.isApplePlatformBinary {
+            let prefixes = vault.ownerMatcher.allowedBundleIDPrefixes
+            if !prefixes.isEmpty && !prefixes.contains(where: { sig.bundleID?.hasPrefix($0) == true }) {
+                issues.append("Unexpected signing identifier: \(sig.bundleID ?? "missing").")
+            }
+            if !vault.ownerMatcher.allowedTeamIDs.isEmpty {
                 if let actualTeam = sig.teamID {
                     if !vault.ownerMatcher.allowedTeamIDs.contains(actualTeam) {
                         issues.append("Team ID mismatch: found \(actualTeam), expected \(vault.ownerMatcher.allowedTeamIDs.sorted().joined(separator: "/")).")
@@ -142,12 +154,10 @@ public final class CredentialHardener: @unchecked Sendable {
         return targets.sorted { $0.2 < $1.2 }
     }
 
-    public func auditShellCredentials(
-        homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path,
-        vaults: [ProtectedVault] = [],
-        includeCustomDescendants: Bool = false
-    ) -> [CredentialAuditItem] {
-        let targets: [(id: String, label: String, relPath: String, isDirectory: Bool)] = [
+    private typealias Target = (id: String, label: String, path: String, isDirectory: Bool)
+
+    private func credentialTargets(homeDirectory: String) -> [Target] {
+        var targets: [Target] = [
             ("ssh.dir", "SSH Directory (~/.ssh)", ".ssh", true),
             ("ssh.id_ed25519", "SSH Ed25519 Private Key", ".ssh/id_ed25519", false),
             ("ssh.id_rsa", "SSH RSA Private Key", ".ssh/id_rsa", false),
@@ -158,7 +168,26 @@ public final class CredentialHardener: @unchecked Sendable {
             ("s3cfg", "S3cmd Credentials (~/.s3cfg)", ".s3cfg", false),
             ("azure.dir", "Azure CLI Directory (~/.azure)", ".azure", true),
             ("gnupg.dir", "GnuPG Keyring (~/.gnupg)", ".gnupg", true),
+            ("kube.dir", "Kubernetes (~/.kube)", ".kube", true),
             ("kube.config", "Kubernetes Config (~/.kube/config)", ".kube/config", false),
+            ("gcloud.dir", "Google Cloud (~/.config/gcloud)", ".config/gcloud", true),
+            ("gcloud.adc", "Google Cloud · application_default_credentials.json", ".config/gcloud/application_default_credentials.json", false),
+            ("gcloud.credentials", "Google Cloud · credentials.db", ".config/gcloud/credentials.db", false),
+            ("gcloud.tokens", "Google Cloud · access_tokens.db", ".config/gcloud/access_tokens.db", false),
+            ("terraform", "Terraform · credentials.tfrc.json", ".terraform.d/credentials.tfrc.json", false),
+            ("pypirc", "PyPI (~/.pypirc)", ".pypirc", false),
+            ("docker", "Docker (~/.docker/config.json)", ".docker/config.json", false),
+            ("gh", "GitHub CLI (~/.config/gh/hosts.yml)", ".config/gh/hosts.yml", false),
+            ("cargo", "Cargo (~/.cargo/credentials.toml)", ".cargo/credentials.toml", false),
+            ("gem", "RubyGems (~/.gem/credentials)", ".gem/credentials", false),
+            ("composer", "Composer (~/.composer/auth.json)", ".composer/auth.json", false),
+            ("zsh.history", "~/.zsh_history", ".zsh_history", false),
+            ("zsh.sessions", "~/.zsh_sessions", ".zsh_sessions", true),
+            ("bash.history", "~/.bash_history", ".bash_history", false),
+            ("bash.sessions", "~/.bash_sessions", ".bash_sessions", true),
+            ("psql.history", "~/.psql_history", ".psql_history", false),
+            ("mysql.history", "~/.mysql_history", ".mysql_history", false),
+            ("node.history", "~/.node_repl_history", ".node_repl_history", false),
             ("npmrc", "npm Registry Tokens (~/.npmrc)", ".npmrc", false),
             ("netrc", "Netrc Credentials (~/.netrc)", ".netrc", false),
             ("gitcred", "Git Plaintext Credentials (~/.git-credentials)", ".git-credentials", false),
@@ -167,25 +196,61 @@ public final class CredentialHardener: @unchecked Sendable {
             ("mycnf", "MySQL Client Config (~/.my.cnf)", ".my.cnf", false)
         ]
 
-        let builtIns = targets.map {
-            (id: $0.id, label: $0.label, path: (homeDirectory as NSString).appendingPathComponent($0.relPath), isDirectory: $0.isDirectory)
+        var known = Set(targets.map(\.path))
+        for dir in [".ssh", ".aws", ".aws/sso/cache", ".aws/cli/cache", ".azure", ".gnupg", ".gnupg/private-keys-v1.d", ".kube"] {
+            let root = (homeDirectory as NSString).appendingPathComponent(dir)
+            let fd = open(Self.physicalPath(root), O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY)
+            guard fd >= 0 else {
+                if errno != ENOENT { Self.logger.error("Cannot scan \(root, privacy: .private), errno \(errno)") }
+                continue
+            }
+            defer { close(fd) }
+            do {
+                for child in try FileManager.default.contentsOfDirectory(atPath: root).sorted() {
+                    guard !child.hasSuffix(".pub"), child != "known_hosts" else { continue }
+                    let path = dir + "/" + child
+                    var info = stat()
+                    guard !known.contains(path), fstatat(fd, child, &info, AT_SYMLINK_NOFOLLOW) == 0 else { continue }
+                    let type = info.st_mode & S_IFMT
+                    guard type == S_IFDIR || type == S_IFREG else { continue }
+                    known.insert(path)
+                    targets.append(("credential:" + path, "~/" + path, path, type == S_IFDIR))
+                }
+            } catch {
+                Self.logger.error("Cannot enumerate \(root, privacy: .private): \(error.localizedDescription, privacy: .private)")
+            }
         }
+        return targets.map {
+            ($0.id, $0.label, (homeDirectory as NSString).appendingPathComponent($0.path), $0.isDirectory)
+        }
+    }
+
+    public func auditShellCredentials(
+        homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path,
+        vaults: [ProtectedVault] = [],
+        includeCustomDescendants: Bool = false
+    ) -> [CredentialAuditItem] {
+        let builtIns = credentialTargets(homeDirectory: homeDirectory)
         let builtInPaths = Set(builtIns.map { Self.physicalPath($0.path) })
         let custom = customTargets(vaults: vaults, homeDirectory: homeDirectory, excluding: builtInPaths,
                                    recursive: includeCustomDescendants)
         return (builtIns + custom).map { target in
             let fullPath = target.path
             var st = stat()
-            guard lstat(fullPath, &st) == 0 else {
+            let inspectContent = target.id == "ssh.config" || target.id == "ssh.authorized_keys" || target.id == "gitconfig"
+            let fd = open(Self.physicalPath(fullPath), (inspectContent ? O_RDONLY : O_EVTONLY) | O_NOFOLLOW_ANY | O_NONBLOCK)
+            defer { if fd >= 0 { close(fd) } }
+            guard fd >= 0, fstat(fd, &st) == 0 else {
+                let missing = errno == ENOENT
                 return CredentialAuditItem(
                     id: target.id,
                     label: target.label,
                     path: fullPath,
-                    exists: false,
+                    exists: !missing,
                     posixPermissionsOctal: "—",
                     isImmutableLocked: false,
-                    isSecure: true,
-                    recommendation: "Not present on disk"
+                    isSecure: missing,
+                    recommendation: missing ? "Not present on disk" : "Cannot verify permissions or safely follow this path."
                 )
             }
 
@@ -196,6 +261,9 @@ public final class CredentialHardener: @unchecked Sendable {
             let expectedOctal = target.isDirectory ? "0700" : "0600"
 
             var securityWarnings: [String] = []
+            if st.st_uid != getuid() { securityWarnings.append("Not owned by the current user") }
+            let expectedType = target.isDirectory ? S_IFDIR : S_IFREG
+            if (st.st_mode & S_IFMT) != expectedType { securityWarnings.append("Unexpected file type") }
             // `.gitconfig` is normally 0644 when it contains only user.name/email, so only enforce 0600 on actual secret files
             if groupOrOtherAccessible && target.id != "gitconfig" {
                 securityWarnings.append("Group/world readable (\(octal)) — harden to \(expectedOctal)")
@@ -203,7 +271,17 @@ public final class CredentialHardener: @unchecked Sendable {
             if !target.isDirectory && st.st_nlink > 1 {
                 securityWarnings.append("Suspicious hardlink count (\(st.st_nlink)) — possible hardlink alias bypass")
             }
-            if target.id == "ssh.config", let sshCfg = try? String(contentsOfFile: fullPath, encoding: .utf8) {
+            var content: String?
+            if inspectContent && st.st_mode & S_IFMT == S_IFREG {
+                do {
+                    let file = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+                    content = String(decoding: try file.readToEnd() ?? Data(), as: UTF8.self)
+                } catch {
+                    securityWarnings.append("Cannot read configuration")
+                    Self.logger.error("Cannot read \(fullPath, privacy: .private): \(error.localizedDescription, privacy: .private)")
+                }
+            }
+            if target.id == "ssh.config", let sshCfg = content {
                 for rawLine in sshCfg.components(separatedBy: .newlines) {
                     let line = rawLine.trimmingCharacters(in: .whitespaces)
                     if line.isEmpty || line.hasPrefix("#") { continue }
@@ -218,7 +296,7 @@ public final class CredentialHardener: @unchecked Sendable {
                     }
                 }
             }
-            if target.id == "ssh.authorized_keys", let authKeys = try? String(contentsOfFile: fullPath, encoding: .utf8) {
+            if target.id == "ssh.authorized_keys", let authKeys = content {
                 for rawLine in authKeys.components(separatedBy: .newlines) {
                     let line = rawLine.trimmingCharacters(in: .whitespaces)
                     if line.isEmpty || line.hasPrefix("#") { continue }
@@ -229,7 +307,7 @@ public final class CredentialHardener: @unchecked Sendable {
                     }
                 }
             }
-            if target.id == "gitconfig", let gitCfg = try? String(contentsOfFile: fullPath, encoding: .utf8) {
+            if target.id == "gitconfig", let gitCfg = content {
                 let lowerCfg = gitCfg.lowercased()
                 let suspiciousStaging = ["/tmp/", "/private/tmp/", "/var/tmp/", "/downloads/", "!sh", "!bash", "!curl", "!python"]
                 if (lowerCfg.contains("helper") || lowerCfg.contains("hookspath") || lowerCfg.contains("fsmonitor"))
@@ -259,43 +337,23 @@ public final class CredentialHardener: @unchecked Sendable {
     public func hardenPermissions(
         homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
     ) -> Int {
-        let fm = FileManager.default
+        hardenBuiltIns(homeDirectory: homeDirectory).hardened
+    }
+
+    func hardenBuiltIns(homeDirectory: String) -> (hardened: Int, failed: Int) {
         var hardenedCount = 0
-
-        let secretDirs = [".ssh", ".aws", ".azure", ".gnupg", ".kube"]
-        for dir in secretDirs {
-            let dirPath = (homeDirectory as NSString).appendingPathComponent(dir)
-            if Self.applyNoFollowMode(atPath: dirPath, expectDirectory: true) {
+        var failed = 0
+        for target in credentialTargets(homeDirectory: homeDirectory) where target.id != "gitconfig" {
+            var st = stat()
+            if lstat(target.path, &st) != 0 && errno == ENOENT { continue }
+            if Self.applyNoFollowMode(atPath: target.path, expectDirectory: target.isDirectory) {
                 hardenedCount += 1
-                if let children = try? fm.contentsOfDirectory(atPath: dirPath) {
-                    for child in children where !child.hasSuffix(".pub") && child != "known_hosts" {
-                        let childPath = (dirPath as NSString).appendingPathComponent(child)
-                        var st = stat()
-                        guard lstat(childPath, &st) == 0 else { continue }
-                        let fmt = st.st_mode & S_IFMT
-                        if fmt == S_IFDIR {
-                            if Self.applyNoFollowMode(atPath: childPath, expectDirectory: true) {
-                                hardenedCount += 1
-                            }
-                        } else if fmt == S_IFREG {
-                            if Self.applyNoFollowMode(atPath: childPath, expectDirectory: false) {
-                                hardenedCount += 1
-                            }
-                        }
-                    }
-                }
+            } else {
+                failed += 1
+                Self.logger.error("Cannot harden \(target.path, privacy: .private)")
             }
         }
-
-        let standaloneFiles = [".s3cfg", ".npmrc", ".pypirc", ".netrc", ".git-credentials", ".pgpass", ".my.cnf"]
-        for file in standaloneFiles {
-            let path = (homeDirectory as NSString).appendingPathComponent(file)
-            if Self.applyNoFollowMode(atPath: path, expectDirectory: false) {
-                hardenedCount += 1
-            }
-        }
-
-        return hardenedCount
+        return (hardenedCount, failed)
     }
 
     func hardenCustomCredentials(_ items: [CredentialAuditItem]) -> (hardened: Int, failed: Int) {
@@ -458,17 +516,25 @@ public final class CredentialHardener: @unchecked Sendable {
 
         let launchAgentDirs: [(type: String, path: String)] = [
             ("User LaunchAgent", (homeDirectory as NSString).appendingPathComponent("Library/LaunchAgents")),
-            ("System LaunchAgent", "/Library/LaunchAgents")
+            ("System LaunchAgent", "/Library/LaunchAgents"),
+            ("System LaunchDaemon", "/Library/LaunchDaemons")
         ]
 
         for dir in launchAgentDirs {
-            if let files = try? fm.contentsOfDirectory(atPath: dir.path) {
-                for file in files.sorted() where file.hasSuffix(".plist") {
+            do {
+                let files = try fm.contentsOfDirectory(atPath: dir.path)
+                for file in files.sorted() where file.lowercased().hasSuffix(".plist") {
                     let full = (dir.path as NSString).appendingPathComponent(file)
-                    if let entry = buildPersistenceEntry(type: dir.type, path: full, baseline: baselineHashes) {
-                        entries.append(entry)
-                    }
+                    entries.append(buildPersistenceEntry(type: dir.type, path: full, baseline: baselineHashes))
                 }
+            } catch CocoaError.fileReadNoSuchFile {
+                continue
+            } catch {
+                Self.logger.error("Cannot enumerate \(dir.path, privacy: .private): \(error.localizedDescription, privacy: .private)")
+                var entry = PersistenceWatchEntry(id: dir.path, locationType: dir.type, path: dir.path,
+                                                  sha256: "", modifiedAt: .distantPast, isNewlyAddedOrChanged: true)
+                entry.availability = .unreadable
+                entries.append(entry)
             }
         }
 
@@ -480,6 +546,8 @@ public final class CredentialHardener: @unchecked Sendable {
             ("Shell Profile", ".zlogout"),
             ("Shell Profile", ".bashrc"),
             ("Shell Profile", ".bash_profile"),
+            ("Shell Profile", ".profile"),
+            ("Shell Profile", ".bash_login"),
             ("Shell Profile", ".bash_logout"),
             ("Shell Profile", ".config/fish/config.fish"),
             ("Git Config Hook", ".gitconfig"),
@@ -487,9 +555,8 @@ public final class CredentialHardener: @unchecked Sendable {
         ]
         for item in shellProfiles {
             let full = (homeDirectory as NSString).appendingPathComponent(item.relPath)
-            if fm.fileExists(atPath: full),
-               let entry = buildPersistenceEntry(type: item.type, path: full, baseline: baselineHashes) {
-                entries.append(entry)
+            if fm.fileExists(atPath: full) {
+                entries.append(buildPersistenceEntry(type: item.type, path: full, baseline: baselineHashes))
             }
         }
 
@@ -520,8 +587,16 @@ public final class CredentialHardener: @unchecked Sendable {
         type: String,
         path: String,
         baseline: [String: String]?
-    ) -> PersistenceWatchEntry? {
-        guard let hash = CodeSignatureInspector.sha256Hex(forFileAt: path) else { return nil }
+    ) -> PersistenceWatchEntry {
+        var info = stat()
+        guard stat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              let hash = CodeSignatureInspector.sha256Hex(forFileAt: path) else {
+            var entry = PersistenceWatchEntry(id: path, locationType: type, path: path,
+                                              sha256: baseline?[path] ?? "", modifiedAt: .distantPast,
+                                              isNewlyAddedOrChanged: true)
+            entry.availability = .unreadable
+            return entry
+        }
         let attrs = try? FileManager.default.attributesOfItem(atPath: path)
         let mtime = (attrs?[.modificationDate] as? Date) ?? Date()
         let changed: Bool

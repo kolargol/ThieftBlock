@@ -19,6 +19,10 @@ ThieftBlock is a macOS menu bar app that watches for access to files such as SSH
 
 Adding a vault does not change permissions. **Harden Permissions** also applies to nested files and folders, including hidden items not listed. An immutable lock limits changes, not reads.
 
+**Protection** refreshes at startup, when opened or reactivated, after wake, and about every 30 minutes while running. It audits shell and cloud credential paths, command histories and custom vault roots. New paths in enabled vaults are checked for file watcher attachment about every 14 seconds while monitoring, subject to the watcher limit. Scanning never changes permissions automatically.
+
+The first persistence scan records a baseline for user and system LaunchAgents, third-party LaunchDaemons, shell profiles, Git configuration and SSH authorized keys. Review changes before marking them reviewed. App signatures are rechecked for installed copies at catalogued paths, including nested code and expected signing identities. These checks do not inventory arbitrary apps or install updates.
+
 ## Reviewing an alert
 
 In **Armed** mode, a **Held** alert means ThieftBlock has paused a process. Here, the command suggests that `cat` is trying to read an SSH private key. Choose **Details** in the popup or the menu bar to investigate before deciding.

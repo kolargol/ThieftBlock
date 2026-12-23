@@ -166,6 +166,9 @@ public final class ProtectionCoordinator: ObservableObject {
     @Published public private(set) var isHardeningCredentials = false
     @Published public private(set) var isScanningCredentials = false
     private var credentialScan: Task<Void, Never>?
+    @Published private(set) var isCheckingSignatures = false
+    @Published private(set) var lastSignatureCheck: Date?
+    private var persistenceScan: Task<Void, Never>?
     @Published public private(set) var persistenceEntries: [PersistenceWatchEntry] = []
     @Published public private(set) var endpointSecurityStatus: EndpointSecurityStatus = .disabled
     @Published public private(set) var hasFullDiskAccess: Bool = false
@@ -358,6 +361,8 @@ public final class ProtectionCoordinator: ObservableObject {
     }
 
     public func stopMonitoring() {
+        persistenceScan?.cancel()
+        credentialScan?.cancel()
         autoUpdateTimer?.cancel()
         autoUpdateTimer = nil
         logRetentionTimer?.cancel()
@@ -1266,6 +1271,7 @@ public final class ProtectionCoordinator: ObservableObject {
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                if self.selectedTab == .hardening { self.refreshSecurityPosture() }
                 let fda = self.monitor.refreshFullDiskAccessStatus()
                 if fda != self.hasFullDiskAccess {
                     self.hasFullDiskAccess = fda
@@ -1283,6 +1289,7 @@ public final class ProtectionCoordinator: ObservableObject {
             guard let self else { return }
             self.pruneAccessLog()
             self.purgeExpiredRules()
+            self.refreshSecurityPosture()
         }
         self.logRetentionTimer = timer
         timer.resume()
@@ -1295,6 +1302,7 @@ public final class ProtectionCoordinator: ObservableObject {
             Task { @MainActor [weak self] in
                 self?.pruneAccessLog()
                 self?.purgeExpiredRules()
+                self?.refreshSecurityPosture()
             }
         }
     }
@@ -1303,25 +1311,33 @@ public final class ProtectionCoordinator: ObservableObject {
 
     public func refreshSecurityPosture() {
         refreshCredentialAudit()
-        let currentVaults = self.vaults
-        let home = self.homeDirectory
-        let baseline = baselineInitialized ? persistenceBaselineHashes : nil
-        let hardenerRef = self.hardener
-        let monitorRef = self.monitor
+        refreshPersistence()
+        guard !isCheckingSignatures else { return }
+        isCheckingSignatures = true
+        Task.detached(priority: .utility) { [weak self, hardener, homeDirectory, vaults] in
+            let reports = hardener.verifyProtectedAppIdentities(vaults: vaults, homeDirectory: homeDirectory)
+            await MainActor.run { [weak self] in
+                self?.identityReports = reports
+                self?.lastSignatureCheck = Date()
+                self?.isCheckingSignatures = false
+            }
+        }
+    }
 
-        Task.detached(priority: .utility) { [weak self] in
-            let fda = monitorRef.refreshFullDiskAccessStatus()
-            let reports = hardenerRef.verifyProtectedAppIdentities(vaults: currentVaults, homeDirectory: home)
-            let scanned = hardenerRef.scanPersistenceEntries(homeDirectory: home, baselineHashes: baseline)
+    private func refreshPersistence() {
+        persistenceScan?.cancel()
+        let baseline = baselineInitialized ? persistenceBaselineHashes : nil
+        persistenceScan = Task.detached(priority: .utility) { [weak self, hardener, homeDirectory, monitor] in
+            let fda = monitor.refreshFullDiskAccessStatus()
+            let scanned = hardener.scanPersistenceEntries(homeDirectory: homeDirectory, baselineHashes: baseline)
 
             await MainActor.run { [weak self] in
-                guard let self else { return }
+                guard let self, !Task.isCancelled else { return }
                 self.hasFullDiskAccess = fda
-                self.identityReports = reports
                 guard baseline == (self.baselineInitialized ? self.persistenceBaselineHashes : nil) else { return }
                 if !self.baselineInitialized {
                     var initial: [String: String] = [:]
-                    for entry in scanned {
+                    for entry in scanned where entry.availability == nil {
                         initial[entry.path] = entry.sha256
                     }
                     self.persistenceBaselineHashes = initial
@@ -1353,10 +1369,11 @@ public final class ProtectionCoordinator: ObservableObject {
         let result = await Task.detached(priority: .userInitiated) { [hardener, homeDirectory, vaults] in
             let items = hardener.auditShellCredentials(homeDirectory: homeDirectory, vaults: vaults, includeCustomDescendants: true)
             let custom = hardener.hardenCustomCredentials(items)
-            return (count: custom.hardened + hardener.hardenPermissions(homeDirectory: homeDirectory), failed: custom.failed)
+            let builtIns = hardener.hardenBuiltIns(homeDirectory: homeDirectory)
+            return (count: custom.hardened + builtIns.hardened, failed: custom.failed + builtIns.failed)
         }.value
         credentialActionError = result.failed == 0 ? nil : L10n.tr(
-            "Could not harden \(result.failed) custom vault items. Check ownership, links and immutable locks.",
+            "Could not harden \(result.failed) items. Check ownership, links and immutable locks.",
             "Nie udało się zabezpieczyć elementów sejfu: \(result.failed). Sprawdź właściciela, dowiązania i blokady."
         )
         refreshCredentialAudit()
@@ -1394,7 +1411,7 @@ public final class ProtectionCoordinator: ObservableObject {
 
     public func acknowledgePersistenceChanges() {
         var updated: [String: String] = [:]
-        for entry in persistenceEntries where entry.availability != .missing {
+        for entry in persistenceEntries where entry.availability != .missing && !entry.sha256.isEmpty {
             updated[entry.path] = entry.sha256
         }
         baselineInitialized = true

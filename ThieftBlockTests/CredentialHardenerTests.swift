@@ -79,6 +79,56 @@ final class CredentialHardenerTests: XCTestCase {
         XCTAssertEqual(unlockedAudit?.isImmutableLocked, false)
     }
 
+    func testNewlyInstalledCredentialsAreAuditedAndHardenedTogether() throws {
+        let paths = [".ssh/work_key", ".gnupg/private-keys-v1.d/test.key", ".aws/sso/cache/session.json",
+                     ".config/gcloud/credentials.db", ".terraform.d/credentials.tfrc.json", ".pypirc",
+                     ".docker/config.json", ".config/gh/hosts.yml", ".cargo/credentials.toml",
+                     ".gem/credentials", ".composer/auth.json"]
+        let files = paths.map { tempHome.appendingPathComponent($0) }
+        let initial = hardener.auditShellCredentials(homeDirectory: tempHome.path)
+        XCTAssertFalse(initial.contains(where: \.exists))
+        let monitored = VaultCatalog.defaultVaults().filter { $0.category == .shellCredential }
+            .flatMap { $0.resolvedPaths(homeDirectory: tempHome.path) }
+        XCTAssertEqual(Set(monitored).subtracting(initial.map(\.path)), [])
+        for file in files {
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data().write(to: file)
+            XCTAssertEqual(chmod(file.path, 0o644), 0)
+        }
+        let scanned = hardener.auditShellCredentials(homeDirectory: tempHome.path)
+        for file in files {
+            XCTAssertEqual(scanned.first { $0.path == file.path }?.isSecure, false, file.path)
+        }
+        hardener.hardenPermissions(homeDirectory: tempHome.path)
+        let hardened = hardener.auditShellCredentials(homeDirectory: tempHome.path)
+        for file in files {
+            XCTAssertEqual(hardened.first { $0.path == file.path }?.posixPermissionsOctal, "0600", file.path)
+        }
+    }
+
+    func testSignatureScanTracksAllCopiesAndReplacementOutsideBrowserCategory() throws {
+        var vault = try XCTUnwrap(VaultCatalog.defaultVaults().first { $0.appBundlePaths.contains("/Applications/Discord.app") })
+        vault.appBundlePaths = ["~/First.app", "~/Second.app"]
+        func scan() -> [AppIdentityReport] {
+            hardener.verifyProtectedAppIdentities(vaults: [vault], homeDirectory: tempHome.path)
+        }
+        XCTAssertEqual(scan().first?.health, .notInstalled)
+        let first = tempHome.appendingPathComponent("First.app")
+        let second = tempHome.appendingPathComponent("Second.app")
+        try Data("first".utf8).write(to: first)
+        try Data("second".utf8).write(to: second)
+        let reports = scan()
+        XCTAssertEqual(reports.map(\.appPath), [first.path, second.path])
+        XCTAssertEqual(Set(reports.map(\.id)).count, 2)
+        XCTAssertTrue(reports.allSatisfy { $0.health == .tamperedOrHijacked })
+        let oldHash = try XCTUnwrap(reports.last?.signature.sha256)
+        try Data("replacement".utf8).write(to: second, options: .atomic)
+        try FileManager.default.removeItem(at: first)
+        let updated = scan()
+        XCTAssertEqual(updated.map(\.appPath), [second.path])
+        XCTAssertNotEqual(try XCTUnwrap(updated.first?.signature.sha256), oldHash)
+    }
+
     func testCustomAuditDoesNotModifyLinkedTargets() throws {
         let fm = FileManager.default
         let root = tempHome.appendingPathComponent("vault")
@@ -166,8 +216,11 @@ final class CredentialHardenerTests: XCTestCase {
         XCTAssertEqual(changedInTempHome.first(where: { $0.path == zshrc.path })?.isNewlyAdded, false)
         let emptyBaseline = hardener.scanPersistenceEntries(homeDirectory: tempHome.path, baselineHashes: [:])
         XCTAssertTrue(emptyBaseline.contains { $0.path == zshrc.path && $0.isNewlyAdded })
+        let unreadable = launchAgents.appendingPathComponent("broken.PLIST")
+        try fm.createSymbolicLink(at: unreadable, withDestinationURL: tempHome.appendingPathComponent("missing"))
         try fm.removeItem(at: zshrc)
         let afterRemoval = hardener.scanPersistenceEntries(homeDirectory: tempHome.path, baselineHashes: baseline)
+        XCTAssertTrue(afterRemoval.contains { $0.path == unreadable.path && $0.availability == .unreadable && $0.isNewlyAddedOrChanged })
         XCTAssertTrue(afterRemoval.contains { $0.path == zshrc.path && $0.availability == .missing && $0.isNewlyAddedOrChanged })
     }
 
