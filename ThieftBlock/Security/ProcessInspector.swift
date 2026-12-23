@@ -367,6 +367,7 @@ public final class ProcessInspector: @unchecked Sendable {
             return nil
         }
 
+        let startTimeUs = bsd.pbi_start_tvsec * 1_000_000 + bsd.pbi_start_tvusec
         return ProcessInfoRecord(
             pid: pid,
             ppid: Int32(bsd.pbi_ppid),
@@ -378,7 +379,8 @@ public final class ProcessInspector: @unchecked Sendable {
             ancestry: ancestry,
             codeSignature: liveSig,
             supplyChainManager: supplyChain,
-            sshAuthSockPath: resolvedSSHAuthSock
+            sshAuthSockPath: resolvedSSHAuthSock,
+            startTimeMicroseconds: startTimeUs > 0 ? startTimeUs : nil
         )
     }
 
@@ -438,6 +440,7 @@ public final class ProcessInspector: @unchecked Sendable {
         )
         let sig = signatureInspector.inspect(executableOrBundlePath: execPath)
 
+        let startTimeUs = bsd.pbi_start_tvsec * 1_000_000 + bsd.pbi_start_tvusec
         return ProcessInfoRecord(
             pid: pid,
             ppid: Int32(bsd.pbi_ppid),
@@ -449,7 +452,8 @@ public final class ProcessInspector: @unchecked Sendable {
             ancestry: ancestry,
             codeSignature: sig,
             supplyChainManager: supplyChain,
-            sshAuthSockPath: resolvedSSHAuthSock
+            sshAuthSockPath: resolvedSSHAuthSock,
+            startTimeMicroseconds: startTimeUs > 0 ? startTimeUs : nil
         )
     }
 
@@ -959,8 +963,11 @@ public final class ProcessInspector: @unchecked Sendable {
                 ? commName(from: bsd)
                 : lastComp
             var resolvedScript: String? = nil
-            if name == "bash" || name == "sh" || name == "zsh" {
+            var interactiveShell: Bool? = nil
+            let lowerName = name.lowercased()
+            if ["bash", "sh", "zsh", "fish", "dash", "ksh", "csh", "tcsh", "pwsh"].contains(lowerName) {
                 let ancArgs = argumentsOnly(for: current)
+                interactiveShell = ProcessInterceptor.isInteractiveShellSession(executablePath: path, arguments: ancArgs)
                 if !ancArgs.contains("-c"),
                    let firstScript = ancArgs.dropFirst().first(where: { !$0.hasPrefix("-") && $0.hasPrefix("/") }) {
                     resolvedScript = firstScript
@@ -968,7 +975,8 @@ public final class ProcessInspector: @unchecked Sendable {
             }
             let start = bsd.pbi_start_tvsec * 1_000_000 + bsd.pbi_start_tvusec
             chain.insert(AncestorProcess(pid: current, name: name, executablePath: path, scriptPath: resolvedScript,
-                                         startTimeMicroseconds: start), at: 0)
+                                         startTimeMicroseconds: start > 0 ? start : nil,
+                                         isInteractiveShell: interactiveShell), at: 0)
             current = Int32(bsd.pbi_ppid)
         }
         return chain

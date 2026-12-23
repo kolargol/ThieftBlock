@@ -29,18 +29,22 @@ enum AccessLogFeedRow: Identifiable {
     enum ID: Hashable {
         case event(UUID)
         case folder(String)
+        case incident(String)
         case marker(UUID)
     }
 
     case event(AccessEvent)
     case folder(AllowedAccessGroup, isExpanded: Bool)
     case child(AccessEvent, isLast: Bool)
+    case incident(BehavioralIncident, isExpanded: Bool)
+    case incidentChild(AccessEvent, isLast: Bool)
     case marker(ActivityMarker)
 
     var id: ID {
         switch self {
-        case .event(let event), .child(let event, _): .event(event.id)
+        case .event(let event), .child(let event, _), .incidentChild(let event, _): .event(event.id)
         case .folder(let group, _): .folder(group.id)
+        case .incident(let incident, _): .incident(incident.id)
         case .marker(let marker): .marker(marker.id)
         }
     }
@@ -48,12 +52,16 @@ enum AccessLogFeedRow: Identifiable {
     var endsItem: Bool {
         switch self {
         case .event, .marker: true
-        case .folder(_, let isExpanded): !isExpanded
-        case .child(_, let isLast): isLast
+        case .folder(_, let isExpanded), .incident(_, let isExpanded): !isExpanded
+        case .child(_, let isLast), .incidentChild(_, let isLast): isLast
         }
     }
 
-    static func rows(for items: [AccessLogDisplayItem], expandedFolderIDs: Set<String>) -> [Self] {
+    static func rows(
+        for items: [AccessLogDisplayItem],
+        expandedFolderIDs: Set<String>,
+        expandedIncidentIDs: Set<String> = []
+    ) -> [Self] {
         var rows: [Self] = []
         rows.reserveCapacity(items.count)
         for item in items {
@@ -68,6 +76,14 @@ enum AccessLogFeedRow: Identifiable {
                 if isExpanded {
                     for (index, event) in group.events.enumerated() {
                         rows.append(.child(event, isLast: index == group.events.count - 1))
+                    }
+                }
+            case .incident(let incident):
+                let isExpanded = expandedIncidentIDs.contains(incident.id)
+                rows.append(.incident(incident, isExpanded: isExpanded))
+                if isExpanded {
+                    for (index, event) in incident.events.enumerated() {
+                        rows.append(.incidentChild(event, isLast: index == incident.events.count - 1))
                     }
                 }
             }
@@ -114,7 +130,9 @@ public struct LiveAccessLogView: View {
     @State private var filter: LogFilterKind = .all
     @State private var selectedEventID: UUID?
     @State private var expandedFolderIDs: Set<String> = []
+    @State private var expandedIncidentIDs: Set<String> = []
     @State private var groupAllowedFolders = true
+    @State private var correlateIncidents = true
     @State private var copiedFeedbackLabel: String?
 
     public init(coordinator: ProtectionCoordinator) {
@@ -154,6 +172,9 @@ public struct LiveAccessLogView: View {
                 || entry.statusLabel(lang).lowercased().contains(q)
                 || entry.evidenceLabel(lang).lowercased().contains(q)
                 || "\(entry.actor.pid)".contains(q)
+                || entry.actor.ancestry.contains(where: {
+                    "\($0.pid)".contains(q) || ($0.scriptPath?.lowercased().contains(q) == true)
+                })
         }
     }
 
@@ -169,7 +190,22 @@ public struct LiveAccessLogView: View {
     }
 
     private func displayItems(for events: [AccessEvent], markers: [ActivityMarker]) -> [AccessLogDisplayItem] {
-        AccessLogGrouping.timeline(events: events, markers: markers, groupByApp: groupAllowedFolders)
+        AccessLogGrouping.timeline(
+            events: events,
+            markers: markers,
+            groupByApp: groupAllowedFolders,
+            correlateIncidents: correlateIncidents
+        )
+    }
+
+    private func containingIncident(for eventID: UUID, in items: [AccessLogDisplayItem]) -> BehavioralIncident? {
+        for item in items {
+            if case .incident(let incident) = item,
+               incident.events.contains(where: { $0.id == eventID }) {
+                return incident
+            }
+        }
+        return nil
     }
 
     private func selectedEvent(in filteredEvents: [AccessEvent]) -> AccessEvent? {
@@ -196,8 +232,13 @@ public struct LiveAccessLogView: View {
         let subtitleText = L10n.tr("Alerts logged today: \(count)", "Dzisiejsze alerty w dzienniku: \(count)", lang: lang)
         let events = filteredEvents
         let items = displayItems(for: events, markers: filteredMarkers)
-        let rows = AccessLogFeedRow.rows(for: items, expandedFolderIDs: expandedFolderIDs)
+        let rows = AccessLogFeedRow.rows(
+            for: items,
+            expandedFolderIDs: expandedFolderIDs,
+            expandedIncidentIDs: expandedIncidentIDs
+        )
         let inspected = selectedEvent(in: events)
+        let inspectedIncident = inspected.flatMap { containingIncident(for: $0.id, in: items) }
 
         return VStack(alignment: .leading, spacing: 16) {
             if let error = coordinator.activityHistoryError {
@@ -274,6 +315,24 @@ public struct LiveAccessLogView: View {
                 Spacer(minLength: 6)
 
                 HStack(spacing: 6) {
+                    Toggle(isOn: $correlateIncidents) {
+                        Label(
+                            L10n.tr("Incidents", "Incydenty", lang: lang),
+                            systemImage: "point.3.connected.trianglepath.dotted"
+                        )
+                    }
+                    .toggleStyle(.button)
+                    .onChange(of: correlateIncidents) { _, enabled in
+                        if !enabled { expandedIncidentIDs.removeAll() }
+                    }
+                    .help(
+                        L10n.tr(
+                            "Group related security observations by verified process identity, birth time, and ancestry",
+                            "Grupuj powiązane obserwacje według zweryfikowanej tożsamości procesu, czasu startu i drzewa procesów",
+                            lang: lang
+                        )
+                    )
+
                     Toggle(isOn: $groupAllowedFolders) {
                         Label(L10n.tr("Group by app", "Grupuj według aplikacji", lang: lang), systemImage: "folder")
                     }
@@ -289,9 +348,11 @@ public struct LiveAccessLogView: View {
                         )
                     )
 
-                    if !expandedFolderIDs.isEmpty && groupAllowedFolders {
+                    if (!expandedFolderIDs.isEmpty && groupAllowedFolders)
+                        || (!expandedIncidentIDs.isEmpty && correlateIncidents) {
                         Button(L10n.tr("Collapse All", "Zwiń", lang: lang)) {
                             expandedFolderIDs.removeAll()
+                            expandedIncidentIDs.removeAll()
                         }
                         .buttonStyle(.plain)
                         .font(.system(size: 11, design: .monospaced))
@@ -309,6 +370,7 @@ public struct LiveAccessLogView: View {
 
                     ActivityLogPurgeButton(coordinator: coordinator, lang: lang) {
                         expandedFolderIDs.removeAll()
+                        expandedIncidentIDs.removeAll()
                     }
                 }
                 .fixedSize(horizontal: true, vertical: false)
@@ -348,8 +410,8 @@ public struct LiveAccessLogView: View {
 
                 // Right: Forensic Event Inspector
                 if let inspected {
-                    forensicInspector(for: inspected)
-                        .id(inspected.id)
+                    forensicInspector(for: inspected, incident: inspectedIncident)
+                        .id("\(inspected.id.uuidString)-\(inspectedIncident?.id ?? "single")")
                         .frame(width: 340)
                         .frame(maxHeight: .infinity)
                         .tbGlassCard(cornerRadius: 14)
@@ -369,16 +431,20 @@ public struct LiveAccessLogView: View {
             searchQuery = ""
         }
 
-        // If the event sits inside a grouped allowed folder, expand that folder so the exact row is visible
-        if groupAllowedFolders {
+        // If the event sits inside a grouped allowed folder or correlated incident, expand it so the exact row is visible
+        if groupAllowedFolders || correlateIncidents {
             let currentGroups = isFilteredOut
                 ? displayItems(for: coordinator.accessLog, markers: coordinator.activityMarkers) : items
             for item in currentGroups {
-                if case .allowedFolder(let folder) = item,
-                   folder.events.contains(where: { $0.id == targetID }) {
+                switch item {
+                case .allowedFolder(let folder) where groupAllowedFolders && folder.events.contains(where: { $0.id == targetID }):
                     expandedFolderIDs.insert(folder.id)
-                    break
+                case .incident(let incident) where correlateIncidents && incident.events.contains(where: { $0.id == targetID }):
+                    expandedIncidentIDs.insert(incident.id)
+                default:
+                    continue
                 }
+                break
             }
         }
 
@@ -396,6 +462,8 @@ public struct LiveAccessLogView: View {
             markerRow(marker)
         case .folder(let group, let isExpanded):
             folderGroupView(group, isExpanded: isExpanded, selectedID: selectedID)
+        case .incident(let incident, let isExpanded):
+            incidentGroupView(incident, isExpanded: isExpanded, selectedID: selectedID)
         case .event(let event):
             eventRow(event, isSelected: selectedID == event.id,
                      background: event.verdict.isThreat ? TBTheme.critical.opacity(0.05) : .clear) {
@@ -404,6 +472,16 @@ public struct LiveAccessLogView: View {
         case .child(let event, let isLast):
             eventRow(event, isSelected: selectedID == event.id, background: Color.secondary.opacity(0.05)) {
                 folderChildRow(event, isLast: isLast)
+            }
+        case .incidentChild(let event, let isLast):
+            eventRow(
+                event,
+                isSelected: selectedID == event.id,
+                background: event.isProcessCurrentlyHeld
+                    ? TBTheme.warning.opacity(0.08)
+                    : Color.secondary.opacity(0.05)
+            ) {
+                incidentChildRow(event, isLast: isLast)
             }
         }
     }
@@ -508,6 +586,193 @@ public struct LiveAccessLogView: View {
                 Label(L10n.tr("Copy Event JSON", "Kopiuj JSON zdarzenia", lang: lang), systemImage: "curlybraces")
             }
         }
+    }
+
+    // MARK: - Collapsible Correlated Behavioral Incident Rows
+
+    private func incidentTint(for severity: IncidentSeverity, pendingHeldCount: Int) -> Color {
+        if pendingHeldCount > 0 { return TBTheme.warning }
+        switch severity {
+        case .high: return TBTheme.critical
+        case .elevated: return TBTheme.warning
+        case .low: return TBTheme.accent
+        }
+    }
+
+    private func incidentGroupView(_ incident: BehavioralIncident, isExpanded: Bool, selectedID: UUID?) -> some View {
+        let lang = l10n.activeLanguage
+        let isGroupSelected = !isExpanded && incident.events.contains { $0.id == selectedID }
+        let tint = incidentTint(for: incident.severity, pendingHeldCount: incident.pendingHeldCount)
+
+        return HStack(spacing: 12) {
+            Text(Self.clockString(incident.latestTimestamp))
+                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                .foregroundStyle(TBTheme.textMuted)
+                .frame(width: 64, alignment: .leading)
+
+            HStack(spacing: 8) {
+                Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                    .font(.system(size: 10.5, weight: .bold))
+                    .foregroundStyle(TBTheme.textSecondary)
+                    .frame(width: 12)
+
+                Image(systemName: incident.hasDecoyHit
+                      ? "sensor.tag.radiowaves.forward.fill"
+                      : "point.3.connected.trianglepath.dotted")
+                    .foregroundStyle(tint)
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(incident.actorTitle(lang: lang))
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(TBTheme.textPrimary)
+                        .lineLimit(1)
+                    Text(incident.actorSubtitle(lang: lang))
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(TBTheme.textMuted)
+                        .lineLimit(1)
+                }
+            }
+            .frame(width: 165, alignment: .leading)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(incident.targetHeadline(lang: lang))
+                    .font(.system(size: 12.5, weight: .bold))
+                    .foregroundStyle(TBTheme.textPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Text(incident.signalSummaryLine(lang: lang))
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(TBTheme.textSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            HStack(spacing: 4) {
+                Image(systemName: "square.stack.3d.up.fill")
+                    .font(.system(size: 9.5))
+                Text(L10n.tr("\(incident.events.count) events", "\(incident.events.count) zdarz.", lang: lang))
+                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                    .lineLimit(1)
+            }
+            .fixedSize(horizontal: true, vertical: false)
+            .layoutPriority(1)
+            .foregroundStyle(TBTheme.textSecondary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(Color.secondary.opacity(0.08), in: Capsule())
+            .overlay(
+                Capsule().strokeBorder(TBTheme.glassBorder, lineWidth: 1)
+            )
+
+            if incident.pendingHeldCount > 0 {
+                ProtectionStatusBadge(
+                    title: L10n.tr("Held (\(incident.pendingHeldCount))", "Wstrzymano (\(incident.pendingHeldCount))", lang: lang),
+                    tint: TBTheme.warning
+                )
+            } else {
+                ProtectionStatusBadge(
+                    title: incident.severity.badgeText(lang: lang),
+                    tint: tint
+                )
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(
+            isGroupSelected
+                ? TBTheme.accent.opacity(0.14)
+                : tint.opacity(0.05)
+        )
+        .overlay(alignment: .leading) {
+            Rectangle()
+                .fill(isGroupSelected ? TBTheme.accent : tint.opacity(0.65))
+                .frame(width: 3)
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if isExpanded {
+                expandedIncidentIDs.remove(incident.id)
+            } else {
+                expandedIncidentIDs.insert(incident.id)
+            }
+            let primary = incident.primaryEvent
+            selectedEventID = primary.id
+            if primary.wasAlerted { coordinator.markVaultAlertViewed(primary.id) }
+            coordinator.focusedEventID = nil
+        }
+        .contextMenu {
+            Button {
+                copyToPasteboard(
+                    incident.formattedIncidentReport(lang: lang),
+                    feedback: L10n.tr("Copied Incident", "Skopiowano incydent", lang: lang)
+                )
+            } label: {
+                Label(
+                    L10n.tr("Copy Incident Summary", "Kopiuj podsumowanie incydentu", lang: lang),
+                    systemImage: "doc.on.doc"
+                )
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityHint(
+            L10n.tr(
+                isExpanded ? "Collapse correlated incident events" : "Expand correlated incident events",
+                isExpanded ? "Zwiń zdarzenia powiązanego incydentu" : "Rozwiń zdarzenia powiązanego incydentu",
+                lang: lang
+            )
+        )
+    }
+
+    private func incidentChildRow(_ event: AccessEvent, isLast: Bool) -> some View {
+        let lang = l10n.activeLanguage
+        return HStack(spacing: 10) {
+            Text(Self.clockString(event.timestamp))
+                .font(.system(size: 10.5, design: .monospaced))
+                .foregroundStyle(TBTheme.textMuted)
+                .frame(width: 64, alignment: .leading)
+
+            HStack(spacing: 6) {
+                Rectangle()
+                    .fill(TBTheme.hairline)
+                    .frame(width: 2, height: 22)
+                    .padding(.leading, 18)
+
+                Text(isLast ? "└─" : "├─")
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(TBTheme.textMuted)
+
+                Text(event.backgroundServiceName(lang) ?? event.actor.effectiveDisplayName)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(TBTheme.textPrimary)
+                    .lineLimit(1)
+
+                Text("pid \(event.actor.pid)")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(TBTheme.textMuted)
+                    .lineLimit(1)
+            }
+            .frame(width: 165, alignment: .leading)
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(event.localizedTargetSummary(lang: lang))
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(TBTheme.textPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Text(event.evidenceLabel(lang))
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(TBTheme.textMuted)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            VerdictChip(verdict: event.verdict, intervention: event.intervention)
+                .layoutPriority(1)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 6)
     }
 
     // MARK: - Collapsible Folder Row for Grouped Allowed Application Accesses
@@ -702,16 +967,30 @@ public struct LiveAccessLogView: View {
         .transition(.move(edge: .top).combined(with: .opacity))
     }
 
-    private func forensicInspector(for event: AccessEvent) -> some View {
+    private func forensicInspector(for event: AccessEvent, incident: BehavioralIncident? = nil) -> some View {
         let lang = l10n.activeLanguage
         return ScrollView {
             VStack(alignment: .leading, spacing: 14) {
+                if let incident {
+                    incidentInspectorSection(incident, lang: lang)
+                    Divider().overlay(TBTheme.hairline)
+                }
+
                 HStack(spacing: 8) {
                     VerdictChip(verdict: event.verdict, intervention: event.intervention)
 
                     Spacer(minLength: 4)
 
                     Menu {
+                        if let incident {
+                            Button(L10n.tr("Copy Incident Summary", "Kopiuj podsumowanie incydentu", lang: lang)) {
+                                copyToPasteboard(
+                                    incident.formattedIncidentReport(lang: lang),
+                                    feedback: L10n.tr("Copied!", "Skopiowano!", lang: lang)
+                                )
+                            }
+                            Divider()
+                        }
                         Button(L10n.tr("Copy Formatted Report", "Kopiuj raport analizy", lang: lang)) {
                             copyToPasteboard(event.formattedForensicReport(lang: lang), feedback: L10n.tr("Copied!", "Skopiowano!", lang: lang))
                         }
@@ -865,6 +1144,56 @@ public struct LiveAccessLogView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .clipped()
+    }
+
+    private func incidentInspectorSection(_ incident: BehavioralIncident, lang: ResolvedLanguage) -> some View {
+        let tint = incidentTint(for: incident.severity, pendingHeldCount: incident.pendingHeldCount)
+        let spanText = String(format: "%.1fs", incident.durationSeconds)
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                ProtectionStatusBadge(title: incident.severity.badgeText(lang: lang), tint: tint)
+                Text(L10n.tr(
+                    "\(incident.events.count) events · \(spanText)",
+                    "\(incident.events.count) zdarz. · \(spanText)",
+                    lang: lang
+                ))
+                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                .foregroundStyle(TBTheme.textSecondary)
+                .lineLimit(1)
+                Spacer(minLength: 2)
+            }
+
+            Text(L10n.tr("Correlated Incident", "Powiązany incydent", lang: lang))
+                .font(.system(size: 13, weight: .bold))
+                .foregroundStyle(TBTheme.textPrimary)
+
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(incident.signals) { sig in
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: sig.symbolName)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(tint)
+                            .frame(width: 15, alignment: .center)
+                            .padding(.top, 2)
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(sig.title(lang: lang))
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(TBTheme.textPrimary)
+                            Text(sig.detail(lang: lang))
+                                .font(.system(size: 11))
+                                .foregroundStyle(TBTheme.textSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .textSelection(.enabled)
+                        }
+                    }
+                }
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+        }
     }
 
     private func inspectorField(_ label: String, _ value: String) -> some View {

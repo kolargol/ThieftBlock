@@ -31,6 +31,7 @@
 		55FEA3B34F496173F4A2D698 /* FileAccessMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6F58628E3779B1C64CC59E25 /* FileAccessMonitor.swift */; };
 		335C4C1150FBF44A8F81F1F7 /* ProtectionCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = A8E6EBFEC9767628E2F424F3 /* ProtectionCoordinator.swift */; };
 		AC771C1A7FE0412BA4C01401 /* ActivityHistoryStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC771C1A7FE0412BA4C01402 /* ActivityHistoryStore.swift */; };
+		BE1C00017FE0412BA4C01501 /* BehavioralIncident.swift in Sources */ = {isa = PBXBuildFile; fileRef = BE1C00027FE0412BA4C01502 /* BehavioralIncident.swift */; };
 		3440B5F329C36B00AEC12474 /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 76F2FA898F305D1CE11F1324 /* Theme.swift */; };
 		E400B019B0E30AA1F00F9EBE /* CriticalAlertCardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49C7172A5CD647673F16748E /* CriticalAlertCardView.swift */; };
 		AC97D004DA1AD0FD60AC95A0 /* TrayPopoverView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 35543103B64A8A52BC626B2A /* TrayPopoverView.swift */; };
@@ -49,6 +50,7 @@
 		C103871192A6005740ED8926 /* ShellAndScriptAttackTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E524C6B865AE7C2130C71571 /* ShellAndScriptAttackTests.swift */; };
 		D64E7FA50B167243C9DE65F7 /* AutoUpdateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C73D6E94FA056132B8CD54E6 /* AutoUpdateTests.swift */; };
 		A52F8D9013E447C1B8D273E9 /* LocalizationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B63E9EA124F548D2C9E384FA /* LocalizationTests.swift */; };
+		BE1C00037FE0412BA4C01503 /* BehavioralIncidentTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BE1C00047FE0412BA4C01504 /* BehavioralIncidentTests.swift */; };
 		1C74BC850C34132B952A2185 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = E14A4D720F54FCEFB64D25F8 /* Assets.xcassets */; };
 /* End PBXBuildFile section */
 
@@ -87,6 +89,7 @@
 		6F58628E3779B1C64CC59E25 /* FileAccessMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "FileAccessMonitor.swift"; path = "ThieftBlock/Security/FileAccessMonitor.swift"; sourceTree = "<group>"; };
 		A8E6EBFEC9767628E2F424F3 /* ProtectionCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ProtectionCoordinator.swift"; path = "ThieftBlock/Security/ProtectionCoordinator.swift"; sourceTree = "<group>"; };
 		AC771C1A7FE0412BA4C01402 /* ActivityHistoryStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ActivityHistoryStore.swift"; path = "ThieftBlock/Security/ActivityHistoryStore.swift"; sourceTree = "<group>"; };
+		BE1C00027FE0412BA4C01502 /* BehavioralIncident.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "BehavioralIncident.swift"; path = "ThieftBlock/Security/BehavioralIncident.swift"; sourceTree = "<group>"; };
 		76F2FA898F305D1CE11F1324 /* Theme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "Theme.swift"; path = "ThieftBlock/Views/Theme.swift"; sourceTree = "<group>"; };
 		49C7172A5CD647673F16748E /* CriticalAlertCardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CriticalAlertCardView.swift"; path = "ThieftBlock/Views/CriticalAlertCardView.swift"; sourceTree = "<group>"; };
 		35543103B64A8A52BC626B2A /* TrayPopoverView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "TrayPopoverView.swift"; path = "ThieftBlock/Views/TrayPopoverView.swift"; sourceTree = "<group>"; };
@@ -105,6 +108,7 @@
 		E524C6B865AE7C2130C71571 /* ShellAndScriptAttackTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ShellAndScriptAttackTests.swift"; path = "ThieftBlockTests/ShellAndScriptAttackTests.swift"; sourceTree = "<group>"; };
 		C73D6E94FA056132B8CD54E6 /* AutoUpdateTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "AutoUpdateTests.swift"; path = "ThieftBlockTests/AutoUpdateTests.swift"; sourceTree = "<group>"; };
 		B63E9EA124F548D2C9E384FA /* LocalizationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "LocalizationTests.swift"; path = "ThieftBlockTests/LocalizationTests.swift"; sourceTree = "<group>"; };
+		BE1C00047FE0412BA4C01504 /* BehavioralIncidentTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "BehavioralIncidentTests.swift"; path = "ThieftBlockTests/BehavioralIncidentTests.swift"; sourceTree = "<group>"; };
 		2551A99615A5A3FC8F5A7AF0 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; name = "Info.plist"; path = "ThieftBlock/Info.plist"; sourceTree = "<group>"; };
 		1786AE143CDC2C9522BC88DE /* ThieftBlock.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; name = "ThieftBlock.entitlements"; path = "ThieftBlock/ThieftBlock.entitlements"; sourceTree = "<group>"; };
 		E14A4D720F54FCEFB64D25F8 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; name = "Assets.xcassets"; path = "ThieftBlock/Assets.xcassets"; sourceTree = "<group>"; };
@@ -166,6 +170,7 @@
 				6F58628E3779B1C64CC59E25 /* FileAccessMonitor.swift */,
 				A8E6EBFEC9767628E2F424F3 /* ProtectionCoordinator.swift */,
 				AC771C1A7FE0412BA4C01402 /* ActivityHistoryStore.swift */,
+				BE1C00027FE0412BA4C01502 /* BehavioralIncident.swift */,
 				76F2FA898F305D1CE11F1324 /* Theme.swift */,
 				49C7172A5CD647673F16748E /* CriticalAlertCardView.swift */,
 				35543103B64A8A52BC626B2A /* TrayPopoverView.swift */,
@@ -194,6 +199,7 @@
 				E524C6B865AE7C2130C71571 /* ShellAndScriptAttackTests.swift */,
 				C73D6E94FA056132B8CD54E6 /* AutoUpdateTests.swift */,
 				B63E9EA124F548D2C9E384FA /* LocalizationTests.swift */,
+				BE1C00047FE0412BA4C01504 /* BehavioralIncidentTests.swift */,
 			);
 			name = ThieftBlockTests;
 			sourceTree = "<group>";
@@ -331,6 +337,7 @@
 				55FEA3B34F496173F4A2D698 /* FileAccessMonitor.swift in Sources */,
 				335C4C1150FBF44A8F81F1F7 /* ProtectionCoordinator.swift in Sources */,
 				AC771C1A7FE0412BA4C01401 /* ActivityHistoryStore.swift in Sources */,
+				BE1C00017FE0412BA4C01501 /* BehavioralIncident.swift in Sources */,
 				3440B5F329C36B00AEC12474 /* Theme.swift in Sources */,
 				E400B019B0E30AA1F00F9EBE /* CriticalAlertCardView.swift in Sources */,
 				AC97D004DA1AD0FD60AC95A0 /* TrayPopoverView.swift in Sources */,
@@ -356,6 +363,7 @@
 				C103871192A6005740ED8926 /* ShellAndScriptAttackTests.swift in Sources */,
 				D64E7FA50B167243C9DE65F7 /* AutoUpdateTests.swift in Sources */,
 				A52F8D9013E447C1B8D273E9 /* LocalizationTests.swift in Sources */,
+				BE1C00037FE0412BA4C01503 /* BehavioralIncidentTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
