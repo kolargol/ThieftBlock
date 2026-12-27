@@ -15,11 +15,12 @@ public enum LogFilterKind: String, CaseIterable, Identifiable, Sendable {
     case passwordManagers = "Vaults & Keychain"
     case shellSecrets = "Shell Secrets"
     case agentWorkspaces = "Agent Workspaces"
+    case transfers = "Transfers"
 
     public var id: String { rawValue }
     var requiresIncidents: Bool {
         switch self {
-        case .incidents, .high, .unresolved, .resolved, .newActivity: return true
+        case .incidents, .high, .unresolved, .resolved, .newActivity, .transfers: return true
         default: return false
         }
     }
@@ -39,6 +40,7 @@ public enum LogFilterKind: String, CaseIterable, Identifiable, Sendable {
         case .passwordManagers: return "Sejfy i Pęk"
         case .shellSecrets: return "Klucze powłoki"
         case .agentWorkspaces: return "Obszary agentów"
+        case .transfers: return "Transfery"
         }
     }
 }
@@ -188,6 +190,8 @@ struct ActivityQuery: Equatable, Sendable {
                 matchesFilter = (entry.vaultCategory == .shellCredential)
             case .agentWorkspaces:
                 matchesFilter = (entry.vaultCategory == .agentWorkspace)
+            case .transfers:
+                matchesFilter = (entry.transferObservation != nil)
             }
             guard matchesFilter else { return false }
 
@@ -198,6 +202,8 @@ struct ActivityQuery: Equatable, Sendable {
                 || entry.vaultName.lowercased().contains(q)
                 || entry.localizedVaultDisplayName(lang: lang).lowercased().contains(q)
                 || entry.touchedPath.lowercased().contains(q)
+                || entry.transferObservation?.destinationLabel.localizedCaseInsensitiveContains(q) == true
+                || entry.transferObservation?.destinationPath.localizedCaseInsensitiveContains(q) == true
                 || entry.verdict.rawValue.lowercased().contains(q)
                 || entry.statusLabel(lang).lowercased().contains(q)
                 || entry.evidenceLabel(lang).lowercased().contains(q)
@@ -827,7 +833,7 @@ public struct LiveAccessLogView: View {
                 Image(systemName: "square.stack.3d.up.fill")
                     .font(.system(size: 9.5))
                 Text(matches.count == incident.events.count
-                     ? L10n.tr("\(incident.events.count) events", "\(incident.events.count) zdarz.", lang: lang)
+                     ? L10n.tr(incident.events.count == 1 ? "1 event" : "\(incident.events.count) events", "\(incident.events.count) zdarz.", lang: lang)
                      : L10n.tr("\(matches.count) of \(incident.events.count)", "\(matches.count) z \(incident.events.count)", lang: lang))
                     .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                     .lineLimit(1)
@@ -1187,6 +1193,13 @@ public struct LiveAccessLogView: View {
                     .foregroundStyle(TBTheme.textPrimary)
                     .lineLimit(1)
                     .truncationMode(.middle)
+                if let transfer = event.transferObservation {
+                    Text(transfer.compactRowBadge(lang: l10n.activeLanguage))
+                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(transfer.isApprovedDestination ? TBTheme.good : TBTheme.warning)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -1379,6 +1392,11 @@ public struct LiveAccessLogView: View {
                 inspectorField(L10n.tr("DETECTION LAYER", "WARSTWA DETEKCJI", lang: lang), event.detectionLayer)
                 inspectorField(L10n.tr("THREAT CLASS", "KLASA ZAGROŻENIA", lang: lang), event.threatKind.localizedTitle(lang: lang))
 
+                if let transfer = event.transferObservation {
+                    Divider().overlay(TBTheme.hairline)
+                    transferInspectorSection(transfer, lang: lang)
+                }
+
                 Divider().overlay(TBTheme.hairline)
 
                 let attribution = event.agentAttribution
@@ -1430,6 +1448,76 @@ public struct LiveAccessLogView: View {
         format.run(incident, coordinator: coordinator, lang: l10n.activeLanguage)
     }
 
+    private func transferInspectorSection(_ transfer: TransferObservation, lang: ResolvedLanguage) -> some View {
+        let connected = transfer.isDestinationCurrentlyConnected(in: coordinator.transferDestinationSnapshot)
+        let isCurrentlyApproved = transfer.volumeIdentifier.map { coordinator.isTransferDriveApproved(id: $0) } ?? transfer.isApprovedDestination
+        let destStateSuffix = connected ? "" : " · " + L10n.tr("Disconnected", "Odłączono", lang: lang)
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Label(
+                    L10n.tr("Transfer audit", "Audyt transferu", lang: lang),
+                    systemImage: transfer.destinationKind.symbolName
+                )
+                .font(.system(size: 12.5, weight: .bold))
+                .foregroundStyle(TBTheme.textPrimary)
+
+                Spacer(minLength: 4)
+
+                ProtectionStatusBadge(
+                    title: transfer.confidence.localizedBadge(lang: lang),
+                    tint: transfer.confidence == .high ? TBTheme.warning : TBTheme.textSecondary
+                )
+            }
+
+            inspectorField(L10n.tr("TRANSFER SOURCE", "ŹRÓDŁO TRANSFERU", lang: lang), transfer.sourcePath)
+            inspectorField(
+                L10n.tr("TRANSFER DESTINATION", "CEL TRANSFERU", lang: lang),
+                "\(transfer.destinationDisplayTitle(lang: lang))\(destStateSuffix)\n\(transfer.destinationPath)"
+            )
+            inspectorField(
+                L10n.tr("DELIVERY STATUS", "STAN DOSTARCZENIA", lang: lang),
+                transfer.deliveryState.localizedExplanation(destinationKind: transfer.destinationKind, lang: lang)
+            )
+            inspectorField(
+                L10n.tr("CONFIDENCE BASIS", "PODSTAWA PEWNOŚCI", lang: lang),
+                transfer.evidenceBasis.localizedExplanation(lang: lang)
+            )
+
+            if transfer.destinationKind == .removableMedia, let driveID = transfer.volumeIdentifier, !driveID.isEmpty {
+                if isCurrentlyApproved {
+                    Button(role: .destructive) {
+                        coordinator.revokeApprovedTransferDrive(id: driveID)
+                    } label: {
+                        Label(
+                            L10n.tr("Revoke Approved Drive (\(transfer.destinationLabel))",
+                                    "Cofnij zatwierdzenie dysku (\(transfer.destinationLabel))", lang: lang),
+                            systemImage: "externaldrive.badge.xmark"
+                        )
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .lineLimit(1)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                } else {
+                    Button {
+                        coordinator.approveTransferDrive(from: transfer)
+                    } label: {
+                        Label(
+                            L10n.tr("Approve Drive (\(transfer.destinationLabel))",
+                                    "Zatwierdź dysk (\(transfer.destinationLabel))", lang: lang),
+                            systemImage: "externaldrive.badge.checkmark"
+                        )
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .lineLimit(1)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+        }
+    }
+
     private func incidentInspectorSection(_ incident: BehavioralIncident, lang: ResolvedLanguage) -> some View {
         let resolution = page.statuses[incident.id] ?? .open
         let tint = incidentTint(
@@ -1449,7 +1537,7 @@ public struct LiveAccessLogView: View {
                 }
                 Spacer(minLength: 2)
                 Text(L10n.tr(
-                    "\(incident.events.count) events · \(spanText)",
+                    "Events: \(incident.events.count) · \(spanText)",
                     "\(incident.events.count) zdarz. · \(spanText)",
                     lang: lang
                 ))

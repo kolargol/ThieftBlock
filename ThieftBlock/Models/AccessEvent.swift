@@ -48,6 +48,7 @@ public enum ThreatKind: String, Codable, CaseIterable, Sendable {
     case canaryTripwire = "Canary tripwire triggered"
     case persistenceModification = "Autostart persistence change"
     case heuristicDataLeak = "Heuristic exfiltration / evasion"
+    case removableOrCloudTransfer = "Removable / cloud sync transfer"
 
     public var symbolName: String {
         switch self {
@@ -65,6 +66,7 @@ public enum ThreatKind: String, Codable, CaseIterable, Sendable {
         case .canaryTripwire: return "sensor.tag.radiowaves.forward.fill"
         case .persistenceModification: return "clock.badge.exclamationmark.fill"
         case .heuristicDataLeak: return "antenna.radiowaves.left.and.right.slash"
+        case .removableOrCloudTransfer: return "externaldrive.fill.badge.arrow.right"
         }
     }
 
@@ -86,6 +88,7 @@ public enum ThreatKind: String, Codable, CaseIterable, Sendable {
         case .canaryTripwire: return "Uruchomiono pułapkę Canary"
         case .persistenceModification: return "Zmiana autostartu / trwałości"
         case .heuristicDataLeak: return "Heurystyczny wyciek / obejście"
+        case .removableOrCloudTransfer: return "Transfer na nośnik / do katalogu chmury"
         }
     }
 }
@@ -185,6 +188,7 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
     var holdEvidence: HoldEvidence?
     public var observedOnInitialScan: Bool?
     public var isFirstWorkspaceAccess: Bool?
+    public var transferObservation: TransferObservation?
 
     mutating func recordHoldObservation(_ evidence: HoldEvidence, outcome: InterceptOutcome) {
         holdEvidence = evidence
@@ -215,7 +219,8 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
         resolutionNote: String? = nil,
         intervention: InterventionOutcome? = nil,
         observedOnInitialScan: Bool? = nil,
-        isFirstWorkspaceAccess: Bool? = nil
+        isFirstWorkspaceAccess: Bool? = nil,
+        transferObservation: TransferObservation? = nil
     ) {
         self.id = id
         self.timestamp = timestamp
@@ -228,6 +233,7 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
         self.operation = detectionLayer == "VNode/libproc" && operation == "reads" ? "open file observed" : operation
         self.observedOnInitialScan = observedOnInitialScan
         self.isFirstWorkspaceAccess = isFirstWorkspaceAccess
+        self.transferObservation = transferObservation
         let recordedVerdict: AccessVerdict = intervention == .alertOnly ? .alertOnly : verdict
         self.verdict = recordedVerdict
         self.initialVerdict = recordedVerdict
@@ -286,6 +292,8 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
         case "APFS Atime Sentinel": return L10n.tr("Access time changed; reader unknown", "Zmiana czasu dostępu; czytelnik nieznany", lang: lang)
         case "CLI Guard", "EVFILT_PROC/Exec": return L10n.tr("Command intent", "Zamiar polecenia", lang: lang)
         case "VNode/libproc": return L10n.tr("Open file observed", "Otwarty plik", lang: lang)
+        case FileAccessMonitor.transferOnlyLayer:
+            return L10n.tr("Destination open for writing", "Cel otwarty do zapisu", lang: lang)
         case "UNIX Socket/libproc": return L10n.tr("Socket observed", "Wykryto gniazdo", lang: lang)
         default: return detectionLayer
         }
@@ -411,6 +419,12 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
                 }
                 lines.append("Proces potomny  : \(attr.child.summaryLabel(lang: .polish))")
             }
+            if let transfer = transferObservation {
+                lines.append("Źródło transferu: \(transfer.sourcePath)")
+                lines.append("Cel transferu   : \(transfer.destinationDisplayTitle(lang: .polish)) [\(transfer.destinationPath)]")
+                lines.append("Stan dostarczen.: \(transfer.deliveryState.localizedExplanation(destinationKind: transfer.destinationKind, lang: .polish))")
+                lines.append("Pewność dowodu  : \(transfer.confidence.localizedBadge(lang: .polish)) — \(transfer.evidenceBasis.localizedExplanation(lang: .polish))")
+            }
             if !actor.arguments.isEmpty {
                 lines.append("Wiersz poleceń  : \(redactedCommandLine)")
             }
@@ -466,6 +480,12 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
                 lines.append("Terminal / Shell: \(term.summaryLabel(lang: .english))")
             }
             lines.append("Child Process   : \(attr.child.summaryLabel(lang: .english))")
+        }
+        if let transfer = transferObservation {
+            lines.append("Transfer Source : \(transfer.sourcePath)")
+            lines.append("Transfer Dest   : \(transfer.destinationDisplayTitle(lang: .english)) [\(transfer.destinationPath)]")
+            lines.append("Delivery State  : \(transfer.deliveryState.localizedExplanation(destinationKind: transfer.destinationKind, lang: .english))")
+            lines.append("Confidence      : \(transfer.confidence.localizedBadge(lang: .english)) — \(transfer.evidenceBasis.localizedExplanation(lang: .english))")
         }
         if !actor.arguments.isEmpty {
             lines.append("Command Line    : \(redactedCommandLine)")
@@ -845,6 +865,7 @@ public enum AccessLogGrouping {
         guard event.verdict == .allowed,
               !event.isProcessCurrentlyHeld,
               event.isFirstWorkspaceAccess != true,
+              event.transferObservation?.isApprovedDestination != false,
               event.resolutionNote == nil else {
             return false
         }

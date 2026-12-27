@@ -35,7 +35,8 @@ public final class FileAccessMonitor: @unchecked Sendable {
         _ layer: String,
         _ isPreAuthorizedKernelCall: Bool,
         _ payloadMatch: PayloadTargetMatch?,
-        _ initialScan: Bool
+        _ initialScan: Bool,
+        _ writableTransferPaths: [String]
     ) -> Bool
 
     private static let logger = Logger(subsystem: "pro.thieftblock.macos", category: "kernel-authorization")
@@ -50,6 +51,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
         var startUsec: UInt64
         var unixSyscalls: Int32
         var openVaultKeys: Set<String>
+        var writableDestinations: Set<String>
         var cliChecked: Bool
     }
 
@@ -64,6 +66,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
     private var scanTimer: DispatchSourceTimer?
     private var watchedPrefixes: [String] = []
     private var watchedCPrefixes: [[UInt8]] = []
+    private var transferDestCPrefixes: [[UInt8]] = []
     private var activeHomeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
     private var sshVaultEnabled: Bool = false
     /// Per-PID syscall-delta cache: skips FD & exec inspection completely for processes that executed 0 Unix syscalls since the last tick.
@@ -75,6 +78,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
     /// Tracks active `(pid|canonicalPath)` file descriptors currently open so an unclosed FD
     /// (including FDs held open by long-running browsers or SIGSTOP-frozen processes) triggers ONLY on rising edge.
     private var activeOpenProcessFiles: Set<String> = []
+    static let transferOnlyLayer = "Destination FD/libproc"
     private var seenCLIEvents: Set<Int32> = []
     private var isRunning = false
     private let healthLock = NSLock()
@@ -117,6 +121,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
     public func start(
         vaults: [ProtectedVault],
         homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path,
+        transferDestinationCPrefixes: [[UInt8]] = [],
         shouldPreemptivelyFreeze: ProcessLifecycleMonitor.PreExecFreezeCheck? = nil,
         allowUnidentifiedProtectedOpen: (@Sendable (String) -> Bool)? = nil,
         onDetection: @escaping DetectionCallback
@@ -130,6 +135,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
             guard let self else { return }
             self.stopLocked()
             self.isRunning = true
+            self.transferDestCPrefixes = transferDestinationCPrefixes
             self.healthLock.withLock { self.health.enabled = true }
             self.hasFullDiskAccess = Self.probeFullDiskAccess(homeDirectory: homeDirectory)
             self.updateWatchedPathsLocked(vaults: vaults, homeDirectory: homeDirectory, onDetection: onDetection)
@@ -144,7 +150,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
                     Self.logger.error("Protected open from unidentified PID \(pid): allowed=\(allow)")
                     return allow
                 }
-                return onDetection(actor, path, "opens", "EndpointSecurity", true, nil, false)
+                return onDetection(actor, path, "opens", "EndpointSecurity", true, nil, false, [])
             }
 
             // 2. Start real-time XNU EVFILT_PROC fork/exec interceptor & APFS nanosecond atime sentinel
@@ -162,15 +168,16 @@ public final class FileAccessMonitor: @unchecked Sendable {
                                 "EVFILT_PROC/Exec",
                                 false,
                                 match,
-                                false
+                                false,
+                                []
                             )
                         } else {
                             self?.markCLIEvaluated(actor.pid)
-                            return onDetection(actor, actor.executablePath, "executes", "CLI Guard", false, nil, false)
+                            return onDetection(actor, actor.executablePath, "executes", "CLI Guard", false, nil, false, [])
                         }
                     },
                     onAtimeSecretRead: { actor, touchedPath in
-                        _ = onDetection(actor, touchedPath, "reads", "APFS Atime Sentinel", false, nil, false)
+                        _ = onDetection(actor, touchedPath, "reads", "APFS Atime Sentinel", false, nil, false, [])
                     }
                 )
             }
@@ -203,6 +210,13 @@ public final class FileAccessMonitor: @unchecked Sendable {
             guard let self, self.isRunning else { return }
             self.updateWatchedPathsLocked(vaults: vaults, homeDirectory: homeDirectory, onDetection: onDetection)
             self.lifecycleMonitor.updateVaults(vaults, homeDirectory: homeDirectory)
+        }
+    }
+
+    public func updateTransferDestinationPrefixes(_ cPrefixes: [[UInt8]]) {
+        monitorQueue.async { [weak self] in
+            guard let self else { return }
+            self.transferDestCPrefixes = cPrefixes
         }
     }
 
@@ -430,6 +444,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
         let kernelBlocking = endpointSecurityStatus.isKernelBlockingActive
         let initialScan = healthLock.withLock { health.lastScan == nil }
         let cPrefixes = watchedCPrefixes
+        let destCPrefixes = transferDestCPrefixes
         var currentScanOpenFiles: Set<String> = []
 
         for pid in rawPIDs {
@@ -439,8 +454,10 @@ public final class FileAccessMonitor: @unchecked Sendable {
             // with zero syscalls and never re-emit duplicate notifications while suspended.
             if !kernelBlocking && currentlyHeldPIDs.contains(pid) {
                 seenCLIEvents.insert(pid)
-                if let cached = pidStateCache[pid], !cached.openVaultKeys.isEmpty {
-                    currentScanOpenFiles.formUnion(cached.openVaultKeys)
+                if let cached = pidStateCache[pid] {
+                    if !cached.openVaultKeys.isEmpty {
+                        currentScanOpenFiles.formUnion(cached.openVaultKeys)
+                    }
                 } else {
                     let prefix = "\(pid)|"
                     for key in activeOpenProcessFiles where key.hasPrefix(prefix) {
@@ -475,17 +492,30 @@ public final class FileAccessMonitor: @unchecked Sendable {
             }
 
             var pidOpenVaultKeys: Set<String> = []
+            var writableDestinations: Set<String> = []
             var inspectedActor: ProcessInfoRecord?
 
-            // A. Fast C-filtered open-FD vnode scan (only materializes Swift Strings for FDs matching watched vaults)
+            // A. Fast C-filtered single-pass open-FD vnode scan (collects protected vault FDs and writable transfer destination FDs)
             if !kernelBlocking {
-                let candidatePaths = ProcessInspector.openCandidateVaultPaths(
+                let candidates = ProcessInspector.openDescriptorCandidates(
                     for: pid,
                     buffer: &descriptorBuffer,
-                    cPrefixes: cPrefixes
+                    vaultCPrefixes: cPrefixes,
+                    transferDestCPrefixes: destCPrefixes
                 )
+                // Track each destination once per process, not once per source/destination pair.
+                if !candidates.readableVaultPaths.isEmpty {
+                    writableDestinations = Set(candidates.writableTransferPaths)
+                }
+                let allDestinations = Array(writableDestinations)
+                let newDestinations = sameProcessInstance && !writableDestinations.isEmpty
+                    ? allDestinations.filter { previous?.writableDestinations.contains($0) != true }
+                    : allDestinations
+                let readableSources = writableDestinations.isEmpty ? [] : Set(candidates.readableVaultPaths.map {
+                    Self.canonicalizeSQLiteSidecar(PolicyEngine.normalizePath($0, homeDirectory: ""))
+                })
 
-                for rawPath in candidatePaths {
+                for rawPath in candidates.vaultPaths {
                     let normPath = Self.canonicalizeSQLiteSidecar(
                         PolicyEngine.normalizePath(rawPath, homeDirectory: "")
                     )
@@ -498,27 +528,26 @@ public final class FileAccessMonitor: @unchecked Sendable {
                         continue
                     }
 
-                    // Rising-edge trigger only: skip if this PID already held this canonical file open in previous tick
-                    if activeOpenProcessFiles.contains(openKey) {
-                        continue
-                    }
+                    let wasAlreadyOpenBefore = sameProcessInstance && activeOpenProcessFiles.contains(openKey)
+                    let effectiveWritableDests = readableSources.contains(normPath)
+                        ? (wasAlreadyOpenBefore ? newDestinations : allDestinations) : []
+                    if wasAlreadyOpenBefore && effectiveWritableDests.isEmpty { continue }
 
-                    // Always evaluate every rising-edge open against live PolicyEngine rules (never skip policy before evaluation!).
-                    // Log-flood deduplication for verified built-in vault owners is applied AFTER PolicyEngine evaluation.
                     if inspectedActor == nil {
                         inspectedActor = processInspector.inspectProcess(pid: pid)
                     }
                     if let actor = inspectedActor {
-                        self.lifecycleMonitor.recordHandledPathAccess(normPath)
+                        if !wasAlreadyOpenBefore { self.lifecycleMonitor.recordHandledPathAccess(normPath) }
                         let isAgentSock = ProcessInspector.isSSHAgentSocketPath(normPath, homeDirectory: self.activeHomeDirectory)
                         _ = onDetection(
                             actor,
                             normPath,
                             isAgentSock ? "connects" : "open file observed",
-                            isAgentSock ? "UNIX Socket/libproc" : "VNode/libproc",
+                            wasAlreadyOpenBefore ? Self.transferOnlyLayer : (isAgentSock ? "UNIX Socket/libproc" : "VNode/libproc"),
                             false,
                             nil,
-                            initialScan
+                            initialScan,
+                            effectiveWritableDests
                         )
                     }
                 }
@@ -541,7 +570,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
                         inspectedActor = processInspector.inspectProcess(pid: pid)
                     }
                     if let actor = inspectedActor {
-                        _ = onDetection(actor, execPath, "executes", "CLI Guard", false, nil, false)
+                        _ = onDetection(actor, execPath, "executes", "CLI Guard", false, nil, false, [])
                     }
                 }
             }
@@ -551,6 +580,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
                 startUsec: stamp.startUsec,
                 unixSyscalls: stamp.unixSyscalls,
                 openVaultKeys: pidOpenVaultKeys,
+                writableDestinations: writableDestinations,
                 cliChecked: true
             )
         }

@@ -10,13 +10,21 @@ private struct PolicySnapshot: Sendable {
     let globalMode: VaultProtectionMode
     let homeDirectory: String
     let normalizedPrefixes: [[String]]
+    let transferDestinations: TransferDestinationSnapshot
 
-    init(vaults: [ProtectedVault], rules: [TrustRule], globalMode: VaultProtectionMode, homeDirectory: String) {
+    init(
+        vaults: [ProtectedVault],
+        rules: [TrustRule],
+        globalMode: VaultProtectionMode,
+        homeDirectory: String,
+        transferDestinations: TransferDestinationSnapshot
+    ) {
         self.vaults = vaults
         // Pre-freeze checks consult the snapshot directly, before full rule matching.
         self.rules = rules.filter { !$0.isBlockedInterpreterAllow }
         self.globalMode = globalMode
         self.homeDirectory = homeDirectory
+        self.transferDestinations = transferDestinations
         // Avoid normalizing the entire catalog between exec notification and SIGSTOP.
         normalizedPrefixes = vaults.map { vault in
             vault.resolvedPaths(homeDirectory: homeDirectory).map {
@@ -33,11 +41,20 @@ private final class SynchronizedSnapshotBox: @unchecked Sendable {
     private var seenWorkspaceSessions: [String: Date] = [:]
     private var sessionSlots: [String] = []
     private var nextSessionSlot = 0
+    private var recentTransferCooldown: [String: Date] = [:]
+    private var transferSlots: [String] = []
+    private var nextTransferSlot = 0
 
     private func clearWorkspaceSessions() {
         seenWorkspaceSessions.removeAll()
         sessionSlots.removeAll()
         nextSessionSlot = 0
+    }
+
+    private func clearTransferCooldown() {
+        recentTransferCooldown.removeAll()
+        transferSlots.removeAll()
+        nextTransferSlot = 0
     }
 
     init(_ initial: PolicySnapshot) {
@@ -52,6 +69,9 @@ private final class SynchronizedSnapshotBox: @unchecked Sendable {
 
     func write(_ newValue: PolicySnapshot) {
         lock.lock()
+        if newValue.transferDestinations != snapshot.transferDestinations {
+            clearTransferCooldown()
+        }
         if newValue.globalMode != snapshot.globalMode || newValue.vaults != snapshot.vaults {
             verifiedOwnerLogCooldown.removeAll()
             clearWorkspaceSessions()
@@ -64,7 +84,34 @@ private final class SynchronizedSnapshotBox: @unchecked Sendable {
         lock.lock()
         verifiedOwnerLogCooldown.removeAll()
         clearWorkspaceSessions()
+        clearTransferCooldown()
         lock.unlock()
+    }
+
+    func shouldSuppressDuplicateTransferObservation(
+        pid: Int32,
+        sourcePath: String,
+        destinationPath: String,
+        deliveryState: TransferDeliveryState,
+        now: Date = Date()
+    ) -> Bool {
+        let key = "\(pid)|\(deliveryState.rawValue)|\(sourcePath)|\(destinationPath)"
+        lock.lock()
+        defer { lock.unlock() }
+        if let prev = recentTransferCooldown[key], now.timeIntervalSince(prev) < 8.0 {
+            return true
+        }
+        if recentTransferCooldown[key] == nil {
+            if transferSlots.count < 256 {
+                transferSlots.append(key)
+            } else {
+                recentTransferCooldown.removeValue(forKey: transferSlots[nextTransferSlot])
+                transferSlots[nextTransferSlot] = key
+                nextTransferSlot = (nextTransferSlot + 1) % transferSlots.count
+            }
+        }
+        recentTransferCooldown[key] = now
+        return false
     }
 
     func recordWorkspaceSessionAccess(
@@ -110,18 +157,20 @@ private final class SynchronizedSnapshotBox: @unchecked Sendable {
         return false
     }
 
-    func consumeRuleUse(id: UUID) {
+    @discardableResult
+    func consumeRuleUse(id: UUID) -> Bool {
         lock.lock()
         defer { lock.unlock() }
         guard let idx = snapshot.rules.firstIndex(where: { $0.id == id }),
               let remaining = snapshot.rules[idx].remainingUses else {
-            return
+            return false
         }
         if remaining <= 1 {
             snapshot.rules.remove(at: idx)
         } else {
             snapshot.rules[idx].remainingUses = remaining - 1
         }
+        return true
     }
 }
 
@@ -239,6 +288,14 @@ public final class ProtectionCoordinator: ObservableObject {
     @Published public private(set) var configurationError: String?
     @Published public private(set) var canaryStatus: String?
     @Published public private(set) var workspaceActionError: String?
+    @Published public var approvedTransferDrives: [ApprovedTransferDrive] = [] {
+        didSet {
+            transferDestinationSnapshot = transferDestinationSnapshot.withApprovedDriveIDs(Set(approvedTransferDrives.map(\.id)))
+            syncSnapshot()
+            persistConfiguration()
+        }
+    }
+    @Published public private(set) var transferDestinationSnapshot: TransferDestinationSnapshot
 
     public var onCriticalAlert: ((AccessEvent) -> Void)?
 
@@ -261,6 +318,10 @@ public final class ProtectionCoordinator: ObservableObject {
     private var configurationKey: SymmetricKey?
     private var wakeObserver: NSObjectProtocol?
     private var appActiveObserver: NSObjectProtocol?
+    private var mountObservers: [NSObjectProtocol] = []
+    private var discoveringDestinations = false
+    private var refreshDestinationsAgain = false
+    private var hasCustomTransferSnapshotOverride = false
     private var isUpdateCheckInFlight: Bool = false
     private let allowBackgroundUpdateSchedule: Bool
     private var activitySessionStarted = false
@@ -282,6 +343,7 @@ public final class ProtectionCoordinator: ObservableObject {
         var autoUpdateEnabled: Bool?
         var appLanguage: AppLanguage?
         var activityLogRetention: ActivityLogRetention?
+        var approvedTransferDrives: [ApprovedTransferDrive]?
     }
 
     public init(
@@ -309,6 +371,7 @@ public final class ProtectionCoordinator: ObservableObject {
             && ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil
 
         let initialVaults = VaultCatalog.defaultVaults(configurationDirectory: self.storageDirectory.appendingPathComponent("Config").path)
+        let initialTransferSnapshot = TransferDestinationSnapshot(destinations: [], homeDirectory: homeDirectory)
         self.globalMode = .armedHold
         self.vaults = initialVaults
         self.trustRules = []
@@ -316,16 +379,23 @@ public final class ProtectionCoordinator: ObservableObject {
         self.autoUpdateEnabled = true
         self.appLanguage = .system
         self.activityLogRetention = .threeDays
+        self.transferDestinationSnapshot = initialTransferSnapshot
         self.snapshotBox = SynchronizedSnapshotBox(
             PolicySnapshot(
                 vaults: initialVaults,
                 rules: [],
                 globalMode: .armedHold,
-                homeDirectory: homeDirectory
+                homeDirectory: homeDirectory,
+                transferDestinations: initialTransferSnapshot
             )
         )
 
         loadConfigurationIfPresent()
+        if !approvedTransferDrives.isEmpty {
+            self.transferDestinationSnapshot = self.transferDestinationSnapshot.withApprovedDriveIDs(
+                Set(approvedTransferDrives.map(\.id))
+            )
+        }
         LocalizationManager.shared.setPreference(self.appLanguage)
         restoreActivityHistory()
         if autoStartManager.refreshExecutablePathIfNeeded(homeDirectory: homeDirectory),
@@ -392,12 +462,17 @@ public final class ProtectionCoordinator: ObservableObject {
         }
 
         let preFreeze = makePreExecFreezeCallback()
-        let handler = makeDetectionCallback()
+        let handler = makeTransferAwareDetectionCallback()
         let box = self.snapshotBox
         let engine = self.policyEngine
+        if !hasCustomTransferSnapshotOverride {
+            refreshTransferDestinations()
+        }
+        configureVolumeMountObservers()
         monitor.start(
             vaults: vaults,
             homeDirectory: homeDirectory,
+            transferDestinationCPrefixes: transferDestinationSnapshot.cPrefixes,
             shouldPreemptivelyFreeze: preFreeze,
             allowUnidentifiedProtectedOpen: { path in
                 let snap = box.read()
@@ -434,6 +509,7 @@ public final class ProtectionCoordinator: ObservableObject {
             NotificationCenter.default.removeObserver(activeObs)
             appActiveObserver = nil
         }
+        removeVolumeMountObservers()
         pauseProtection()
     }
 
@@ -604,12 +680,29 @@ public final class ProtectionCoordinator: ObservableObject {
         }
     }
 
-    func makeDetectionCallback() -> FileAccessMonitor.DetectionCallback {
+    typealias LegacyDetectionCallback = @Sendable (
+        _ actor: ProcessInfoRecord,
+        _ touchedPath: String,
+        _ operation: String,
+        _ layer: String,
+        _ isPreAuthorizedKernelCall: Bool,
+        _ payloadMatch: PayloadTargetMatch?,
+        _ initialScan: Bool
+    ) -> Bool
+
+    func makeDetectionCallback() -> LegacyDetectionCallback {
+        let cb = makeTransferAwareDetectionCallback()
+        return { actor, touchedPath, operation, layer, isKernelPreOpen, payloadMatch, initialScan in
+            cb(actor, touchedPath, operation, layer, isKernelPreOpen, payloadMatch, initialScan, [])
+        }
+    }
+
+    func makeTransferAwareDetectionCallback() -> FileAccessMonitor.DetectionCallback {
         let engine = self.policyEngine
         let procInterceptor = self.interceptor
         let box = self.snapshotBox
 
-        return { [weak self] actor, touchedPath, operation, layer, isKernelPreOpen, payloadMatch, initialScan in
+        return { [weak self] actor, touchedPath, operation, layer, isKernelPreOpen, payloadMatch, initialScan, writableTransferPaths in
             let snap = box.read()
             let decision: PolicyDecision?
             if layer == "CLI Guard" {
@@ -645,17 +738,64 @@ public final class ProtectionCoordinator: ObservableObject {
             }
 
             let isHeuristicAtimeOnly = (layer == "APFS Atime Sentinel")
-            let matchedRuleID = isHeuristicAtimeOnly ? nil : resolvedDecision.matchedRuleID
-            if let matchedRuleID {
-                box.consumeRuleUse(id: matchedRuleID)
+            let destinationOnly = layer == FileAccessMonitor.transferOnlyLayer
+            let matchedRuleID = isHeuristicAtimeOnly || destinationOnly ? nil : resolvedDecision.matchedRuleID
+            let consumedUse = matchedRuleID.map { box.consumeRuleUse(id: $0) } ?? false
+
+            // Evaluate removable media, network share, and cloud-sync folder transfer evidence.
+            // Query CWD lazily only for candidate copy/archive/redirect commands so non-transfer execs pay 0 extra syscalls.
+            let observedTransfer: TransferObservation? = {
+                guard !isHeuristicAtimeOnly else { return nil }
+                if !writableTransferPaths.isEmpty {
+                    return TransferAuditEngine.detectOpenDescriptorTransfer(
+                        actor: actor,
+                        sourcePath: resolvedDecision.touchedPath,
+                        vault: resolvedDecision.vault,
+                        sourceAccessAuthorized: resolvedDecision.verdict == .allowed,
+                        writableDestinationPaths: writableTransferPaths,
+                        snapshot: snap.transferDestinations,
+                        homeDirectory: snap.homeDirectory
+                    )
+                }
+                if payloadMatch != nil,
+                   TransferAuditEngine.mayContainCommandTransferIntent(
+                       processName: actor.processName,
+                       arguments: actor.arguments
+                   ) {
+                    let cwd = actor.pid > 1 ? ProcessInspector.currentWorkingDirectory(for: actor.pid) : nil
+                    return TransferAuditEngine.detectCommandTransfer(
+                        actor: actor,
+                        sourcePath: resolvedDecision.touchedPath,
+                        vault: resolvedDecision.vault,
+                        cwd: cwd,
+                        snapshot: snap.transferDestinations,
+                        homeDirectory: snap.homeDirectory
+                    )
+                }
+                return nil
+            }()
+
+            // A destination opened after the source is evidence, not a second source access.
+            if destinationOnly && observedTransfer == nil { return true }
+            if let transfer = observedTransfer,
+               destinationOnly || resolvedDecision.verdict == .allowed || resolvedDecision.verdict == .watched,
+               !consumedUse,
+               box.shouldSuppressDuplicateTransferObservation(
+                   pid: actor.pid,
+                   sourcePath: transfer.sourcePath,
+                   destinationPath: transfer.destinationPath,
+                   deliveryState: transfer.deliveryState
+               ) {
+                return true
             }
 
             // Post-policy log-flood cooldown: ONLY suppress redundant 15m re-open entries AFTER PolicyEngine verified
-            // genuine built-in vault ownership (`.ownerAccess` with no user TrustRule involved).
+            // genuine built-in vault ownership (`.ownerAccess` with no user TrustRule involved) AND no unapproved transfer occurred.
             if (layer == "VNode/libproc" || layer == "UNIX Socket/libproc"),
                resolvedDecision.verdict == .allowed,
                resolvedDecision.threatKind == .ownerAccess,
                resolvedDecision.matchedRuleID == nil,
+               observedTransfer == nil,
                box.shouldSuppressVerifiedOwnerLog(
                    executablePath: actor.executablePath,
                    touchedPath: resolvedDecision.touchedPath,
@@ -667,10 +807,11 @@ public final class ProtectionCoordinator: ObservableObject {
             // Workspace first-access visibility notice & Watch-Only repeat-flood suppression:
             // Log a clear First-Access Notice the first time an agent/host session touches an opt-in workspace boundary,
             // and suppress redundant `.watched` file-read floods within the same session cooldown (never suppressing
-            // symlink bypasses, injection flags, credential vaults, or Armed/Strict holds/stops).
+            // symlink bypasses, injection flags, unapproved external/sync transfers, credential vaults, or Armed/Strict holds/stops).
             var firstWorkspaceAccess: Bool? = nil
-            if resolvedDecision.vault.isAgentWorkspace && !isHeuristicAtimeOnly,
+            if resolvedDecision.vault.isAgentWorkspace && !isHeuristicAtimeOnly && !destinationOnly,
                resolvedDecision.threatKind == .unauthorizedVaultAccess,
+               (observedTransfer == nil || observedTransfer?.isApprovedDestination == true),
                actor.suspiciousFlags.isEmpty, resolvedDecision.matchedRuleID == nil {
                 let attribution = AgentAttribution.analyze(actor)
                 let notice = box.recordWorkspaceSessionAccess(
@@ -682,18 +823,58 @@ public final class ProtectionCoordinator: ObservableObject {
                 } else if notice.withinRepeatCooldown,
                           resolvedDecision.verdict == .watched,
                           resolvedDecision.threatKind == .unauthorizedVaultAccess,
+                          observedTransfer == nil,
                           !initialScan {
                     return true
                 }
             }
 
+            // COPY non-blocking invariant:
+            // Never add SIGSTOP or SIGKILL from destination correlation or transfer inference alone.
+            // Only operations already unauthorized on the protected source (or verified OS pre-open authorization)
+            // may hold/deny; authorized readers copying to unapproved drives/shares/sync folders record an
+            // observation-only `.watched` audit event (`intervention == nil`).
             var finalVerdict = resolvedDecision.verdict
+            var finalThreatKind = resolvedDecision.threatKind
+            var finalReason = resolvedDecision.reason
+            var finalOperation = isHeuristicAtimeOnly ? "access time changed" : resolvedDecision.operation
+
+            if let transfer = observedTransfer {
+                let deliveryNote = transfer.deliveryState.localizedExplanation(
+                    destinationKind: transfer.destinationKind,
+                    lang: .english
+                )
+                let transferOp = transfer.deliveryState == .commandIntentOnly
+                    ? "copy intent"
+                    : "writable destination observed"
+                if destinationOnly {
+                    finalVerdict = .watched
+                    finalThreatKind = .removableOrCloudTransfer
+                    finalOperation = transferOp
+                    finalReason = "\(actor.displayChain): \(resolvedDecision.vault.name) → \(transfer.destinationLabel). \(deliveryNote)."
+                } else if resolvedDecision.verdict == .allowed {
+                    if !transfer.isApprovedDestination {
+                        finalVerdict = .watched
+                        finalThreatKind = .removableOrCloudTransfer
+                        finalOperation = transferOp
+                        finalReason = "\(actor.displayChain) accessed \(resolvedDecision.vault.name) with transfer to \(transfer.destinationLabel) (\(transfer.destinationKind.localizedTitle(lang: .english)), \(transfer.confidence.localizedBadge(lang: .english).lowercased())). \(deliveryNote)."
+                    } else {
+                        finalOperation = transferOp
+                        finalReason = "\(actor.displayChain): \(resolvedDecision.vault.name) → approved drive \(transfer.destinationLabel). \(deliveryNote)."
+                    }
+                } else if resolvedDecision.verdict == .watched && finalThreatKind == .unauthorizedVaultAccess && !transfer.isApprovedDestination {
+                    finalThreatKind = .removableOrCloudTransfer
+                    finalOperation = transferOp
+                    finalReason = "\(resolvedDecision.reason) Destination: \(transfer.destinationLabel) (\(transfer.confidence.localizedBadge(lang: .english).lowercased())). \(deliveryNote)."
+                }
+            }
+
             var intervention: InterventionOutcome? = finalVerdict.isThreat ? .alertOnly : nil
             var holdEvidence: HoldEvidence?
             let isTopLevelInteractiveShell = ProcessInterceptor.isInteractiveShellSession(actor)
             // Post-hoc APFS atime heuristics lack direct causal FD/argv proof, so alert without signaling a bystander PID
 
-            if !isKernelPreOpen && !isTopLevelInteractiveShell && !isHeuristicAtimeOnly {
+            if !isKernelPreOpen && !isTopLevelInteractiveShell && !isHeuristicAtimeOnly && !destinationOnly {
                 switch resolvedDecision.verdict {
                 case .held:
                     if procInterceptor.currentlyHeldPIDs().contains(actor.pid) {
@@ -720,7 +901,7 @@ public final class ProtectionCoordinator: ObservableObject {
                 case .allowed, .watched, .alertOnly:
                     break
                 }
-            } else if isKernelPreOpen {
+            } else if isKernelPreOpen && !destinationOnly {
                 // In EndpointSecurity pre-open kernel mode, denying open() stops the access cleanly without killing
                 if resolvedDecision.verdict == .held || resolvedDecision.verdict == .stopped {
                     finalVerdict = .stopped
@@ -734,20 +915,21 @@ public final class ProtectionCoordinator: ObservableObject {
                 vaultName: resolvedDecision.vault.name,
                 vaultCategory: resolvedDecision.vault.category,
                 touchedPath: resolvedDecision.touchedPath,
-                operation: isHeuristicAtimeOnly ? "access time changed" : resolvedDecision.operation,
+                operation: finalOperation,
                 verdict: finalVerdict,
-                threatKind: resolvedDecision.threatKind,
+                threatKind: finalThreatKind,
                 reason: isHeuristicAtimeOnly && actor.pid == 0
                     ? L10n.tr("Access time changed. Reader unknown.", "Zmienił się czas dostępu. Nieznany czytelnik.")
                     : isHeuristicAtimeOnly
                     ? L10n.tr("Access time changed. The displayed process is only a possible reader.",
                               "Zmienił się czas dostępu. Nie potwierdzono odczytu przez wskazany proces.")
-                    : resolvedDecision.reason,
+                    : finalReason,
                 detectionLayer: layer,
                 isProcessCurrentlyHeld: intervention == .stopSent || intervention == .suspended,
                 intervention: intervention,
                 observedOnInitialScan: initialScan ? true : nil,
-                isFirstWorkspaceAccess: firstWorkspaceAccess
+                isFirstWorkspaceAccess: firstWorkspaceAccess,
+                transferObservation: observedTransfer
             )
             event.holdEvidence = holdEvidence
 
@@ -777,12 +959,13 @@ public final class ProtectionCoordinator: ObservableObject {
                pendingHeldEvents.contains(where: { $0.actor.pid == event.actor.pid && $0.vaultID == event.vaultID }) {
                 return
             }
-        } else if event.verdict == .allowed && event.resolutionNote == nil {
+        } else if event.verdict == .allowed && event.resolutionNote == nil && event.transferObservation == nil {
             // Deduplicate overlapping multi-layer detections for the exact same allowed PID & vault within 3s
             // (e.g. `ssh` audited at CLI Guard exec and simultaneously connecting to `SSH_AUTH_SOCK`).
             let isDuplicateAllowed = accessLog.prefix(16).contains { existing in
                 !restoredEventIDs.contains(existing.id)
                     && existing.verdict == .allowed
+                    && existing.transferObservation == nil
                     && existing.resolutionNote == nil
                     && existing.observedOnInitialScan == event.observedOnInitialScan
                     && existing.actor.pid == event.actor.pid
@@ -1318,7 +1501,7 @@ public final class ProtectionCoordinator: ObservableObject {
     public func setVaultMode(vaultID: String, mode: VaultProtectionMode) {
         guard let idx = vaults.firstIndex(where: { $0.id == vaultID }) else { return }
         vaults[idx].mode = mode
-        monitor.updateVaults(vaults, homeDirectory: homeDirectory, onDetection: makeDetectionCallback())
+        monitor.updateVaults(vaults, homeDirectory: homeDirectory, onDetection: makeTransferAwareDetectionCallback())
     }
 
     public func setGlobalProtectionMode(_ mode: VaultProtectionMode) {
@@ -1351,13 +1534,13 @@ public final class ProtectionCoordinator: ObservableObject {
         )
         vaults.append(custom)
         refreshCredentialAudit()
-        monitor.updateVaults(vaults, homeDirectory: homeDirectory, onDetection: makeDetectionCallback())
+        monitor.updateVaults(vaults, homeDirectory: homeDirectory, onDetection: makeTransferAwareDetectionCallback())
     }
 
     public func removeCustomVault(id: String) {
         vaults.removeAll { $0.id == id && ($0.category == .custom || $0.category == .canaryTrap) }
         refreshCredentialAudit()
-        monitor.updateVaults(vaults, homeDirectory: homeDirectory, onDetection: makeDetectionCallback())
+        monitor.updateVaults(vaults, homeDirectory: homeDirectory, onDetection: makeTransferAwareDetectionCallback())
     }
 
     @discardableResult
@@ -1405,7 +1588,7 @@ public final class ProtectionCoordinator: ObservableObject {
                 mode: mode
             )
             vaults.append(workspace)
-            monitor.updateVaults(vaults, homeDirectory: homeDirectory, onDetection: makeDetectionCallback())
+            monitor.updateVaults(vaults, homeDirectory: homeDirectory, onDetection: makeTransferAwareDetectionCallback())
             return workspace
         }
     }
@@ -1425,7 +1608,120 @@ public final class ProtectionCoordinator: ObservableObject {
         workspaceActionError = nil
         vaults.removeAll { $0.id == id && $0.category == .agentWorkspace }
         trustRules.removeAll { $0.vaultID == id }
-        monitor.updateVaults(vaults, homeDirectory: homeDirectory, onDetection: makeDetectionCallback())
+        monitor.updateVaults(vaults, homeDirectory: homeDirectory, onDetection: makeTransferAwareDetectionCallback())
+    }
+
+    // MARK: - Removable Media & Cloud Sync Transfer Destination Controls
+
+    public func refreshTransferDestinations() {
+        guard !hasCustomTransferSnapshotOverride else { return }
+        guard !discoveringDestinations else {
+            refreshDestinationsAgain = true
+            return
+        }
+        discoveringDestinations = true
+        // MNT_NOWAIT covers the mount table, not volume UUID lookups or cloud directory enumeration.
+        DispatchQueue.global(qos: .utility).async { [weak self, homeDirectory] in
+            let discovered = TransferDestinationSnapshot.discoverHost(homeDirectory: homeDirectory)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.discoveringDestinations = false
+                guard !self.hasCustomTransferSnapshotOverride else { return }
+                if self.refreshDestinationsAgain {
+                    self.refreshDestinationsAgain = false
+                    self.refreshTransferDestinations()
+                    return
+                }
+                let refreshed = discovered.withApprovedDriveIDs(Set(self.approvedTransferDrives.map(\.id)))
+                if refreshed != self.transferDestinationSnapshot {
+                    self.transferDestinationSnapshot = refreshed
+                    self.syncSnapshot()
+                    self.monitor.updateTransferDestinationPrefixes(refreshed.cPrefixes)
+                }
+            }
+        }
+    }
+
+    public func setTransferDestinationSnapshotForTesting(_ destinations: [DetectedTransferDestination]) {
+        hasCustomTransferSnapshotOverride = true
+        let approvedIDs = Set(approvedTransferDrives.map(\.id))
+        let updated = TransferDestinationSnapshot(
+            destinations: destinations,
+            approvedDriveIDs: approvedIDs,
+            homeDirectory: homeDirectory
+        )
+        transferDestinationSnapshot = updated
+        syncSnapshot()
+        monitor.updateTransferDestinationPrefixes(updated.cPrefixes)
+    }
+
+    public func isTransferDriveApproved(id: String) -> Bool {
+        approvedTransferDrives.contains { $0.id == id }
+    }
+
+    public func approveTransferDrive(_ destination: DetectedTransferDestination) {
+        guard destination.kind == .removableMedia,
+              let driveID = destination.volumeIdentifier, !driveID.isEmpty else { return }
+        var updated = approvedTransferDrives.filter { $0.id != driveID }
+        updated.insert(
+            ApprovedTransferDrive(
+                id: driveID,
+                displayName: destination.displayName,
+                lastMountPath: destination.rootPath,
+                filesystemType: destination.providerOrFilesystem
+            ),
+            at: 0
+        )
+        approvedTransferDrives = updated
+    }
+
+    public func approveTransferDrive(from observation: TransferObservation) {
+        guard observation.destinationKind == .removableMedia,
+              let driveID = observation.volumeIdentifier,
+              !driveID.isEmpty else { return }
+        var updated = approvedTransferDrives.filter { $0.id != driveID }
+        updated.insert(
+            ApprovedTransferDrive(
+                id: driveID,
+                displayName: observation.destinationLabel,
+                lastMountPath: observation.destinationRootPath,
+                filesystemType: observation.providerOrFilesystem
+            ),
+            at: 0
+        )
+        approvedTransferDrives = updated
+    }
+
+    public func revokeApprovedTransferDrive(id: String) {
+        approvedTransferDrives.removeAll { $0.id == id }
+    }
+
+    private func configureVolumeMountObservers() {
+        removeVolumeMountObservers()
+        guard allowBackgroundUpdateSchedule else { return }
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        let names: [NSNotification.Name] = [
+            NSWorkspace.didMountNotification,
+            NSWorkspace.didUnmountNotification,
+            NSWorkspace.didRenameVolumeNotification
+        ]
+        for name in names {
+            let token = wsCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.refreshTransferDestinations()
+                }
+            }
+            mountObservers.append(token)
+        }
+    }
+
+    private func removeVolumeMountObservers() {
+        guard !mountObservers.isEmpty else { return }
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        for token in mountObservers {
+            wsCenter.removeObserver(token)
+        }
+        mountObservers.removeAll()
     }
 
     public func removeTrustRule(id: UUID) {
@@ -1648,7 +1944,7 @@ public final class ProtectionCoordinator: ObservableObject {
             if fda != self.hasFullDiskAccess {
                 self.hasFullDiskAccess = fda
                 if fda && self.globalMode != .disabled {
-                    self.monitor.updateVaults(self.vaults, homeDirectory: self.homeDirectory, onDetection: self.makeDetectionCallback())
+                    self.monitor.updateVaults(self.vaults, homeDirectory: self.homeDirectory, onDetection: self.makeTransferAwareDetectionCallback())
                 }
             }
         }
@@ -1666,7 +1962,7 @@ public final class ProtectionCoordinator: ObservableObject {
                 if fda != self.hasFullDiskAccess {
                     self.hasFullDiskAccess = fda
                     if fda && self.globalMode != .disabled {
-                        self.monitor.updateVaults(self.vaults, homeDirectory: self.homeDirectory, onDetection: self.makeDetectionCallback())
+                        self.monitor.updateVaults(self.vaults, homeDirectory: self.homeDirectory, onDetection: self.makeTransferAwareDetectionCallback())
                     }
                 }
             }
@@ -1700,6 +1996,7 @@ public final class ProtectionCoordinator: ObservableObject {
     // MARK: - Hardening, Canary & Persistence Controls
 
     public func refreshSecurityPosture() {
+        refreshTransferDestinations()
         refreshCredentialAudit()
         refreshPersistence()
         guard !isCheckingSignatures else { return }
@@ -1796,7 +2093,7 @@ public final class ProtectionCoordinator: ObservableObject {
             NSLog("%@", canaryStatus ?? error.localizedDescription)
         }
         syncCanaryState()
-        monitor.updateVaults(vaults, homeDirectory: homeDirectory, onDetection: makeDetectionCallback())
+        monitor.updateVaults(vaults, homeDirectory: homeDirectory, onDetection: makeTransferAwareDetectionCallback())
     }
 
     public func acknowledgePersistenceChanges() {
@@ -2276,7 +2573,8 @@ public final class ProtectionCoordinator: ObservableObject {
                 vaults: vaults,
                 rules: trustRules,
                 globalMode: globalMode,
-                homeDirectory: homeDirectory
+                homeDirectory: homeDirectory,
+                transferDestinations: transferDestinationSnapshot
             )
         )
     }
@@ -2344,7 +2642,8 @@ public final class ProtectionCoordinator: ObservableObject {
             confirmBeforeQuit: confirmBeforeQuit,
             autoUpdateEnabled: autoUpdateEnabled,
             appLanguage: appLanguage,
-            activityLogRetention: activityLogRetention
+            activityLogRetention: activityLogRetention,
+            approvedTransferDrives: approvedTransferDrives.isEmpty ? nil : approvedTransferDrives
         )
         do {
             let data = try JSONEncoder().encode(payload)
@@ -2425,5 +2724,6 @@ public final class ProtectionCoordinator: ObservableObject {
         self.autoUpdateEnabled = decoded.autoUpdateEnabled ?? true
         self.appLanguage = decoded.appLanguage ?? .system
         self.activityLogRetention = decoded.activityLogRetention ?? .threeDays
+        self.approvedTransferDrives = decoded.approvedTransferDrives ?? []
     }
 }

@@ -105,7 +105,7 @@ public struct IncidentInvestigation: Equatable, Sendable {
             init(_ event: AccessEvent) {
                 switch event.detectionLayer {
                 case "CLI Guard", "EVFILT_PROC/Exec": self = .commandIntent
-                case "VNode/libproc": self = .openObserved
+                case "VNode/libproc", FileAccessMonitor.transferOnlyLayer: self = .openObserved
                 case "UNIX Socket/libproc", "NetworkExtension": self = .socketObserved
                 default: self = .otherObservation
                 }
@@ -245,10 +245,41 @@ public struct IncidentInvestigation: Equatable, Sendable {
         }
     }
 
+    /// Only fixed categories belong in shared reports, never mount metadata or paths.
+    struct TransferEvidence: Codable, Equatable, Sendable {
+        let destinationKind: TransferDestinationKind
+        let confidence: TransferConfidence
+        let evidenceBasis: TransferEvidenceBasis
+        let deliveryState: TransferDeliveryState
+        let isApprovedDestination: Bool
+
+        init(_ observation: TransferObservation) {
+            destinationKind = observation.destinationKind
+            confidence = observation.confidence
+            evidenceBasis = observation.evidenceBasis
+            deliveryState = observation.deliveryState
+            isApprovedDestination = observation.isApprovedDestination
+        }
+
+        func summary(lang: ResolvedLanguage) -> String {
+            let approval = isApprovedDestination
+                ? L10n.tr("Approved at the time", "Cel zatwierdzony w chwili zdarzenia", lang: lang)
+                : L10n.tr("Not approved at the time", "Cel niezatwierdzony w chwili zdarzenia", lang: lang)
+            return [
+                destinationKind.localizedTitle(lang: lang), approval, confidence.localizedBadge(lang: lang),
+                evidenceBasis.localizedExplanation(lang: lang),
+                deliveryState.localizedExplanation(destinationKind: destinationKind, lang: lang)
+            ].joined(separator: " · ")
+        }
+    }
+
     public struct RecoveryStep: Identifiable, Equatable, Sendable {
         public enum Kind: String, Codable, Equatable, Sendable {
             case decidePendingHolds = "decide_pending_holds"
             case verifyActivity = "verify_activity"
+            case reviewTransferDrive = "review_transfer_drive"
+            case reviewTransferShare = "review_transfer_share"
+            case reviewTransferSync = "review_transfer_sync"
             case rotateSSHAndAgent = "rotate_ssh_and_agent"
             case rotateCloudAndTokens = "rotate_cloud_and_tokens"
             case revokeBrowserSessions = "revoke_browser_sessions"
