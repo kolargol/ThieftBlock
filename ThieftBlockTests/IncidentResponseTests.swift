@@ -236,6 +236,8 @@ final class IncidentResponseTests: XCTestCase {
         XCTAssertTrue(stepKinds.contains(.verifySignaturesAndPackages))
         XCTAssertTrue(stepKinds.contains(.checkPersistenceAndStartup))
         XCTAssertTrue(stepKinds.contains(.reviewTrustRules))
+        XCTAssertEqual(investigation.recoverySteps.first { $0.kind == .verifySignaturesAndPackages }?.destinationTab, .signatures)
+        XCTAssertEqual(investigation.recoverySteps.first { $0.kind == .checkPersistenceAndStartup }?.destinationTab, .startup)
         // No messaging vault was touched, so messaging session step must not be added
         XCTAssertFalse(stepKinds.contains(.reviewMessagingSessions))
     }

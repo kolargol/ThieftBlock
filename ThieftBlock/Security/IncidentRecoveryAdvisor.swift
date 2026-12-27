@@ -57,7 +57,7 @@ enum IncidentRecoveryAdvisor {
                         polishTitle: "Sprawdź dysk i kopie zapasowe",
                         englishDetail: "Compare the destination with your expected drive and backup schedule. Check for a copy before approving the drive.",
                         polishDetail: "Porównaj cel z oczekiwanym dyskiem i harmonogramem kopii zapasowych. Przed zatwierdzeniem dysku sprawdź, czy powstała kopia.",
-                        destinationTab: .hardening
+                        destinationTab: .transfers
                     ))
                 }
                 if targets.contains(.networkShare) {
@@ -204,9 +204,9 @@ enum IncidentRecoveryAdvisor {
                     symbolName: "checkmark.seal.text.page",
                     englishTitle: "Verify application signatures, environment hooks, and package scripts",
                     polishTitle: "Sprawdź podpisy aplikacji, zmienne środowiskowe i skrypty pakietów",
-                    englishDetail: "Inspect unsigned/ad-hoc binaries, package-manager install hooks, or runtime injection variables (`DYLD_*`, `NODE_OPTIONS`, `ASKPASS`) and re-check protected app identities in Protection.",
-                    polishDetail: "Zbadaj niepodpisane pliki wykonywalne, skrypty instalacyjne pakietów lub zmienne wstrzykiwania (`DYLD_*`, `NODE_OPTIONS`, `ASKPASS`) oraz zweryfikuj podpisy aplikacji w sekcji Ochrona.",
-                    destinationTab: .hardening
+                    englishDetail: "Inspect unsigned/ad-hoc binaries, package-manager install hooks, or runtime injection variables (`DYLD_*`, `NODE_OPTIONS`, `ASKPASS`) and re-check protected app identities.",
+                    polishDetail: "Zbadaj niepodpisane pliki wykonywalne, skrypty instalacyjne pakietów lub zmienne wstrzykiwania (`DYLD_*`, `NODE_OPTIONS`, `ASKPASS`) oraz zweryfikuj podpisy aplikacji.",
+                    destinationTab: .signatures
                 )
             )
         }
@@ -225,9 +225,9 @@ enum IncidentRecoveryAdvisor {
                     symbolName: "clock.badge.exclamationmark",
                     englishTitle: "Check LaunchAgents, login items, and shell startup files",
                     polishTitle: "Sprawdź LaunchAgents, elementy logowania i pliki startowe powłoki",
-                    englishDetail: "Review Persistence Watch in Protection to ensure no unauthorized LaunchAgents, cron tasks, or `.zshrc`/`.bashrc` hooks were installed.",
-                    polishDetail: "Sprawdź Nadzór autostartu w sekcji Ochrona, aby upewnić się, że nie dodano nieautoryzowanych usług LaunchAgents, zadań cron ani wpisów w `.zshrc`/`.bashrc`.",
-                    destinationTab: .hardening
+                    englishDetail: "Review Startup Items for unexpected LaunchAgents, daemons or changes to shell profiles such as `.zshrc` and `.bashrc`.",
+                    polishDetail: "W sekcji Autostart sprawdź, czy nie dodano nieznanych usług LaunchAgents, demonów ani zmian w profilach powłoki, np. `.zshrc` i `.bashrc`.",
+                    destinationTab: .startup
                 )
             )
         }

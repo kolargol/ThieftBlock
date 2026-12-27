@@ -258,7 +258,7 @@ public final class CredentialHardener: @unchecked Sendable {
             let octal = String(format: "0%03o", perms)
             let groupOrOtherAccessible = (perms & 0o077) != 0
             let isImmutable = (st.st_flags & UInt32(UF_IMMUTABLE)) != 0
-            let expectedOctal = target.isDirectory ? "0700" : "0600"
+            let expectedOctal = String(format: "0%03o", Self.ownerMode(for: st.st_mode))
 
             var securityWarnings: [String] = []
             if st.st_uid != getuid() { securityWarnings.append("Not owned by the current user") }
@@ -316,7 +316,7 @@ public final class CredentialHardener: @unchecked Sendable {
                 }
             }
 
-            return CredentialAuditItem(
+            var item = CredentialAuditItem(
                 id: target.id,
                 label: target.label,
                 path: fullPath,
@@ -328,6 +328,13 @@ public final class CredentialHardener: @unchecked Sendable {
                     ? "Locked to owner only (\(octal))"
                     : securityWarnings.joined(separator: " · ")
             )
+            if groupOrOtherAccessible, target.id != "gitconfig", !isImmutable,
+               st.st_uid == getuid(), st.st_mode & S_IFMT == expectedType,
+               target.isDirectory || st.st_nlink == 1 {
+                item.permissionRepair = .init(device: st.st_dev, inode: st.st_ino, isDirectory: target.isDirectory,
+                                              mode: Self.ownerMode(for: st.st_mode))
+            }
+            return item
         }
     }
 
@@ -369,22 +376,39 @@ public final class CredentialHardener: @unchecked Sendable {
         return (hardened, failed)
     }
 
-    private static func applyNoFollowMode(atPath path: String, expectDirectory: Bool?) -> Bool {
+    func hardenCredential(_ item: CredentialAuditItem) -> Bool {
+        guard let repair = item.permissionRepair,
+              Self.applyNoFollowMode(atPath: item.path, expectDirectory: repair.isDirectory, repair: repair) else {
+            Self.logger.error("Cannot harden selected credential: \(item.path, privacy: .private)")
+            return false
+        }
+        return true
+    }
+
+    private static func ownerMode(for mode: mode_t) -> mode_t {
+        mode & S_IFMT == S_IFDIR ? 0o700 : 0o600 | (mode & 0o100)
+    }
+
+    private static func applyNoFollowMode(atPath path: String, expectDirectory: Bool?,
+                                          repair: CredentialAuditItem.PermissionRepair? = nil) -> Bool {
         let fd = open(physicalPath(path), O_RDONLY | O_NONBLOCK | O_NOFOLLOW_ANY)
         guard fd >= 0 else { return false }
         defer { close(fd) }
 
         var st = stat()
         guard fstat(fd, &st) == 0, st.st_uid == getuid() else { return false }
+        // A file may have been replaced while the confirmation was open.
+        if let repair {
+            guard st.st_dev == repair.device, st.st_ino == repair.inode,
+                  st.st_mode & 0o077 != 0, ownerMode(for: st.st_mode) == repair.mode else { return false }
+        }
         let fmt = st.st_mode & S_IFMT
         if fmt == S_IFDIR {
             guard expectDirectory != false else { return false }
-            return fchmod(fd, mode_t(0o700)) == 0
         } else {
             guard expectDirectory != true, fmt == S_IFREG, st.st_nlink == 1 else { return false }
-            let preservedOwnerExec = st.st_mode & mode_t(0o100)
-            return fchmod(fd, mode_t(0o600) | preservedOwnerExec) == 0
         }
+        return fchmod(fd, ownerMode(for: st.st_mode)) == 0
     }
 
     /// Toggles macOS BSD `UF_IMMUTABLE` flag (`chflags uchg` / `nouchg`) on a credential file without following symlinks.

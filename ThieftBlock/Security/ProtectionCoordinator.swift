@@ -253,8 +253,12 @@ public final class ProtectionCoordinator: ObservableObject {
     }
     @Published private(set) var activityHistoryError: String?
     @Published public private(set) var pendingHeldEvents: [AccessEvent] = []
-    @Published public private(set) var identityReports: [AppIdentityReport] = []
-    @Published public private(set) var credentialAuditItems: [CredentialAuditItem] = []
+    @Published public private(set) var identityReports: [AppIdentityReport] = [] {
+        didSet { hijackedAppsCount = identityReports.lazy.filter { $0.health == .tamperedOrHijacked }.count }
+    }
+    @Published public private(set) var credentialAuditItems: [CredentialAuditItem] = [] {
+        didSet { insecureCredentialsCount = credentialAuditItems.lazy.filter { $0.exists && !$0.isSecure }.count }
+    }
     @Published public private(set) var credentialActionError: String?
     @Published public private(set) var isHardeningCredentials = false
     @Published public private(set) var isScanningCredentials = false
@@ -262,7 +266,9 @@ public final class ProtectionCoordinator: ObservableObject {
     @Published private(set) var isCheckingSignatures = false
     @Published private(set) var lastSignatureCheck: Date?
     private var persistenceScan: Task<Void, Never>?
-    @Published public private(set) var persistenceEntries: [PersistenceWatchEntry] = []
+    @Published public private(set) var persistenceEntries: [PersistenceWatchEntry] = [] {
+        didSet { startupChangeCount = persistenceEntries.lazy.filter(\.isNewlyAddedOrChanged).count }
+    }
     @Published public private(set) var endpointSecurityStatus: EndpointSecurityStatus = .disabled
     @Published public private(set) var hasFullDiskAccess: Bool = false
     @Published public private(set) var isCanaryDeployed: Bool = false
@@ -437,13 +443,10 @@ public final class ProtectionCoordinator: ObservableObject {
         }.count
     }
 
-    public var hijackedAppsCount: Int {
-        identityReports.filter { $0.health == .tamperedOrHijacked }.count
-    }
-
-    public var insecureCredentialsCount: Int {
-        credentialAuditItems.filter { $0.exists && !$0.isSecure }.count
-    }
+    // Update sidebar counts with scan results, not on every Activity notification.
+    public private(set) var hijackedAppsCount = 0
+    public private(set) var insecureCredentialsCount = 0
+    private(set) var startupChangeCount = 0
 
     // MARK: - Monitoring Lifecycle
 
@@ -1957,7 +1960,7 @@ public final class ProtectionCoordinator: ObservableObject {
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                if self.selectedTab == .hardening { self.refreshSecurityPosture() }
+                self.refreshSelectedCheck()
                 let fda = self.monitor.refreshFullDiskAccessStatus()
                 if fda != self.hasFullDiskAccess {
                     self.hasFullDiskAccess = fda
@@ -1995,10 +1998,25 @@ public final class ProtectionCoordinator: ObservableObject {
 
     // MARK: - Hardening, Canary & Persistence Controls
 
+    func refreshSelectedCheck() {
+        switch selectedTab {
+        case .hardening: refreshSecurityPosture()
+        case .permissions: refreshCredentialAudit()
+        case .signatures: refreshSignatures()
+        case .startup: refreshPersistence()
+        case .transfers: refreshTransferDestinations()
+        case .accessLog, .vaults, .rules, .workspaces, .settings: break
+        }
+    }
+
     public func refreshSecurityPosture() {
         refreshTransferDestinations()
         refreshCredentialAudit()
         refreshPersistence()
+        refreshSignatures()
+    }
+
+    private func refreshSignatures() {
         guard !isCheckingSignatures else { return }
         isCheckingSignatures = true
         Task.detached(priority: .utility) { [weak self, hardener, homeDirectory, vaults] in
@@ -2048,6 +2066,24 @@ public final class ProtectionCoordinator: ObservableObject {
                 self?.isScanningCredentials = false
             }
         }
+    }
+
+    func hardenCredential(_ item: CredentialAuditItem) async {
+        guard !isHardeningCredentials, !isScanningCredentials, credentialAuditItems.contains(item) else {
+            credentialActionError = L10n.tr("Wait for the scan to finish and select the item again.",
+                                             "Poczekaj na zakończenie skanowania i ponownie wybierz element.")
+            return
+        }
+        isHardeningCredentials = true
+        defer { isHardeningCredentials = false }
+        let changed = await Task.detached(priority: .userInitiated) { [hardener] in
+            hardener.hardenCredential(item)
+        }.value
+        credentialActionError = changed ? nil : L10n.tr(
+            "Could not change permissions. Check ownership, links and locks: \(item.path)",
+            "Nie udało się zmienić uprawnień. Sprawdź właściciela, dowiązania i blokady: \(item.path)"
+        )
+        refreshCredentialAudit()
     }
 
     public func hardenAllShellCredentials() async -> Int {

@@ -17,11 +17,21 @@ ThieftBlock is a macOS menu bar app that watches for access to files such as SSH
 - **Strict** tries to end the process without asking. Unsaved work may be lost.
 - **Off** turns monitoring off.
 
-Adding a vault does not change permissions. **Harden Permissions** also applies to nested files and folders, including hidden items not listed. An immutable lock limits changes, not reads.
+## Finding controls and system checks
 
-**Protection** refreshes at startup, when opened or reactivated, after wake, and about every 30 minutes while running. It audits shell and cloud credential paths, command histories and custom vault roots. New paths in enabled vaults are checked for file watcher attachment about every 14 seconds while monitoring, subject to the watcher limit. Scanning never changes permissions automatically.
+The Control Center remembers its window size across launches and opens centered on the active display.
 
-The first persistence scan records a baseline for user and system LaunchAgents, third-party LaunchDaemons, shell profiles, Git configuration and SSH authorized keys. Review changes before marking them reviewed. App signatures are rechecked for installed copies at catalogued paths, including nested code and expected signing identities. These checks do not inventory arbitrary apps or install updates.
+- **Monitoring**: review decisions in **Activity**. Change the mode, run a self-test, manage the decoy and check monitoring status in **Protection**.
+- **Access & Data**: manage **Vaults**, **Rules**, **AI Workspaces** and **Transfer Audit** directly from the sidebar.
+- **System Checks**: open **File Permissions**, **App Signatures** or **Startup Items** to refresh that check. Search permissions and startup items by name or path, or show only insecure files or changed entries. Clear filters before hardening all permissions and clear search before marking all startup changes reviewed.
+
+Sidebar badges show pending decisions in **Activity**, insecure permission entries, failed app identity checks and startup changes awaiting review.
+
+**File Permissions** audits shell and cloud credential paths, command histories and custom vault roots. Adding a vault or scanning never changes permissions automatically. Click **Fix** on a permission warning to review the path and proposed mode. This changes only that item, not the contents of a folder. Owner execute permission is preserved. Warnings about configuration content, ownership or unsafe links cannot be fixed by changing permissions. **Harden Permissions** remains a separate bulk action that also applies to nested custom vault files and folders, including hidden items not listed. An immutable lock limits changes, not reads.
+
+Full checks run at startup, when **Protection** is opened or reactivated, after wake, and about every 30 minutes while running. New paths in enabled vaults are checked for file watcher attachment about every 14 seconds while monitoring, subject to the watcher limit.
+
+The first **Startup Items** scan records a baseline for user and system LaunchAgents, third-party LaunchDaemons, shell profiles, Git configuration and SSH authorized keys. Review changes before marking them reviewed. **App Signatures** checks installed copies at catalogued paths, including nested code and expected signing identities. These checks do not inventory arbitrary apps or install updates.
 
 ## Reviewing an alert
 
@@ -52,7 +62,7 @@ In JSON schema 3, consecutive events with identical details share one `timeline[
 
 ### AI agent workspaces
 
-In **Protection → AI agent workspaces**, add an existing project folder. **Watch Only** records first access in Activity and groups repeated observations from the same session. **Armed** can pause unexpected processes, including ordinary developer tools. Use **Allow Once** or approve a task for the session, 5 minutes, 15 minutes or 1 hour. Resolve pending holds before removing a workspace.
+In **AI Workspaces**, add an existing project folder. **Watch Only** records first access in Activity and groups repeated observations from the same session. **Armed** can pause unexpected processes, including ordinary developer tools. Use **Allow Once** or approve a task for the session, 5 minutes, 15 minutes or 1 hour. Resolve pending holds before removing a workspace.
 
 This is not a sandbox. Protect sensitive project files separately as custom vaults. Agent names are inferred from process context; **Unknown** means that context was insufficient.
 
@@ -64,9 +74,11 @@ A single medium- or high-confidence observation from an identified process targe
 
 Redacted reports include the destination category, approval at observation time, confidence, evidence basis and delivery state (`timeline[].context.transfer` in JSON schema 3). They exclude destination names, paths, volume identifiers and provider metadata.
 
-In **Protection**, approve or revoke a removable drive by filesystem UUID. Approval marks expected destinations in the audit; it never grants access to a vault. Drives without a UUID can still be observed.
+In **Transfer Audit**, approve or revoke a removable drive by filesystem UUID. Approval marks expected destinations in the audit; it never grants access to a vault. Drives without a UUID can still be observed.
 
 ### Activity history
+
+Activity shows the local date and time for every event. A collapsed group shows its latest timestamp. Drag the column header dividers or the edge of the inspector to resize them. Widths are remembered across launches; double-click a divider to restore its default.
 
 In Settings, **Activity Log Retention** can be set to **1 day**, **3 days** (default), **7 days**, or **Forever**. There is no event-count limit. Shortening retention deletes older history; with **Forever**, memory and disk usage can grow over time. History is encrypted locally and restored when the app restarts. The timeline marks app launches and global protection mode changes. **Purge Activity Log**, available in Activity and Settings, removes saved events and markers after confirmation but keeps live pending decisions. After a restart, past holds are shown only as historical records.
 

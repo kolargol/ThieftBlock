@@ -53,6 +53,14 @@ public struct AppIdentityReport: Codable, Identifiable, Equatable, Sendable {
 }
 
 public struct CredentialAuditItem: Codable, Identifiable, Equatable, Sendable {
+    struct PermissionRepair: Codable, Equatable, Sendable {
+        let device: Int32
+        let inode: UInt64
+        let isDirectory: Bool
+        let mode: UInt16
+    }
+
+    var permissionRepair: PermissionRepair?
     var isCustom: Bool { id.hasPrefix("custom:") }
     public var id: String
     public var label: String

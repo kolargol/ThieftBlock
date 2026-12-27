@@ -316,7 +316,7 @@ public struct IncidentInvestigation: Equatable, Sendable {
                 return L10n.tr("Open Rules", "Otwórz Reguły", lang: lang)
             case .vaults:
                 return L10n.tr("Open Vaults", "Otwórz Sejfy", lang: lang)
-            case .accessLog, .settings:
+            case .accessLog, .settings, .workspaces, .permissions, .signatures, .startup, .transfers:
                 return destinationTab.localizedTitle(lang: lang)
             }
         }

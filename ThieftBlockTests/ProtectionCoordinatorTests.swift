@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import XCTest
 @testable import ThieftBlock
@@ -257,8 +258,24 @@ final class ProtectionCoordinatorTests: XCTestCase {
         let before = try await scan()
         XCTAssertEqual(before.map(\.label), ["TestVault"])
         XCTAssertEqual(before.first?.isSecure, true)
-        _ = await coordinator.hardenAllShellCredentials()
+        let initialCount = coordinator.insecureCredentialsCount
+        XCTAssertEqual(chmod(root.path, 0o755), 0)
+        coordinator.selectedTab = .permissions
+        coordinator.refreshSelectedCheck()
+        let changed = try await scan()
+        XCTAssertEqual(changed.first?.isSecure, false)
+        XCTAssertEqual(coordinator.insecureCredentialsCount, initialCount + 1)
+        await coordinator.hardenCredential(try XCTUnwrap(changed.first))
+        let repaired = try await scan()
+        XCTAssertNil(coordinator.credentialActionError)
+        XCTAssertEqual(repaired.first?.isSecure, true)
+        XCTAssertEqual(coordinator.insecureCredentialsCount, initialCount)
         var st = stat()
+        XCTAssertEqual(stat(nested.path, &st), 0)
+        XCTAssertEqual(st.st_mode & 0o777, 0o755)
+        XCTAssertEqual(stat(secret.path, &st), 0)
+        XCTAssertEqual(st.st_mode & 0o777, 0o644)
+        _ = await coordinator.hardenAllShellCredentials()
         XCTAssertEqual(stat(nested.path, &st), 0)
         XCTAssertEqual(st.st_mode & 0o777, 0o700)
         XCTAssertEqual(stat(secret.path, &st), 0)
@@ -267,6 +284,7 @@ final class ProtectionCoordinatorTests: XCTestCase {
         let after = try await scan()
         XCTAssertEqual(after.count, 2)
         XCTAssertTrue(after.allSatisfy(\.isSecure))
+        XCTAssertEqual(coordinator.insecureCredentialsCount, initialCount)
         let file = try XCTUnwrap(after.first { $0.path.hasSuffix("/.secret") })
         XCTAssertEqual(file.posixPermissionsOctal, "0600")
         XCTAssertEqual(stat(outside.path, &st), 0)
@@ -867,6 +885,27 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertEqual(reopened.height, 860)
         XCTAssertEqual(reopened.origin.x, round(visibleScreen.midX - 1360 / 2.0))
         XCTAssertEqual(reopened.origin.y, round(visibleScreen.midY - 860 / 2.0))
+    }
+
+    func testControlCenterRestoresSizeInNewWindowOnCurrentDisplay() throws {
+        let name = "ControlCenterTest-\(UUID().uuidString)"
+        defer { NSWindow.removeFrame(usingName: name) }
+        let screen = try XCTUnwrap(NSScreen.main).visibleFrame
+        func makeWindow() -> NSWindow {
+            NSWindow(contentRect: NSRect(origin: .zero, size: MenuBarController.defaultWindowSize),
+                     styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        }
+        let first = makeWindow()
+        MenuBarController.restoreWindowFrame(first, in: screen, name: name)
+        XCTAssertEqual(first.frameAutosaveName, name)
+        let resized = NSSize(width: 1180, height: 670)
+        first.setFrame(NSRect(origin: screen.origin, size: resized), display: false)
+        first.setFrameAutosaveName("")
+
+        let next = makeWindow()
+        MenuBarController.restoreWindowFrame(next, in: screen, name: name)
+        XCTAssertEqual(next.frame, MenuBarController.centeredWindowFrame(size: resized, in: screen))
+        next.setFrameAutosaveName("")
     }
 
     func testRecentActivityKeepsLatestDistinctOutcomesAndSkipsPendingHolds() {

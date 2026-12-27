@@ -320,6 +320,26 @@ actor ActivityTimeline {
     }
 }
 
+struct ActivityWidths {
+    var timestamp = 78.0
+    var process = 165.0
+    var status = 128.0
+    var inspector = 340.0
+
+    // Keep room for the flexible target, row padding, three handles and the inspector divider.
+    func fitted(to width: Double) -> Self {
+        var result = self
+        var space = width - 110 - 32 - 36 - 14
+        result.inspector = min(max(300, inspector), max(300, space - 70 - 112 - 110))
+        space -= result.inspector
+        result.timestamp = min(max(70, timestamp), max(70, space - 112 - 110))
+        space -= result.timestamp
+        result.status = min(max(110, status), max(110, space - 112))
+        result.process = min(max(112, process), max(112, space - result.status))
+        return result
+    }
+}
+
 public struct LiveAccessLogView: View {
     @ObservedObject var coordinator: ProtectionCoordinator
     @ObservedObject private var l10n = LocalizationManager.shared
@@ -330,6 +350,12 @@ public struct LiveAccessLogView: View {
     @State private var expandedIncidentIDs: Set<String> = []
     @AppStorage("activity.groupAllowedFolders") private var groupAllowedFolders = true
     @AppStorage("activity.correlateIncidents") private var correlateIncidents = true
+    @AppStorage("activity.timestampWidth") private var timestampWidth = ActivityWidths().timestamp
+    @AppStorage("activity.processWidth") private var processWidth = ActivityWidths().process
+    @AppStorage("activity.statusWidth") private var statusWidth = ActivityWidths().status
+    @AppStorage("activity.inspectorWidth") private var inspectorWidth = ActivityWidths().inspector
+    @State private var panelWidth = 860.0
+    @GestureState private var resizing: ActivityWidths?
     @State private var copiedFeedbackLabel: String?
     @State private var investigatedIncident: BehavioralIncident?
     @State private var timeline = ActivityTimeline()
@@ -340,6 +366,61 @@ public struct LiveAccessLogView: View {
 
     public init(coordinator: ProtectionCoordinator) {
         self.coordinator = coordinator
+    }
+
+    private var fittedWidths: ActivityWidths {
+        ActivityWidths(timestamp: timestampWidth, process: processWidth, status: statusWidth, inspector: inspectorWidth)
+            .fitted(to: panelWidth)
+    }
+
+    private var widths: ActivityWidths { resizing ?? fittedWidths }
+
+    private func resizeHandle(_ key: WritableKeyPath<ActivityWidths, Double>, saved: Binding<Double>,
+                              title: String, fromRight: Bool = false) -> some View {
+        let initial = fittedWidths
+        func adjusted(_ delta: Double) -> ActivityWidths {
+            var next = initial
+            next[keyPath: key] += fromRight ? -delta : delta
+            return next.fitted(to: panelWidth)
+        }
+        return Rectangle()
+            .fill(Color.secondary.opacity(0.45))
+            .frame(width: 1)
+            .frame(width: key == \.inspector ? 14 : 12)
+            .contentShape(Rectangle())
+            .onHover { inside in
+                if inside { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() }
+            }
+            .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                .updating($resizing) { value, state, _ in state = adjusted(value.translation.width) }
+                .onEnded { value in saved.wrappedValue = adjusted(value.translation.width)[keyPath: key] })
+            .onTapGesture(count: 2) { saved.wrappedValue = ActivityWidths()[keyPath: key] }
+            .help(L10n.tr("Drag to resize. Double-click to reset.", "Przeciągnij, aby zmienić szerokość. Kliknij dwukrotnie, aby przywrócić.", lang: l10n.activeLanguage))
+            .accessibilityLabel(title)
+            .accessibilityAdjustableAction { direction in
+                let delta = direction == .increment ? 10.0 : -10.0
+                saved.wrappedValue = adjusted(fromRight ? -delta : delta)[keyPath: key]
+            }
+    }
+
+    private func columnHeader(_ lang: ResolvedLanguage) -> some View {
+        let date = L10n.tr("Date / time", "Data i czas", lang: lang)
+        let process = L10n.tr("Process", "Proces", lang: lang)
+        let status = L10n.tr("Status", "Stan", lang: lang)
+        return HStack(spacing: 0) {
+            Text(date).frame(width: widths.timestamp, alignment: .leading)
+            resizeHandle(\.timestamp, saved: $timestampWidth, title: date)
+            Text(process).frame(width: widths.process, alignment: .leading)
+            resizeHandle(\.process, saved: $processWidth, title: process)
+            Text(L10n.tr("Target", "Cel", lang: lang)).frame(maxWidth: .infinity, alignment: .leading)
+            resizeHandle(\.status, saved: $statusWidth, title: status, fromRight: true)
+            Text(status).frame(width: widths.status, alignment: .trailing)
+        }
+        .font(.caption.weight(.semibold))
+        .foregroundStyle(.secondary)
+        .frame(height: 22)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 6)
     }
 
     private func updateRows() {
@@ -484,12 +565,14 @@ public struct LiveAccessLogView: View {
             }
 
             // Split Main Feed + Forensic Detail Drawer
-            HStack(spacing: 14) {
+            HStack(spacing: 0) {
                 // Left: Live Feed Panel (.aw-panel--log)
                 ScrollViewReader { scrollProxy in
-                    ZStack {
+                    VStack(spacing: 0) {
+                        columnHeader(lang)
+                        Divider()
                         if page.query == nil {
-                            ProgressView()
+                            ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
                         } else if rows.isEmpty {
                             emptyFeedPlaceholder
                         } else {
@@ -550,13 +633,16 @@ public struct LiveAccessLogView: View {
 
                 // Right: Forensic Event Inspector
                 if let inspected {
+                    resizeHandle(\.inspector, saved: $inspectorWidth,
+                                 title: L10n.tr("Inspector", "Inspektor", lang: lang), fromRight: true)
                     forensicInspector(for: inspected, incident: inspectedIncident)
                         .id("\(inspected.id.uuidString)-\(inspectedIncident?.id ?? "single")")
-                        .frame(width: 340)
+                        .frame(width: widths.inspector)
                         .frame(maxHeight: .infinity)
                         .tbGlassCard(cornerRadius: 14)
                 }
             }
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { panelWidth = $0 }
         }
         .padding(24)
         .sheet(item: $investigatedIncident) { snapshot in
@@ -571,9 +657,6 @@ public struct LiveAccessLogView: View {
                     },
                     onNavigateTab: { destination in
                         investigatedIncident = nil
-                        if destination == .hardening {
-                            coordinator.refreshSecurityPosture()
-                        }
                         coordinator.selectedTab = destination
                     },
                     onClose: {
@@ -786,10 +869,7 @@ public struct LiveAccessLogView: View {
         )
 
         return HStack(spacing: 12) {
-            Text(Self.clockString(incident.latestTimestamp))
-                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                .foregroundStyle(TBTheme.textMuted)
-                .frame(width: 64, alignment: .leading)
+            timestampCell(incident.latestTimestamp)
 
             HStack(spacing: 8) {
                 Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
@@ -813,7 +893,7 @@ public struct LiveAccessLogView: View {
                         .lineLimit(1)
                 }
             }
-            .frame(width: 165, alignment: .leading)
+            .frame(width: widths.process, alignment: .leading)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(incident.targetHeadline(lang: lang))
@@ -826,27 +906,15 @@ public struct LiveAccessLogView: View {
                     .foregroundStyle(TBTheme.textSecondary)
                     .lineLimit(1)
                     .truncationMode(.tail)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            HStack(spacing: 4) {
-                Image(systemName: "square.stack.3d.up.fill")
-                    .font(.system(size: 9.5))
-                Text(matches.count == incident.events.count
-                     ? L10n.tr(incident.events.count == 1 ? "1 event" : "\(incident.events.count) events", "\(incident.events.count) zdarz.", lang: lang)
-                     : L10n.tr("\(matches.count) of \(incident.events.count)", "\(matches.count) z \(incident.events.count)", lang: lang))
-                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                Label(matches.count == incident.events.count
+                      ? L10n.tr(incident.events.count == 1 ? "1 event" : "\(incident.events.count) events", "\(incident.events.count) zdarz.", lang: lang)
+                      : L10n.tr("\(matches.count) of \(incident.events.count)", "\(matches.count) z \(incident.events.count)", lang: lang),
+                      systemImage: "square.stack.3d.up.fill")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
-            .fixedSize(horizontal: true, vertical: false)
-            .layoutPriority(1)
-            .foregroundStyle(TBTheme.textSecondary)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background(Color.secondary.opacity(0.08), in: Capsule())
-            .overlay(
-                Capsule().strokeBorder(TBTheme.glassBorder, lineWidth: 1)
-            )
+            .frame(maxWidth: .infinity, alignment: .leading)
 
             VStack(alignment: .trailing, spacing: 3) {
                 ProtectionStatusBadge(title: incident.severity.badgeText(lang: lang), tint: tint)
@@ -855,9 +923,10 @@ public struct LiveAccessLogView: View {
                 }
                 if resolution != .open || incident.severity >= .elevated {
                     ProtectionStatusBadge(title: resolution.badgeText(lang: lang),
-                                          tint: resolution.isResolved ? TBTheme.good : TBTheme.textSecondary)
+                                          tint: resolution.isResolved ? TBTheme.good : TBTheme.textSecondary, wraps: true)
                 }
             }
+            .frame(width: widths.status, alignment: .trailing)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
@@ -949,11 +1018,8 @@ public struct LiveAccessLogView: View {
 
     private func incidentChildRow(_ event: AccessEvent, isLast: Bool) -> some View {
         let lang = l10n.activeLanguage
-        return HStack(spacing: 10) {
-            Text(Self.clockString(event.timestamp))
-                .font(.system(size: 10.5, design: .monospaced))
-                .foregroundStyle(TBTheme.textMuted)
-                .frame(width: 64, alignment: .leading)
+        return HStack(spacing: 12) {
+            timestampCell(event.timestamp)
 
             HStack(spacing: 6) {
                 Rectangle()
@@ -975,7 +1041,7 @@ public struct LiveAccessLogView: View {
                     .foregroundStyle(TBTheme.textMuted)
                     .lineLimit(1)
             }
-            .frame(width: 165, alignment: .leading)
+            .frame(width: widths.process, alignment: .leading)
 
             VStack(alignment: .leading, spacing: 1) {
                 Text(event.localizedTargetSummary(lang: lang))
@@ -990,8 +1056,8 @@ public struct LiveAccessLogView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            VerdictChip(verdict: event.verdict, intervention: event.intervention)
-                .layoutPriority(1)
+            VerdictChip(verdict: event.verdict, intervention: event.intervention, wraps: true)
+                .frame(width: widths.status, alignment: .trailing)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 6)
@@ -1005,11 +1071,7 @@ public struct LiveAccessLogView: View {
         return VStack(alignment: .leading, spacing: 0) {
             // Folder Header Row
             HStack(spacing: 12) {
-                // Timestamp (`HH:mm:ss` of most recent access)
-                Text(Self.clockString(group.latestTimestamp))
-                    .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                    .foregroundStyle(TBTheme.textMuted)
-                    .frame(width: 64, alignment: .leading)
+                timestampCell(group.latestTimestamp)
 
                 // Disclosure Chevron + Folder Icon + App Name
                 HStack(spacing: 8) {
@@ -1032,7 +1094,7 @@ public struct LiveAccessLogView: View {
                             .lineLimit(1)
                     }
                 }
-                .frame(width: 165, alignment: .leading)
+                .frame(width: widths.process, alignment: .leading)
 
                 // Folder Target Summary + File Preview
                 VStack(alignment: .leading, spacing: 2) {
@@ -1050,26 +1112,15 @@ public struct LiveAccessLogView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-                // Folder Count Badge
-                HStack(spacing: 4) {
-                    Image(systemName: "doc.on.doc.fill")
-                        .font(.system(size: 9.5))
-                    Text(L10n.tr("\(group.events.count) items", "\(group.events.count) poz.", lang: l10n.activeLanguage))
-                        .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                VStack(alignment: .trailing, spacing: 2) {
+                    VerdictChip(verdict: .allowed)
+                    Label(L10n.tr("\(group.events.count) items", "\(group.events.count) poz.", lang: l10n.activeLanguage),
+                          systemImage: "doc.on.doc.fill")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
-                .fixedSize(horizontal: true, vertical: false)
-                .layoutPriority(1)
-                .foregroundStyle(TBTheme.textSecondary)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(Color.secondary.opacity(0.08), in: Capsule())
-                .overlay(
-                    Capsule().strokeBorder(TBTheme.glassBorder, lineWidth: 1)
-                )
-
-                VerdictChip(verdict: .allowed)
-                    .layoutPriority(1)
+                .frame(width: widths.status, alignment: .trailing)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
@@ -1090,11 +1141,8 @@ public struct LiveAccessLogView: View {
     }
 
     private func folderChildRow(_ event: AccessEvent, isLast: Bool) -> some View {
-        HStack(spacing: 10) {
-            Text(Self.clockString(event.timestamp))
-                .font(.system(size: 10.5, design: .monospaced))
-                .foregroundStyle(TBTheme.textMuted)
-                .frame(width: 64, alignment: .leading)
+        HStack(spacing: 12) {
+            timestampCell(event.timestamp)
 
             // Tree branch indicator
             HStack(spacing: 6) {
@@ -1117,7 +1165,7 @@ public struct LiveAccessLogView: View {
                     .foregroundStyle(TBTheme.textMuted)
                     .lineLimit(1)
             }
-            .frame(width: 165, alignment: .leading)
+            .frame(width: widths.process, alignment: .leading)
 
             HStack(spacing: 5) {
                 Image(systemName: "doc.text.fill")
@@ -1129,12 +1177,13 @@ public struct LiveAccessLogView: View {
                     .lineLimit(1)
             }
 
-            Spacer(minLength: 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
 
             Text(event.evidenceLabel(l10n.activeLanguage))
                 .font(.system(size: 10, design: .monospaced))
                 .foregroundStyle(event.isRoutineInitialObservation ? TBTheme.accent : TBTheme.textMuted)
-                .lineLimit(1)
+                .lineLimit(2)
+                .frame(width: widths.status, alignment: .trailing)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 6)
@@ -1142,11 +1191,7 @@ public struct LiveAccessLogView: View {
 
     private func logRow(_ event: AccessEvent) -> some View {
         HStack(spacing: 12) {
-            // Timestamp (`HH:mm:ss`)
-            Text(Self.clockString(event.timestamp))
-                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                .foregroundStyle(TBTheme.textMuted)
-                .frame(width: 64, alignment: .leading)
+            timestampCell(event.timestamp)
 
             // Actor Icon + Chain
             HStack(spacing: 8) {
@@ -1165,7 +1210,7 @@ public struct LiveAccessLogView: View {
                         .lineLimit(1)
                 }
             }
-            .frame(width: 165, alignment: .leading)
+            .frame(width: widths.process, alignment: .leading)
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
@@ -1203,8 +1248,8 @@ public struct LiveAccessLogView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            VerdictChip(verdict: event.verdict, intervention: event.intervention)
-                .layoutPriority(1)
+            VerdictChip(verdict: event.verdict, intervention: event.intervention, wraps: true)
+                .frame(width: widths.status, alignment: .trailing)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
@@ -1274,6 +1319,11 @@ public struct LiveAccessLogView: View {
                     .truncationMode(.tail)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+
+                Text(event.timestamp.formatted(date: .long, time: .standard))
+                    .font(.callout.monospacedDigit())
+                    .foregroundStyle(.secondary)
                     .textSelection(.enabled)
 
                 Text(event.reason)
@@ -1732,7 +1782,23 @@ public struct LiveAccessLogView: View {
         return f
     }()
 
-    private static func clockString(_ date: Date) -> String {
-        clockFormatter.string(from: date)
+    private static let dayFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = .autoupdatingCurrent
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter
+    }()
+
+    private func timestampCell(_ date: Date) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(Self.dayFormatter.string(from: date))
+                .font(.system(size: 10.5, design: .monospaced))
+            Text(Self.clockFormatter.string(from: date))
+                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+        }
+        .foregroundStyle(TBTheme.textSecondary)
+        .frame(width: widths.timestamp, alignment: .leading)
+        .accessibilityElement(children: .combine)
     }
 }

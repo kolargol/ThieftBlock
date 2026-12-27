@@ -166,7 +166,10 @@ public final class MenuBarController: NSObject {
         let lang = L10n.current
         let menu = NSMenu()
 
+        var previousGroup: ControlCenterTab.Group?
         for tab in ControlCenterTab.allCases {
+            if let previousGroup, previousGroup != tab.group { menu.addItem(.separator()) }
+            previousGroup = tab.group
             let item = NSMenuItem(title: tab.localizedTitle(lang: lang), action: #selector(openSection(_:)),
                                   keyEquivalent: tab == .settings ? "," : "")
             item.target = self
@@ -208,6 +211,15 @@ public final class MenuBarController: NSObject {
         let originX = round(visibleFrame.midX - clampedW / 2.0)
         let originY = round(visibleFrame.midY - clampedH / 2.0)
         return NSRect(x: originX, y: originY, width: clampedW, height: clampedH)
+    }
+
+    static func restoreWindowFrame(_ window: NSWindow, in visibleFrame: NSRect, name: NSWindow.FrameAutosaveName) {
+        // Restore the size, but keep opening on the user's current display and Space.
+        if !window.setFrameAutosaveName(name) {
+            NSLog("Could not enable Control Center window frame autosave")
+        }
+        let size = window.setFrameUsingName(name) ? window.frame.size : defaultWindowSize
+        window.setFrame(centeredWindowFrame(size: size, in: visibleFrame), display: false)
     }
 
     private static func currentActiveVisibleFrame() -> NSRect {
@@ -253,10 +265,8 @@ public final class MenuBarController: NSObject {
         // messages can ever push NSHostingView wider than the user's window frame.
         hosting.sizingOptions = []
 
-        let initialFrame = Self.centeredWindowFrame(size: Self.defaultWindowSize, in: visibleFrame)
-
         let window = NSWindow(
-            contentRect: initialFrame,
+            contentRect: NSRect(origin: .zero, size: Self.defaultWindowSize),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
@@ -270,8 +280,7 @@ public final class MenuBarController: NSObject {
         window.contentMinSize = Self.minimumWindowSize
         window.contentViewController = hosting
         window.isReleasedWhenClosed = false
-        // Apply centered frame AFTER setting contentViewController (which otherwise resets frame origin to 0,0)
-        window.setFrame(initialFrame, display: true)
+        Self.restoreWindowFrame(window, in: visibleFrame, name: "ThieftBlock.ControlCenter")
 
         self.controlCenterWindow = window
         NSApp.activate(ignoringOtherApps: true)
