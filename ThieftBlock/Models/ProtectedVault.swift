@@ -6,6 +6,7 @@ public enum VaultCategory: String, Codable, CaseIterable, Identifiable, Sendable
     case shellCredential = "Shell & Cloud Secrets"
     case canaryTrap = "Canary Tripwires"
     case custom = "Custom Secrets"
+    case agentWorkspace = "Agent Workspaces"
 
     public var id: String { rawValue }
 
@@ -16,6 +17,7 @@ public enum VaultCategory: String, Codable, CaseIterable, Identifiable, Sendable
         case .shellCredential: return "terminal.fill"
         case .canaryTrap: return "sensor.tag.radiowaves.forward.fill"
         case .custom: return "lock.doc.fill"
+        case .agentWorkspace: return "folder.badge.gearshape"
         }
     }
 
@@ -27,6 +29,7 @@ public enum VaultCategory: String, Codable, CaseIterable, Identifiable, Sendable
         case .shellCredential: return "Sekrety powłoki i chmury"
         case .canaryTrap: return "Pułapki Canary"
         case .custom: return "Własne sekrety"
+        case .agentWorkspace: return "Obszary robocze agentów"
         }
     }
 }
@@ -116,6 +119,10 @@ public struct ProtectedVault: Codable, Identifiable, Equatable, Sendable {
     public var mode: VaultProtectionMode
     /// Keychain service labels associated with this vault (e.g., "Chrome Safe Storage").
     public var keychainServiceLabels: [String]
+
+    public var isAgentWorkspace: Bool {
+        category == .agentWorkspace
+    }
 
     var isOwnerlessCustomVault: Bool {
         category == .custom && ownerMatcher.allowedExecutableNames.isEmpty

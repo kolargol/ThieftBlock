@@ -2,21 +2,27 @@ import Foundation
 
 // Both formats consume this projection. Never encode an AccessEvent or a local display string.
 struct IncidentReportExporter {
-    struct TimelineEntry: Codable {
+    struct Occurrence: Codable {
         let timestamp: Date
         let pid: Int32
+    }
+
+    struct Context: Codable, Equatable {
         let systemTool: String?
         let ancestorPIDs: [Int32]
         let vault: String
-        let category: VaultCategory
         let evidence: IncidentInvestigation.TimelineStep.EvidenceCategory
         let outcome: String
-        let pending: Bool
-        let suspensionConfirmed: Bool
-        let unresolved: Bool
+        let pending: Bool?
+        let suspensionConfirmed: Bool?
         let signatureValid: Bool
         let teamID: String?
         let cdHash: String?
+    }
+
+    struct TimelineEntry: Codable {
+        let context: Context
+        var events: [Occurrence]
     }
 
     struct Report: Codable {
@@ -24,14 +30,10 @@ struct IncidentReportExporter {
         let generatedAt: Date
         let severity: String
         let resolutionStatus: String
-        let resolutionLabel: String
         let resolvedAt: Date?
-        let exposedVaultIDs: [String]
-        let exposure: String
-        let explanation: String
-        let signals: [String]
-        let outcomes: IncidentInvestigation.InterventionBreakdown
-        let recommendations: [String]
+        let evidenceNote: String
+        let signals: [String]?
+        let recommendations: [String]?
         let timeline: [TimelineEntry]
     }
 
@@ -42,15 +44,24 @@ struct IncidentReportExporter {
     ]
     let report: Report
     let lang: ResolvedLanguage
+    private let status: IncidentResolutionStatus
 
     init(_ investigation: IncidentInvestigation, lang: ResolvedLanguage, generatedAt: Date = Date()) {
         self.lang = lang
+        status = investigation.resolutionStatus
         let incident = investigation.incident
         var aliases: [String: String] = [:]
         for (i, vault) in investigation.affectedVaults.enumerated() {
-            aliases[vault.id] = Self.builtIns.contains(vault.id) ? vault.id : "custom-\(i + 1)"
+            if vault.isDecoy {
+                aliases[vault.id] = "decoy-\(i + 1)"
+            } else if vault.vaultCategory == .agentWorkspace {
+                aliases[vault.id] = "workspace-\(i + 1)"
+            } else {
+                aliases[vault.id] = Self.builtIns.contains(vault.id) ? vault.id : "custom-\(i + 1)"
+            }
         }
-        let timeline = investigation.timelineSteps.map { step in
+        var timeline: [TimelineEntry] = []
+        for step in investigation.timelineSteps {
             let event = step.event
             let signature = event.actor.codeSignature
             let team = signature.teamID.flatMap { value in
@@ -61,23 +72,40 @@ struct IncidentReportExporter {
             }
             let tool = signature.isValid && signature.isApplePlatformBinary && Self.systemTools.contains(event.actor.executablePath)
                 ? ProcessInspector.fastLastPathComponent(event.actor.executablePath) : nil
-            return TimelineEntry(
-                timestamp: event.timestamp, pid: event.actor.pid, systemTool: tool, ancestorPIDs: event.actor.ancestry.map(\.pid),
-                vault: aliases[event.vaultID] ?? "custom", category: event.vaultCategory,
-                evidence: step.evidenceCategory, outcome: step.outcomeExplanation(lang: lang),
-                pending: event.isProcessCurrentlyHeld, suspensionConfirmed: event.suspensionConfirmed,
-                unresolved: step.hasUnresolvedReadExposure, signatureValid: signature.isValid,
+            let context = Context(
+                systemTool: tool, ancestorPIDs: event.actor.ancestry.map(\.pid),
+                vault: aliases[event.vaultID] ?? "custom",
+                evidence: step.evidenceCategory, outcome: event.intervention == .suspended
+                    ? InterventionOutcome.stopSent.label(lang) : event.intervention?.label(lang) ?? event.statusLabel(lang),
+                pending: event.isProcessCurrentlyHeld ? true : nil,
+                suspensionConfirmed: event.suspensionRequested ? event.suspensionConfirmed : nil,
+                signatureValid: signature.isValid,
                 teamID: signature.hasVerifiedDeveloperTeam ? team : nil, cdHash: hash
             )
+            let occurrence = Occurrence(timestamp: event.timestamp, pid: event.actor.pid)
+            // Only adjacent events can share context without losing chronological order.
+            if let last = timeline.indices.last, timeline[last].context == context {
+                timeline[last].events.append(occurrence)
+            } else {
+                timeline.append(TimelineEntry(context: context, events: [occurrence]))
+            }
         }
+        let signals = incident.signals.compactMap { signal -> String? in
+            switch signal.kind {
+            case .correlationBasis, .singleVaultRepeat, .distinctVaults, .evidenceBreakdown: return nil
+            default: return signal.kind.rawValue
+            }
+        }
+        let recommendations = investigation.recoverySteps.filter {
+            !investigation.resolutionStatus.isResolved || $0.kind == .decidePendingHolds
+        }.map { $0.title(lang: lang) }
+        let note = [incident.evidenceNote(lang: lang), investigation.exposure.explanation(lang: lang)]
+            .filter { !$0.isEmpty }.joined(separator: " ")
         report = Report(
-            schemaVersion: 2, generatedAt: generatedAt, severity: incident.severity.detailTitle(lang: lang),
-            resolutionStatus: investigation.resolutionStatus.rawKind, resolutionLabel: investigation.resolutionStatus.badgeText(lang: lang),
-            resolvedAt: investigation.resolutionStatus.isResolved ? investigation.resolutionStatus.resolvedAt : nil,
-            exposedVaultIDs: investigation.exposure.exposedVaultIDs.compactMap { aliases[$0] },
-            exposure: investigation.exposure.headline(lang: lang), explanation: investigation.exposure.explanation(lang: lang),
-            signals: incident.signals.map { $0.kind.rawValue }, outcomes: investigation.interventionBreakdown,
-            recommendations: investigation.recoverySteps.map { $0.title(lang: lang) }, timeline: timeline
+            schemaVersion: 3, generatedAt: generatedAt, severity: incident.severity.detailTitle(lang: lang),
+            resolutionStatus: status.rawKind, resolvedAt: status.isResolved ? status.resolvedAt : nil,
+            evidenceNote: note, signals: signals.isEmpty ? nil : signals,
+            recommendations: recommendations.isEmpty ? nil : recommendations, timeline: timeline
         )
     }
 
@@ -93,15 +121,17 @@ struct IncidentReportExporter {
         iso.formatOptions.insert(.withFractionalSeconds)
         var lines = [
             L10n.tr("ThieftBlock — Redacted investigation", "ThieftBlock — Zredagowany raport", lang: lang),
-            "\(iso.string(from: report.generatedAt)) · \(report.severity) · \(report.resolutionLabel)",
-            report.exposure, report.explanation, report.exposedVaultIDs.joined(separator: ", "),
-            "", L10n.tr("Recommended actions", "Zalecane działania", lang: lang)
+            "\(iso.string(from: report.generatedAt)) · \(report.severity) · \(status.badgeText(lang: lang))",
+            report.evidenceNote
         ]
-        lines += report.recommendations.map { "• \($0)" }
+        if let recommendations = report.recommendations {
+            lines += ["", L10n.tr("Recommended actions", "Zalecane działania", lang: lang)]
+            lines += recommendations.map { "• \($0)" }
+        }
         lines += ["", L10n.tr("Timeline", "Oś czasu", lang: lang)]
-        for entry in report.timeline {
-            let chain = (entry.ancestorPIDs + [entry.pid]).map(String.init).joined(separator: " → ")
-            let tool = entry.systemTool.map { " (\($0))" } ?? ""
+        for group in report.timeline {
+            let entry = group.context
+            let tool = entry.systemTool.map { " · \($0)" } ?? ""
             let evidence: String
             switch entry.evidence {
             case .commandIntent: evidence = L10n.tr("Command intent", "Zamiar polecenia", lang: lang)
@@ -109,9 +139,22 @@ struct IncidentReportExporter {
             case .socketObserved: evidence = L10n.tr("Socket observed", "Wykryto gniazdo", lang: lang)
             case .otherObservation: evidence = L10n.tr("Observation", "Obserwacja", lang: lang)
             }
-            lines.append("\(iso.string(from: entry.timestamp)) · PID \(chain)\(tool) · \(entry.vault) · \(evidence) · \(entry.outcome)")
+            var facts = [entry.vault + tool, evidence]
+            if let confirmed = entry.suspensionConfirmed {
+                facts.append(confirmed ? L10n.tr("Suspension confirmed", "Potwierdzono wstrzymanie", lang: lang)
+                                       : L10n.tr("Suspension unconfirmed", "Nie potwierdzono wstrzymania", lang: lang))
+            }
+            facts.append(entry.outcome)
+            if entry.pending == true { facts.append(L10n.tr("Pending", "Oczekuje", lang: lang)) }
+            lines.append(facts.joined(separator: " · "))
+            if !entry.ancestorPIDs.isEmpty {
+                lines.append("  \(L10n.tr("Ancestors", "Przodkowie", lang: lang)): \(entry.ancestorPIDs.map(String.init).joined(separator: " → "))")
+            }
             if let team = entry.teamID { lines.append("  Team ID: \(team)") }
             if let hash = entry.cdHash { lines.append("  CDHash: \(hash)") }
+            for event in group.events {
+                lines.append("  \(iso.string(from: event.timestamp)) · PID \(event.pid)")
+            }
         }
         return lines.joined(separator: "\n")
     }

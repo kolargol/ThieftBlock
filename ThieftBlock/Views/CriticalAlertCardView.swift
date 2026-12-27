@@ -135,8 +135,9 @@ public struct CriticalAlertCardView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
 
-                // Facts Table (TOUCHED / TYPE / SIGNING)
+                // Facts Table (TOUCHED / AGENT / EVIDENCE / SIGNING)
                 let localizedVault = event.localizedVaultDisplayName(lang: lang)
+                let attribution = event.agentAttribution
                 VStack(spacing: 0) {
                     Divider().overlay(TBTheme.hairline)
                     factRow(
@@ -144,6 +145,22 @@ public struct CriticalAlertCardView: View {
                         icon: event.vaultCategory.symbolName,
                         value: "\(localizedVault) · \(ProcessInspector.fastLastPathComponent(event.touchedPath))"
                     )
+                    if event.vaultCategory == .agentWorkspace || attribution.hasRoleSeparationContext {
+                        Divider().overlay(TBTheme.hairline)
+                        factRow(
+                            label: L10n.tr("AGENT", "AGENT", lang: lang),
+                            icon: "sparkles.rectangle.stack",
+                            value: attribution.agentState.displaySummary(lang: lang)
+                        )
+                        if let host = attribution.pluginHost {
+                            Divider().overlay(TBTheme.hairline)
+                            factRow(
+                                label: L10n.tr("HOST", "HOST", lang: lang),
+                                icon: "puzzlepiece.extension",
+                                value: host.summaryLabel(lang: lang)
+                            )
+                        }
+                    }
                     Divider().overlay(TBTheme.hairline)
                     factRow(
                         label: L10n.tr("EVIDENCE", "OBSERWACJA", lang: lang),
@@ -165,8 +182,11 @@ public struct CriticalAlertCardView: View {
 
             // Action Buttons Row (matches antitheft.pro macOS Held Controls: ALLOW ▾ / DENY ▾ / DETAILS)
             let localizedVault = event.localizedVaultDisplayName(lang: lang)
+            let attribution = event.agentAttribution
+            let isWorkspace = (event.vaultCategory == .agentWorkspace)
+            let canTimedWorkspaceGrant = event.supportsWorkspaceTask(attribution)
             let lookup = event.actor.isKeychainPasswordLookup
-            let repeatAllowed = !lookup || event.actor.keychainCaller != nil
+            let repeatAllowed = isWorkspace ? canTimedWorkspaceGrant : (!lookup || event.actor.keychainCaller != nil)
             let scope = lookup ? L10n.tr("same caller & lookup", "ten sam proces i zapytanie", lang: lang) : localizedVault
             HStack(spacing: 8) {
                 Menu {
@@ -179,34 +199,66 @@ public struct CriticalAlertCardView: View {
                             onAllow(.once, false)
                         }
                     }
-                    if let caller = event.actor.keychainCaller, event.detectionLayer == "CLI Guard" {
-                        Button(L10n.tr("Allow for This Session (until \(caller.name) exits)",
-                                       "Zezwól na tę sesję (do zakończenia procesu \(caller.name))", lang: lang)) {
-                            onAllow(.session, false)
+                    if isWorkspace {
+                        if canTimedWorkspaceGrant {
+                            Button(L10n.tr("Allow Task for This Session (\(localizedVault))",
+                                           "Zezwól na zadanie w tej sesji (\(localizedVault))", lang: lang)) {
+                                onAllow(.session, false)
+                            }
+                            Button(L10n.tr("Allow Task for 5 Minutes (\(localizedVault))",
+                                           "Zezwól na zadanie na 5 minut (\(localizedVault))", lang: lang)) {
+                                onAllow(.fiveMinutes, false)
+                            }
+                            Button(L10n.tr("Allow Task for 15 Minutes (\(localizedVault))",
+                                           "Zezwól na zadanie na 15 minut (\(localizedVault))", lang: lang)) {
+                                onAllow(.fifteenMinutes, false)
+                            }
+                            Button(L10n.tr("Allow Task for 1 Hour (\(localizedVault))",
+                                           "Zezwól na zadanie na 1 godzinę (\(localizedVault))", lang: lang)) {
+                                onAllow(.oneHour, false)
+                            }
                         }
-                    }
-                    if repeatAllowed {
-                        Button(L10n.tr("Allow for 5 Minutes (\(scope))", "Zezwól na 5 minut (\(scope))", lang: lang)) {
-                            onAllow(.fiveMinutes, false)
+                        Divider()
+                        if event.threatKind == .symlinkOrAliasBypass {
+                            Text(L10n.tr("Workspace link escapes boundary: task grant unavailable",
+                                         "Dowiązanie wychodzi poza obszar: zgoda niedostępna", lang: lang))
+                        } else if attribution.hasAmbiguousAncestry {
+                            Text(L10n.tr("Ambiguous ancestry: repeat task grant unavailable",
+                                         "Niejednoznaczne pochodzenie: brak zgody czasowej", lang: lang))
+                        } else {
+                            Text(L10n.tr("Workspace grants are temporary and scoped to \(localizedVault)",
+                                         "Zgody obszaru są tymczasowe i ograniczone do \(localizedVault)", lang: lang))
                         }
-                        Button(L10n.tr("Allow for 1 Hour (\(scope))", "Zezwól na 1 godzinę (\(scope))", lang: lang)) {
-                            onAllow(.oneHour, false)
-                        }
-                    }
-                    Divider()
-                    if lookup {
-                        Text(repeatAllowed
-                             ? L10n.tr("A restarted caller needs new approval", "Po restarcie procesu wymagana jest nowa zgoda", lang: lang)
-                             : L10n.tr("Caller unknown: repeat approval unavailable", "Nieznany proces: brak zgody na kolejne próby", lang: lang))
-                    } else if event.actor.isScriptRunner {
-                        Text(L10n.tr("Always Trust unavailable: it would cover every script",
-                                     "Stałe zaufanie niedostępne: objęłoby wszystkie skrypty", lang: lang))
                     } else {
-                        Button(L10n.tr("Always Trust \(event.actor.processName) for \(localizedVault)", "Zawsze ufaj \(event.actor.processName) dla \(localizedVault)", lang: lang)) {
-                            onAllow(.forever, false)
+                        if let caller = event.actor.keychainCaller, event.detectionLayer == "CLI Guard" {
+                            Button(L10n.tr("Allow for This Session (until \(caller.name) exits)",
+                                           "Zezwól na tę sesję (do zakończenia procesu \(caller.name))", lang: lang)) {
+                                onAllow(.session, false)
+                            }
                         }
-                        Button(L10n.tr("Always Trust \(event.actor.processName) for All Vaults", "Zawsze ufaj \(event.actor.processName) dla wszystkich sejfów", lang: lang)) {
-                            onAllow(.forever, true)
+                        if repeatAllowed {
+                            Button(L10n.tr("Allow for 5 Minutes (\(scope))", "Zezwól na 5 minut (\(scope))", lang: lang)) {
+                                onAllow(.fiveMinutes, false)
+                            }
+                            Button(L10n.tr("Allow for 1 Hour (\(scope))", "Zezwól na 1 godzinę (\(scope))", lang: lang)) {
+                                onAllow(.oneHour, false)
+                            }
+                        }
+                        Divider()
+                        if lookup {
+                            Text(repeatAllowed
+                                 ? L10n.tr("A restarted caller needs new approval", "Po restarcie procesu wymagana jest nowa zgoda", lang: lang)
+                                 : L10n.tr("Caller unknown: repeat approval unavailable", "Nieznany proces: brak zgody na kolejne próby", lang: lang))
+                        } else if event.actor.isScriptRunner {
+                            Text(L10n.tr("Always Trust unavailable: it would cover every script",
+                                         "Stałe zaufanie niedostępne: objęłoby wszystkie skrypty", lang: lang))
+                        } else {
+                            Button(L10n.tr("Always Trust \(event.actor.processName) for \(localizedVault)", "Zawsze ufaj \(event.actor.processName) dla \(localizedVault)", lang: lang)) {
+                                onAllow(.forever, false)
+                            }
+                            Button(L10n.tr("Always Trust \(event.actor.processName) for All Vaults", "Zawsze ufaj \(event.actor.processName) dla wszystkich sejfów", lang: lang)) {
+                                onAllow(.forever, true)
+                            }
                         }
                     }
                 } label: {

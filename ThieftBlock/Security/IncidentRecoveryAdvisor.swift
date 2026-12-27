@@ -127,6 +127,7 @@ enum IncidentRecoveryAdvisor {
 
         let otherVaults = exposedVaults.filter {
             $0.vaultCategory != .browser
+                && $0.vaultCategory != .agentWorkspace
                 && !cloudTokenIDs.contains($0.vaultID)
                 && $0.vaultID != "shell.ssh"
                 && !messagingIDs.contains($0.vaultID)

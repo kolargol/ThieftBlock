@@ -215,7 +215,7 @@ final class IncidentResponseTests: XCTestCase {
         XCTAssertTrue(investigation.exposure.hasDecoyTouch)
         XCTAssertTrue(investigation.exposure.hasOutboundNetworkSignal)
         XCTAssertFalse(investigation.exposure.hasObservedNetworkSocket)
-        XCTAssertTrue(investigation.exposure.explanation(lang: .english).contains("cannot prove that file contents were not read"))
+        XCTAssertTrue(incident.evidenceNote(lang: .english).contains("cannot establish whether data was read"))
         XCTAssertTrue(investigation.exposure.explanation(lang: .english).contains("do not confirm data left the Mac"))
 
         // 4. Ancestry & Signatures inventory
@@ -289,12 +289,14 @@ final class IncidentResponseTests: XCTestCase {
             }
 
             let decoded = try decoder.decode(IncidentReportExporter.Report.self, from: jsonData)
-            XCTAssertEqual(decoded.schemaVersion, 2)
+            XCTAssertEqual(decoded.schemaVersion, 3)
             XCTAssertEqual(decoded.resolutionStatus, "resolved")
             XCTAssertEqual(decoded.timeline.count, 5)
-            XCTAssertEqual(decoded.timeline.first?.systemTool, "cat")
-            XCTAssertNil(decoded.timeline[1].systemTool)
-            XCTAssertEqual(decoded.exposedVaultIDs, ["shell.ssh", "browser.chrome", "shell.aws"])
+            XCTAssertEqual(decoded.timeline.first?.context.systemTool, "cat")
+            XCTAssertNil(decoded.timeline[1].context.systemTool)
+            XCTAssertEqual(decoded.timeline.map(\.context.vault), ["shell.ssh", "browser.chrome", "decoy-3", "shell.aws", "custom-5"])
+            XCTAssertEqual(decoded.timeline.filter { $0.context.pending == true }.count, 1)
+            XCTAssertEqual(decoded.recommendations?.count, 1, "Only the pending decision still needs action")
 
             let textReport = exporter.text()
             for secret in rawSecrets {
@@ -547,6 +549,58 @@ final class IncidentResponseTests: XCTestCase {
             autoStartMonitoring: false
         )
         XCTAssertTrue(afterPurgeReload.resolvedIncidentEvents.isEmpty)
+    }
+
+    func testReviewedKeychainCommandsAreCompactAndDoNotAskForAnotherReview() throws {
+        let base = Date(timeIntervalSince1970: 1_766_600_000)
+        let chain = makeMultiStageBurst()[0].actor.ancestry
+        var signature = appleSig
+        signature.cdHash = String(repeating: "a", count: 40)
+        func lookup(_ i: Int) -> AccessEvent {
+            let actor = ProcessInfoRecord(pid: Int32(200 + i), ppid: 8100, executablePath: "/usr/bin/security",
+                                          processName: "security", ancestry: chain, codeSignature: signature,
+                                          startTimeMicroseconds: 1_766_600_000_000_000 + UInt64(i))
+            var event = AccessEvent(
+                timestamp: base.addingTimeInterval(Double(i * 5)), actor: actor,
+                vaultID: "pm.keychain", vaultName: "Keychain", vaultCategory: .passwordManager,
+                touchedPath: "Keychain", verdict: .held, threatKind: .unauthorizedVaultAccess,
+                reason: "Synthetic", detectionLayer: "CLI Guard", intervention: .resumeSent
+            )
+            event.holdEvidence = HoldEvidence(stopSentAtMs: 1_766_600_000_000, status: 4)
+            event.verdict = .allowed
+            return event
+        }
+        let events = [lookup(2), lookup(1)]
+        let incident = try XCTUnwrap(IncidentCorrelator.correlate(events: events).first)
+        let investigation = IncidentInvestigation(incident: incident)
+        let reviewed = investigation.withStatus(.resolved(at: base.addingTimeInterval(20)))
+        for lang in [ResolvedLanguage.english, .polish] {
+            let exporter = IncidentReportExporter(reviewed, lang: lang)
+            let data = try exporter.json()
+            let json = String(decoding: data, as: UTF8.self)
+            let text = exporter.text()
+            let group = try XCTUnwrap(exporter.report.timeline.first)
+            XCTAssertEqual(exporter.report.timeline.count, 1)
+            XCTAssertEqual(group.context.suspensionConfirmed, true)
+            XCTAssertEqual(group.context.ancestorPIDs, chain.map(\.pid))
+            XCTAssertEqual(group.events.map(\.pid), [201, 202])
+            XCTAssertEqual(group.events.map(\.timestamp), events.reversed().map(\.timestamp))
+            XCTAssertNil(exporter.report.recommendations)
+            XCTAssertNil(exporter.report.signals)
+            XCTAssertTrue(exporter.report.evidenceNote.contains(lang == .english ? "Keychain" : "Pęku kluczy"))
+            for output in [json, text, incident.formattedIncidentReport(lang: lang)] {
+                XCTAssertFalse(output.contains("requires review"))
+                XCTAssertFalse(output.contains("wymaga sprawdzenia"))
+                XCTAssertFalse(output.contains("unresolved"))
+            }
+            XCTAssertEqual(text.components(separatedBy: "pm.keychain").count, 2)
+            XCTAssertFalse(json.contains("\"outcomes\""))
+            XCTAssertFalse(json.contains("\"pending\""))
+            XCTAssertLessThan(data.count, 1055, "The matching two-event fixture should be less than half the 2110-byte schema 2 sample")
+            print("Compact Keychain report (\(lang)): \(data.count) bytes")
+        }
+        let partial = investigation.withStatus(.partiallyReviewed(reviewedCount: 1, totalCount: 2, lastResolvedAt: base))
+        XCTAssertNotNil(IncidentReportExporter(partial, lang: .english).report.recommendations)
     }
 
     func testReportFileAndClipboardUseSameProjectionAndWriteFailuresPropagate() async throws {

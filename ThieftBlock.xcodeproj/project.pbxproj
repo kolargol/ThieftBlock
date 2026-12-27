@@ -35,6 +35,7 @@
 		BE1C00057FE0412BA4C01505 /* IncidentResponse.swift in Sources */ = {isa = PBXBuildFile; fileRef = BE1C00067FE0412BA4C01506 /* IncidentResponse.swift */; };
 		BE1C00157FE0412BA4C01505 /* IncidentRecoveryAdvisor.swift in Sources */ = {isa = PBXBuildFile; fileRef = BE1C00167FE0412BA4C01506 /* IncidentRecoveryAdvisor.swift */; };
 		BE1C00257FE0412BA4C01505 /* IncidentReportExporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = BE1C00267FE0412BA4C01506 /* IncidentReportExporter.swift */; };
+		BE1C00357FE0412BA4C01601 /* AgentProtection.swift in Sources */ = {isa = PBXBuildFile; fileRef = BE1C00367FE0412BA4C01602 /* AgentProtection.swift */; };
 		BE1C00077FE0412BA4C01507 /* IncidentInvestigationView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BE1C00087FE0412BA4C01508 /* IncidentInvestigationView.swift */; };
 		3440B5F329C36B00AEC12474 /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 76F2FA898F305D1CE11F1324 /* Theme.swift */; };
 		E400B019B0E30AA1F00F9EBE /* CriticalAlertCardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49C7172A5CD647673F16748E /* CriticalAlertCardView.swift */; };
@@ -56,6 +57,7 @@
 		A52F8D9013E447C1B8D273E9 /* LocalizationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B63E9EA124F548D2C9E384FA /* LocalizationTests.swift */; };
 		BE1C00037FE0412BA4C01503 /* BehavioralIncidentTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BE1C00047FE0412BA4C01504 /* BehavioralIncidentTests.swift */; };
 		BE1C00097FE0412BA4C01509 /* IncidentResponseTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BE1C000A7FE0412BA4C0150A /* IncidentResponseTests.swift */; };
+		BE1C00377FE0412BA4C01603 /* AgentProtectionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BE1C00387FE0412BA4C01604 /* AgentProtectionTests.swift */; };
 		1C74BC850C34132B952A2185 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = E14A4D720F54FCEFB64D25F8 /* Assets.xcassets */; };
 /* End PBXBuildFile section */
 
@@ -98,6 +100,7 @@
 		BE1C00067FE0412BA4C01506 /* IncidentResponse.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "IncidentResponse.swift"; path = "ThieftBlock/Security/IncidentResponse.swift"; sourceTree = "<group>"; };
 		BE1C00167FE0412BA4C01506 /* IncidentRecoveryAdvisor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "IncidentRecoveryAdvisor.swift"; path = "ThieftBlock/Security/IncidentRecoveryAdvisor.swift"; sourceTree = "<group>"; };
 		BE1C00267FE0412BA4C01506 /* IncidentReportExporter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "IncidentReportExporter.swift"; path = "ThieftBlock/Security/IncidentReportExporter.swift"; sourceTree = "<group>"; };
+		BE1C00367FE0412BA4C01602 /* AgentProtection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "AgentProtection.swift"; path = "ThieftBlock/Security/AgentProtection.swift"; sourceTree = "<group>"; };
 		BE1C00087FE0412BA4C01508 /* IncidentInvestigationView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "IncidentInvestigationView.swift"; path = "ThieftBlock/Views/IncidentInvestigationView.swift"; sourceTree = "<group>"; };
 		76F2FA898F305D1CE11F1324 /* Theme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "Theme.swift"; path = "ThieftBlock/Views/Theme.swift"; sourceTree = "<group>"; };
 		49C7172A5CD647673F16748E /* CriticalAlertCardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CriticalAlertCardView.swift"; path = "ThieftBlock/Views/CriticalAlertCardView.swift"; sourceTree = "<group>"; };
@@ -119,6 +122,7 @@
 		B63E9EA124F548D2C9E384FA /* LocalizationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "LocalizationTests.swift"; path = "ThieftBlockTests/LocalizationTests.swift"; sourceTree = "<group>"; };
 		BE1C00047FE0412BA4C01504 /* BehavioralIncidentTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "BehavioralIncidentTests.swift"; path = "ThieftBlockTests/BehavioralIncidentTests.swift"; sourceTree = "<group>"; };
 		BE1C000A7FE0412BA4C0150A /* IncidentResponseTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "IncidentResponseTests.swift"; path = "ThieftBlockTests/IncidentResponseTests.swift"; sourceTree = "<group>"; };
+		BE1C00387FE0412BA4C01604 /* AgentProtectionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "AgentProtectionTests.swift"; path = "ThieftBlockTests/AgentProtectionTests.swift"; sourceTree = "<group>"; };
 		2551A99615A5A3FC8F5A7AF0 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; name = "Info.plist"; path = "ThieftBlock/Info.plist"; sourceTree = "<group>"; };
 		1786AE143CDC2C9522BC88DE /* ThieftBlock.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; name = "ThieftBlock.entitlements"; path = "ThieftBlock/ThieftBlock.entitlements"; sourceTree = "<group>"; };
 		E14A4D720F54FCEFB64D25F8 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; name = "Assets.xcassets"; path = "ThieftBlock/Assets.xcassets"; sourceTree = "<group>"; };
@@ -184,6 +188,7 @@
 				BE1C00067FE0412BA4C01506 /* IncidentResponse.swift */,
 				BE1C00167FE0412BA4C01506 /* IncidentRecoveryAdvisor.swift */,
 				BE1C00267FE0412BA4C01506 /* IncidentReportExporter.swift */,
+				BE1C00367FE0412BA4C01602 /* AgentProtection.swift */,
 				BE1C00087FE0412BA4C01508 /* IncidentInvestigationView.swift */,
 				76F2FA898F305D1CE11F1324 /* Theme.swift */,
 				49C7172A5CD647673F16748E /* CriticalAlertCardView.swift */,
@@ -215,6 +220,7 @@
 				B63E9EA124F548D2C9E384FA /* LocalizationTests.swift */,
 				BE1C00047FE0412BA4C01504 /* BehavioralIncidentTests.swift */,
 				BE1C000A7FE0412BA4C0150A /* IncidentResponseTests.swift */,
+				BE1C00387FE0412BA4C01604 /* AgentProtectionTests.swift */,
 			);
 			name = ThieftBlockTests;
 			sourceTree = "<group>";
@@ -356,6 +362,7 @@
 				BE1C00057FE0412BA4C01505 /* IncidentResponse.swift in Sources */,
 				BE1C00157FE0412BA4C01505 /* IncidentRecoveryAdvisor.swift in Sources */,
 				BE1C00257FE0412BA4C01505 /* IncidentReportExporter.swift in Sources */,
+				BE1C00357FE0412BA4C01601 /* AgentProtection.swift in Sources */,
 				BE1C00077FE0412BA4C01507 /* IncidentInvestigationView.swift in Sources */,
 				3440B5F329C36B00AEC12474 /* Theme.swift in Sources */,
 				E400B019B0E30AA1F00F9EBE /* CriticalAlertCardView.swift in Sources */,
@@ -384,6 +391,7 @@
 				A52F8D9013E447C1B8D273E9 /* LocalizationTests.swift in Sources */,
 				BE1C00037FE0412BA4C01503 /* BehavioralIncidentTests.swift in Sources */,
 				BE1C00097FE0412BA4C01509 /* IncidentResponseTests.swift in Sources */,
+				BE1C00377FE0412BA4C01603 /* AgentProtectionTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -453,7 +461,7 @@
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Manual;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 60;
+				CURRENT_PROJECT_VERSION = 63;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_HARDENED_RUNTIME = NO;
 				INFOPLIST_FILE = ThieftBlock/Info.plist;
@@ -480,7 +488,7 @@
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Manual;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 60;
+				CURRENT_PROJECT_VERSION = 63;
 				DEVELOPMENT_TEAM = 74K56878JF;
 				ENABLE_HARDENED_RUNTIME = YES;
 				INFOPLIST_FILE = ThieftBlock/Info.plist;
@@ -505,7 +513,7 @@
 				BUNDLE_LOADER = "$(TEST_HOST)";
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 60;
+				CURRENT_PROJECT_VERSION = 63;
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = YES;
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
@@ -523,7 +531,7 @@
 				BUNDLE_LOADER = "$(TEST_HOST)";
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 60;
+				CURRENT_PROJECT_VERSION = 63;
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = YES;
 				MACOSX_DEPLOYMENT_TARGET = 14.0;

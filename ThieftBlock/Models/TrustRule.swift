@@ -18,6 +18,7 @@ public enum RuleDuration: String, Codable, CaseIterable, Identifiable, Sendable 
     case once = "Allow Once"
     case session = "This Session"
     case fiveMinutes = "5 Minutes"
+    case fifteenMinutes = "15 Minutes"
     case oneHour = "1 Hour"
     case forever = "Always"
 
@@ -29,6 +30,7 @@ public enum RuleDuration: String, Codable, CaseIterable, Identifiable, Sendable 
         case .once: return "Zezwól raz"
         case .session: return "Ta sesja"
         case .fiveMinutes: return "5 minut"
+        case .fifteenMinutes: return "15 minut"
         case .oneHour: return "1 godzina"
         case .forever: return "Zawsze"
         }
@@ -38,9 +40,61 @@ public enum RuleDuration: String, Codable, CaseIterable, Identifiable, Sendable 
         switch self {
         case .once: return now.addingTimeInterval(60)
         case .fiveMinutes: return now.addingTimeInterval(5 * 60)
+        case .fifteenMinutes: return now.addingTimeInterval(15 * 60)
         case .oneHour: return now.addingTimeInterval(60 * 60)
         case .session, .forever: return nil
         }
+    }
+}
+
+public struct AgentWorkspaceScope: Codable, Equatable, Sendable {
+    public var canonicalWorkspaceRoot: String
+    public var coordinator: AncestorProcess?
+    public var agentCategory: AgentCategory?
+    public var attributedAgentName: String?
+    public var isSharedHostScope: Bool
+    public var isSessionBound: Bool
+    /// `true` ONLY when `coordinator` is a verified, dedicated agent/MCP process (e.g. `claude`, `codex`, `mcp-server-*`)
+    /// so its descendant tools (`rg`, `git`, `cat`) are authorized strictly inside `canonicalWorkspaceRoot` for the task duration.
+    /// Always `false` for shared IDE plugin hosts (`Code Helper (Plugin)`) and unknown attribution so sibling plugins/tools never inherit trust.
+    public var allowDescendantToolsOfIdentifiedAgent: Bool
+    /// When `allowDescendantToolsOfIdentifiedAgent == false` and the leaf child is a script runner (`node script.js`),
+    /// pins the exact script path so other scripts under the same interpreter cannot match.
+    public var pinnedChildScriptPath: String?
+
+    public init(
+        canonicalWorkspaceRoot: String,
+        coordinator: AncestorProcess? = nil,
+        agentCategory: AgentCategory? = nil,
+        attributedAgentName: String? = nil,
+        isSharedHostScope: Bool = false,
+        isSessionBound: Bool = false,
+        allowDescendantToolsOfIdentifiedAgent: Bool = false,
+        pinnedChildScriptPath: String? = nil
+    ) {
+        self.canonicalWorkspaceRoot = canonicalWorkspaceRoot
+        self.coordinator = coordinator
+        self.agentCategory = agentCategory
+        self.attributedAgentName = attributedAgentName
+        self.isSharedHostScope = isSharedHostScope
+        self.isSessionBound = isSessionBound
+        self.allowDescendantToolsOfIdentifiedAgent = allowDescendantToolsOfIdentifiedAgent
+        self.pinnedChildScriptPath = pinnedChildScriptPath
+    }
+
+    public func scopeSummary(lang: ResolvedLanguage = L10n.current) -> String {
+        let shortRoot = (canonicalWorkspaceRoot as NSString).abbreviatingWithTildeInPath
+        if let agentName = attributedAgentName, !agentName.isEmpty {
+            if let coord = coordinator {
+                return "\(agentName) (PID \(coord.pid)) · \(shortRoot)"
+            }
+            return "\(agentName) · \(shortRoot)"
+        }
+        if isSharedHostScope, let coord = coordinator {
+            let sharedLabel = L10n.tr("Unknown agent via \(coord.name)", "Nieznany agent przez \(coord.name)", lang: lang)
+            return "\(sharedLabel) (PID \(coord.pid)) · \(shortRoot)"
+        }
+        return shortRoot
     }
 }
 
@@ -79,6 +133,7 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
     /// so replacing an approved unsigned/ad-hoc CLI in a user-writable directory invalidates the approval.
     public var executableCDHash: String?
     var keychainLookup: KeychainLookupScope?
+    public var workspaceScope: AgentWorkspaceScope?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -97,6 +152,7 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
         case note
         case executableCDHash
         case keychainLookup
+        case workspaceScope
     }
 
     public init(
@@ -114,7 +170,8 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
         allowedPID: Int32? = nil,
         allowedSuspiciousFlags: Set<String> = [],
         note: String? = nil,
-        executableCDHash: String? = nil
+        executableCDHash: String? = nil,
+        workspaceScope: AgentWorkspaceScope? = nil
     ) {
         self.id = id
         self.executablePath = executablePath
@@ -131,6 +188,7 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
         self.allowedSuspiciousFlags = allowedSuspiciousFlags
         self.note = note
         self.executableCDHash = executableCDHash
+        self.workspaceScope = workspaceScope
     }
 
     public init(from decoder: Decoder) throws {
@@ -151,10 +209,16 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
         self.note = try c.decodeIfPresent(String.self, forKey: .note)
         self.executableCDHash = try c.decodeIfPresent(String.self, forKey: .executableCDHash)
         self.keychainLookup = try c.decodeIfPresent(KeychainLookupScope.self, forKey: .keychainLookup)
+        self.workspaceScope = try c.decodeIfPresent(AgentWorkspaceScope.self, forKey: .workspaceScope)
     }
 
     private var isPermanentAllow: Bool {
-        action == .allow && expiresAt == nil && remainingUses == nil && allowedPID == nil && keychainLookup == nil
+        action == .allow
+            && expiresAt == nil
+            && remainingUses == nil
+            && allowedPID == nil
+            && keychainLookup == nil
+            && workspaceScope == nil
     }
 
     var isBlockedInterpreterAllow: Bool {
@@ -176,7 +240,22 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
         return flags.allSatisfy { allowedSuspiciousFlags.contains($0) }
     }
 
-    public func matches(actor: ProcessInfoRecord, targetVaultID: String, now: Date = Date()) -> Bool {
+    public func matches(
+        actor: ProcessInfoRecord,
+        targetVaultID: String,
+        touchedPath: String? = nil,
+        homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path,
+        now: Date = Date()
+    ) -> Bool {
+        let target = workspaceScope == nil ? nil : touchedPath.flatMap {
+            AgentWorkspacePathPolicy.canonicalPath(for: $0, homeDirectory: homeDirectory)
+        }
+        return matchesResolvedAccess(actor: actor, targetVaultID: targetVaultID, canonicalTarget: target, now: now)
+    }
+
+    func matchesResolvedAccess(
+        actor: ProcessInfoRecord, targetVaultID: String, canonicalTarget: String?, now: Date
+    ) -> Bool {
         guard !isExpired(at: now) else { return false }
         if let pinnedPID = allowedPID, actor.pid != pinnedPID {
             return false
@@ -195,6 +274,63 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
         if action == .allow && !permitsSuspiciousFlags(actor.suspiciousFlags) {
             return false
         }
+
+        // Workspace-scoped temporary task approval enforcement:
+        // - Never valid across all vaults (`vaultID` must be non-nil and equal `targetVaultID`)
+        // - Never valid permanently (must carry `expiresAt`, `isSessionBound`, `allowedPID`, or `remainingUses`)
+        // - Must target a real path whose canonical `realpath` stays strictly inside `canonicalWorkspaceRoot`
+        // - Fails closed on ambiguous ancestry (`ppid > 1` with missing/broken parent or unverified generation)
+        // - Dedicated identified agent coordinators authorize their descendant tools inside that workspace only,
+        //   while shared IDE plugin hosts and unattributed callers strictly pin the exact child binary/script identity.
+        if action == .allow, let scope = workspaceScope {
+            guard let scopedVault = vaultID, !scopedVault.isEmpty, scopedVault == targetVaultID else {
+                return false
+            }
+            guard expiresAt != nil || scope.isSessionBound || allowedPID != nil || remainingUses != nil else {
+                return false
+            }
+            guard let canonicalTarget,
+                  AgentWorkspacePathPolicy.contains(canonicalTarget, root: scope.canonicalWorkspaceRoot) else {
+                return false
+            }
+
+            let attribution = AgentAttribution.analyze(actor)
+            if allowedPID == nil && attribution.hasAmbiguousAncestry {
+                return false
+            }
+
+            guard scope.coordinator != nil || allowedPID != nil else { return false }
+            if let coord = scope.coordinator {
+                guard let coordStart = coord.startTimeMicroseconds, coordStart > 0 else {
+                    return false
+                }
+                guard Self.actorChainContainsCoordinator(actor: actor, coordinator: coord) else {
+                    return false
+                }
+                if scope.allowDescendantToolsOfIdentifiedAgent && !scope.isSharedHostScope {
+                    guard case .identified(_, _, let nearest) = attribution.agentState else { return false }
+                    return nearest.pid == coord.pid && nearest.startTimeMicroseconds == coordStart
+                }
+                if scope.isSharedHostScope {
+                    guard case .unknownSharedHost(let host) = attribution.agentState,
+                          host.pid == coord.pid else { return false }
+                } else if scope.agentCategory == nil, allowedPID == nil {
+                    guard case .unknown = attribution.agentState else { return false }
+                }
+            }
+
+            guard executablePath == actor.executablePath else { return false }
+            if let pinnedScript = scope.pinnedChildScriptPath {
+                guard !pinnedScript.isEmpty,
+                      AgentAttribution.extractActorScriptPath(actor) == pinnedScript else {
+                    return false
+                }
+            } else if actor.isScriptRunner && allowedPID == nil {
+                // Unattributed inline interpreter runs (`python3 -c`, `node -e`) cannot match multi-process workspace rules.
+                return false
+            }
+        }
+
         if requireValidSignature && (!actor.codeSignature.isValid || actor.codeSignature.isAdHoc) {
             return false
         }
@@ -219,5 +355,27 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
         let bundlePinned = bundleID?.isEmpty == false && teamID?.isEmpty == false
         guard bundlePinned || executablePath == actor.executablePath else { return false }
         return !isPermanentAllow || (!isBlockedInterpreterAllow && !actor.isScriptRunner)
+    }
+
+    private static func actorChainContainsCoordinator(
+        actor: ProcessInfoRecord,
+        coordinator: AncestorProcess
+    ) -> Bool {
+        let actorScript = AgentAttribution.extractActorScriptPath(actor)
+        if actor.pid == coordinator.pid,
+           actor.startTimeMicroseconds == coordinator.startTimeMicroseconds,
+           actor.executablePath == coordinator.executablePath,
+           (coordinator.scriptPath == nil || actorScript == coordinator.scriptPath) {
+            return true
+        }
+        for anc in actor.ancestry {
+            if anc.pid == coordinator.pid,
+               anc.startTimeMicroseconds == coordinator.startTimeMicroseconds,
+               anc.executablePath == coordinator.executablePath,
+               (coordinator.scriptPath == nil || anc.scriptPath == coordinator.scriptPath) {
+                return true
+            }
+        }
+        return false
     }
 }

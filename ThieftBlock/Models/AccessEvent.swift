@@ -184,6 +184,7 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
     public var intervention: InterventionOutcome?
     var holdEvidence: HoldEvidence?
     public var observedOnInitialScan: Bool?
+    public var isFirstWorkspaceAccess: Bool?
 
     mutating func recordHoldObservation(_ evidence: HoldEvidence, outcome: InterceptOutcome) {
         holdEvidence = evidence
@@ -213,7 +214,8 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
         isProcessCurrentlyHeld: Bool = false,
         resolutionNote: String? = nil,
         intervention: InterventionOutcome? = nil,
-        observedOnInitialScan: Bool? = nil
+        observedOnInitialScan: Bool? = nil,
+        isFirstWorkspaceAccess: Bool? = nil
     ) {
         self.id = id
         self.timestamp = timestamp
@@ -225,6 +227,7 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
         self.targetSummary = targetSummary ?? Self.summarizeTarget(vaultName: vaultName, path: touchedPath)
         self.operation = detectionLayer == "VNode/libproc" && operation == "reads" ? "open file observed" : operation
         self.observedOnInitialScan = observedOnInitialScan
+        self.isFirstWorkspaceAccess = isFirstWorkspaceAccess
         let recordedVerdict: AccessVerdict = intervention == .alertOnly ? .alertOnly : verdict
         self.verdict = recordedVerdict
         self.initialVerdict = recordedVerdict
@@ -238,6 +241,16 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
 
     var wasAlerted: Bool { (initialVerdict ?? verdict).isThreat }
     var readerUnconfirmed: Bool { detectionLayer == "APFS Atime Sentinel" }
+
+    public var agentAttribution: AgentAttribution {
+        AgentAttribution.analyze(actor, readerUnconfirmed: readerUnconfirmed)
+    }
+
+    func supportsWorkspaceTask(_ attribution: AgentAttribution) -> Bool {
+        vaultCategory == .agentWorkspace && !readerUnconfirmed && threatKind != .symlinkOrAliasBypass
+            && !attribution.hasAmbiguousAncestry
+            && (attribution.agentState.isIdentifiedAgent || !actor.isScriptRunner || attribution.child.scriptPath != nil)
+    }
 
     var isRoutineInitialObservation: Bool {
         observedOnInitialScan == true && threatKind == .ownerAccess && !wasAlerted
@@ -261,6 +274,9 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
     }
 
     func evidenceLabel(_ lang: ResolvedLanguage) -> String {
+        if isFirstWorkspaceAccess == true {
+            return L10n.tr("First workspace access", "Pierwszy dostęp do obszaru", lang: lang)
+        }
         if observedOnInitialScan == true {
             return detectionLayer == "UNIX Socket/libproc"
                 ? L10n.tr("Socket at first scan", "Gniazdo przy pierwszym skanie", lang: lang)
@@ -381,6 +397,20 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
                 "Plik wyk.       : \(actor.executablePath)",
                 "Drzewo procesów : \(actor.displayChain)"
             ])
+            let attr = agentAttribution
+            if vaultCategory == .agentWorkspace || attr.hasRoleSeparationContext {
+                lines.append("Przypisanie AI  : \(attr.agentState.displaySummary(lang: .polish))")
+                if let app = attr.application {
+                    lines.append("Aplikacja       : \(app.summaryLabel(lang: .polish))")
+                }
+                if let host = attr.pluginHost {
+                    lines.append("Host wtyczek    : \(host.summaryLabel(lang: .polish))")
+                }
+                if let term = attr.terminal {
+                    lines.append("Terminal/powłoka: \(term.summaryLabel(lang: .polish))")
+                }
+                lines.append("Proces potomny  : \(attr.child.summaryLabel(lang: .polish))")
+            }
             if !actor.arguments.isEmpty {
                 lines.append("Wiersz poleceń  : \(redactedCommandLine)")
             }
@@ -423,6 +453,20 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
             "Executable      : \(actor.executablePath)",
             "Process Tree    : \(actor.displayChain)"
         ])
+        let attr = agentAttribution
+        if vaultCategory == .agentWorkspace || attr.hasRoleSeparationContext {
+            lines.append("Agent Identity  : \(attr.agentState.displaySummary(lang: .english))")
+            if let app = attr.application {
+                lines.append("Application     : \(app.summaryLabel(lang: .english))")
+            }
+            if let host = attr.pluginHost {
+                lines.append("Plugin Host     : \(host.summaryLabel(lang: .english))")
+            }
+            if let term = attr.terminal {
+                lines.append("Terminal / Shell: \(term.summaryLabel(lang: .english))")
+            }
+            lines.append("Child Process   : \(attr.child.summaryLabel(lang: .english))")
+        }
         if !actor.arguments.isEmpty {
             lines.append("Command Line    : \(redactedCommandLine)")
         }
@@ -800,6 +844,7 @@ public enum AccessLogGrouping {
     public static func isGroupableRoutineAllowedEvent(_ event: AccessEvent) -> Bool {
         guard event.verdict == .allowed,
               !event.isProcessCurrentlyHeld,
+              event.isFirstWorkspaceAccess != true,
               event.resolutionNote == nil else {
             return false
         }

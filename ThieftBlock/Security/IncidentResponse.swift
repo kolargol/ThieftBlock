@@ -86,7 +86,7 @@ enum IncidentExposureAssessment: Int, Sendable {
         switch self {
         case .decoy: return L10n.tr("Decoy", "Przynęta", lang: lang)
         case .denied: return InterventionOutcome.openDenied.label(lang)
-        case .unknown: return L10n.tr("Unresolved", "Nierozstrzygnięte", lang: lang)
+        case .unknown: return L10n.tr("Read unknown", "Brak danych o odczycie", lang: lang)
         case .intent: return L10n.tr("Command intent", "Zamiar polecenia", lang: lang)
         case .socket: return L10n.tr("Socket observed", "Wykryto gniazdo", lang: lang)
         case .open: return L10n.tr("Open observed", "Wykryto otwarcie", lang: lang)
@@ -101,6 +101,15 @@ public struct IncidentInvestigation: Equatable, Sendable {
             case openObserved = "open_observed"
             case socketObserved = "socket_observed"
             case otherObservation = "other_observation"
+
+            init(_ event: AccessEvent) {
+                switch event.detectionLayer {
+                case "CLI Guard", "EVFILT_PROC/Exec": self = .commandIntent
+                case "VNode/libproc": self = .openObserved
+                case "UNIX Socket/libproc", "NetworkExtension": self = .socketObserved
+                default: self = .otherObservation
+                }
+            }
         }
 
         public var id: UUID { event.id }
@@ -177,11 +186,7 @@ public struct IncidentInvestigation: Equatable, Sendable {
                     lang: lang
                 )
             }
-            return L10n.tr(
-                "Unresolved read exposure (\(unresolvedExposureCount) observation\(unresolvedExposureCount == 1 ? "" : "s"))",
-                "Nierozstrzygnięta ekspozycja odczytu (obserwacje: \(unresolvedExposureCount))",
-                lang: lang
-            )
+            return L10n.tr("Events: \(eventCount)", "Zdarzenia: \(eventCount)", lang: lang)
         }
     }
 
@@ -212,45 +217,12 @@ public struct IncidentInvestigation: Equatable, Sendable {
             !exposedVaultIDs.isEmpty
         }
 
-        public func headline(lang: ResolvedLanguage = L10n.current) -> String {
-            Self.headline(count: exposedVaultIDs.count, hasDecoyTouch: hasDecoyTouch, lang: lang)
-        }
-
-        static func headline(count: Int, hasDecoyTouch: Bool, lang: ResolvedLanguage) -> String {
-            if count > 0 {
-                if lang == .polish {
-                    let noun = L10n.polishPlural(count, one: "sejf wymaga", few: "sejfy wymagają", many: "sejfów wymaga")
-                    return "Możliwy odczyt: \(count) \(noun) sprawdzenia"
-                }
-                return "Unresolved exposure: \(count) vault\(count == 1 ? " requires" : "s require") review"
-            }
-            if hasDecoyTouch {
-                return L10n.tr(
-                    "Decoy tripwire touched — no real vault exposure in this group",
-                    "Uruchomiono przynętę Canary — brak ekspozycji prawdziwych sejfów w tej grupie",
-                    lang: lang
-                )
-            }
-            return L10n.tr(
-                "All recorded opens in this group were denied pre-open",
-                "Wszystkie zarejestrowane otwarcia w tej grupie odrzucono przed otwarciem",
-                lang: lang
-            )
-        }
-
         public func explanation(lang: ResolvedLanguage = L10n.current) -> String {
             var sentences: [String] = []
-            if hasRealVaultExposure {
-                sentences.append(L10n.tr(
-                    "User-space signals (SIGSTOP/SIGKILL), command-line detections, and post-open descriptor scans occur after execution begins and cannot prove that file contents were not read.",
-                    "Sygnały w przestrzeni użytkownika (SIGSTOP/SIGKILL), detekcje wiersza poleceń i skany otwartych plików następują po starcie procesu i nie dowodzą, że treść nie została odczytana.",
-                    lang: lang
-                ))
-            }
             if hasArchiveCreationIntent {
                 sentences.append(L10n.tr(
-                    "An archive creation command was observed in the same burst; inspect temporary or staging archives before deleting evidence.",
-                    "W tej samej serii wykryto zamiar utworzenia archiwum; sprawdź pliki tymczasowe przed usunięciem śladów.",
+                    "An archive command does not prove an archive was created.",
+                    "Polecenie archiwizacji nie dowodzi powstania archiwum.",
                     lang: lang
                 ))
             }
@@ -268,20 +240,6 @@ public struct IncidentInvestigation: Equatable, Sendable {
                         lang: lang
                     ))
                 }
-            }
-            if activePendingHoldCount > 0 {
-                sentences.append(L10n.tr(
-                    "Events awaiting an Allow or Deny decision: \(activePendingHoldCount).",
-                    "Zdarzenia oczekujące na decyzję Zezwól lub Odrzuć: \(activePendingHoldCount).",
-                    lang: lang
-                ))
-            }
-            if sentences.isEmpty {
-                sentences.append(L10n.tr(
-                    "Review process ancestry and persistence items to verify what triggered this activity.",
-                    "Sprawdź drzewo procesów oraz elementy autostartu, aby ustalić źródło tej aktywności.",
-                    lang: lang
-                ))
             }
             return sentences.joined(separator: " ")
         }
@@ -413,18 +371,7 @@ public struct IncidentInvestigation: Equatable, Sendable {
         var hasObservedNetworkSocket = false
 
         for (idx, event) in chronologicalEvents.enumerated() {
-            let category: TimelineStep.EvidenceCategory = {
-                switch event.detectionLayer {
-                case "CLI Guard", "EVFILT_PROC/Exec":
-                    return .commandIntent
-                case "VNode/libproc":
-                    return .openObserved
-                case "UNIX Socket/libproc", "NetworkExtension":
-                    return .socketObserved
-                default:
-                    return .otherObservation
-                }
-            }()
+            let category = TimelineStep.EvidenceCategory(event)
             if event.detectionLayer == "NetworkExtension" {
                 hasObservedNetworkSocket = true
             }
