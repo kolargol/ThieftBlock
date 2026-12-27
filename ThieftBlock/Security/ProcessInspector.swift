@@ -973,6 +973,9 @@ public final class ProcessInspector: @unchecked Sendable {
                    let firstScript = ancArgs.dropFirst().first(where: { !$0.hasPrefix("-") && $0.hasPrefix("/") }) {
                     resolvedScript = firstScript
                 }
+            } else if ProcessInfoRecord.isScriptRunner(executablePath: path, processName: name) {
+                let ancArgs = argumentsOnly(for: current)
+                resolvedScript = extractInterpreterEntrypoint(from: ancArgs)
             }
             let start = bsd.pbi_start_tvsec * 1_000_000 + bsd.pbi_start_tvusec
             chain.insert(AncestorProcess(pid: current, name: name, executablePath: path, scriptPath: resolvedScript,
@@ -981,6 +984,66 @@ public final class ProcessInspector: @unchecked Sendable {
             current = Int32(bsd.pbi_ppid)
         }
         return chain
+    }
+
+    /// Extracts a non-inline script path or `-m <module>` entrypoint for interpreter ancestors (`node`, `python3`, `bun`, `deno`, `ruby`)
+    /// so agent/MCP entrypoints (`@anthropic-ai/claude-code`, `@modelcontextprotocol/server-*`, `python3 -m aider`) can be attributed
+    /// without storing inline `-e` / `-c` evaluation payloads.
+    public static func extractInterpreterEntrypoint(from arguments: [String]) -> String? {
+        guard arguments.count >= 2 else { return nil }
+        let inlineEvalFlags: Set<String> = ["-c", "-e", "--eval", "-p", "--print"]
+
+        let optionsTakingValue: Set<String> = [
+            "-r", "--require", "--import", "--loader", "--experimental-loader",
+            "-C", "--conditions", "--input-type", "--config", "-W", "-X"
+        ]
+        var idx = 1
+        while idx < arguments.count {
+            let arg = arguments[idx]
+            if inlineEvalFlags.contains(arg) || arg.hasPrefix("--eval=") || arg.hasPrefix("--print=")
+                || arg.hasPrefix("-c") || arg.hasPrefix("-e") || arg.hasPrefix("-p") {
+                return nil
+            }
+            if arg == "--" {
+                idx += 1
+                break
+            }
+            if arg == "-m", idx + 1 < arguments.count {
+                let mod = arguments[idx + 1]
+                guard !mod.isEmpty, !mod.hasPrefix("-"), !mod.contains(" "), !mod.contains("\n") else {
+                    return nil
+                }
+                return "module:\(mod)"
+            }
+            if optionsTakingValue.contains(arg) {
+                idx += 2
+                continue
+            }
+            if arg.hasPrefix("-") {
+                idx += 1
+                continue
+            }
+            guard !arg.isEmpty, !arg.contains("\n") else { return nil }
+            if arg.hasPrefix("/") || arg.hasPrefix("~/") || (!arg.contains(" ") && (
+                arg.contains("/")
+                || arg.hasSuffix(".js")
+                || arg.hasSuffix(".mjs")
+                || arg.hasSuffix(".cjs")
+                || arg.hasSuffix(".ts")
+                || arg.hasSuffix(".py")
+                || arg.hasSuffix(".rb")
+            )) {
+                return arg
+            }
+            return nil
+        }
+        if idx < arguments.count {
+            let candidate = arguments[idx]
+            if candidate.hasPrefix("/") || candidate.hasPrefix("~/") {
+                return candidate
+            }
+        }
+        return nil
     }
 
     private static func detectSupplyChain(

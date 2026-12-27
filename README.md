@@ -40,13 +40,21 @@ In **Activity**, select the event to review the evidence. **Allow Once & Resume*
 
 **Incidents** shows elevated and high-priority groups; **High-priority incidents** shows only the latter. Low-priority repeats appear as related activity in the regular feed. Expand a group to inspect individual events. Search and filters narrow the visible rows without changing the group's severity, detailed evidence or copied summary. A summary can include events hidden by the filter. Correlation never signals processes or changes decisions. Command intent is not proof of a transfer, and a suspension request is not a confirmed suspension.
 
-Select a group and choose **Investigate…** to review pending decisions, affected vaults, a recovery checklist, the chronological timeline, signatures and process ancestry. **Review pending process** jumps to the decision in Activity. Only paths with unresolved observations are flagged for review. A denied open does not rule out a different read of the same file.
+Select a group and choose **Investigate…** to review pending decisions, affected vaults, a recovery checklist, the chronological timeline, signatures and process ancestry. **Review pending process** jumps to the decision in Activity. A command mentioning Keychain does not tell us whether it returned a password. That uncertainty is evidence, not a task. After **Mark Resolved**, the evidence note and checklist stay available in collapsed sections.
 
 **Mark Resolved** records a review, not a safety verdict. It never approves an app, changes severity or releases a held process. Use **Unresolved incidents**, **Resolved incidents** or **New activity since review** to follow up. New events joining a reviewed group require another review. Checklist progress is independent of resolution and follows the newest supporting event. Progress and reviews are stored in encrypted history and removed with their events or on purge.
 
 **Export Report** creates a redacted JSON or text report for the complete group, including events hidden by filters. Incident reports omit raw arguments, personal paths, custom vault names and free-form notes. They retain timestamps, PIDs, built-in vault identifiers, recognized system tools and selected signing metadata. Review these details before sharing. The separate Activity-wide JSON export is not this redacted report.
 
+In JSON schema 3, consecutive events with identical details share one `timeline[].context`. Each entry in `timeline[].events` retains its own timestamp and PID. A missing `pending` field means no process decision is pending for those events. Resolved reports omit recovery suggestions except for genuinely pending decisions.
+
 ![Activity grouped by app, with a held command selected and its decision options visible](docs/assets/activity-log.png)
+
+### AI agent workspaces
+
+In **Protection → AI agent workspaces**, add an existing project folder. **Watch Only** records first access in Activity and groups repeated observations from the same session. **Armed** can pause unexpected processes, including ordinary developer tools. Use **Allow Once** or approve a task for the session, 5 minutes, 15 minutes or 1 hour. Resolve pending holds before removing a workspace.
+
+This is not a sandbox. Protect sensitive project files separately as custom vaults. Agent names are inferred from process context; **Unknown** means that context was insufficient.
 
 ### Activity history
 

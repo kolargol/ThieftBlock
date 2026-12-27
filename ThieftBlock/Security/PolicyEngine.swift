@@ -72,8 +72,18 @@ public final class PolicyEngine: @unchecked Sendable {
                 Self.normalizePath($0, homeDirectory: homeDirectory)
             }
             for normCandidate in prefixes {
-                if Self.pathMatchesVaultPrefix(normalized, vaultPrefix: normCandidate) {
-                    let priority = vault.category == .canaryTrap ? 3 : (vault.isOwnerlessCustomVault ? 2 : 0)
+                if vault.isAgentWorkspace
+                    ? AgentWorkspacePathPolicy.contains(normalized, root: normCandidate)
+                    : Self.pathMatchesVaultPrefix(normalized, vaultPrefix: normCandidate) {
+                    let priority: Int
+                    switch vault.category {
+                    case .canaryTrap:
+                        priority = 3
+                    case .agentWorkspace:
+                        priority = -1
+                    default:
+                        priority = vault.isOwnerlessCustomVault ? 2 : 0
+                    }
                     let score = (priority, normCandidate.count)
                     if bestMatch == nil || score > bestMatch!.score {
                         bestMatch = (vault, score)
@@ -133,8 +143,31 @@ public final class PolicyEngine: @unchecked Sendable {
         now: Date = Date()
     ) -> PolicyDecision? {
         guard globalMode != .disabled else { return nil }
-        guard let vault = matchingVault(forPath: touchedPath, in: vaults, homeDirectory: homeDirectory) else {
+        guard let initialVault = matchingVault(forPath: touchedPath, in: vaults, homeDirectory: homeDirectory) else {
             return nil
+        }
+
+        var vault = initialVault
+        var workspaceLinkTarget: String? = nil
+        var escapedWorkspaceWithoutTargetVault = false
+
+        // Resolve the observation once. Never move the registered boundary if the folder is replaced.
+        var canonicalTarget: String?
+        if initialVault.category == .agentWorkspace {
+            let normalizedLexical = Self.normalizePath(touchedPath, homeDirectory: homeDirectory)
+            canonicalTarget = AgentWorkspacePathPolicy.canonicalPath(for: touchedPath, homeDirectory: homeDirectory)
+            if let target = canonicalTarget, target != normalizedLexical,
+               let resolvedVault = matchingVault(forPath: target, in: vaults, homeDirectory: homeDirectory),
+               resolvedVault.id != initialVault.id {
+                vault = resolvedVault
+                workspaceLinkTarget = target
+            } else if let target = canonicalTarget, target != normalizedLexical,
+                      !initialVault.resolvedPaths(homeDirectory: homeDirectory).contains(where: {
+                          AgentWorkspacePathPolicy.contains(target, root: $0)
+                      }) {
+                workspaceLinkTarget = target
+                escapedWorkspaceWithoutTargetVault = true
+            }
         }
 
         let effectiveMode = Self.resolveEffectiveMode(globalMode: globalMode, vaultMode: vault.mode)
@@ -150,7 +183,15 @@ public final class PolicyEngine: @unchecked Sendable {
         }
 
         // 1. Explicit User Trust Rules (Deny overrides Allow)
-        let matchingRules = rules.filter { $0.matches(actor: actor, targetVaultID: vault.id, now: now) }
+        let matchingRules = rules.filter {
+            if vault.isAgentWorkspace && $0.action == .allow && $0.workspaceScope == nil { return false }
+            return $0.matchesResolvedAccess(
+                actor: actor,
+                targetVaultID: vault.id,
+                canonicalTarget: canonicalTarget,
+                now: now
+            )
+        }
         if let denyRule = matchingRules.first(where: { $0.action == .deny }) {
             let verdict: AccessVerdict = (effectiveMode == .watchOnly) ? .watched : .stopped
             return PolicyDecision(
@@ -158,13 +199,24 @@ public final class PolicyEngine: @unchecked Sendable {
                 touchedPath: touchedPath,
                 operation: operation,
                 verdict: verdict,
-                threatKind: .unauthorizedVaultAccess,
+                threatKind: escapedWorkspaceWithoutTargetVault ? .symlinkOrAliasBypass : .unauthorizedVaultAccess,
                 reason: "Explicitly blocked by user deny rule for \(actor.processName).",
                 matchedRuleID: denyRule.id
             )
         }
+        if escapedWorkspaceWithoutTargetVault, let escapedTarget = workspaceLinkTarget {
+            return PolicyDecision(
+                vault: vault,
+                touchedPath: touchedPath,
+                operation: operation,
+                verdict: Self.unauthorizedVerdict(for: effectiveMode),
+                threatKind: .symlinkOrAliasBypass,
+                reason: "\(actor.displayChain) followed workspace link '\(touchedPath)' outside workspace boundary \(vault.name) to '\(escapedTarget)'."
+            )
+        }
         if let allowRule = matchingRules.first(where: {
-            $0.action == .allow && (!vault.isOwnerlessCustomVault || $0.vaultID == vault.id)
+            $0.action == .allow
+                && (!vault.isOwnerlessCustomVault || $0.vaultID == vault.id)
         }) {
             return PolicyDecision(
                 vault: vault,
@@ -172,7 +224,9 @@ public final class PolicyEngine: @unchecked Sendable {
                 operation: operation,
                 verdict: .allowed,
                 threatKind: .trustedRule,
-                reason: "Permitted by active trust rule for \(actor.processName).",
+                reason: allowRule.workspaceScope != nil
+                    ? "Permitted by temporary workspace task rule for \(actor.processName) in \(vault.name)."
+                    : "Permitted by active trust rule for \(actor.processName).",
                 matchedRuleID: allowRule.id
             )
         }
@@ -247,7 +301,9 @@ public final class PolicyEngine: @unchecked Sendable {
         // 5. Non-owner process reaching for protected vault
         let isAgentSocket = ProcessInspector.isSSHAgentSocketPath(touchedPath, homeDirectory: homeDirectory)
         let threatKind: ThreatKind
-        if actor.supplyChainManager != nil {
+        if workspaceLinkTarget != nil {
+            threatKind = .symlinkOrAliasBypass
+        } else if actor.supplyChainManager != nil && vault.category != .agentWorkspace {
             threatKind = .supplyChainScript
         } else if isAgentSocket {
             threatKind = .sshAgentAbuse
@@ -256,10 +312,24 @@ public final class PolicyEngine: @unchecked Sendable {
         }
 
         let reason: String
-        if let pkg = actor.supplyChainManager {
+        if let linkDest = workspaceLinkTarget {
+            reason = "\(actor.displayChain) accessed \(vault.name) through workspace link '\(touchedPath)' -> '\(linkDest)'."
+        } else if let pkg = actor.supplyChainManager, vault.category != .agentWorkspace {
             reason = "Supply-chain script (\(pkg) › \(actor.processName)) attempted to access \(vault.name)."
         } else if isAgentSocket {
             reason = "\(actor.displayChain) attempted unauthorized connection to SSH agent socket (SSH_AUTH_SOCK: \(touchedPath))."
+        } else if vault.category == .agentWorkspace {
+            let attribution = AgentAttribution.analyze(actor)
+            switch attribution.agentState {
+            case .identified(let cat, let agentName, _):
+                reason = "\(agentName) (\(cat.rawValue)) accessed workspace boundary \(vault.name) via \(actor.effectiveDisplayName)."
+            case .unknownSharedHost(let host):
+                reason = "Process \(actor.effectiveDisplayName) under shared plugin host \(host.name) accessed workspace boundary \(vault.name) (agent attribution unknown)."
+            case .unknownAmbiguousAncestry:
+                reason = "\(actor.effectiveDisplayName) accessed workspace boundary \(vault.name) with ambiguous process ancestry (agent attribution unknown)."
+            case .unknown:
+                reason = "\(actor.displayChain) accessed workspace boundary \(vault.name) without an active workspace task approval."
+            }
         } else {
             reason = "\(actor.displayChain) is not an authorized owner of \(vault.name)."
         }
@@ -900,7 +970,9 @@ public final class PolicyEngine: @unchecked Sendable {
         rules: [TrustRule],
         now: Date
     ) -> PolicyDecision? {
-        let matchingRules = rules.filter { $0.matches(actor: actor, targetVaultID: vault.id, now: now) }
+        let matchingRules = rules.filter {
+            $0.matches(actor: actor, targetVaultID: vault.id, touchedPath: touchedPath, now: now)
+        }
         if let denyRule = matchingRules.first(where: { $0.action == .deny }) {
             let verdict: AccessVerdict = (effectiveMode == .watchOnly) ? .watched : .stopped
             return PolicyDecision(
@@ -1282,6 +1354,13 @@ public final class PolicyEngine: @unchecked Sendable {
         // 3f. Core macOS launchd-managed OS indexers, preference daemons (`cfprefsd` on `Library/Preferences`) & system file daemons
         if !vault.isOwnerlessCustomVault && Self.isVerifiedMacOSSystemFileDaemon(actor, touchedPath: touchedPath) {
             return .authorizedOwner("Verified macOS system service (\(actor.processName)) indexing/scanning metadata.")
+        }
+
+        // 3f2. On opt-in Agent Workspace folders, exempt verified Apple platform desktop file & sync services
+        //      (`Finder`, `QuickLook*`, `DesktopServicesHelper`, `iconservicesagent`, `fileproviderd`, `bird`, `revisiond`)
+        //      so normal Finder browsing, QuickLook previews, and iCloud Drive sync never trigger workspace holds.
+        if vault.category == .agentWorkspace && Self.isVerifiedAppleWorkspaceDesktopService(actor) {
+            return .authorizedOwner("Verified macOS desktop/file service (\(actor.processName)) on workspace \(vault.name).")
         }
 
         // 3g. Verified 1Password or Secretive SSH Agent managing its own container `SSH_AUTH_SOCK` socket
@@ -1676,6 +1755,34 @@ public final class PolicyEngine: @unchecked Sendable {
         return allowedSystemDaemons.contains { rule in
             actor.executablePath.hasPrefix(rule.execPrefix) && bundleID.hasPrefix(rule.bundlePrefix)
         }
+    }
+
+    /// Verifies Apple Signed System Volume desktop file browsers, previewers, and sync daemons (`Finder`, `QuickLook*`,
+    /// `DesktopServicesHelper`, `iconservicesagent`, `fileproviderd`, `bird`, `revisiond`) strictly for `.agentWorkspace` folders.
+    /// Never authorizes shells, interpreters, compilers, editors, or user-invocable CLI utilities (`/bin/*`, `/usr/bin/*`).
+    private static func isVerifiedAppleWorkspaceDesktopService(_ actor: ProcessInfoRecord) -> Bool {
+        guard actor.codeSignature.isSigned,
+              actor.codeSignature.isValid,
+              actor.codeSignature.isApplePlatformBinary,
+              !actor.codeSignature.isAdHoc,
+              !actor.hasInjectionOrDebugAbuse,
+              actor.supplyChainManager == nil,
+              let bundleID = actor.codeSignature.bundleID,
+              bundleID.hasPrefix("com.apple.") else {
+            return false
+        }
+
+        let allowedPrefixes = [
+            "/System/Library/CoreServices/Finder.app/",
+            "/System/Library/Frameworks/QuickLook",
+            "/System/Library/PrivateFrameworks/QuickLook",
+            "/System/Library/PrivateFrameworks/DesktopServicesPriv.framework/",
+            "/System/Library/CoreServices/iconservicesagent",
+            "/System/Library/Frameworks/FileProvider.framework/",
+            "/System/Library/PrivateFrameworks/CloudDocsDaemon.framework/",
+            "/System/Library/PrivateFrameworks/GenerationalStorage.framework/"
+        ]
+        return allowedPrefixes.contains { actor.executablePath.hasPrefix($0) }
     }
 
     /// Authorizes genuine launchd-spawned (`ppid == 1`) Apple Signed System Volume daemons & `.appex`/XPC services

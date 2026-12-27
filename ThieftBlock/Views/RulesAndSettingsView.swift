@@ -482,11 +482,31 @@ public struct RulesAndSettingsView: View {
                             .background((rule.action == .allow ? TBTheme.good : TBTheme.critical).opacity(0.15), in: RoundedRectangle(cornerRadius: 6))
 
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("\(rule.processName) → \(targetVaultDisplay)")
+                            let primaryTitle: String = {
+                                if let ws = rule.workspaceScope,
+                                   ws.allowDescendantToolsOfIdentifiedAgent,
+                                   let agentName = ws.attributedAgentName {
+                                    return "\(agentName) → \(targetVaultDisplay)"
+                                }
+                                return "\(rule.processName) → \(targetVaultDisplay)"
+                            }()
+                            Text(primaryTitle)
                                 .font(.system(size: 12.5, weight: .semibold))
                                 .foregroundStyle(TBTheme.textPrimary)
                                 .lineLimit(1)
-                            Text(rule.keychainLookup.map { "\($0.caller.name) (PID \($0.caller.pid)) → \(rule.executablePath)" } ?? rule.executablePath)
+                            let subtitleText: String = {
+                                if let ws = rule.workspaceScope {
+                                    if ws.allowDescendantToolsOfIdentifiedAgent {
+                                        return ws.scopeSummary(lang: lang)
+                                    }
+                                    return "\(ws.scopeSummary(lang: lang)) → \(rule.executablePath)"
+                                }
+                                if let lookup = rule.keychainLookup {
+                                    return "\(lookup.caller.name) (PID \(lookup.caller.pid)) → \(rule.executablePath)"
+                                }
+                                return rule.executablePath
+                            }()
+                            Text(subtitleText)
                                 .font(.system(size: 10.5, design: .monospaced))
                                 .foregroundStyle(TBTheme.textSecondary)
                                 .lineLimit(1)
@@ -498,7 +518,7 @@ public struct RulesAndSettingsView: View {
                             Text(L10n.tr("Inactive: interpreter", "Nieaktywna: interpreter", lang: lang))
                                 .font(.system(size: 10.5, design: .monospaced))
                                 .foregroundStyle(TBTheme.warning)
-                        } else if rule.keychainLookup != nil && rule.expiresAt == nil {
+                        } else if (rule.keychainLookup != nil || rule.workspaceScope?.isSessionBound == true) && rule.expiresAt == nil {
                             Text(RuleDuration.session.localizedTitle(lang: lang))
                                 .font(.system(size: 10.5, design: .monospaced))
                                 .foregroundStyle(TBTheme.textSecondary)

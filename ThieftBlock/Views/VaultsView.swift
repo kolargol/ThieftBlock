@@ -76,7 +76,7 @@ public struct VaultsView: View {
             // Grouped Vault List Panel (.aw-panel)
             ScrollView {
                 VStack(alignment: .leading, spacing: 4) {
-                    ForEach(VaultCategory.allCases) { category in
+                    ForEach(VaultCategory.allCases.filter { $0 != .agentWorkspace }) { category in
                         let items = filteredVaults.filter { $0.category == category }
                         if !items.isEmpty {
                             groupHeader(title: category.localizedTitle(lang: lang), symbol: category.symbolName, count: items.count)

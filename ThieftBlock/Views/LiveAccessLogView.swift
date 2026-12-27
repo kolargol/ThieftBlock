@@ -14,6 +14,7 @@ public enum LogFilterKind: String, CaseIterable, Identifiable, Sendable {
     case browsers = "Browsers"
     case passwordManagers = "Vaults & Keychain"
     case shellSecrets = "Shell Secrets"
+    case agentWorkspaces = "Agent Workspaces"
 
     public var id: String { rawValue }
     var requiresIncidents: Bool {
@@ -37,6 +38,7 @@ public enum LogFilterKind: String, CaseIterable, Identifiable, Sendable {
         case .browsers: return "Przeglądarki"
         case .passwordManagers: return "Sejfy i Pęk"
         case .shellSecrets: return "Klucze powłoki"
+        case .agentWorkspaces: return "Obszary agentów"
         }
     }
 }
@@ -153,7 +155,8 @@ struct ActivityQuery: Equatable, Sendable {
     var groupsIncidents: Bool { correlateIncidents || filter.requiresIncidents }
 
     func filteredEvents(_ events: [AccessEvent], index: IncidentCorrelator.Index,
-                        statuses: [String: IncidentResolutionStatus] = [:]) -> [AccessEvent] {
+                        statuses: [String: IncidentResolutionStatus] = [:],
+                        agentSummary: ((AccessEvent) -> String)? = nil) -> [AccessEvent] {
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if filter == .all && q.isEmpty { return events }
         return events.filter { entry in
@@ -183,6 +186,8 @@ struct ActivityQuery: Equatable, Sendable {
                 matchesFilter = (entry.vaultCategory == .passwordManager)
             case .shellSecrets:
                 matchesFilter = (entry.vaultCategory == .shellCredential)
+            case .agentWorkspaces:
+                matchesFilter = (entry.vaultCategory == .agentWorkspace)
             }
             guard matchesFilter else { return false }
 
@@ -200,6 +205,7 @@ struct ActivityQuery: Equatable, Sendable {
                 || entry.actor.ancestry.contains(where: {
                     "\($0.pid)".contains(q) || ($0.scriptPath?.lowercased().contains(q) == true)
                 })
+                || (agentSummary?(entry) ?? entry.agentAttribution.agentState.displaySummary(lang: lang).lowercased()).contains(q)
         }
     }
 
@@ -239,6 +245,9 @@ actor ActivityTimeline {
     private var newestID: UUID?
     private var index = IncidentCorrelator.Index()
     private var alertsToday = 0
+    private var agentSearchTerms: [UUID: String] = [:]
+    private var agentSearchLanguage: ResolvedLanguage?
+    private var agentSearchRevision: UInt64?
 
     func page(for query: ActivityQuery, events: [AccessEvent], markers: [ActivityMarker],
               resolved: [UUID: Date] = [:]) -> ActivityPage {
@@ -270,7 +279,17 @@ actor ActivityTimeline {
                 if status != .open { statuses[incident.id] = status }
             }
         }
-        let visible = query.filteredEvents(events, index: index, statuses: statuses)
+        if agentSearchRevision != query.revision || agentSearchLanguage != query.lang {
+            agentSearchTerms.removeAll(keepingCapacity: true)
+            agentSearchLanguage = query.lang
+            agentSearchRevision = query.revision
+        }
+        let visible = query.filteredEvents(events, index: index, statuses: statuses) { entry in
+            if let cached = self.agentSearchTerms[entry.id] { return cached }
+            let term = entry.agentAttribution.agentState.displaySummary(lang: query.lang).lowercased()
+            self.agentSearchTerms[entry.id] = term
+            return term
+        }
         let items = AccessLogGrouping.timeline(events: visible, markers: query.filteredMarkers(markers),
                                                groupByApp: query.groupAllowedFolders,
                                                correlateIncidents: query.groupsIncidents, index: index)
@@ -1143,11 +1162,26 @@ public struct LiveAccessLogView: View {
             .frame(width: 165, alignment: .leading)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(event.evidenceLabel(l10n.activeLanguage))
-                    .font(.caption)
-                    .foregroundStyle(event.isRoutineInitialObservation ? TBTheme.accent : TBTheme.textSecondary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                HStack(spacing: 6) {
+                    Text(event.evidenceLabel(l10n.activeLanguage))
+                        .font(.caption)
+                        .foregroundStyle(
+                            (event.isRoutineInitialObservation || event.isFirstWorkspaceAccess == true)
+                                ? TBTheme.accent
+                                : TBTheme.textSecondary
+                        )
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    let attribution = event.agentAttribution
+                    if (event.vaultCategory == .agentWorkspace || attribution.hasRoleSeparationContext),
+                       let agentBadge = attribution.agentState.compactBadgeText(lang: l10n.activeLanguage) {
+                        Text("· \(agentBadge)")
+                            .font(.caption)
+                            .foregroundStyle(TBTheme.textMuted)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                }
                 Text(event.localizedTargetSummary(lang: l10n.activeLanguage))
                     .font(.system(size: 12.5, weight: .bold))
                     .foregroundStyle(TBTheme.textPrimary)
@@ -1269,31 +1303,50 @@ public struct LiveAccessLogView: View {
                         .buttonStyle(.borderedProminent)
                         .tint(TBTheme.accent)
 
-                        if let caller = event.actor.keychainCaller, event.detectionLayer == "CLI Guard" {
-                            Button {
-                                coordinator.allowEvent(event, duration: .session)
+                        if event.vaultCategory == .agentWorkspace {
+                            let canTimedWorkspace = event.supportsWorkspaceTask(event.agentAttribution)
+                            Menu {
+                                ForEach([RuleDuration.session, .fiveMinutes, .fifteenMinutes, .oneHour]) { duration in
+                                    Button(duration.localizedTitle(lang: lang)) {
+                                        coordinator.allowEvent(event, duration: duration)
+                                    }
+                                }
                             } label: {
-                                Label(L10n.tr("Allow for This Session", "Zezwól na tę sesję", lang: lang),
-                                      systemImage: "clock")
+                                Label(L10n.tr("Allow Task in Workspace", "Zezwól na zadanie w obszarze", lang: lang),
+                                      systemImage: "clock.badge.checkmark")
                                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                    .lineLimit(1)
                                     .frame(maxWidth: .infinity)
                             }
                             .buttonStyle(.bordered)
-                            .help(L10n.tr("Same lookup until \(caller.name) exits",
-                                          "To samo zapytanie do zakończenia procesu \(caller.name)", lang: lang))
+                            .disabled(!canTimedWorkspace)
+                        } else {
+                            if let caller = event.actor.keychainCaller, event.detectionLayer == "CLI Guard" {
+                                Button {
+                                    coordinator.allowEvent(event, duration: .session)
+                                } label: {
+                                    Label(L10n.tr("Allow for This Session", "Zezwól na tę sesję", lang: lang),
+                                          systemImage: "clock")
+                                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                        .frame(maxWidth: .infinity)
+                                }
+                                .buttonStyle(.bordered)
+                                .help(L10n.tr("Same lookup until \(caller.name) exits",
+                                              "To samo zapytanie do zakończenia procesu \(caller.name)", lang: lang))
+                            }
+                            Button {
+                                coordinator.allowEvent(event, duration: .fiveMinutes)
+                            } label: {
+                                Label(event.actor.isKeychainPasswordLookup
+                                      ? L10n.tr("Allow 5m · Same caller & lookup", "Zezwól 5 min · Ten sam proces i zapytanie", lang: lang)
+                                      : L10n.tr("Allow 5m & Resume", "Zezwól na 5 min i wznów", lang: lang), systemImage: "clock.badge.checkmark")
+                                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                    .lineLimit(1)
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(event.actor.isKeychainPasswordLookup && event.actor.keychainCaller == nil)
                         }
-                        Button {
-                            coordinator.allowEvent(event, duration: .fiveMinutes)
-                        } label: {
-                            Label(event.actor.isKeychainPasswordLookup
-                                  ? L10n.tr("Allow 5m · Same caller & lookup", "Zezwól 5 min · Ten sam proces i zapytanie", lang: lang)
-                                  : L10n.tr("Allow 5m & Resume", "Zezwól na 5 min i wznów", lang: lang), systemImage: "clock.badge.checkmark")
-                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                .lineLimit(1)
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.bordered)
-                        .disabled(event.actor.isKeychainPasswordLookup && event.actor.keychainCaller == nil)
 
                         Button {
                             coordinator.denyAndKillEvent(event, createPermanentBlockRule: false)
@@ -1327,6 +1380,25 @@ public struct LiveAccessLogView: View {
                 inspectorField(L10n.tr("THREAT CLASS", "KLASA ZAGROŻENIA", lang: lang), event.threatKind.localizedTitle(lang: lang))
 
                 Divider().overlay(TBTheme.hairline)
+
+                let attribution = event.agentAttribution
+                if event.vaultCategory == .agentWorkspace || attribution.hasRoleSeparationContext {
+                    inspectorField(
+                        L10n.tr("AGENT ATTRIBUTION", "PRZYPISANIE AGENTA", lang: lang),
+                        attribution.agentState.displaySummary(lang: lang)
+                    )
+                    if let app = attribution.application {
+                        inspectorField(L10n.tr("APPLICATION", "APLIKACJA", lang: lang), app.summaryLabel(lang: lang))
+                    }
+                    if let host = attribution.pluginHost {
+                        inspectorField(L10n.tr("PLUGIN HOST", "HOST WTYCZEK", lang: lang), host.summaryLabel(lang: lang))
+                    }
+                    if let term = attribution.terminal {
+                        inspectorField(L10n.tr("TERMINAL / SHELL", "TERMINAL / POWŁOKA", lang: lang), term.summaryLabel(lang: lang))
+                    }
+                    inspectorField(L10n.tr("CHILD PROCESS", "PROCES POTOMNY", lang: lang), attribution.child.summaryLabel(lang: lang))
+                    Divider().overlay(TBTheme.hairline)
+                }
 
                 if let service = event.backgroundServiceName(lang) {
                     inspectorField(L10n.tr("BACKGROUND SERVICE", "USŁUGA W TLE", lang: lang), service)
@@ -1393,11 +1465,12 @@ public struct LiveAccessLogView: View {
                 .foregroundStyle(TBTheme.textPrimary)
             Text(incident.signalSummaryLine(lang: lang))
                 .font(.callout)
-            Text(IncidentInvestigation.UnresolvedExposure.headline(count: incident.unresolvedVaultCount,
-                                                                    hasDecoyTouch: incident.hasDecoyHit, lang: lang))
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(incident.unresolvedVaultCount > 0 ? TBTheme.warning : TBTheme.textSecondary)
-                .fixedSize(horizontal: false, vertical: true)
+            if !resolution.isResolved {
+                Text(incident.evidenceNote(lang: lang))
+                    .font(.caption)
+                    .foregroundStyle(TBTheme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if resolution.isResolved, incident.pendingHeldCount > 0 {
                 Text(L10n.tr(
                     "Investigation resolved; process decisions are still pending.",
@@ -1470,6 +1543,9 @@ public struct LiveAccessLogView: View {
             }
 
             DisclosureGroup(L10n.tr("Detailed evidence", "Szczegółowe dowody", lang: lang)) {
+                if resolution.isResolved {
+                    Text(incident.evidenceNote(lang: lang)).font(.caption)
+                }
                 ForEach(incident.signals) { sig in
                     HStack(alignment: .top, spacing: 8) {
                         Image(systemName: sig.symbolName)

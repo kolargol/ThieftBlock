@@ -143,7 +143,26 @@ public struct BehavioralIncident: Identifiable, Equatable, Sendable {
         static func == (lhs: Evidence, rhs: Evidence) -> Bool { lhs === rhs || lhs.events == rhs.events }
     }
     let evidence: Evidence
-    let unresolvedVaultCount: Int
+    let hasPossibleRead: Bool
+    let commandIntentOnly: Bool
+
+    func evidenceNote(lang: ResolvedLanguage) -> String {
+        if !hasPossibleRead {
+            return hasDecoyHit
+                ? L10n.tr("Decoy activity. No other possible reads were recorded.", "Aktywność przy przynęcie. Nie odnotowano innych możliwych odczytów.", lang: lang)
+                : L10n.tr("All recorded open attempts were denied.", "Odmówiono wszystkich zarejestrowanych prób otwarcia.", lang: lang)
+        }
+        if commandIntentOnly {
+            if distinctVaultIDs == ["pm.keychain"] {
+                return L10n.tr("Keychain commands were observed. Whether they returned a password is unknown.",
+                               "Wykryto polecenia dotyczące Pęku kluczy. Nie wiadomo, czy zwróciły hasło.", lang: lang)
+            }
+            return L10n.tr("Only commands were observed. They do not confirm a read.",
+                           "Wykryto tylko polecenia. Nie potwierdzają one odczytu danych.", lang: lang)
+        }
+        return L10n.tr("The recorded activity cannot establish whether data was read.",
+                       "Na podstawie tych zdarzeń nie można ustalić, czy odczytano dane.", lang: lang)
+    }
     public let distinctVaultIDs: [String]
     public let distinctPIDs: [Int32]
     public let hasDecoyHit: Bool
@@ -289,7 +308,7 @@ public struct BehavioralIncident: Identifiable, Equatable, Sendable {
             }
             lines.append("")
         }
-        lines.append(IncidentInvestigation.UnresolvedExposure.headline(count: unresolvedVaultCount, hasDecoyTouch: hasDecoyHit, lang: lang))
+        lines.append(evidenceNote(lang: lang))
         return lines.joined(separator: "\n")
     }
 }
@@ -650,7 +669,8 @@ public enum IncidentCorrelator {
         var seenVaults = Set<String>()
         var nonCanaryVaultIDs: [String] = []
         var seenNonCanaryVaults = Set<String>()
-        var unresolvedVaults = Set<String>()
+        var hasPossibleRead = false
+        var commandIntentOnly = true
         var distinctPIDs: [Int32] = []
         var seenPIDs = Set<Int32>()
 
@@ -669,7 +689,10 @@ public enum IncidentCorrelator {
             if seenVaults.insert(ev.vaultID).inserted {
                 distinctVaultIDs.append(ev.vaultID)
             }
-            if ev.hasUnresolvedReadExposure { unresolvedVaults.insert(ev.vaultID) }
+            if ev.hasUnresolvedReadExposure { hasPossibleRead = true }
+            if commandIntentOnly && IncidentInvestigation.TimelineStep.EvidenceCategory(ev) != .commandIntent {
+                commandIntentOnly = false
+            }
             if ev.isDecoyObservation {
                 decoyEvents.append(ev)
             } else if seenNonCanaryVaults.insert(ev.vaultID).inserted {
@@ -895,7 +918,8 @@ public enum IncidentCorrelator {
             severity: severity,
             signals: signals,
             evidence: .init(events),
-            unresolvedVaultCount: unresolvedVaults.count,
+            hasPossibleRead: hasPossibleRead,
+            commandIntentOnly: commandIntentOnly,
             distinctVaultIDs: distinctVaultIDs,
             distinctPIDs: distinctPIDs,
             hasDecoyHit: hasDecoy,
@@ -1038,14 +1062,14 @@ public enum IncidentCorrelator {
         var observedOnly = 0
 
         for ev in events {
-            switch ev.detectionLayer {
-            case "CLI Guard", "EVFILT_PROC/Exec":
+            switch IncidentInvestigation.TimelineStep.EvidenceCategory(ev) {
+            case .commandIntent:
                 commandIntentCount += 1
-            case "UNIX Socket/libproc", "NetworkExtension":
+            case .socketObserved:
                 socketObservedCount += 1
-            case "VNode/libproc":
+            case .openObserved:
                 openObservedCount += 1
-            default:
+            case .otherObservation:
                 otherCount += 1
             }
 

@@ -30,6 +30,15 @@ private final class SynchronizedSnapshotBox: @unchecked Sendable {
     private let lock = NSLock()
     private var snapshot: PolicySnapshot
     private var verifiedOwnerLogCooldown: [String: Date] = [:]
+    private var seenWorkspaceSessions: [String: Date] = [:]
+    private var sessionSlots: [String] = []
+    private var nextSessionSlot = 0
+
+    private func clearWorkspaceSessions() {
+        seenWorkspaceSessions.removeAll()
+        sessionSlots.removeAll()
+        nextSessionSlot = 0
+    }
 
     init(_ initial: PolicySnapshot) {
         self.snapshot = initial
@@ -45,6 +54,7 @@ private final class SynchronizedSnapshotBox: @unchecked Sendable {
         lock.lock()
         if newValue.globalMode != snapshot.globalMode || newValue.vaults != snapshot.vaults {
             verifiedOwnerLogCooldown.removeAll()
+            clearWorkspaceSessions()
         }
         snapshot = newValue
         lock.unlock()
@@ -53,7 +63,34 @@ private final class SynchronizedSnapshotBox: @unchecked Sendable {
     func clearOwnerLogCooldown() {
         lock.lock()
         verifiedOwnerLogCooldown.removeAll()
+        clearWorkspaceSessions()
         lock.unlock()
+    }
+
+    func recordWorkspaceSessionAccess(
+        vaultID: String,
+        sessionKey: String,
+        now: Date = Date()
+    ) -> (isFirstAccess: Bool, withinRepeatCooldown: Bool) {
+        let key = "\(vaultID)|\(sessionKey)"
+        lock.lock()
+        defer { lock.unlock() }
+        guard let previous = seenWorkspaceSessions[key] else {
+            if sessionSlots.count < 512 {
+                sessionSlots.append(key)
+            } else {
+                seenWorkspaceSessions.removeValue(forKey: sessionSlots[nextSessionSlot])
+                sessionSlots[nextSessionSlot] = key
+                nextSessionSlot = (nextSessionSlot + 1) % sessionSlots.count
+            }
+            seenWorkspaceSessions[key] = now
+            return (isFirstAccess: true, withinRepeatCooldown: false)
+        }
+        if now.timeIntervalSince(previous) < 900.0 {
+            return (isFirstAccess: false, withinRepeatCooldown: true)
+        }
+        seenWorkspaceSessions[key] = now
+        return (isFirstAccess: false, withinRepeatCooldown: false)
     }
 
     func shouldSuppressVerifiedOwnerLog(executablePath: String, touchedPath: String, initialScan: Bool, now: Date = Date()) -> Bool {
@@ -201,6 +238,7 @@ public final class ProtectionCoordinator: ObservableObject {
     }
     @Published public private(set) var configurationError: String?
     @Published public private(set) var canaryStatus: String?
+    @Published public private(set) var workspaceActionError: String?
 
     public var onCriticalAlert: ((AccessEvent) -> Void)?
 
@@ -311,11 +349,15 @@ public final class ProtectionCoordinator: ObservableObject {
     // MARK: - Computed Dashboard Metrics
 
     public var activeProtectedVaultCount: Int {
-        vaults.filter { $0.mode != .disabled }.count
+        vaults.filter { $0.mode != .disabled && $0.category != .agentWorkspace }.count
     }
 
     public var installedVaultCount: Int {
-        vaults.filter { $0.mode != .disabled && $0.isInstalled(homeDirectory: homeDirectory) }.count
+        vaults.filter { $0.mode != .disabled && $0.category != .agentWorkspace && $0.isInstalled(homeDirectory: homeDirectory) }.count
+    }
+
+    public var agentWorkspaces: [ProtectedVault] {
+        vaults.filter { $0.category == .agentWorkspace }
     }
 
     public var alertsTodayCount: Int {
@@ -622,6 +664,29 @@ public final class ProtectionCoordinator: ObservableObject {
                 return true
             }
 
+            // Workspace first-access visibility notice & Watch-Only repeat-flood suppression:
+            // Log a clear First-Access Notice the first time an agent/host session touches an opt-in workspace boundary,
+            // and suppress redundant `.watched` file-read floods within the same session cooldown (never suppressing
+            // symlink bypasses, injection flags, credential vaults, or Armed/Strict holds/stops).
+            var firstWorkspaceAccess: Bool? = nil
+            if resolvedDecision.vault.isAgentWorkspace && !isHeuristicAtimeOnly,
+               resolvedDecision.threatKind == .unauthorizedVaultAccess,
+               actor.suspiciousFlags.isEmpty, resolvedDecision.matchedRuleID == nil {
+                let attribution = AgentAttribution.analyze(actor)
+                let notice = box.recordWorkspaceSessionAccess(
+                    vaultID: resolvedDecision.vault.id,
+                    sessionKey: attribution.sessionNoticeKey
+                )
+                if notice.isFirstAccess {
+                    firstWorkspaceAccess = true
+                } else if notice.withinRepeatCooldown,
+                          resolvedDecision.verdict == .watched,
+                          resolvedDecision.threatKind == .unauthorizedVaultAccess,
+                          !initialScan {
+                    return true
+                }
+            }
+
             var finalVerdict = resolvedDecision.verdict
             var intervention: InterventionOutcome? = finalVerdict.isThreat ? .alertOnly : nil
             var holdEvidence: HoldEvidence?
@@ -681,7 +746,8 @@ public final class ProtectionCoordinator: ObservableObject {
                 detectionLayer: layer,
                 isProcessCurrentlyHeld: intervention == .stopSent || intervention == .suspended,
                 intervention: intervention,
-                observedOnInitialScan: initialScan ? true : nil
+                observedOnInitialScan: initialScan ? true : nil,
+                isFirstWorkspaceAccess: firstWorkspaceAccess
             )
             event.holdEvidence = holdEvidence
 
@@ -832,6 +898,64 @@ public final class ProtectionCoordinator: ObservableObject {
         source.resume()
     }
 
+    /// Returns the live process coordinator that bounds a `.session` workspace task approval, if unambiguous.
+    private func workspaceSessionCoordinator(for event: AccessEvent, attribution: AgentAttribution) -> AncestorProcess? {
+        switch attribution.agentState {
+        case .identified(_, _, let coord):
+            return (coord.pid > 1 && (coord.startTimeMicroseconds ?? 0) > 0) ? coord : nil
+        case .unknownSharedHost(let host):
+            guard host.pid > 1, let start = host.startTimeMicroseconds, start > 0 else { return nil }
+            return AncestorProcess(
+                pid: host.pid,
+                name: host.name,
+                executablePath: host.executablePath,
+                scriptPath: host.scriptPath,
+                startTimeMicroseconds: start
+            )
+        case .unknownAmbiguousAncestry:
+            return nil
+        case .unknown:
+            if let anchor = attribution.terminal ?? attribution.application,
+               anchor.pid > 1,
+               let start = anchor.startTimeMicroseconds,
+               start > 0 {
+                return AncestorProcess(
+                    pid: anchor.pid,
+                    name: anchor.name,
+                    executablePath: anchor.executablePath,
+                    scriptPath: anchor.scriptPath,
+                    startTimeMicroseconds: start
+                )
+            }
+            guard event.actor.pid > 1,
+                  let start = event.actor.startTimeMicroseconds,
+                  start > 0 else {
+                return nil
+            }
+            return AncestorProcess(
+                pid: event.actor.pid,
+                name: event.actor.processName,
+                executablePath: event.actor.executablePath,
+                scriptPath: AgentAttribution.extractActorScriptPath(event.actor),
+                startTimeMicroseconds: start
+            )
+        }
+    }
+
+    /// Returns `true` when `event` is eligible for a multi-process timed/session workspace task approval (`5m`, `15m`, `1h`, `session`).
+    /// Fails closed (`false`) on unconfirmed readers, ambiguous ancestry, escaping workspace links, or unattributed inline `-c`/`-e` scripts.
+    public func canCreateTimedWorkspaceApproval(for event: AccessEvent) -> Bool {
+        workspaceTaskTarget(for: event, attribution: event.agentAttribution) != nil
+    }
+
+    private func workspaceTaskTarget(for event: AccessEvent, attribution: AgentAttribution) -> AncestorProcess? {
+        guard event.supportsWorkspaceTask(attribution),
+              let target = AgentWorkspacePathPolicy.canonicalPath(for: event.touchedPath, homeDirectory: homeDirectory),
+              let vault = PolicyEngine().matchingVault(forPath: target, in: vaults, homeDirectory: homeDirectory),
+              vault.isAgentWorkspace, vault.id == event.vaultID else { return nil }
+        return workspaceSessionCoordinator(for: event, attribution: attribution)
+    }
+
     public func allowEvent(
         _ event: AccessEvent,
         duration: RuleDuration,
@@ -841,16 +965,109 @@ public final class ProtectionCoordinator: ObservableObject {
             NSLog("Cannot grant trust based on an access timestamp")
             return
         }
-        guard duration != .forever || !event.actor.isScriptRunner else {
-            NSLog("Rejected permanent interpreter approval for PID %d", event.actor.pid)
-            return
+        let isWorkspaceEvent = (event.vaultCategory == .agentWorkspace)
+            || vaults.contains(where: { $0.id == event.vaultID && $0.category == .agentWorkspace })
+        if isWorkspaceEvent {
+            guard duration != .forever, !applyToAllVaults else {
+                NSLog("Rejected permanent or unscoped approval for agent workspace %@", event.vaultID)
+                return
+            }
+        } else {
+            guard duration != .forever || !event.actor.isScriptRunner else {
+                NSLog("Rejected permanent interpreter approval for PID %d", event.actor.pid)
+                return
+            }
         }
         let now = Date()
         let isResumingFrozenPID = event.isProcessCurrentlyHeld || interceptor.currentlyHeldPIDs().contains(event.actor.pid)
         let lookup = KeychainLookupScope(event.actor)
-        guard duration != .session || (lookup != nil && event.detectionLayer == "CLI Guard") else {
-            NSLog("Rejected session approval without an identified Keychain caller")
-            return
+
+        var resolvedWorkspaceScope: AgentWorkspaceScope? = nil
+        var workspaceSessionTarget: AncestorProcess? = nil
+
+        if isWorkspaceEvent {
+            guard let wsVault = vaults.first(where: { $0.id == event.vaultID && $0.category == .agentWorkspace }),
+                  let wsPath = wsVault.resolvedPaths(homeDirectory: homeDirectory).first else {
+                NSLog("Rejected workspace approval for unknown workspace %@", event.vaultID)
+                return
+            }
+            let canonicalRoot = PolicyEngine.normalizePath(wsPath, homeDirectory: homeDirectory)
+            let attribution = event.agentAttribution
+            if duration != .once || !isResumingFrozenPID {
+                guard let target = workspaceTaskTarget(for: event, attribution: attribution) else {
+                    NSLog("Rejected workspace task approval for PID %d", event.actor.pid)
+                    return
+                }
+                workspaceSessionTarget = target
+            }
+
+            switch attribution.agentState {
+            case .identified(let category, let agentName, let coord):
+                resolvedWorkspaceScope = AgentWorkspaceScope(
+                    canonicalWorkspaceRoot: canonicalRoot,
+                    coordinator: coord,
+                    agentCategory: category,
+                    attributedAgentName: agentName,
+                    isSharedHostScope: false,
+                    isSessionBound: duration == .session,
+                    allowDescendantToolsOfIdentifiedAgent: duration != .once,
+                    pinnedChildScriptPath: duration == .once ? attribution.child.scriptPath : nil
+                )
+            case .unknownSharedHost(let host):
+                let hostAnc = AncestorProcess(
+                    pid: host.pid,
+                    name: host.name,
+                    executablePath: host.executablePath,
+                    scriptPath: host.scriptPath,
+                    startTimeMicroseconds: host.startTimeMicroseconds
+                )
+                resolvedWorkspaceScope = AgentWorkspaceScope(
+                    canonicalWorkspaceRoot: canonicalRoot,
+                    coordinator: hostAnc,
+                    agentCategory: nil,
+                    attributedAgentName: nil,
+                    isSharedHostScope: true,
+                    isSessionBound: duration == .session,
+                    allowDescendantToolsOfIdentifiedAgent: false,
+                    pinnedChildScriptPath: AgentAttribution.extractActorScriptPath(event.actor)
+                )
+            case .unknownAmbiguousAncestry:
+                if duration == .once && isResumingFrozenPID && event.threatKind != .symlinkOrAliasBypass
+                    && AgentWorkspacePathPolicy.isStrictlyInsideWorkspace(
+                        touchedPath: event.touchedPath,
+                        canonicalWorkspaceRoot: canonicalRoot,
+                        homeDirectory: homeDirectory
+                    ) {
+                    resolvedWorkspaceScope = AgentWorkspaceScope(
+                        canonicalWorkspaceRoot: canonicalRoot,
+                        isSharedHostScope: false,
+                        isSessionBound: false,
+                        allowDescendantToolsOfIdentifiedAgent: false
+                    )
+                }
+            case .unknown:
+                resolvedWorkspaceScope = AgentWorkspaceScope(
+                    canonicalWorkspaceRoot: canonicalRoot,
+                    coordinator: workspaceSessionTarget,
+                    agentCategory: nil,
+                    attributedAgentName: nil,
+                    isSharedHostScope: false,
+                    isSessionBound: duration == .session,
+                    allowDescendantToolsOfIdentifiedAgent: false,
+                    pinnedChildScriptPath: AgentAttribution.extractActorScriptPath(event.actor)
+                )
+            }
+
+            // If this event was an escaping workspace symlink (`.symlinkOrAliasBypass`), even `Allow Once` only resumes
+            // the single frozen PID via `allowedPID` without creating a reusable `workspaceScope`.
+            if duration == .once && isResumingFrozenPID && resolvedWorkspaceScope == nil {
+                guard event.isProcessCurrentlyHeld else { return }
+            }
+        } else {
+            guard duration != .session || (lookup != nil && event.detectionLayer == "CLI Guard") else {
+                NSLog("Rejected session approval without an identified Keychain caller")
+                return
+            }
         }
         if event.actor.isKeychainPasswordLookup {
             guard duration != .forever, !applyToAllVaults,
@@ -869,14 +1086,15 @@ public final class ProtectionCoordinator: ObservableObject {
             ? now.addingTimeInterval(isResumingFrozenPID ? 15 : 30)
             : duration.expirationDate(from: now)
 
-        let targetVaultScope: String? = applyToAllVaults ? nil : event.vaultID
+        let targetVaultScope: String? = (applyToAllVaults && !isWorkspaceEvent) ? nil : event.vaultID
         var approvedFlags = Set(event.actor.suspiciousFlags)
 
         if duration != .once {
             for existing in trustRules where existing.action == .allow
                 && existing.allowedPID == nil
                 && existing.keychainLookup == lookup
-                && existing.executablePath == event.actor.executablePath
+                && existing.workspaceScope == resolvedWorkspaceScope
+                && (resolvedWorkspaceScope?.allowDescendantToolsOfIdentifiedAgent == true || existing.executablePath == event.actor.executablePath)
                 && (applyToAllVaults || existing.vaultID == targetVaultScope) {
                 approvedFlags.formUnion(existing.allowedSuspiciousFlags)
             }
@@ -884,14 +1102,15 @@ public final class ProtectionCoordinator: ObservableObject {
                 existing.action == .allow
                     && existing.allowedPID == nil
                     && existing.keychainLookup == lookup
-                    && existing.executablePath == event.actor.executablePath
+                    && existing.workspaceScope == resolvedWorkspaceScope
+                    && (resolvedWorkspaceScope?.allowDescendantToolsOfIdentifiedAgent == true || existing.executablePath == event.actor.executablePath)
                     && (applyToAllVaults || existing.vaultID == targetVaultScope)
             }
         }
 
         // Unsigned / ad-hoc binaries cannot be identified by signer, so pin the approval to their exact code identity
         let actorSig = event.actor.codeSignature
-        let codeIdentityPin: String? = (!actorSig.isApplePlatformBinary && !actorSig.hasVerifiedDeveloperTeam)
+        let codeIdentityPin: String? = (isWorkspaceEvent || (!actorSig.isApplePlatformBinary && !actorSig.hasVerifiedDeveloperTeam))
             ? actorSig.cdHash
             : nil
 
@@ -908,13 +1127,20 @@ public final class ProtectionCoordinator: ObservableObject {
             remainingUses: remainingUses,
             allowedPID: pinnedPID,
             allowedSuspiciousFlags: approvedFlags,
-            note: "Approved from alert (\(duration.rawValue))",
-            executableCDHash: codeIdentityPin
+            note: isWorkspaceEvent
+                ? "Workspace task approved (\(duration.rawValue))"
+                : "Approved from alert (\(duration.rawValue))",
+            executableCDHash: codeIdentityPin,
+            workspaceScope: resolvedWorkspaceScope
         )
         rule.keychainLookup = lookup
         trustRules.insert(rule, at: 0)
-        if duration == .session, let lookup {
-            watchSessionExit(ruleID: rule.id, caller: lookup.caller)
+        if duration == .session {
+            if let lookup {
+                watchSessionExit(ruleID: rule.id, caller: lookup.caller)
+            } else if let wsSessionTarget = workspaceSessionTarget {
+                watchSessionExit(ruleID: rule.id, caller: wsSessionTarget)
+            }
         }
 
         let resumeOutcome = isResumingFrozenPID ? interceptor.resumeProcess(pid: event.actor.pid) : nil
@@ -939,7 +1165,9 @@ public final class ProtectionCoordinator: ObservableObject {
             }
         }
 
-        let resolutionMessage = "Allowed (\(duration.rawValue)) — rule added"
+        let resolutionMessage = isWorkspaceEvent
+            ? "Workspace task allowed (\(duration.rawValue)) — rule added"
+            : "Allowed (\(duration.rawValue)) — rule added"
 
         updateEventState(
             eventID: event.id,
@@ -953,7 +1181,20 @@ public final class ProtectionCoordinator: ObservableObject {
         // held processes matching this rule so the user is never re-prompted for already-queued sibling PIDs.
         if duration != .once {
             let matchingQueued = pendingHeldEvents.filter { pending in
-                rule.matches(actor: pending.actor, targetVaultID: pending.vaultID, now: now)
+                if pending.vaultCategory == .agentWorkspace {
+                    guard isWorkspaceEvent else { return false }
+                    return PolicyEngine().evaluateFileAccess(
+                        actor: pending.actor, touchedPath: pending.touchedPath, vaults: vaults,
+                        rules: trustRules, homeDirectory: homeDirectory, now: now
+                    )?.matchedRuleID == rule.id
+                }
+                return rule.matches(
+                    actor: pending.actor,
+                    targetVaultID: pending.vaultID,
+                    touchedPath: pending.touchedPath,
+                    homeDirectory: homeDirectory,
+                    now: now
+                )
             }
             for pending in matchingQueued {
                 monitor.recordAllowedPathAccess(pending.touchedPath)
@@ -1116,6 +1357,74 @@ public final class ProtectionCoordinator: ObservableObject {
     public func removeCustomVault(id: String) {
         vaults.removeAll { $0.id == id && ($0.category == .custom || $0.category == .canaryTrap) }
         refreshCredentialAudit()
+        monitor.updateVaults(vaults, homeDirectory: homeDirectory, onDetection: makeDetectionCallback())
+    }
+
+    @discardableResult
+    public func addAgentWorkspace(
+        name: String,
+        path: String,
+        mode: VaultProtectionMode = .watchOnly
+    ) -> ProtectedVault? {
+        switch AgentWorkspacePathPolicy.validateCandidateWorkspacePath(
+            name: name,
+            rawPath: path,
+            existingVaults: vaults,
+            homeDirectory: homeDirectory
+        ) {
+        case .failure(let validationError):
+            workspaceActionError = validationError.localizedMessage(lang: L10n.current)
+            return nil
+        case .success(let canonicalPath):
+            let alreadyExists = vaults.contains { existing in
+                guard existing.category == .agentWorkspace else { return false }
+                return existing.resolvedPaths(homeDirectory: homeDirectory).contains {
+                    AgentWorkspacePathPolicy.canonicalPath(for: $0, homeDirectory: homeDirectory) == canonicalPath
+                }
+            }
+            if alreadyExists {
+                workspaceActionError = L10n.tr(
+                    "This folder is already registered as an agent workspace boundary.",
+                    "Ten katalog jest już zarejestrowany jako obszar roboczy agenta."
+                )
+                return nil
+            }
+
+            workspaceActionError = nil
+            let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let displayPath = (canonicalPath as NSString).abbreviatingWithTildeInPath
+            let workspace = ProtectedVault(
+                id: "workspace.\(UUID().uuidString.prefix(8))",
+                name: trimmedName,
+                vendor: "Agent Workspace Boundary",
+                category: .agentWorkspace,
+                iconSymbol: "folder.badge.gearshape",
+                accentHex: "#0A84FF",
+                monitoredPaths: [displayPath.hasPrefix("~") ? displayPath : canonicalPath],
+                ownerMatcher: OwnerMatcher(requireValidCodeSignatureForApps: false),
+                mode: mode
+            )
+            vaults.append(workspace)
+            monitor.updateVaults(vaults, homeDirectory: homeDirectory, onDetection: makeDetectionCallback())
+            return workspace
+        }
+    }
+
+    public func removeAgentWorkspace(id: String) {
+        guard vaults.contains(where: { $0.id == id && $0.isAgentWorkspace }) else {
+            NSLog("Cannot remove unknown workspace %@", id)
+            return
+        }
+        guard !pendingHeldEvents.contains(where: { $0.vaultID == id }) else {
+            workspaceActionError = L10n.tr(
+                "Decide the pending alert in Activity before removing this workspace.",
+                "Podejmij decyzję w sekcji Aktywność przed usunięciem tego obszaru."
+            )
+            return
+        }
+        workspaceActionError = nil
+        vaults.removeAll { $0.id == id && $0.category == .agentWorkspace }
+        trustRules.removeAll { $0.vaultID == id }
         monitor.updateVaults(vaults, homeDirectory: homeDirectory, onDetection: makeDetectionCallback())
     }
 
@@ -2024,7 +2333,12 @@ public final class ProtectionCoordinator: ObservableObject {
         let payload = PersistedConfig(
             globalMode: globalMode,
             vaults: vaults,
-            trustRules: trustRules.filter { !$0.isExpired() && $0.allowedPID == nil && $0.keychainLookup == nil },
+            trustRules: trustRules.filter {
+                !$0.isExpired()
+                    && $0.allowedPID == nil
+                    && $0.keychainLookup == nil
+                    && $0.workspaceScope?.isSessionBound != true
+            },
             persistenceBaselineHashes: persistenceBaselineHashes,
             baselineInitialized: baselineInitialized,
             confirmBeforeQuit: confirmBeforeQuit,
@@ -2098,7 +2412,7 @@ public final class ProtectionCoordinator: ObservableObject {
                 merged[idx].mode = saved.mode
             }
         }
-        for custom in decoded.vaults where custom.category == .custom || custom.category == .canaryTrap {
+        for custom in decoded.vaults where custom.category == .custom || custom.category == .canaryTrap || custom.category == .agentWorkspace {
             if !merged.contains(where: { $0.id == custom.id }) {
                 merged.append(custom)
             }

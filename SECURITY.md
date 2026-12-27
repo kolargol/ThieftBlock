@@ -31,15 +31,21 @@ ThieftBlock is a user-space credential monitor for macOS. The shipped app has ne
 ### Incident evidence and recovery (1.6.0+)
 
 - **Correlation is observation-only.** Activity groups non-routine observations, including Watch Only events, using process identity, birth time and coordinating ancestry. The limits are 45 seconds between events and 180 seconds per group. Restarts and global mode changes separate groups. Events without an attributed reader or actor birth time stay separate. A group can miss related activity or include unrelated work; severity is a review priority, not a finding of compromise.
-- **Evidence has limits.** Command arguments show intent. An observed open does not establish that bytes were read, and a socket does not prove a transfer. The investigation flags a path if any non-decoy observation leaves read exposure unresolved. A pre-open denial applies only to that attempt; the current user-space monitor cannot enforce such denials.
+- **Evidence has limits.** Command arguments show intent. An observed open does not establish that bytes were read, and a socket does not prove a transfer. A neutral evidence note records uncertainty independently of review status. A pre-open denial applies only to that attempt; the current user-space monitor cannot enforce such denials.
 - **Review is not enforcement.** Checking a recovery step, marking an investigation resolved or reopening it never changes rules, process decisions or severity. A failed signal can leave a decision pending. New observations joining a reviewed group require another review. Recovery suggestions are not executed automatically.
 - **Local history.** Incident groups are derived from retained events. Review timestamps and checklist progress are stored with encrypted Activity history, not in trust rules. Reviews follow supporting event IDs; the checklist follows the newest event. Retention removes associated records as events expire. Purge clears reviews and checklists but keeps live pending decisions. It does not erase exported files or clipboard copies.
+
+### Workspace boundaries
+
+Workspace monitoring is opt-in and reactive. Registration does not recursively harden permissions or poll project files for access times. A temporary approval applies to the registered folder, not to higher-priority vaults inside it. Unresolved targets cannot use workspace grants. Files not separately protected within the folder may be covered by a grant.
+
+Agent labels are attribution hints, not verification of authorship. Dedicated tasks can cover descendant tools; shared hosts require the same tool and host generation. Different extensions using the same tool under one shared host may be indistinguishable. Compact incident exports replace project names with `workspace-N` aliases.
 
 ### Sharing diagnostic information
 
 | Action | What leaves the app |
 | --- | --- |
-| **Export Report** (JSON schema 2 or text) / **Copy Investigation Report** | An allowlisted projection of the entire group, including events hidden by filters. It omits raw arguments, file and script paths, custom vault names and free-form notes. It can still reveal timestamps, process and ancestor PIDs, built-in vault IDs, recognized system tools, signing metadata, outcomes and recovery recommendations. |
+| **Export Report** (JSON schema 3 or text) / **Copy Investigation Report** | An allowlisted projection of the entire group, including events hidden by filters. It omits raw arguments, file and script paths, custom vault names and free-form notes. It can still reveal timestamps, process and ancestor PIDs, built-in vault IDs, recognized system tools, signing metadata, outcomes and recovery recommendations. |
 | **Copy Incident Summary** | A shorter overview with timing, coordinator PID, counts, severity, signal titles and exposure summary, without command lines or paths. |
 | **Activity → Export JSON**, individual forensic reports and copied commands | Detailed diagnostics. Best-effort filtering covers recognized password flags, bearer credentials, private key blocks and common token formats. Arbitrary arguments, scripts, paths and free text can still contain secrets. |
 

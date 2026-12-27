@@ -50,10 +50,17 @@ struct IncidentInvestigationView: View {
                         .buttonStyle(.borderedProminent)
                         .tint(TBTheme.warning)
                     }
-                    Text(incident.signalSummaryLine(lang: lang)).font(.headline)
-                    exposureAndOutcomesSection(investigation: investigation, lang: lang)
+                    if !status.isResolved {
+                        exposureAndOutcomesSection(investigation: investigation, lang: lang)
+                    }
                     affectedVaultsSection(investigation: investigation, lang: lang)
-                    recoveryStepsSection(investigation: investigation, lang: lang)
+                    if status.isResolved {
+                        DisclosureGroup(L10n.tr("Recovery checklist", "Lista działań naprawczych", lang: lang)) {
+                            recoveryStepsSection(investigation: investigation, lang: lang)
+                        }
+                    } else {
+                        recoveryStepsSection(investigation: investigation, lang: lang)
+                    }
                     DisclosureGroup(L10n.tr("Supporting timeline (\(incident.events.count))", "Oś czasu (\(incident.events.count))", lang: lang)) {
                         timelineSection(investigation: investigation, lang: lang)
                     }
@@ -61,6 +68,9 @@ struct IncidentInvestigationView: View {
                         ancestryAndSignaturesSection(investigation: investigation, lang: lang)
                     }
                     DisclosureGroup(L10n.tr("Technical evidence", "Dowody techniczne", lang: lang)) {
+                        if status.isResolved {
+                            exposureAndOutcomesSection(investigation: investigation, lang: lang)
+                        }
                         ForEach(incident.signals) { signal in
                             Text(signal.detail(lang: lang)).frame(maxWidth: .infinity, alignment: .leading)
                         }
@@ -229,24 +239,26 @@ struct IncidentInvestigationView: View {
     ) -> some View {
         let exp = investigation.exposure
         let bd = investigation.interventionBreakdown
-        let borderTint = exp.hasRealVaultExposure ? TBTheme.warning.opacity(0.45) : TBTheme.glassBorder
+        let explanation = exp.explanation(lang: lang)
 
         return VStack(alignment: .leading, spacing: 12) {
             sectionTitle(
-                L10n.tr("Intervention Results & Unresolved Exposure", "Wyniki interwencji i nierozstrzygnięta ekspozycja", lang: lang),
-                symbol: exp.hasRealVaultExposure ? "exclamationmark.shield.fill" : "checkmark.shield"
+                L10n.tr("What was observed", "Co zaobserwowano", lang: lang),
+                symbol: "info.circle"
             )
 
             VStack(alignment: .leading, spacing: 10) {
-                Text(exp.headline(lang: lang))
+                Text(incident.evidenceNote(lang: lang))
                     .font(.system(size: 13.5, weight: .bold))
-                    .foregroundStyle(exp.hasRealVaultExposure ? TBTheme.warning : TBTheme.textPrimary)
+                    .foregroundStyle(TBTheme.textPrimary)
 
-                Text(exp.explanation(lang: lang))
-                    .font(.callout)
-                    .foregroundStyle(TBTheme.textSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
+                if !explanation.isEmpty {
+                    Text(explanation)
+                        .font(.callout)
+                        .foregroundStyle(TBTheme.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
 
                 let metrics = outcomeMetrics(from: bd, lang: lang)
                 if !metrics.isEmpty {
@@ -278,7 +290,7 @@ struct IncidentInvestigationView: View {
                 }
             }
             .padding(14)
-            .tbGlassCard(cornerRadius: 12, borderTint: borderTint)
+            .tbGlassCard(cornerRadius: 12)
         }
     }
 
@@ -398,7 +410,7 @@ struct IncidentInvestigationView: View {
                             Spacer()
                             Text(vault.exposureStatusText(lang: lang))
                                 .font(.caption.weight(.semibold))
-                                .foregroundStyle(vault.unresolvedExposureCount > 0 ? TBTheme.warning : TBTheme.textSecondary)
+                                .foregroundStyle(vault.activeHoldCount > 0 ? TBTheme.warning : TBTheme.textSecondary)
                         }
 
                         DisclosureGroup(L10n.tr("Paths", "Ścieżki", lang: lang) + " (\(vault.touchedPaths.count))") {
@@ -407,7 +419,7 @@ struct IncidentInvestigationView: View {
                                     HStack {
                                         if let assessment = vault.pathAssessments[path] {
                                             Text(assessment.label(lang))
-                                                .foregroundStyle(assessment.unresolved ? TBTheme.warning : TBTheme.textSecondary)
+                                                .foregroundStyle(TBTheme.textSecondary)
                                         }
                                         Text(path)
                                             .font(.system(size: 11, design: .monospaced))
@@ -584,7 +596,7 @@ struct IncidentInvestigationView: View {
 
                         Text("\(ev.evidenceLabel(lang)) · \(step.outcomeExplanation(lang: lang))")
                             .font(.caption)
-                            .foregroundStyle(step.hasUnresolvedReadExposure ? TBTheme.warning : TBTheme.textSecondary)
+                            .foregroundStyle(ev.isProcessCurrentlyHeld ? TBTheme.warning : TBTheme.textSecondary)
 
                     }
                     .padding(12)

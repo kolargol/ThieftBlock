@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 public struct HardeningAndIdentityView: View {
@@ -6,6 +7,10 @@ public struct HardeningAndIdentityView: View {
     @State private var lastHardenedCount: Int?
     @State private var confirmHardening = false
     @State private var showAllPersistenceEntries = false
+    @State private var showingAddWorkspaceSheet = false
+    @State private var workspaceName = ""
+    @State private var workspacePath = ""
+    @State private var workspaceInitialMode: VaultProtectionMode = .watchOnly
 
     public init(coordinator: ProtectionCoordinator) {
         self.coordinator = coordinator
@@ -34,6 +39,7 @@ public struct HardeningAndIdentityView: View {
                 protectionControls(lang: lang)
                 EngineStatusView(coordinator: coordinator)
                 canaryCard(lang: lang)
+                agentWorkspacesCard(lang: lang)
 
                 identityCard(lang: lang)
 
@@ -45,6 +51,13 @@ public struct HardeningAndIdentityView: View {
             .padding(24)
         }
         .onAppear { coordinator.refreshSecurityPosture() }
+        .sheet(isPresented: $showingAddWorkspaceSheet, onDismiss: {
+            workspaceName = ""
+            workspacePath = ""
+            workspaceInitialMode = .watchOnly
+        }) {
+            addAgentWorkspaceSheet(lang: lang)
+        }
     }
 
     private func protectionControls(lang: ResolvedLanguage) -> some View {
@@ -84,6 +97,250 @@ public struct HardeningAndIdentityView: View {
         }
         .padding(18)
         .tbGlassCard()
+    }
+
+    private func agentWorkspacesCard(lang: ResolvedLanguage) -> some View {
+        let workspaces = coordinator.agentWorkspaces
+        let now = Date()
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                Label(
+                    L10n.tr("AI agent workspaces", "Obszary robocze agentów AI", lang: lang),
+                    systemImage: "folder.badge.gearshape"
+                )
+                .font(.headline)
+                .lineLimit(1)
+
+                Spacer()
+
+                Button {
+                    showingAddWorkspaceSheet = true
+                } label: {
+                    Label(
+                        L10n.tr("Add Workspace", "Dodaj obszar", lang: lang),
+                        systemImage: "plus"
+                    )
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .lineLimit(1)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .fixedSize(horizontal: true, vertical: false)
+            }
+
+            Text(
+                L10n.tr(
+                    "Watch Only logs first access in Activity without pausing processes. Armed can pause any unexpected process, not just AI agents. Task approvals apply only to this folder, not separate vaults. This is not a sandbox.",
+                    "Tryb Tylko nadzór zapisuje pierwszy dostęp w Aktywności bez wstrzymywania procesów. Tryb Uzbrojony może wstrzymać każdy nieoczekiwany proces, nie tylko agenta AI. Zgody dotyczą tylko tego katalogu, nie osobnych sejfów. To nie jest izolowane środowisko.",
+                    lang: lang
+                )
+            )
+            .font(.system(size: 11.5))
+            .foregroundStyle(TBTheme.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+
+            if let error = coordinator.workspaceActionError {
+                Label(error, systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(TBTheme.warning)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if workspaces.isEmpty {
+                Text(
+                    L10n.tr(
+                        "No agent workspace boundaries configured.",
+                        "Brak skonfigurowanych obszarów roboczych agentów.",
+                        lang: lang
+                    )
+                )
+                .font(.system(size: 11.5, design: .monospaced))
+                .foregroundStyle(TBTheme.textMuted)
+                .padding(.vertical, 4)
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(Array(workspaces.enumerated()), id: \.element.id) { idx, workspace in
+                        let activeTaskRules = coordinator.trustRules.filter {
+                            $0.vaultID == workspace.id && $0.action == .allow && !$0.isExpired(at: now) && $0.allowedPID == nil
+                        }.count
+
+                        HStack(spacing: 12) {
+                            Image(systemName: "folder.badge.gearshape")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(TBTheme.accent)
+                                .frame(width: 24)
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 8) {
+                                    Text(workspace.name)
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundStyle(TBTheme.textPrimary)
+                                        .lineLimit(1)
+
+                                    if activeTaskRules > 0 {
+                                        Text(
+                                            L10n.tr(
+                                                "\(activeTaskRules) active grant\(activeTaskRules == 1 ? "" : "s")",
+                                                "Aktywne zgody: \(activeTaskRules)",
+                                                lang: lang
+                                            )
+                                        )
+                                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                        .foregroundStyle(TBTheme.good)
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(TBTheme.good.opacity(0.12), in: Capsule())
+                                    }
+                                }
+                                Text(workspace.monitoredPaths.joined(separator: " · "))
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundStyle(TBTheme.textSecondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+
+                            Menu {
+                                ForEach(VaultProtectionMode.allCases) { mode in
+                                    Button {
+                                        coordinator.setVaultMode(vaultID: workspace.id, mode: mode)
+                                    } label: {
+                                        HStack {
+                                            Text(mode.localizedTitle(lang: lang))
+                                            if workspace.mode == mode {
+                                                Image(systemName: "checkmark")
+                                            }
+                                        }
+                                    }
+                                }
+                                Divider()
+                                Button(
+                                    L10n.tr("Remove Workspace Boundary", "Usuń granicę obszaru", lang: lang),
+                                    role: .destructive
+                                ) {
+                                    coordinator.removeAgentWorkspace(id: workspace.id)
+                                }
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Circle()
+                                        .fill(workspace.mode.modeTint)
+                                        .frame(width: 6, height: 6)
+                                    Text(workspace.mode.localizedShortLabel(lang: lang))
+                                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                        .lineLimit(1)
+                                }
+                                .frame(minWidth: 104)
+                            }
+                            .menuStyle(.borderedButton)
+                            .fixedSize()
+                        }
+                        .padding(.vertical, 9)
+
+                        if idx < workspaces.count - 1 {
+                            Divider().overlay(TBTheme.hairline)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(18)
+        .tbGlassCard(cornerRadius: 14)
+    }
+
+    private func addAgentWorkspaceSheet(lang: ResolvedLanguage) -> some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text(L10n.tr("Add AI Agent Workspace Boundary", "Dodaj granicę obszaru roboczego agenta AI", lang: lang))
+                .font(.system(size: 17, weight: .bold))
+                .foregroundStyle(TBTheme.textPrimary)
+
+            Text(
+                L10n.tr(
+                    "Choose a repository or project folder. Watch Only logs first-access notices without pausing processes. Armed holds unapproved agent commands until you grant a temporary workspace task approval.",
+                    "Wybierz katalog repozytorium lub projektu. Tylko nadzór rejestruje pierwszy dostęp bez wstrzymywania procesów. Uzbrojony wstrzymuje niezatwierdzone polecenia agentów do czasu nadania tymczasowej zgody.",
+                    lang: lang
+                )
+            )
+            .font(.system(size: 12))
+            .foregroundStyle(TBTheme.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text(L10n.tr("WORKSPACE NAME", "NAZWA OBSZARU ROBOCZEGO", lang: lang))
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .foregroundStyle(TBTheme.textMuted)
+                TextField(L10n.tr("e.g. Payments Service Repo", "np. Repozytorium płatności", lang: lang), text: $workspaceName)
+                    .textFieldStyle(.roundedBorder)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text(L10n.tr("PROJECT DIRECTORY", "KATALOG PROJEKTU", lang: lang))
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .foregroundStyle(TBTheme.textMuted)
+                HStack {
+                    TextField(L10n.tr("e.g. ~/Work/payments-service", "np. ~/Work/payments-service", lang: lang), text: $workspacePath)
+                        .textFieldStyle(.roundedBorder)
+                    Button(L10n.tr("Browse…", "Wybierz…", lang: lang)) {
+                        let panel = NSOpenPanel()
+                        panel.canChooseFiles = false
+                        panel.canChooseDirectories = true
+                        panel.allowsMultipleSelection = false
+                        panel.showsHiddenFiles = false
+                        if panel.runModal() == .OK, let url = panel.url {
+                            workspacePath = url.path
+                            if workspaceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                workspaceName = url.lastPathComponent
+                            }
+                        }
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text(L10n.tr("INITIAL BOUNDARY MODE", "POCZĄTKOWY TRYB GRANICY", lang: lang))
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .foregroundStyle(TBTheme.textMuted)
+                Picker(L10n.tr("Initial mode", "Tryb początkowy", lang: lang), selection: $workspaceInitialMode) {
+                    Text(VaultProtectionMode.watchOnly.localizedTitle(lang: lang)).tag(VaultProtectionMode.watchOnly)
+                    Text(VaultProtectionMode.armedHold.localizedTitle(lang: lang)).tag(VaultProtectionMode.armedHold)
+                    Text(VaultProtectionMode.strictStop.localizedTitle(lang: lang)).tag(VaultProtectionMode.strictStop)
+                }
+                .labelsHidden()
+            }
+
+            if let error = coordinator.workspaceActionError {
+                Text(error)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(TBTheme.warning)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack {
+                Spacer()
+                Button(L10n.tr("Cancel", "Anuluj", lang: lang)) {
+                    showingAddWorkspaceSheet = false
+                }
+                Button(L10n.tr("Add Workspace", "Dodaj obszar", lang: lang)) {
+                    if coordinator.addAgentWorkspace(
+                        name: workspaceName,
+                        path: workspacePath,
+                        mode: workspaceInitialMode
+                    ) != nil {
+                        showingAddWorkspaceSheet = false
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(
+                    workspaceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        || workspacePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                )
+            }
+        }
+        .padding(22)
+        .frame(width: 520)
+        .background(TBTheme.canvas)
     }
 
     private func canaryCard(lang: ResolvedLanguage) -> some View {

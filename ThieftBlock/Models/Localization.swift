@@ -224,6 +224,7 @@ public enum L10n {
         case "Interactive Shells": return "Powłoki interaktywne"
         case "ThieftBlock Decoy Sensor": return "Sensor-pułapka ThieftBlock"
         case "Custom Secret Path": return "Własna ścieżka sekretu"
+        case "Agent Workspace Boundary": return "Granica obszaru roboczego agenta"
         default: return rawVendor
         }
     }
@@ -242,6 +243,13 @@ public enum L10n {
 
     public static func localizedResolutionNote(_ note: String, lang: ResolvedLanguage = current) -> String {
         guard lang == .polish else { return note }
+        if note.hasPrefix("Workspace task allowed (") && note.hasSuffix(") — rule added") {
+            let inner = note
+                .replacingOccurrences(of: "Workspace task allowed (", with: "")
+                .replacingOccurrences(of: ") — rule added", with: "")
+            let localizedDur = RuleDuration(rawValue: inner)?.localizedTitle(lang: lang) ?? inner
+            return "Zezwolono na zadanie w obszarze roboczym (\(localizedDur)) — dodano regułę"
+        }
         if note.hasPrefix("Allowed (") && note.hasSuffix(") — process resumed (SIGCONT)") {
             let inner = note
                 .replacingOccurrences(of: "Allowed (", with: "")
