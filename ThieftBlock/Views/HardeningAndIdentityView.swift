@@ -40,6 +40,7 @@ public struct HardeningAndIdentityView: View {
                 EngineStatusView(coordinator: coordinator)
                 canaryCard(lang: lang)
                 agentWorkspacesCard(lang: lang)
+                transferDestinationsCard(lang: lang)
 
                 identityCard(lang: lang)
 
@@ -240,6 +241,191 @@ public struct HardeningAndIdentityView: View {
                         .padding(.vertical, 9)
 
                         if idx < workspaces.count - 1 {
+                            Divider().overlay(TBTheme.hairline)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(18)
+        .tbGlassCard(cornerRadius: 14)
+    }
+
+    private func transferDestinationsCard(lang: ResolvedLanguage) -> some View {
+        let snap = coordinator.transferDestinationSnapshot
+        let activeTargets = snap.destinations.filter { $0.kind != .systemBackup }
+        let mountedIDs = Set(activeTargets.compactMap(\.volumeIdentifier))
+        let disconnectedApproved = coordinator.approvedTransferDrives.filter { !mountedIDs.contains($0.id) }
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                Label(
+                    L10n.tr("Removable media and cloud sync audit", "Audyt nośników i synchronizacji chmurowej", lang: lang),
+                    systemImage: "externaldrive.fill.badge.arrow.right"
+                )
+                .font(.headline)
+                .lineLimit(1)
+
+                Spacer()
+
+                Button {
+                    coordinator.refreshTransferDestinations()
+                } label: {
+                    Label(
+                        L10n.tr("Refresh Mounts", "Odśwież nośniki", lang: lang),
+                        systemImage: "arrow.clockwise"
+                    )
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .lineLimit(1)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .fixedSize(horizontal: true, vertical: false)
+            }
+
+            Text(
+                L10n.tr(
+                    "Observes transfers involving protected vaults and removable drives, network shares or local cloud-sync folders. Local sync-folder writes do not confirm remote upload. Approved drives mark expected backups from authorized readers without disabling vault protection.",
+                    "Obserwuje transfery między chronionymi sejfami a nośnikami wymiennymi, udziałami sieciowymi i lokalnymi katalogami synchronizacji. Zapis w katalogu synchronizacji nie potwierdza wysłania w chmurę. Zatwierdzone dyski oznaczają oczekiwane kopie bez wyłączania ochrony sejfów.",
+                    lang: lang
+                )
+            )
+            .font(.system(size: 11.5))
+            .foregroundStyle(TBTheme.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+
+            if activeTargets.isEmpty && disconnectedApproved.isEmpty {
+                Text(
+                    L10n.tr(
+                        "No external drives, network shares, or local cloud-sync folders detected.",
+                        "Nie wykryto zewnętrznych nośników, udziałów sieciowych ani katalogów synchronizacji.",
+                        lang: lang
+                    )
+                )
+                .font(.system(size: 11.5, design: .monospaced))
+                .foregroundStyle(TBTheme.textMuted)
+                .padding(.vertical, 4)
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(Array(activeTargets.enumerated()), id: \.element.id) { idx, target in
+                        let isApproved = snap.isApproved(target)
+                        HStack(spacing: 12) {
+                            Image(systemName: target.kind.symbolName)
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(isApproved ? TBTheme.good : TBTheme.textSecondary)
+                                .frame(width: 24)
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 8) {
+                                    Text(target.displayName)
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundStyle(TBTheme.textPrimary)
+                                        .lineLimit(1)
+
+                                    Text(target.kind.localizedTitle(lang: lang))
+                                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                        .foregroundStyle(TBTheme.textSecondary)
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Color.secondary.opacity(0.09), in: Capsule())
+                                }
+                                Text((target.rootPath as NSString).abbreviatingWithTildeInPath)
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundStyle(TBTheme.textSecondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+
+                            if target.kind == .removableMedia, let driveID = target.volumeIdentifier, !driveID.isEmpty {
+                                if isApproved {
+                                    Button {
+                                        coordinator.revokeApprovedTransferDrive(id: driveID)
+                                    } label: {
+                                        Label(
+                                            L10n.tr("Approved", "Zatwierdzony", lang: lang),
+                                            systemImage: "checkmark.circle.fill"
+                                        )
+                                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                        .lineLimit(1)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                    .tint(TBTheme.good)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                } else {
+                                    Button {
+                                        coordinator.approveTransferDrive(target)
+                                    } label: {
+                                        Text(L10n.tr("Approve Drive", "Zatwierdź dysk", lang: lang))
+                                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                            .lineLimit(1)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                }
+                            } else {
+                                ProtectionStatusBadge(
+                                    title: L10n.tr("Observed", "Obserwowany", lang: lang),
+                                    tint: TBTheme.textMuted
+                                )
+                            }
+                        }
+                        .padding(.vertical, 9)
+
+                        if idx < activeTargets.count - 1 || !disconnectedApproved.isEmpty {
+                            Divider().overlay(TBTheme.hairline)
+                        }
+                    }
+
+                    ForEach(Array(disconnectedApproved.enumerated()), id: \.element.id) { idx, drive in
+                        HStack(spacing: 12) {
+                            Image(systemName: "externaldrive.badge.checkmark")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(TBTheme.textMuted)
+                                .frame(width: 24)
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 8) {
+                                    Text(drive.displayName)
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundStyle(TBTheme.textPrimary)
+                                        .lineLimit(1)
+
+                                    Text(L10n.tr("Approved · Disconnected", "Zatwierdzony · Odłączony", lang: lang))
+                                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                        .foregroundStyle(TBTheme.textMuted)
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Color.secondary.opacity(0.08), in: Capsule())
+                                }
+                                Text(drive.lastMountPath)
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundStyle(TBTheme.textMuted)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+
+                            Button(role: .destructive) {
+                                coordinator.revokeApprovedTransferDrive(id: drive.id)
+                            } label: {
+                                Text(L10n.tr("Revoke", "Cofnij", lang: lang))
+                                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                    .lineLimit(1)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .fixedSize(horizontal: true, vertical: false)
+                        }
+                        .padding(.vertical, 9)
+
+                        if idx < disconnectedApproved.count - 1 {
                             Divider().overlay(TBTheme.hairline)
                         }
                     }

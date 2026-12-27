@@ -175,6 +175,9 @@ public enum L10n {
         case "connects": return "łączy z"
         case "exports": return "eksportuje"
         case "scrapes": return "przechwytuje"
+        case "copy intent": return "zamiar kopiowania"
+        case "destination write observed": return "zaobserwowano zapis docelowy"
+        case "writable destination observed": return "cel otwarty do zapisu"
         default: return rawOperation
         }
     }

@@ -145,6 +145,14 @@ public struct CriticalAlertCardView: View {
                         icon: event.vaultCategory.symbolName,
                         value: "\(localizedVault) · \(ProcessInspector.fastLastPathComponent(event.touchedPath))"
                     )
+                    if let transfer = event.transferObservation {
+                        Divider().overlay(TBTheme.hairline)
+                        factRow(
+                            label: L10n.tr("DEST", "CEL", lang: lang),
+                            icon: transfer.destinationKind.symbolName,
+                            value: "\(transfer.destinationLabel) · \(transfer.confidence.localizedBadge(lang: lang))"
+                        )
+                    }
                     if event.vaultCategory == .agentWorkspace || attribution.hasRoleSeparationContext {
                         Divider().overlay(TBTheme.hairline)
                         factRow(

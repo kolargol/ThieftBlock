@@ -705,6 +705,12 @@ public final class ProcessInspector: @unchecked Sendable {
         fileprivate var entries = [proc_fdinfo](repeating: proc_fdinfo(), count: 512)
     }
 
+    struct OpenDescriptorCandidates {
+        var vaultPaths: [String] = []
+        var readableVaultPaths: [String] = []
+        var writableTransferPaths: [String] = []
+    }
+
     public static func openCandidateVaultPaths(
         for pid: Int32,
         hintFDCount _: UInt32 = 0,
@@ -719,18 +725,36 @@ public final class ProcessInspector: @unchecked Sendable {
         buffer: inout DescriptorBuffer,
         cPrefixes: [[UInt8]]
     ) -> [String] {
-        guard !cPrefixes.isEmpty else { return [] }
+        openDescriptorCandidates(
+            for: pid,
+            buffer: &buffer,
+            vaultCPrefixes: cPrefixes,
+            transferDestCPrefixes: []
+        ).vaultPaths
+    }
+
+    /// Single-pass `PROC_PIDLISTFDS` scanner: matches protected vault paths AND (when `transferDestCPrefixes` is non-empty)
+    /// writable (`FWRITE`) destination descriptors in C stack memory without extra `proc_pidinfo` calls or heap allocations.
+    static func openDescriptorCandidates(
+        for pid: Int32,
+        buffer: inout DescriptorBuffer,
+        vaultCPrefixes: [[UInt8]],
+        transferDestCPrefixes: [[UInt8]]
+    ) -> OpenDescriptorCandidates {
+        guard !vaultCPrefixes.isEmpty else { return OpenDescriptorCandidates() }
         let actualBytes = buffer.entries.withUnsafeMutableBytes { rawBuf in
             proc_pidinfo(pid, PROC_PIDLISTFDS, 0, rawBuf.baseAddress, Int32(rawBuf.count))
         }
-        guard actualBytes > 0 else { return [] }
+        guard actualBytes > 0 else { return OpenDescriptorCandidates() }
         let actualCount = Int(actualBytes) / MemoryLayout<proc_fdinfo>.size
 
-        var paths: [String] = []
+        var result = OpenDescriptorCandidates()
         let vnodeInfoSize = Int32(MemoryLayout<vnode_fdinfowithpath>.size)
         let socketInfoSize = Int32(MemoryLayout<socket_fdinfo>.size)
         let maxPathLen = Int(MAXPATHLEN)
         let sunPathCap = 104 // sizeof(((struct sockaddr_un *)0)->sun_path)
+        let checkTransfers = !transferDestCPrefixes.isEmpty
+        let kernelFWriteFlag = UInt32(FWRITE) // 0x0002 in <sys/fcntl.h>
 
         for idx in 0..<min(actualCount, buffer.entries.count) {
             let fd = buffer.entries[idx]
@@ -745,20 +769,28 @@ public final class ProcessInspector: @unchecked Sendable {
                     vnodeInfoSize
                 )
                 guard vnodeBytes == vnodeInfoSize else { continue }
+                let isWritable = checkTransfers && (vnodeInfo.pfi.fi_openflags & kernelFWriteFlag) != 0
 
-                let maybePath: String? = withUnsafePointer(to: &vnodeInfo.pvip.vip_path) { ptr in
+                withUnsafePointer(to: &vnodeInfo.pvip.vip_path) { ptr in
                     ptr.withMemoryRebound(to: UInt8.self, capacity: maxPathLen) { pathBytes in
-                        guard pathBytes[0] != 0 else { return nil }
-                        guard cPathMatchesAnyPrefix(pathBytes, maxLen: maxPathLen, cPrefixes: cPrefixes) else {
-                            return nil
-                        }
-                        return ptr.withMemoryRebound(to: CChar.self, capacity: maxPathLen) { cStr in
+                        guard pathBytes[0] != 0 else { return }
+                        let matchedVault = cPathMatchesAnyPrefix(pathBytes, maxLen: maxPathLen, cPrefixes: vaultCPrefixes)
+                        let matchedTransferDest = isWritable
+                            && cPathMatchesAnyPrefix(pathBytes, maxLen: maxPathLen, cPrefixes: transferDestCPrefixes)
+                        guard matchedVault || matchedTransferDest else { return }
+                        let str = ptr.withMemoryRebound(to: CChar.self, capacity: maxPathLen) { cStr in
                             String(cString: cStr)
                         }
+                        if matchedVault {
+                            result.vaultPaths.append(str)
+                            if checkTransfers && vnodeInfo.pfi.fi_openflags & UInt32(FREAD) != 0 {
+                                result.readableVaultPaths.append(str)
+                            }
+                        }
+                        if matchedTransferDest {
+                            result.writableTransferPaths.append(str)
+                        }
                     }
-                }
-                if let matched = maybePath {
-                    paths.append(matched)
                 }
             } else if fd.proc_fdtype == 2 {
                 // PROX_FDTYPE_SOCKET == 2: inspect connected AF_UNIX client sockets (`unsi_caddr`) targeting SSH_AUTH_SOCK
@@ -778,7 +810,7 @@ public final class ProcessInspector: @unchecked Sendable {
                 let maybeSocketPath: String? = withUnsafePointer(to: &sockInfo.psi.soi_proto.pri_un.unsi_caddr.ua_sun.sun_path) { ptr in
                     ptr.withMemoryRebound(to: UInt8.self, capacity: sunPathCap) { pathBytes in
                         guard pathBytes[0] != 0 else { return nil }
-                        guard cPathMatchesAnyPrefix(pathBytes, maxLen: sunPathCap, cPrefixes: cPrefixes) else {
+                        guard cPathMatchesAnyPrefix(pathBytes, maxLen: sunPathCap, cPrefixes: vaultCPrefixes) else {
                             return nil
                         }
                         return ptr.withMemoryRebound(to: CChar.self, capacity: sunPathCap) { cStr in
@@ -787,11 +819,11 @@ public final class ProcessInspector: @unchecked Sendable {
                     }
                 }
                 if let matchedSock = maybeSocketPath {
-                    paths.append(matchedSock)
+                    result.vaultPaths.append(matchedSock)
                 }
             }
         }
-        return paths
+        return result
     }
 
     @inline(__always)

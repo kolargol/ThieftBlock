@@ -106,6 +106,7 @@ public struct IncidentSignal: Identifiable, Equatable, Sendable {
         case archiveActivity
         case archiveTool
         case networkObservation
+        case destinationTransfer
         case injectionOrTampering
         case supplyChainContext
         case systemServiceContext
@@ -260,6 +261,9 @@ public struct BehavioralIncident: Identifiable, Equatable, Sendable {
         }
         if hasNetworkObservation {
             tags.append(L10n.tr("Network signal", "Sygnał sieciowy", lang: lang))
+        }
+        if signals.contains(where: { $0.kind == .destinationTransfer }) {
+            tags.append(L10n.tr("External / sync transfer", "Transfer na nośnik / sync", lang: lang))
         }
         if signals.contains(where: { $0.kind == .injectionOrTampering }) {
             tags.append(L10n.tr("Code integrity or injection flag", "Integralność kodu lub wstrzyknięcie", lang: lang))
@@ -735,6 +739,11 @@ public enum IncidentCorrelator {
         let hasDecoy = !decoyEvents.isEmpty
         let hasArchive = !archiveCommands.isEmpty
         let hasNetwork = !networkDescriptions.isEmpty
+        let unapprovedTransfers = events.compactMap { ev -> TransferObservation? in
+            guard let t = ev.transferObservation, !t.isApprovedDestination else { return nil }
+            return t
+        }
+        let hasUnapprovedTransfer = !unapprovedTransfers.isEmpty
         let hasInjectionOrTamper = hasTamperedApp || !injectionFlags.isEmpty
         let hasMultiVault = nonCanaryVaultIDs.count >= 2 || (distinctVaultIDs.count >= 2 && !hasDecoy)
 
@@ -747,6 +756,7 @@ public enum IncidentCorrelator {
             if hasMultiVault { qualitativeCategories += 1 }
             if hasArchive { qualitativeCategories += 1 }
             if hasNetwork { qualitativeCategories += 1 }
+            if hasUnapprovedTransfer { qualitativeCategories += 1 }
             if !supplyChainManagers.isEmpty { qualitativeCategories += 1 }
 
             if hasDecoy || hasInjectionOrTamper || nonCanaryVaultIDs.count >= 3 || qualitativeCategories >= 2 {
@@ -872,6 +882,34 @@ public enum IncidentCorrelator {
                     polishTitle: "Sygnał aktywności sieciowej",
                     englishDetail: enDetail,
                     polishDetail: plDetail
+                )
+            )
+        }
+
+        if hasUnapprovedTransfer {
+            var kindsSeen = Set<TransferDestinationKind>()
+            var kindOrder: [TransferDestinationKind] = []
+            var includesSyncFolder = false
+            for t in unapprovedTransfers {
+                if t.destinationKind == .cloudSyncFolder {
+                    includesSyncFolder = true
+                }
+                if kindsSeen.insert(t.destinationKind).inserted {
+                    kindOrder.append(t.destinationKind)
+                }
+            }
+            let enKinds = kindOrder.map { $0.localizedTitle(lang: .english).lowercased() }.joined(separator: ", ")
+            let plKinds = kindOrder.map { $0.localizedTitle(lang: .polish).lowercased() }.joined(separator: ", ")
+            let enSyncCaveat = includesSyncFolder ? " Local sync-folder writes do not confirm remote cloud upload." : ""
+            let plSyncCaveat = includesSyncFolder ? " Zapis w lokalnym katalogu synchronizacji nie potwierdza wysłania do chmury." : ""
+            signals.append(
+                IncidentSignal(
+                    kind: .destinationTransfer,
+                    symbolName: "externaldrive.fill.badge.arrow.right",
+                    englishTitle: "External drive, share, or sync-folder transfer",
+                    polishTitle: "Transfer na nośnik, udział lub do katalogu synchronizacji",
+                    englishDetail: "Observed transfer activity targeting unapproved \(enKinds).\(enSyncCaveat)",
+                    polishDetail: "Zaobserwowano aktywność transferu do niezatwierdzonego celu (\(plKinds)).\(plSyncCaveat)"
                 )
             )
         }
@@ -1037,7 +1075,7 @@ public enum IncidentCorrelator {
             return hasRemoteEndpoint ? (event.actor.processName, false) : nil
         }
 
-        if event.operation == "transfers" {
+        if event.transferObservation == nil && event.operation == "transfers" {
             return (event.actor.processName, false)
         }
 

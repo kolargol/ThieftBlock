@@ -56,6 +56,12 @@ In **Protection → AI agent workspaces**, add an existing project folder. **Wat
 
 This is not a sandbox. Protect sensitive project files separately as custom vaults. Agent names are inferred from process context; **Unknown** means that context was insufficient.
 
+### Transfer audit
+
+Use **Activity → Transfers** to review possible copies from protected sources to removable drives, mounted shares and local sync folders. The inspector shows the source, destination, process and confidence. Command arguments show intent; open descriptors do not prove that bytes moved or that a cloud provider uploaded anything.
+
+In **Protection**, approve or revoke a removable drive by filesystem UUID. Approval marks expected destinations in the audit; it never grants access to a vault. Drives without a UUID can still be observed.
+
 ### Activity history
 
 In Settings, **Activity Log Retention** can be set to **1 day**, **3 days** (default), **7 days**, or **Forever**. There is no event-count limit. Shortening retention deletes older history; with **Forever**, memory and disk usage can grow over time. History is encrypted locally and restored when the app restarts. The timeline marks app launches and global protection mode changes. **Purge Activity Log**, available in Activity and Settings, removes saved events and markers after confirmation but keeps live pending decisions. After a restart, past holds are shown only as historical records.
