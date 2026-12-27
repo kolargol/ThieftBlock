@@ -12,6 +12,7 @@ struct IncidentReportExporter {
         let ancestorPIDs: [Int32]
         let vault: String
         let evidence: IncidentInvestigation.TimelineStep.EvidenceCategory
+        let transfer: IncidentInvestigation.TransferEvidence?
         let outcome: String
         let pending: Bool?
         let suspensionConfirmed: Bool?
@@ -75,7 +76,9 @@ struct IncidentReportExporter {
             let context = Context(
                 systemTool: tool, ancestorPIDs: event.actor.ancestry.map(\.pid),
                 vault: aliases[event.vaultID] ?? "custom",
-                evidence: step.evidenceCategory, outcome: event.intervention == .suspended
+                evidence: step.evidenceCategory,
+                transfer: event.transferObservation.map(IncidentInvestigation.TransferEvidence.init),
+                outcome: event.intervention == .suspended
                     ? InterventionOutcome.stopSent.label(lang) : event.intervention?.label(lang) ?? event.statusLabel(lang),
                 pending: event.isProcessCurrentlyHeld ? true : nil,
                 suspensionConfirmed: event.suspensionRequested ? event.suspensionConfirmed : nil,
@@ -147,6 +150,9 @@ struct IncidentReportExporter {
             facts.append(entry.outcome)
             if entry.pending == true { facts.append(L10n.tr("Pending", "Oczekuje", lang: lang)) }
             lines.append(facts.joined(separator: " · "))
+            if let transfer = entry.transfer {
+                lines.append("  Transfer: \(transfer.summary(lang: lang))")
+            }
             if !entry.ancestorPIDs.isEmpty {
                 lines.append("  \(L10n.tr("Ancestors", "Przodkowie", lang: lang)): \(entry.ancestorPIDs.map(String.init).joined(separator: " → "))")
             }

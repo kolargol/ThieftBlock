@@ -20,7 +20,7 @@ public enum LogFilterKind: String, CaseIterable, Identifiable, Sendable {
     public var id: String { rawValue }
     var requiresIncidents: Bool {
         switch self {
-        case .incidents, .high, .unresolved, .resolved, .newActivity: return true
+        case .incidents, .high, .unresolved, .resolved, .newActivity, .transfers: return true
         default: return false
         }
     }
@@ -833,7 +833,7 @@ public struct LiveAccessLogView: View {
                 Image(systemName: "square.stack.3d.up.fill")
                     .font(.system(size: 9.5))
                 Text(matches.count == incident.events.count
-                     ? L10n.tr("\(incident.events.count) events", "\(incident.events.count) zdarz.", lang: lang)
+                     ? L10n.tr(incident.events.count == 1 ? "1 event" : "\(incident.events.count) events", "\(incident.events.count) zdarz.", lang: lang)
                      : L10n.tr("\(matches.count) of \(incident.events.count)", "\(matches.count) z \(incident.events.count)", lang: lang))
                     .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                     .lineLimit(1)
@@ -1537,7 +1537,7 @@ public struct LiveAccessLogView: View {
                 }
                 Spacer(minLength: 2)
                 Text(L10n.tr(
-                    "\(incident.events.count) events · \(spanText)",
+                    "Events: \(incident.events.count) · \(spanText)",
                     "\(incident.events.count) zdarz. · \(spanText)",
                     lang: lang
                 ))

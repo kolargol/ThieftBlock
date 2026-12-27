@@ -133,7 +133,7 @@ struct IncidentInvestigationView: View {
                     .lineLimit(1)
 
                 Text(L10n.tr(
-                    "\(incident.earliestTimestamp.formatted(date: .abbreviated, time: .standard)) → \(incident.latestTimestamp.formatted(date: .omitted, time: .standard)) (\(spanText)) · \(incident.events.count) supporting events",
+                    "\(incident.earliestTimestamp.formatted(date: .abbreviated, time: .standard)) → \(incident.latestTimestamp.formatted(date: .omitted, time: .standard)) (\(spanText)) · Supporting events: \(incident.events.count)",
                     "\(incident.earliestTimestamp.formatted(date: .abbreviated, time: .standard)) → \(incident.latestTimestamp.formatted(date: .omitted, time: .standard)) (\(spanText)) · zdarzenia źródłowe: \(incident.events.count)",
                     lang: lang
                 ))
@@ -598,6 +598,15 @@ struct IncidentInvestigationView: View {
                             .font(.caption)
                             .foregroundStyle(ev.isProcessCurrentlyHeld ? TBTheme.warning : TBTheme.textSecondary)
 
+                        if let transfer = ev.transferObservation {
+                            Label(transfer.destinationPath, systemImage: transfer.destinationKind.symbolName)
+                                .font(.callout.monospaced())
+                                .textSelection(.enabled)
+                            Text(IncidentInvestigation.TransferEvidence(transfer).summary(lang: lang))
+                                .font(.callout)
+                                .foregroundStyle(TBTheme.textSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                     .padding(12)
                     .frame(maxWidth: .infinity, alignment: .leading)

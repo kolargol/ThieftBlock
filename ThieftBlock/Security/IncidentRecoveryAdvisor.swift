@@ -45,6 +45,42 @@ enum IncidentRecoveryAdvisor {
         }
 
         if incident.severity >= .elevated {
+            if incident.signals.contains(where: { $0.kind == .destinationTransfer }) {
+                let targets = Set(incident.events.lazy.compactMap { event -> TransferDestinationKind? in
+                    guard let transfer = event.transferObservation, !transfer.isApprovedDestination else { return nil }
+                    return transfer.destinationKind
+                })
+                if targets.contains(.removableMedia) || targets.contains(.systemBackup) {
+                    steps.append(.init(
+                        kind: .reviewTransferDrive, symbolName: "externaldrive",
+                        englishTitle: "Verify the drive and backup activity",
+                        polishTitle: "Sprawdź dysk i kopie zapasowe",
+                        englishDetail: "Compare the destination with your expected drive and backup schedule. Check for a copy before approving the drive.",
+                        polishDetail: "Porównaj cel z oczekiwanym dyskiem i harmonogramem kopii zapasowych. Przed zatwierdzeniem dysku sprawdź, czy powstała kopia.",
+                        destinationTab: .hardening
+                    ))
+                }
+                if targets.contains(.networkShare) {
+                    steps.append(.init(
+                        kind: .reviewTransferShare, symbolName: "network",
+                        englishTitle: "Review network share access",
+                        polishTitle: "Sprawdź dostęp do udziału sieciowego",
+                        englishDetail: "Verify the share and its permissions. Check server logs for file creation and subsequent access.",
+                        polishDetail: "Zweryfikuj udział i jego uprawnienia. Sprawdź w dziennikach serwera, czy plik utworzono i kto uzyskał do niego dostęp.",
+                        destinationTab: nil
+                    ))
+                }
+                if targets.contains(.cloudSyncFolder) {
+                    steps.append(.init(
+                        kind: .reviewTransferSync, symbolName: "icloud",
+                        englishTitle: "Verify cloud sync and sharing history",
+                        polishTitle: "Sprawdź historię synchronizacji i udostępniania",
+                        englishDetail: "Check the provider’s activity log and sharing links. A local sync folder does not confirm an upload.",
+                        polishDetail: "Sprawdź dziennik aktywności dostawcy i linki udostępniania. Lokalny katalog synchronizacji nie potwierdza wysłania pliku.",
+                        destinationTab: nil
+                    ))
+                }
+            }
             steps += credentialSteps(exposedVaults, exposedIDs: exposedIDs, hasSSHAgentTouch: hasSSHAgentTouch,
                                      priorityVaults: incident.severity == .high ? observedVaults : [])
         }

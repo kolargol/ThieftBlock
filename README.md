@@ -60,6 +60,10 @@ This is not a sandbox. Protect sensitive project files separately as custom vaul
 
 Use **Activity → Transfers** to review possible copies from protected sources to removable drives, mounted shares and local sync folders. The inspector shows the source, destination, process and confidence. Command arguments show intent; open descriptors do not prove that bytes moved or that a cloud provider uploaded anything.
 
+A single medium- or high-confidence observation from an identified process targeting an unapproved destination can open an incident. Low-confidence observations need related activity. **Transfers** groups related events even when grouping is off in the main feed. Choose **Investigate…** to review the supporting timeline and destination-specific checklist. **Mark Resolved** records your review without approving the destination. Related activity after review appears under **New activity since review**.
+
+Redacted reports include the destination category, approval at observation time, confidence, evidence basis and delivery state (`timeline[].context.transfer` in JSON schema 3). They exclude destination names, paths, volume identifiers and provider metadata.
+
 In **Protection**, approve or revoke a removable drive by filesystem UUID. Approval marks expected destinations in the audit; it never grants access to a vault. Drives without a UUID can still be observed.
 
 ### Activity history

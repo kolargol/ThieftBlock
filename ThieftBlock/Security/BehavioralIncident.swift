@@ -446,7 +446,11 @@ public enum IncidentCorrelator {
         var lastSweep: Date?
 
         func finish(_ bucket: Bucket) {
-            guard bucket.indices.count >= 2 else { return }
+            guard let first = bucket.indices.first else { return }
+            if bucket.indices.count == 1 {
+                guard let transfer = events[first].transferObservation,
+                      !transfer.isApprovedDestination, transfer.confidence >= .medium else { return }
+            }
             // Keep the previous ID across late delivery and retention. After a split only one
             // surviving group may inherit it. Do not expose paths in SwiftUI row identifiers.
             let old = bucket.indices.lazy.compactMap { previous.incident(for: events[$0].id) }
@@ -468,7 +472,13 @@ public enum IncidentCorrelator {
             if result.incidents[id] != nil || (old == nil && previous.incidents[id] != nil) {
                 id = UUID().uuidString
             }
-            result.insert(buildIncident(id: id, anchor: bucket.anchor, events: grouped), rebuilt: true)
+            var anchor = bucket.anchor
+            if grouped.count == 1, let birth = events[first].actor.startTimeMicroseconds {
+                let actor = events[first].actor
+                anchor = .sameProcessInstance(pid: actor.pid, processName: actor.effectiveDisplayName,
+                                              executablePath: actor.executablePath, startTimeMicroseconds: birth)
+            }
+            result.insert(buildIncident(id: id, anchor: anchor, events: grouped), rebuilt: true)
         }
 
         // Build oldest first so appending a new event never shifts an earlier 180s window.
@@ -777,8 +787,10 @@ public enum IncidentCorrelator {
                 symbolName: "point.3.connected.trianglepath.dotted",
                 englishTitle: "Correlation basis",
                 polishTitle: "Podstawa powiązania",
-                englishDetail: anchor.explanation(distinctPIDCount: distinctPIDs.count, lang: .english),
-                polishDetail: anchor.explanation(distinctPIDCount: distinctPIDs.count, lang: .polish)
+                englishDetail: events.count == 1 ? "Single transfer observation targeting an unapproved destination."
+                    : anchor.explanation(distinctPIDCount: distinctPIDs.count, lang: .english),
+                polishDetail: events.count == 1 ? "Pojedyncza obserwacja transferu do niezatwierdzonego celu."
+                    : anchor.explanation(distinctPIDCount: distinctPIDs.count, lang: .polish)
             )
         )
 
@@ -809,7 +821,7 @@ public enum IncidentCorrelator {
                     polishDetail: "Seria objęła \(count) różne chronione sejfy: \(plNames)."
                 )
             )
-        } else if let onlyEvent = events.first {
+        } else if events.count > 1, let onlyEvent = events.first {
             let enVault = onlyEvent.localizedVaultDisplayName(lang: .english)
             let plVault = onlyEvent.localizedVaultDisplayName(lang: .polish)
             signals.append(

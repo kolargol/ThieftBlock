@@ -726,6 +726,67 @@ final class TransferAuditTests: XCTestCase {
 
     // MARK: - 7. Incident Correlation & Schema-3 Redacted Export Safety
 
+    func testStandaloneTransferReviewAndNewActivity() async throws {
+        let coordinator = ProtectionCoordinator(homeDirectory: tempHome.path, storageDirectory: storageDir, autoStartMonitoring: false)
+        coordinator.setTransferDestinationSnapshotForTesting(standardSyntheticDestinations())
+        _ = try XCTUnwrap(coordinator.addAgentWorkspace(name: "Private", path: workspaceDir.path, mode: .armedHold))
+        let finder = ProcessInfoRecord(
+            pid: 480, ppid: 1, executablePath: "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder",
+            processName: "Finder", codeSignature: appleSigned("com.apple.finder"), startTimeMicroseconds: 48_001
+        )
+        let detect = coordinator.makeTransferAwareDetectionCallback()
+        let source = workspaceDir.appendingPathComponent("spec.pdf").path
+        let timeline = ActivityTimeline()
+        func page(_ filter: LogFilterKind) async -> ActivityPage {
+            let query = ActivityQuery(revision: UInt64(coordinator.accessLog.count), filter: filter, correlateIncidents: false)
+            return await timeline.page(for: query, events: coordinator.accessLog, markers: [],
+                                       resolved: coordinator.resolvedIncidentEvents)
+        }
+        XCTAssertTrue(detect(finder, source, "open file observed", "VNode/libproc", false, nil, false,
+                             [icloudSyncDir.appendingPathComponent("spec.pdf").path]))
+        await Task.yield()
+        let event = try XCTUnwrap(coordinator.accessLog.first)
+        let transfers = await page(.transfers)
+        let single = try XCTUnwrap(transfers.index.incident(for: event.id))
+        XCTAssertEqual(single.severity, .elevated)
+        XCTAssertFalse(single.signals.contains { $0.kind == .singleVaultRepeat })
+        XCTAssertFalse(single.hasNetworkObservation)
+        XCTAssertTrue(IncidentInvestigation(incident: single).recoverySteps.contains { $0.kind == .reviewTransferSync })
+        var excluded = event
+        excluded.transferObservation?.isApprovedDestination = true
+        XCTAssertTrue(IncidentCorrelator.correlate(events: [excluded]).isEmpty)
+        excluded.transferObservation?.isApprovedDestination = false
+        excluded.transferObservation?.confidence = .low
+        XCTAssertTrue(IncidentCorrelator.correlate(events: [excluded]).isEmpty)
+
+        coordinator.markIncidentResolved(single)
+        let resolved = await page(.resolved)
+        XCTAssertEqual(resolved.positions.count, 1)
+        let reviewed = IncidentInvestigation(incident: single, resolvedEvents: coordinator.resolvedIncidentEvents)
+        let report = IncidentReportExporter(reviewed, lang: .english)
+        XCTAssertEqual(report.report.resolutionStatus, "resolved")
+        XCTAssertNil(report.report.recommendations)
+        XCTAssertTrue(report.text().contains("neither a write nor a remote upload is confirmed"))
+        XCTAssertTrue(coordinator.approvedTransferDrives.isEmpty)
+        XCTAssertTrue(coordinator.trustRules.isEmpty)
+
+        XCTAssertTrue(detect(finder, source, "open file observed", FileAccessMonitor.transferOnlyLayer, false, nil, false,
+                             [smbMountDir.appendingPathComponent("spec.pdf").path]))
+        await Task.yield()
+        let newActivity = await page(.newActivity)
+        let joined = try XCTUnwrap(newActivity.index.incident(for: event.id))
+        XCTAssertEqual(joined.id, single.id)
+        XCTAssertEqual(newActivity.positions.count, 2)
+        let updated = IncidentInvestigation(incident: joined)
+        XCTAssertEqual(updated.timelineSteps.last?.evidenceCategory, .openObserved)
+        XCTAssertTrue(updated.recoverySteps.contains { $0.kind == .reviewTransferShare })
+        coordinator.markIncidentResolved(joined)
+        coordinator.reopenIncident(joined)
+        let reopened = await page(.unresolved)
+        XCTAssertEqual(reopened.positions.count, 2)
+        XCTAssertEqual(joined.resolutionStatus(in: coordinator.resolvedIncidentEvents), .open)
+    }
+
     func testIncidentCorrelationAndRedactedExportOmitPrivateVolumeNamesAndPaths() throws {
         let sshKey = sshDir.appendingPathComponent("id_ed25519").path
         let privateDestPath = usbMountDir.appendingPathComponent("ZbyszekPrivateUSBFolder/id_ed25519").path
@@ -770,6 +831,12 @@ final class TransferAuditTests: XCTestCase {
             detectionLayer: "EVFILT_PROC/Exec",
             transferObservation: obs
         )
+        let standalone = try XCTUnwrap(IncidentCorrelator.correlate(events: [ev1]).first)
+        XCTAssertEqual(standalone.anchor.anchorPID, actor.pid)
+        var write = obs
+        write.confidence = .medium
+        write.evidenceBasis = .matchedOpenDescriptors
+        write.deliveryState = .localRemovableWriteObserved
         let ev2 = AccessEvent(
             timestamp: Date().addingTimeInterval(1),
             actor: actor,
@@ -782,7 +849,7 @@ final class TransferAuditTests: XCTestCase {
             threatKind: .removableOrCloudTransfer,
             reason: "Observed transfer write",
             detectionLayer: "VNode/libproc",
-            transferObservation: obs
+            transferObservation: write
         )
 
         let index = IncidentCorrelator.index(events: [ev2, ev1], markers: [])
@@ -792,14 +859,29 @@ final class TransferAuditTests: XCTestCase {
         XCTAssertTrue(incident.signals.contains(where: { $0.kind == .destinationTransfer }))
 
         let investigation = IncidentInvestigation(incident: incident)
-        let exporter = IncidentReportExporter(investigation, lang: .english)
-        let textReport = exporter.text()
-        let jsonReport = String(decoding: try exporter.json(), as: UTF8.self)
-
-        XCTAssertFalse(textReport.contains("SecretPersonalPassportDrive"))
-        XCTAssertFalse(textReport.contains("ZbyszekPrivateUSBFolder"))
-        XCTAssertFalse(jsonReport.contains("SecretPersonalPassportDrive"))
-        XCTAssertFalse(jsonReport.contains("ZbyszekPrivateUSBFolder"))
-        XCTAssertTrue(jsonReport.contains("destinationTransfer"))
+        XCTAssertEqual(investigation.recoverySteps.filter { $0.kind == .reviewTransferDrive }.count, 1)
+        for language in [ResolvedLanguage.english, .polish] {
+            let export = IncidentReportExporter(investigation, lang: language)
+            let json = try export.json()
+            let object = try XCTUnwrap(JSONSerialization.jsonObject(with: json) as? [String: Any])
+            let timeline = try XCTUnwrap(object["timeline"] as? [[String: Any]])
+            let decoded = try timeline.map { entry in
+                let context = try XCTUnwrap(entry["context"] as? [String: Any])
+                return try XCTUnwrap(context["transfer"] as? [String: Any])
+            }
+            XCTAssertTrue((object["signals"] as? [String])?.contains("destinationTransfer") == true)
+            XCTAssertEqual(decoded.map { $0["confidence"] as? String }, ["high", "medium"])
+            XCTAssertEqual(decoded.first?["destinationKind"] as? String, "removableMedia")
+            XCTAssertEqual(decoded.first?["isApprovedDestination"] as? Bool, false)
+            XCTAssertEqual(decoded.first?["evidenceBasis"] as? String, "explicitCommandOperands")
+            XCTAssertEqual(decoded.first?["deliveryState"] as? String, "commandIntentOnly")
+            XCTAssertTrue(export.text().contains(write.confidence.localizedBadge(lang: language)))
+            XCTAssertTrue(export.text().contains(obs.evidenceBasis.localizedExplanation(lang: language)))
+            for output in [export.text(), String(decoding: json, as: UTF8.self)] {
+                for value in ["SecretPersonalPassportDrive", "ZbyszekPrivateUSBFolder", "UUID-PRIVATE-999", "EXFAT", "id_ed25519"] {
+                    XCTAssertFalse(output.contains(value))
+                }
+            }
+        }
     }
 }

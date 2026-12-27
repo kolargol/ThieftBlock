@@ -45,6 +45,8 @@ Agent labels are attribution hints, not verification of authorship. Dedicated ta
 
 Transfer correlation is observation-only. Only the underlying source access is subject to normal vault enforcement. A new writable destination for an already-open source does not consume an approval or trigger another intervention. Volume UUIDs are audit labels, not proof of device authenticity.
 
+An unapproved medium- or high-confidence transfer can be reviewed independently under the same process identity and birth-time requirements as grouped incidents. Resolution does not approve a drive. Redacted investigations retain transfer categories and confidence, not destination paths, labels, filesystem metadata or UUIDs.
+
 Destination discovery runs in the background. Short-lived opens, changes during discovery, and descriptors outside the sampled set can be missed. Concurrent readable and writable descriptors do not establish data flow, and a local sync folder is not evidence of remote delivery.
 
 ### Sharing diagnostic information
