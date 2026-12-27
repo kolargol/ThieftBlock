@@ -1,374 +1,180 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>ThieftBlock — File access monitor for macOS</title>
-  <meta
-    name="description"
-    content="ThieftBlock runs in the macOS menu bar. It logs access to selected files and can try to pause a process. It can miss short reads."
-  />
-  <meta name="theme-color" content="#0f121a" />
-  <link rel="icon" type="image/png" href="assets/app-icon.png" />
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link
-    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
-    rel="stylesheet"
-  />
-  <link rel="stylesheet" href="styles.css" />
+  <meta name="description" content="See which processes open SSH keys, browser profiles and other files on your Mac. Review alerts and possible copies from the menu bar.">
+  <meta name="theme-color" content="#f7f9fc">
+  <link rel="icon" href="assets/app-icon.png">
+  <link rel="stylesheet" href="styles.css">
+  <script defer src="app.js"></script>
 </head>
-<body>
-  <div class="ambient ambient-blue" aria-hidden="true"></div>
-  <div class="ambient ambient-green" aria-hidden="true"></div>
-
-  <header class="navbar">
-    <div class="container nav-inner">
-      <a class="brand" href="#top" aria-label="ThieftBlock Home">
-        <img src="assets/app-icon.png" alt="ThieftBlock icon" class="brand-icon" width="32" height="32" />
-        <span class="brand-text">
-          <span class="brand-name">thieftblock</span>
-          <span class="brand-version">v1.6.0 · macOS</span>
-        </span>
-      </a>
-
-      <nav class="nav-links" aria-label="Primary Navigation">
+<body id="top">
+  <a class="skip" href="#main" data-i18n="skip">Skip to content</a>
+  <header>
+    <div class="wrap bar">
+      <a class="brand" href="#top"><img src="assets/app-icon.png" width="40" height="40" alt="">ThieftBlock</a>
+      <nav>
+        <a href="#screenshots" data-i18n="nav.screenshots">Examples</a>
+        <a href="#vaults" data-i18n="nav.vaults">What it checks</a>
         <a href="#why" data-i18n="nav.why">Modes</a>
-        <a href="#vaults" data-i18n="nav.vaults">Files</a>
-        <a href="#incidents" data-i18n="nav.incidents">Incidents</a>
-        <a href="#screenshots" data-i18n="nav.screenshots">Screenshots</a>
         <a href="#opensource" data-i18n="nav.opensource">Setup</a>
       </nav>
-
-      <div class="nav-actions">
-        <div class="lang-switch" role="group" aria-label="Language Selector">
-          <button type="button" class="lang-btn" data-lang="en" aria-pressed="true">EN</button>
-          <button type="button" class="lang-btn" data-lang="pl" aria-pressed="false">PL</button>
-        </div>
-        <a
-          class="btn btn-primary btn-sm"
-          href="https://saturn.onefellow.com/d/ThieftBlock-1.6.0-macOS.dmg"
-          download
-        >
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-            <polyline points="7 10 12 15 17 10" />
-            <line x1="12" y1="15" x2="12" y2="3" />
-          </svg>
-          <span data-i18n="nav.download">Download</span>
-        </a>
+      <div class="languages" hidden>
+        <button class="lang-btn" data-lang="en" lang="en" aria-label="English" aria-pressed="true">EN</button>
+        <button class="lang-btn" data-lang="pl" lang="pl" aria-label="Polski" aria-pressed="false">PL</button>
       </div>
+      <a class="source" href="https://github.com/kolargol/ThieftBlock">GitHub <span aria-hidden="true">↗</span></a>
     </div>
   </header>
-
-  <main id="top">
-    <section class="hero">
-      <div class="container hero-grid">
-        <div class="hero-copy">
-          <div class="eyebrow-pill">
-            <span class="status-dot status-dot-good"></span>
-            <span data-i18n="hero.badge">macOS 14+ · Apple silicon &amp; Intel</span>
-          </div>
-
-          <h1 data-i18n="hero.title">Monitor file access on your Mac</h1>
-
-          <p class="hero-subtitle" data-i18n="hero.subtitle">ThieftBlock runs in the menu bar. It logs access to selected files and can try to pause an app. An app may read a file before ThieftBlock notices, or between scans.</p>
-
-          <div class="hero-cta">
-            <a
-              class="btn btn-primary btn-lg"
-              href="https://saturn.onefellow.com/d/ThieftBlock-1.6.0-macOS.dmg"
-              download
-            >
-              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-                <polyline points="7 10 12 15 17 10" />
-                <line x1="12" y1="15" x2="12" y2="3" />
-              </svg>
-              <span data-i18n="hero.downloadCta">Download for macOS (v1.6.0 DMG)</span>
-            </a>
-
-            <a
-              class="btn btn-secondary btn-lg"
-              href="https://github.com/kolargol/ThieftBlock"
-              target="_blank"
-              rel="noopener noreferrer"
-            >
-              <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                <path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.57.1.78-.25.78-.55 0-.27-.01-1.18-.02-2.14-3.2.69-3.87-1.36-3.87-1.36-.52-1.33-1.28-1.69-1.28-1.69-1.05-.71.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18a11.1 11.1 0 0 1 5.79 0c2.21-1.49 3.18-1.18 3.18-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.83 1.19 3.09 0 4.42-2.69 5.39-5.26 5.68.41.36.78 1.06.78 2.14 0 1.55-.01 2.8-.01 3.18 0 .31.21.66.79.55A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5z" />
-              </svg>
-              <span data-i18n="hero.githubCta">Source on GitHub</span>
-            </a>
-          </div>
-
+  <main id="main">
+    <section class="wrap hero">
+      <div>
+        <p class="kicker"><span class="dot"></span><span data-i18n="hero.badge">macOS 14+ · Apple silicon &amp; Intel</span></p>
+        <h1 data-i18n="hero.title">Which apps open your files?</h1>
+        <p class="lead" data-i18n="hero.subtitle">ThieftBlock runs in the menu bar and watches files you choose, from SSH keys to browser profiles. In Armed mode, it can try to pause a process while you check what launched it.</p>
+        <div class="actions">
+          <a class="button primary" href="https://saturn.onefellow.com/d/ThieftBlock-1.6.0-macOS.dmg" download>
+            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>
+            <span data-i18n="hero.downloadCta">Download for macOS</span>
+          </a>
+          <a class="text-link" href="#screenshots"><span data-i18n="hero.example">See examples</span> ↓</a>
         </div>
+        <p class="fine" data-i18n="hero.limit">ThieftBlock can miss a quick read. A process may finish reading between scans or before it pauses.</p>
+      </div>
+      <figure>
+        <a class="landscape preview" href="assets/alert.png">
+          <svg class="hills" viewBox="0 0 660 510" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+            <defs>
+              <linearGradient id="sky" x2="0" y2="1"><stop stop-color="#91caff"/><stop offset=".6" stop-color="#e0edff"/></linearGradient>
+              <linearGradient id="ridge" x2=".9" y2=".6"><stop stop-color="#4a88fd"/><stop offset="1" stop-color="#123998"/></linearGradient>
+            </defs>
+            <path fill="url(#sky)" d="M0 0h660v510H0z"/>
+            <circle cx="549" cy="94" r="52" fill="#fff2ce"/>
+            <path fill="#8aaff6" d="M0 216Q84 105 188 145T422 191Q568 120 660 142V510H0Z"/>
+            <path fill="#6494ea" d="M0 262Q91 155 223 232T454 237T660 173V510H0Z"/>
+            <path fill="url(#ridge)" d="M0 199C132 223 160 368 346 341S568 188 660 228V510H0Z"/>
+            <path fill="#184bc5" d="M0 363C147 260 302 436 470 365S594 267 660 277V510H0Z"/>
+            <path fill="#102f82" d="M0 407C167 321 285 520 523 381L660 314V510H0Z"/>
+            <path fill="#0c225d" d="M0 486C237 330 367 595 660 380V510H0Z"/>
+          </svg>
+          <img src="assets/alert.png" width="880" height="631" fetchpriority="high" alt="Held alert for cp, an SSH private key and the T7 drive" data-alt="alert">
+        </a>
+        <figcaption data-i18n="alert.caption">Here, cp names an SSH key and a drive called T7. The command shows intent, not whether the copy finished.</figcaption>
+      </figure>
+    </section>
 
-        <div class="hero-demo">
-          <div class="alert-card" id="demoCard" data-state="held">
-            <div class="alert-head">
-              <div class="alert-head-left">
-                <span class="alert-app">thieftblock</span>
-                <span class="alert-severity" id="demoSeverity">
-                  <span class="status-dot status-dot-warn" id="demoDot"></span>
-                  <span id="demoSeverityLabel" data-i18n="demo.severityHeld">Paused</span>
-                </span>
-              </div>
-              <span class="alert-time" id="demoTime">13:42:08</span>
-            </div>
-
-            <div class="alert-body">
-              <h2 class="alert-headline" id="demoHeadline">
-                Python opened an SSH key file
-              </h2>
-
-              <div class="actor-box">
-                <div class="actor-icon" id="demoIcon">
-                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <polyline points="4 17 10 11 4 5" />
-                    <line x1="12" y1="19" x2="20" y2="19" />
-                  </svg>
-                </div>
-                <div class="actor-meta">
-                  <div class="actor-chain-row">
-                    <span class="actor-chain" id="demoChain">Terminal › zsh › python3</span>
-                    <span class="pid-pill" id="demoPid">PID 4821</span>
-                  </div>
-                  <div class="actor-path" id="demoPath">python3 backup.py</div>
-                </div>
-              </div>
-
-              <div class="facts-table">
-                <div class="fact-row">
-                  <span class="fact-key" data-i18n="demo.factTouched">File</span>
-                  <span class="fact-val" id="demoTouched">~/.ssh/id_ed25519</span>
-                </div>
-                <div class="fact-row">
-                  <span class="fact-key" data-i18n="demo.factState">Status</span>
-                  <span class="fact-val fact-val-warn" id="demoStatusVal">Process paused</span>
-                </div>
-                <div class="fact-row">
-                  <span class="fact-key" data-i18n="demo.factSigning">Rule</span>
-                  <span class="fact-val" id="demoSigning">Python isn’t on the allow list</span>
-                </div>
-              </div>
-
-              <div class="alert-actions" id="demoActions">
-                <button type="button" class="demo-btn demo-btn-allow" id="btnDemoAllow" data-i18n="demo.allowBtn">Allow once</button>
-                <button type="button" class="demo-btn demo-btn-deny" id="btnDemoDeny" data-i18n="demo.denyBtn">Deny &amp; terminate</button>
-              </div>
-
-              <div class="demo-result" id="demoResult" hidden>
-                <span class="demo-result-text" id="demoResultText"></span>
-                <button type="button" class="demo-replay-btn" id="btnDemoReplay" data-i18n="demo.replayBtn">Next example</button>
-              </div>
-            </div>
+    <section id="screenshots" class="paper">
+      <div class="wrap section" id="incidents">
+        <div class="section-head">
+          <h2 data-i18n="shots.title">From an alert to the details</h2>
+          <div class="chooser" hidden>
+            <button aria-controls="activity" aria-pressed="true" data-i18n="shots.logTitle">Activity</button>
+            <button aria-controls="investigation" aria-pressed="false" data-i18n="shots.reviewTitle">Investigation</button>
+            <button aria-controls="menu" aria-pressed="false" data-i18n="shots.menuTitle">Menu bar</button>
           </div>
-          <p class="demo-caption" data-i18n="demo.caption">Example only. Try either action to see how the alert changes.</p>
+        </div>
+        <div class="examples" aria-live="polite">
+          <figure id="activity">
+            <a class="preview" href="assets/activity.png"><img src="assets/activity.png" width="2918" height="1700" loading="lazy" alt="Activity with dated events and the inspector showing a Keychain request" data-alt="activity"></a>
+            <figcaption data-i18n="shots.logDesc">A language server requested a Keychain lookup. The inspector shows the calling process and the session approval. It can’t tell you whether Keychain returned a password.</figcaption>
+          </figure>
+          <figure id="investigation">
+            <a class="preview" href="assets/investigation.png"><img src="assets/investigation.png" width="1639" height="1195" loading="lazy" alt="Investigation timeline showing a copy command targeting the T7 drive" data-alt="investigation"></a>
+            <figcaption data-i18n="shots.reviewDesc">In this example, a copy command names secrets.txt and an unapproved drive. The timeline separates the command from the pause and resume requests.</figcaption>
+          </figure>
+          <figure id="menu">
+            <a class="preview" href="assets/menu-alert.png"><img src="assets/menu-alert.png" width="836" height="1022" loading="lazy" alt="Menu bar panel with a pending decision and recent events" data-alt="menu"></a>
+            <figcaption data-i18n="shots.menuDesc">The shield in the menu bar shows recent activity and pending decisions. Choose Details to inspect the command before you act.</figcaption>
+          </figure>
+        </div>
+        <div class="notes">
+          <article><h3 data-i18n="incidents.evidenceTitle">Follow the process</h3><p data-i18n="incidents.evidence">Activity can group events from the same process or parent. Expand a group to see dates, files and outcomes. Drag the column dividers to make room for long names.</p></article>
+          <article><h3 data-i18n="incidents.reviewTitle">Record your review</h3><p data-i18n="incidents.review">Investigate shows the timeline, signatures and a recovery checklist. Mark Resolved records your review. It doesn’t approve an app or resume a process. New activity is flagged separately.</p></article>
+          <article><h3 data-i18n="incidents.reportTitle">Share an incident report</h3><p data-i18n="incidents.report">The text and JSON reports omit file paths and command arguments, but include the entire group. Check them before sharing. The full Activity export contains more detail.</p></article>
         </div>
       </div>
     </section>
 
-    <section class="section" id="why">
-      <div class="container">
-        <div class="section-head">
+    <section class="wrap section split" id="vaults">
+      <div>
+        <p class="kicker" data-i18n="checks.label">Control Center</p>
+        <h2 data-i18n="vaults.title">What you can watch</h2>
+        <p data-i18n="vaults.desc">A vault is a file or folder ThieftBlock watches. Adding one doesn’t encrypt it or change its permissions.</p>
+        <a class="text-link" href="https://github.com/kolargol/ThieftBlock/blob/main/SECURITY.md"><span data-i18n="footer.security">Security and limits</span> ↗</a>
+      </div>
+      <div class="checks">
+        <details open><summary data-i18n="files.title">Files, credentials and rules</summary><p data-i18n="files.body">Watch SSH keys, AWS credentials, browser cookies, Keychain activity and local password manager files. Add a project’s .env file as a custom vault. Use Rules to review temporary approvals and remove exceptions.</p></details>
+        <details><summary data-i18n="agents.title">AI workspaces</summary><p data-i18n="agents.body">Choose a project folder and start in Watch Only. Where possible, Activity separates the editor, agent, shell and child process. A task approval lasts for one use, 5 minutes, 15 minutes, an hour or a session. It doesn’t cover other projects or separate credential vaults. This isn’t a sandbox.</p></details>
+        <details><summary data-i18n="transfers.title">External drives, shares and sync folders</summary><p data-i18n="transfers.body">Activity → Transfers shows possible copies, their destination and the evidence behind the confidence rating. A local sync folder doesn’t prove an upload. Approving a drive in Transfer Audit doesn’t grant access to files. Transfer detection alone never stops a process.</p></details>
+        <details><summary data-i18n="permissions.title">File permissions</summary><p data-i18n="permissions.body">Filter for insecure files. Click Fix to check the path and proposed permissions before changing just that item. Fixing a folder leaves its contents alone. The separate bulk action also covers nested custom vault files.</p></details>
+        <details><summary data-i18n="startup.title">App signatures and startup items</summary><p data-i18n="startup.body">Check supported apps against their expected signing identities. Startup Items compares launch agents, daemons and shell profiles with the first scan. Review changes before accepting a new baseline.</p></details>
+        <details><summary data-i18n="history.title">Local history and privacy</summary><p data-i18n="history.body">Activity history is encrypted on your Mac. Keep one day, three days (the default), a week or everything. Purging history keeps pending decisions. Exported files are separate and aren’t removed.</p></details>
+      </div>
+    </section>
+
+    <section class="ink" id="why">
+      <div class="wrap section split">
+        <div>
+          <p class="kicker" data-i18n="modes.label">Protection</p>
           <h2 data-i18n="why.title">Choose a mode</h2>
-          <p class="section-desc" data-i18n="why.desc">Start with Watch Only to see which apps normally use your files. Choose Off to stop monitoring.</p>
+          <p data-i18n="why.desc">Start with Watch Only to learn which apps normally use your files. Choose Off to stop monitoring.</p>
+          <dl>
+            <dt data-i18n="why.card1Title">Watch Only</dt><dd data-i18n="why.card1Desc">Log activity without interrupting apps.</dd>
+            <dt data-i18n="why.card2Title">Armed</dt><dd data-i18n="why.card2Desc">Try to pause a process your rules don’t allow. You decide whether to resume it or end it.</dd>
+            <dt data-i18n="why.card3Title">Strict</dt><dd data-i18n="why.card3Desc">Try to end the process without asking. You may lose unsaved work.</dd>
+          </dl>
         </div>
-
-        <div class="cards-3">
-          <article class="glass-card threat-card">
-            <div class="card-icon card-icon-crit">
-              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z" />
-                <polyline points="3.27 6.96 12 12.01 20.73 6.96" />
-                <line x1="12" y1="22.08" x2="12" y2="12" />
-              </svg>
+        <div id="demo" hidden>
+          <p class="demo-caption" data-i18n="demo.caption">Try an example. These buttons only change the preview.</p>
+          <div id="demoCard" data-state="held">
+            <div class="demo-top"><span id="demoSeverityLabel"></span><time id="demoTime"></time></div>
+            <h3 id="demoHeadline"></h3>
+            <div class="mono"><span id="demoChain"></span> · <span id="demoPid"></span><br><span id="demoPath"></span></div>
+            <dl>
+              <dt data-i18n="demo.factTouched">File</dt><dd id="demoTouched"></dd>
+              <dt data-i18n="demo.factSigning">Rule</dt><dd id="demoSigning"></dd>
+            </dl>
+            <div class="actions" id="demoActions">
+              <button class="button" id="btnDemoAllow" data-i18n="demo.allowBtn">Allow once</button>
+              <button class="button" id="btnDemoDeny" data-i18n="demo.denyBtn">Deny &amp; terminate</button>
             </div>
-            <h3 data-i18n="why.card1Title">Watch Only</h3>
-            <p data-i18n="why.card1Desc">Log activity without interrupting apps.</p>
-          </article>
-
-          <article class="glass-card threat-card">
-            <div class="card-icon card-icon-warn">
-              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
-                <line x1="12" y1="8" x2="12" y2="12" />
-                <line x1="12" y1="16" x2="12.01" y2="16" />
-              </svg>
+            <div id="demoResult" hidden>
+              <p id="demoResultText" role="status"></p>
+              <button class="button" id="btnDemoReplay" data-i18n="demo.replayBtn">Next example</button>
             </div>
-            <h3 data-i18n="why.card2Title">Armed</h3>
-            <p data-i18n="why.card2Desc">Try to pause a process your rules don’t allow. You decide whether to resume it or end it.</p>
-          </article>
-
-          <article class="glass-card threat-card">
-            <div class="card-icon card-icon-accent">
-              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <polyline points="4 17 10 11 4 5" />
-                <line x1="12" y1="19" x2="20" y2="19" />
-              </svg>
-            </div>
-            <h3 data-i18n="why.card3Title">Strict</h3>
-            <p data-i18n="why.card3Desc">Try to end the process without asking. You may lose unsaved work.</p>
-          </article>
-        </div>
-      </div>
-    </section>
-
-    <section class="section section-alt" id="vaults">
-      <div class="container">
-        <div class="section-head">
-          <h2 data-i18n="vaults.title">What you can watch</h2>
-          <p class="section-desc" data-i18n="vaults.desc">A vault is a file or folder ThieftBlock watches. Adding one does not encrypt it or change its permissions.</p>
-        </div>
-
-        <div class="vaults-grid">
-          <div class="glass-card vault-card">
-            <h3 data-i18n="vaults.browsersTitle">Browser profiles</h3>
-            <p data-i18n="vaults.browsersDesc">Cookies and saved logins in browsers such as Safari, Chrome and Firefox.</p>
-          </div>
-
-          <div class="glass-card vault-card">
-            <h3 data-i18n="vaults.passwordsTitle">Password managers</h3>
-            <p data-i18n="vaults.passwordsDesc">Local files used by 1Password, Proton Pass and macOS Keychain.</p>
-          </div>
-
-          <div class="glass-card vault-card">
-            <h3 data-i18n="vaults.shellTitle">Keys and settings</h3>
-            <p data-i18n="vaults.shellDesc">SSH keys, AWS credentials and configuration files such as .npmrc.</p>
-          </div>
-
-          <div class="glass-card vault-card">
-            <h3 data-i18n="vaults.hardeningTitle">Your own files</h3>
-            <p data-i18n="vaults.hardeningDesc">In Vaults, choose a file or folder, such as a project’s .env file.</p>
           </div>
         </div>
       </div>
     </section>
 
-    <section class="section" id="incidents">
-      <div class="container">
-        <div class="section-head">
-          <span class="section-kicker" data-i18n="incidents.version">Activity · Requires ThieftBlock 1.6.0 or later</span>
-          <h2 data-i18n="incidents.title">Investigate related alerts</h2>
-          <p class="section-desc" data-i18n="incidents.desc">If one script targets both SSH keys and browser cookies, Activity can group the events into one incident. That connection is a reason to investigate, not proof that data left your Mac.</p>
-        </div>
-        <div class="cards-3">
-          <article class="glass-card threat-card">
-            <h3 data-i18n="incidents.evidenceTitle">Check the evidence</h3>
-            <p data-i18n="incidents.evidence">Choose Investigate to see the timeline, affected files, parent processes and signatures. A command naming a file is different from an observed open.</p>
-          </article>
-          <article class="glass-card threat-card">
-            <h3 data-i18n="incidents.reviewTitle">Track your response</h3>
-            <p data-i18n="incidents.review">Review pending decisions and work through the recovery checklist. Marking an incident resolved does not approve an app or resume a process.</p>
-          </article>
-          <article class="glass-card threat-card">
-            <h3 data-i18n="incidents.reportTitle">Share less detail</h3>
-            <p data-i18n="incidents.report">History is encrypted on your Mac. Redacted incident reports omit paths and command arguments, but include the whole group, even filtered events. Review the JSON or text before sharing.</p>
-          </article>
-        </div>
+    <section class="wrap section split" id="opensource">
+      <div>
+        <p class="kicker" data-i18n="cta.version">v1.6.0 · macOS 14+</p>
+        <h2 data-i18n="cta.title">Install ThieftBlock</h2>
+        <p data-i18n="cta.source">The examples show the current source. Your build may have different controls or fewer features.</p>
+        <a class="button primary" href="https://saturn.onefellow.com/d/ThieftBlock-1.6.0-macOS.dmg" download data-i18n="cta.downloadBtn">Download ThieftBlock-1.6.0-macOS.dmg</a>
       </div>
-    </section>
-
-    <section class="section section-alt" id="screenshots">
-      <div class="container">
-        <div class="section-head">
-          <h2 data-i18n="shots.title">Screenshots</h2>
-        </div>
-
-        <div class="shots-grid">
-          <figure class="glass-card shot-card shot-wide">
-            <button type="button" class="shot-trigger" data-lightbox="assets/activity-log.png" aria-label="Expand Activity Log Screenshot">
-              <img src="assets/activity-log.png" width="2428" height="1352" alt="Activity grouped by app with a held command selected" loading="lazy" />
-            </button>
-            <figcaption>
-              <strong data-i18n="shots.logTitle">Activity</strong>
-              <span data-i18n="shots.logDesc">An “Alert only” entry means ThieftBlock did not block access. A change in access time alone cannot identify the reader.</span>
-            </figcaption>
-          </figure>
-
-          <figure class="glass-card shot-card shot-side">
-            <button type="button" class="shot-trigger" data-lightbox="assets/popup.png" aria-label="Expand Floating Alert Popup Screenshot">
-              <img src="assets/popup.png" width="932" height="632" alt="Held alert showing the command and target SSH key" loading="lazy" />
-            </button>
-            <figcaption>
-              <strong data-i18n="shots.popupTitle">Paused process</strong>
-              <span data-i18n="shots.popupDesc">Choose Details to check the command and target file before deciding whether to resume or end the process.</span>
-            </figcaption>
-          </figure>
-
-          <figure class="glass-card shot-card shot-side">
-            <button type="button" class="shot-trigger" data-lightbox="assets/menu-alert.png" aria-label="Expand Menu Bar Screenshot">
-              <img src="assets/menu-alert.png" width="836" height="1022" alt="Menu bar with one pending decision and recent activity" loading="lazy" />
-            </button>
-            <figcaption>
-              <strong data-i18n="shots.menuTitle">Menu bar</strong>
-              <span data-i18n="shots.menuDesc">Review recent activity and act on pending decisions without opening the main window.</span>
-            </figcaption>
-          </figure>
-        </div>
-      </div>
-    </section>
-
-    <section class="section" id="opensource">
-      <div class="container">
-        <div class="cta-banner glass-card">
-          <div class="cta-content">
-            <h2 data-i18n="cta.title">Install ThieftBlock</h2>
-            <p data-i18n="cta.desc">Open the disk image, drag ThieftBlock to Applications and launch it. Click the shield in the menu bar. To monitor more folders, enable Full Disk Access in System Settings under Privacy &amp; Security.</p>
-
-            <div class="cta-buttons">
-              <a
-                class="btn btn-primary btn-lg"
-                href="https://saturn.onefellow.com/d/ThieftBlock-1.6.0-macOS.dmg"
-                download
-              >
-                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-                  <polyline points="7 10 12 15 17 10" />
-                  <line x1="12" y1="15" x2="12" y2="3" />
-                </svg>
-                <span data-i18n="cta.downloadBtn">Download ThieftBlock-1.6.0-macOS.dmg</span>
-              </a>
-              <a
-                class="btn btn-secondary btn-lg"
-                href="https://github.com/kolargol/ThieftBlock"
-                target="_blank"
-                rel="noopener noreferrer"
-              >
-                <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                  <path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.57.1.78-.25.78-.55 0-.27-.01-1.18-.02-2.14-3.2.69-3.87-1.36-3.87-1.36-.52-1.33-1.28-1.69-1.28-1.69-1.05-.71.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18a11.1 11.1 0 0 1 5.79 0c2.21-1.49 3.18-1.18 3.18-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.83 1.19 3.09 0 4.42-2.69 5.39-5.26 5.68.41.36.78 1.06.78 2.14 0 1.55-.01 2.8-.01 3.18 0 .31.21.66.79.55A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5z" />
-                </svg>
-                <span data-i18n="cta.sourceBtn">Source code</span>
-              </a>
-            </div>
-
-          </div>
-        </div>
-      </div>
+      <ol>
+        <li data-i18n="setup.install">Open the disk image and drag ThieftBlock into Applications. Launch it and click the shield in the menu bar.</li>
+        <li data-i18n="setup.files">Choose what to watch in Vaults. To monitor more folders, grant Full Disk Access in System Settings → Privacy &amp; Security.</li>
+        <li data-i18n="setup.test">To try an alert without using a real key, run Self-Test in Protection with the decoy in Armed or Strict mode. The decoy stays enabled after the test.</li>
+        <li data-i18n="setup.settings">In Settings, choose whether to launch at login and download signed updates automatically. Installation requires your approval.</li>
+      </ol>
     </section>
   </main>
-
-  <footer class="footer">
-    <div class="container footer-inner">
-      <div class="footer-brand">
-        <img src="assets/app-icon.png" alt="ThieftBlock" width="22" height="22" />
-        <span>thieftblock</span>
-      </div>
-      <div class="footer-links">
-        <a href="https://saturn.onefellow.com/d/ThieftBlock-1.6.0-macOS.dmg" download data-i18n="footer.download">Download v1.6.0</a>
-        <a href="https://github.com/kolargol/ThieftBlock" target="_blank" rel="noopener noreferrer" data-i18n="footer.github">GitHub</a>
-        <a href="https://github.com/kolargol/ThieftBlock/blob/main/SECURITY.md" target="_blank" rel="noopener noreferrer" data-i18n="footer.security">Security and limits</a>
-        <a href="https://github.com/kolargol/ThieftBlock/blob/main/LICENSE" target="_blank" rel="noopener noreferrer" data-i18n="footer.license">MIT license</a>
-      </div>
+  <footer>
+    <div class="wrap bar">
+      <a href="#top" class="brand"><img src="assets/app-icon.png" width="32" height="32" alt="">ThieftBlock ↑</a>
+      <a href="https://github.com/kolargol/ThieftBlock" data-i18n="hero.githubCta">Source on GitHub</a>
+      <a href="https://github.com/kolargol/ThieftBlock/blob/main/SECURITY.md" data-i18n="footer.security">Security and limits</a>
+      <a href="https://github.com/kolargol/ThieftBlock/blob/main/LICENSE" data-i18n="footer.license">MIT license</a>
     </div>
   </footer>
-
-  <!-- Screenshot Lightbox -->
-  <div class="lightbox" id="lightbox" hidden role="dialog" aria-modal="true" aria-label="Screenshot Preview">
-    <button type="button" class="lightbox-close" id="lightboxClose" aria-label="Close preview">&times;</button>
-    <img id="lightboxImg" src="" alt="Expanded ThieftBlock Screenshot" />
-  </div>
-
-  <script src="app.js"></script>
+  <dialog aria-labelledby="preview-title">
+    <div class="bar"><strong id="preview-title"></strong><button id="zoom" data-i18n="zoom">Actual size</button><button id="close" data-i18n="close">Close</button></div>
+    <div class="viewport" tabindex="0"><img alt=""></div>
+  </dialog>
 </body>
 </html>
