@@ -572,7 +572,7 @@ struct IncidentInvestigationView: View {
                             Text(step.offsetLabel())
                                 .font(.system(size: 11, weight: .semibold, design: .monospaced))
                                 .foregroundStyle(TBTheme.textMuted)
-                            Text(ev.timestamp.formatted(date: .omitted, time: .standard))
+                            Text(ev.timestamp.formatted(date: .numeric, time: .standard))
                                 .font(.system(size: 11, design: .monospaced))
                                 .foregroundStyle(TBTheme.textSecondary)
                             Text("· \(ev.backgroundServiceName(lang) ?? ev.actor.effectiveDisplayName) (PID \(ev.actor.pid))")

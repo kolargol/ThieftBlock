@@ -860,6 +860,7 @@ final class TransferAuditTests: XCTestCase {
 
         let investigation = IncidentInvestigation(incident: incident)
         XCTAssertEqual(investigation.recoverySteps.filter { $0.kind == .reviewTransferDrive }.count, 1)
+        XCTAssertEqual(investigation.recoverySteps.first { $0.kind == .reviewTransferDrive }?.destinationTab, .transfers)
         for language in [ResolvedLanguage.english, .polish] {
             let export = IncidentReportExporter(investigation, lang: language)
             let json = try export.json()

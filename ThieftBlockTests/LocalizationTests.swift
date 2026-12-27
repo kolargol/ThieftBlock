@@ -110,6 +110,19 @@ final class LocalizationTests: XCTestCase {
         XCTAssertEqual(LocalizationManager.shared.activeLanguage, .polish)
     }
 
+    func testActivityColumnsFitNarrowWindowsWithoutLosingPreferredWidths() {
+        let preferences = ActivityWidths(timestamp: 110, process: 350, status: 190, inspector: 490)
+        let narrowWidth = MenuBarController.minimumWindowSize.width - 240 - 48
+        let fitted = preferences.fitted(to: narrowWidth)
+        let remaining = narrowWidth - fitted.timestamp - fitted.process - fitted.status - fitted.inspector
+        XCTAssertGreaterThanOrEqual(remaining - 32 - 36 - 14, 110)
+        XCTAssertGreaterThanOrEqual(fitted.inspector, 300)
+        XCTAssertGreaterThanOrEqual(fitted.process, 112)
+        let restored = preferences.fitted(to: 1500)
+        XCTAssertEqual(restored.process, preferences.process)
+        XCTAssertEqual(restored.inspector, preferences.inspector)
+    }
+
     func testPolishCatalogCompletenessAndZeroWrappingLayoutWidths() {
         // Verify all UI enums provide non-empty, single-line Polish labels distinct from English
         for tab in ControlCenterTab.allCases {

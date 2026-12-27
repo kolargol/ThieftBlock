@@ -79,6 +79,51 @@ final class CredentialHardenerTests: XCTestCase {
         XCTAssertEqual(unlockedAudit?.isImmutableLocked, false)
     }
 
+    func testSingleRepairDoesNotChangeParentsChildrenOrSiblings() throws {
+        let directory = tempHome.appendingPathComponent(".ssh")
+        let key = directory.appendingPathComponent("work_key")
+        let config = directory.appendingPathComponent("config")
+        let otherKey = directory.appendingPathComponent("other_key")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        try Data().write(to: key)
+        try Data("ForwardAgent yes\n".utf8).write(to: config)
+        try Data().write(to: otherKey)
+        XCTAssertEqual(chmod(otherKey.path, 0o644), 0)
+        XCTAssertEqual(chmod(directory.path, 0o755), 0)
+        XCTAssertEqual(chmod(key.path, 0o755), 0)
+        XCTAssertEqual(chmod(config.path, 0o600), 0)
+        func audited(_ url: URL) throws -> CredentialAuditItem {
+            try XCTUnwrap(hardener.auditShellCredentials(homeDirectory: tempHome.path).first { $0.path == url.path })
+        }
+        XCTAssertFalse(try audited(config).isSecure)
+        XCTAssertNil(try audited(config).permissionRepair)
+        XCTAssertTrue(try hardener.hardenCredential(audited(directory)))
+        XCTAssertEqual(try audited(directory).posixPermissionsOctal, "0700")
+        XCTAssertEqual(try audited(key).posixPermissionsOctal, "0755")
+        XCTAssertEqual(chmod(directory.path, 0o755), 0)
+        XCTAssertTrue(try hardener.hardenCredential(audited(key)))
+        XCTAssertEqual(try audited(key).posixPermissionsOctal, "0700")
+        XCTAssertEqual(try audited(otherKey).posixPermissionsOctal, "0644")
+        XCTAssertTrue(try hardener.hardenCredential(audited(otherKey)))
+        XCTAssertEqual(try audited(otherKey).posixPermissionsOctal, "0600")
+        XCTAssertEqual(try audited(directory).posixPermissionsOctal, "0755")
+        XCTAssertNil(try audited(key).permissionRepair)
+    }
+
+    func testSingleRepairRejectsReplacedCredential() throws {
+        let file = tempHome.appendingPathComponent(".netrc")
+        try Data().write(to: file)
+        XCTAssertEqual(chmod(file.path, 0o644), 0)
+        let original = try XCTUnwrap(hardener.auditShellCredentials(homeDirectory: tempHome.path).first { $0.id == "netrc" })
+        XCTAssertNotNil(original.permissionRepair)
+        try Data("replacement".utf8).write(to: file, options: .atomic)
+        XCTAssertEqual(chmod(file.path, 0o644), 0)
+        XCTAssertFalse(hardener.hardenCredential(original))
+        var st = stat()
+        XCTAssertEqual(stat(file.path, &st), 0)
+        XCTAssertEqual(st.st_mode & 0o777, 0o644)
+    }
+
     func testNewlyInstalledCredentialsAreAuditedAndHardenedTogether() throws {
         let paths = [".ssh/work_key", ".gnupg/private-keys-v1.d/test.key", ".aws/sso/cache/session.json",
                      ".config/gcloud/credentials.db", ".terraform.d/credentials.tfrc.json", ".pypirc",
@@ -149,6 +194,7 @@ final class CredentialHardenerTests: XCTestCase {
         XCTAssertEqual(items.count, 2)
         let link = try XCTUnwrap(items.first { $0.path.hasSuffix("/link") })
         XCTAssertFalse(link.isSecure)
+        XCTAssertNil(link.permissionRepair)
         XCTAssertEqual(hardener.hardenCustomCredentials([link]).failed, 1)
         XCTAssertFalse(hardener.setImmutableLock(atPath: link.path, locked: true))
         var st = stat()

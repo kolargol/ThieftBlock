@@ -28,13 +28,14 @@ extension VaultProtectionMode {
 struct ProtectionStatusBadge: View {
     let title: String
     let tint: Color
+    var wraps = false
 
     var body: some View {
         Text(title.uppercased())
             .font(.system(size: 10, weight: .bold, design: .monospaced))
             .foregroundStyle(tint)
-            .lineLimit(1)
-            .fixedSize(horizontal: true, vertical: false)
+            .lineLimit(wraps ? 2 : 1)
+            .fixedSize(horizontal: !wraps, vertical: wraps)
             .padding(.horizontal, 9)
             .padding(.vertical, 4)
             .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 7))
@@ -70,11 +71,13 @@ public struct PulsingStatusDot: View {
 public struct VerdictChip: View {
     public let verdict: AccessVerdict
     private let intervention: InterventionOutcome?
+    private let wraps: Bool
     @ObservedObject private var l10n = LocalizationManager.shared
 
-    public init(verdict: AccessVerdict, intervention: InterventionOutcome? = nil) {
+    public init(verdict: AccessVerdict, intervention: InterventionOutcome? = nil, wraps: Bool = false) {
         self.verdict = verdict
         self.intervention = intervention
+        self.wraps = wraps
     }
 
     private var indicator: (symbol: String, color: Color) {
@@ -101,10 +104,10 @@ public struct VerdictChip: View {
                 .accessibilityHidden(true)
             Text(intervention?.label(l10n.activeLanguage) ?? verdict.localizedBadgeText(lang: l10n.activeLanguage).capitalized)
                 .foregroundStyle(.primary)
-                .lineLimit(1)
+                .lineLimit(wraps ? 2 : 1)
         }
         .font(.caption.weight(.medium))
-        .fixedSize(horizontal: true, vertical: false)
+        .fixedSize(horizontal: !wraps, vertical: wraps)
     }
 }
 

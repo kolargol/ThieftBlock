@@ -6,7 +6,10 @@ public struct HardeningAndIdentityView: View {
     @ObservedObject private var l10n = LocalizationManager.shared
     @State private var lastHardenedCount: Int?
     @State private var confirmHardening = false
+    @State private var selectedRepair: CredentialAuditItem?
     @State private var showAllPersistenceEntries = false
+    @State private var searchText = ""
+    @State private var needsReviewOnly = false
     @State private var showingAddWorkspaceSheet = false
     @State private var workspaceName = ""
     @State private var workspacePath = ""
@@ -18,40 +21,68 @@ public struct HardeningAndIdentityView: View {
 
     public var body: some View {
         let lang = l10n.activeLanguage
-        return ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                // Header
-                HStack {
-                    Text(ControlCenterTab.hardening.localizedTitle(lang: lang))
-                        .font(.title.bold())
-                    Spacer()
+        let tab = coordinator.selectedTab
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 14) {
+                Text(tab.localizedTitle(lang: lang))
+                    .font(.title.bold())
+                Spacer()
+                if tab == .permissions || tab == .startup {
+                    Toggle(tab == .permissions
+                           ? L10n.tr("Insecure only", "Tylko niezabezpieczone", lang: lang)
+                           : L10n.tr("Changes only", "Tylko zmiany", lang: lang), isOn: $needsReviewOnly)
+                        .toggleStyle(.checkbox)
+                    HStack {
+                        Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                        TextField(L10n.tr("Search name or path…", "Szukaj nazwy lub ścieżki…", lang: lang), text: $searchText)
+                            .textFieldStyle(.plain)
+                        if !searchText.isEmpty {
+                            Button {
+                                searchText = ""
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(L10n.tr("Clear search", "Wyczyść wyszukiwanie", lang: lang))
+                        }
+                    }
+                    .padding(.horizontal, 11)
+                    .frame(width: 240, height: 34)
+                    .background(TBTheme.panel, in: RoundedRectangle(cornerRadius: 9))
+                    .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(TBTheme.glassBorder))
+                }
+                if tab == .hardening || tab.group == .checks {
                     Button {
-                        coordinator.refreshSecurityPosture()
+                        coordinator.refreshSelectedCheck()
                     } label: {
-                        Label(L10n.tr("Re-Scan System", "Skanuj ponownie", lang: lang), systemImage: "arrow.clockwise")
-                            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                            .lineLimit(1)
+                        Label(tab == .hardening
+                              ? L10n.tr("Re-Scan System", "Skanuj ponownie", lang: lang)
+                              : L10n.tr("Rescan", "Skanuj ponownie", lang: lang), systemImage: "arrow.clockwise")
                     }
                     .buttonStyle(.bordered)
-                    .fixedSize(horizontal: true, vertical: false)
                 }
-
-                protectionControls(lang: lang)
-                EngineStatusView(coordinator: coordinator)
-                canaryCard(lang: lang)
-                agentWorkspacesCard(lang: lang)
-                transferDestinationsCard(lang: lang)
-
-                identityCard(lang: lang)
-
-                credentialHardeningCard(lang: lang)
-
-                // 4. macOS LaunchAgents & Shell Profile Persistence Watch
-                persistenceWatchCard(lang: lang)
             }
-            .padding(24)
+            .padding(.horizontal, 24)
+            .padding(.top, 24)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    switch tab {
+                    case .workspaces: agentWorkspacesCard(lang: lang)
+                    case .transfers: transferDestinationsCard(lang: lang)
+                    case .signatures: identityCard(lang: lang)
+                    case .permissions: credentialHardeningCard(lang: lang)
+                    case .startup: persistenceWatchCard(lang: lang)
+                    default:
+                        protectionControls(lang: lang)
+                        canaryCard(lang: lang)
+                        EngineStatusView(coordinator: coordinator)
+                    }
+                }
+                .padding(24)
+            }
         }
-        .onAppear { coordinator.refreshSecurityPosture() }
+        .onAppear { coordinator.refreshSelectedCheck() }
         .sheet(isPresented: $showingAddWorkspaceSheet, onDismiss: {
             workspaceName = ""
             workspacePath = ""
@@ -592,7 +623,7 @@ public struct HardeningAndIdentityView: View {
                 }
             }
 
-            VStack(spacing: 0) {
+            LazyVStack(spacing: 0) {
                 ForEach(Array(coordinator.identityReports.enumerated()), id: \.element.id) { idx, report in
                     HStack(spacing: 12) {
                         Image(systemName: report.iconSymbol)
@@ -648,7 +679,9 @@ public struct HardeningAndIdentityView: View {
     }
 
     private func credentialHardeningCard(lang: ResolvedLanguage) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let filtering = needsReviewOnly || !query.isEmpty
+        return VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Label(
                     L10n.tr(
@@ -691,7 +724,7 @@ public struct HardeningAndIdentityView: View {
                 .buttonStyle(.borderedProminent)
                 .tint(TBTheme.accent)
                 .fixedSize(horizontal: true, vertical: false)
-                .disabled(coordinator.isScanningCredentials || coordinator.isHardeningCredentials)
+                .disabled(filtering || coordinator.isScanningCredentials || coordinator.isHardeningCredentials)
                 .confirmationDialog(
                     L10n.tr("Harden credentials and all nested custom vault items?",
                             "Zabezpieczyć poświadczenia i całą zawartość własnych sejfów?", lang: lang),
@@ -709,10 +742,23 @@ public struct HardeningAndIdentityView: View {
             if let error = coordinator.credentialActionError {
                 Text(error).foregroundStyle(TBTheme.warning)
             }
-            let existingItems = coordinator.credentialAuditItems.filter(\.exists)
-            if coordinator.isScanningCredentials || coordinator.isHardeningCredentials {
+            if filtering {
+                Text(L10n.tr("Clear filters to harden all permissions.", "Wyczyść filtry, aby zabezpieczyć wszystkie uprawnienia.", lang: lang))
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+            let existingItems = coordinator.credentialAuditItems.filter { item in
+                item.exists && (!needsReviewOnly || !item.isSecure)
+                    && (query.isEmpty || item.path.localizedCaseInsensitiveContains(query)
+                        || L10n.localizedCredentialAuditLabel(id: item.id, fallback: item.label, lang: lang).localizedCaseInsensitiveContains(query))
+            }
+            let busy = coordinator.isScanningCredentials || coordinator.isHardeningCredentials
+            if busy {
                 ProgressView().controlSize(.small)
-            } else if existingItems.isEmpty {
+            }
+            if existingItems.isEmpty && !busy && filtering {
+                Text(L10n.tr("No matching files.", "Brak pasujących plików.", lang: lang))
+                    .foregroundStyle(.secondary)
+            } else if existingItems.isEmpty && !busy {
                 Text(
                     L10n.tr(
                         "No local credentials or custom vault files detected.",
@@ -725,10 +771,22 @@ public struct HardeningAndIdentityView: View {
                     .padding(.vertical, 8)
             } else {
                 LazyVStack(spacing: 0) {
-                    ForEach(Array(existingItems.enumerated()), id: \.element.id) { idx, item in
+                    ForEach(existingItems) { item in
                         HStack(spacing: 12) {
-                            Image(systemName: item.isSecure ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                                .foregroundStyle(.secondary)
+                            if item.permissionRepair != nil {
+                                Button {
+                                    selectedRepair = item
+                                } label: {
+                                    Label(L10n.tr("Fix", "Napraw", lang: lang), systemImage: "exclamationmark.triangle.fill")
+                                }
+                                .controlSize(.small)
+                                .tint(TBTheme.warning)
+                                .disabled(busy)
+                                .help(L10n.tr("Fix permissions for \(item.path)", "Napraw uprawnienia: \(item.path)", lang: lang))
+                            } else {
+                                Image(systemName: item.isSecure ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                    .foregroundStyle(item.isSecure ? TBTheme.textSecondary : TBTheme.warning)
+                            }
 
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(L10n.localizedCredentialAuditLabel(id: item.id, fallback: item.label, lang: lang))
@@ -740,6 +798,7 @@ public struct HardeningAndIdentityView: View {
                                     .foregroundStyle(item.isSecure ? TBTheme.textSecondary : TBTheme.warning)
                                     .lineLimit(1)
                                     .truncationMode(.middle)
+                                    .help("\(item.path)\n\(L10n.localizedCredentialRecommendation(item.recommendation, lang: lang))")
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -769,10 +828,11 @@ public struct HardeningAndIdentityView: View {
                             .buttonStyle(.bordered)
                             .fixedSize(horizontal: true, vertical: false)
                             .tint(item.isImmutableLocked ? TBTheme.good : nil)
+                            .disabled(busy)
                         }
                         .padding(.vertical, 9)
 
-                        if idx < existingItems.count - 1 {
+                        if item.id != existingItems.last?.id {
                             Divider().overlay(TBTheme.hairline)
                         }
                     }
@@ -781,6 +841,23 @@ public struct HardeningAndIdentityView: View {
         }
         .padding(18)
         .tbGlassCard(cornerRadius: 14)
+        .alert(item: $selectedRepair) { item in
+            guard let repair = item.permissionRepair else {
+                return Alert(title: Text(L10n.tr("Rescan before fixing permissions.", "Przeskanuj ponownie przed naprawą uprawnień.", lang: lang)))
+            }
+            let mode = String(format: "0%03o", repair.mode)
+            return Alert(
+                title: Text(L10n.tr("Fix permissions for this item?", "Naprawić uprawnienia tego elementu?", lang: lang)),
+                message: Text(verbatim: "\(item.path)\n\(item.posixPermissionsOctal) → \(mode)\n\n" + L10n.tr(
+                    "Only this item will change. Folder contents are not affected.",
+                    "Zmiana dotyczy tylko tego elementu, bez zawartości katalogu.", lang: lang)),
+                primaryButton: .default(Text(L10n.tr("Fix Permissions", "Napraw uprawnienia", lang: lang))) {
+                    lastHardenedCount = nil
+                    Task { await coordinator.hardenCredential(item) }
+                },
+                secondaryButton: .cancel(Text(L10n.tr("Cancel", "Anuluj", lang: lang)))
+            )
+        }
     }
 
     private func hardenCredentials() {
@@ -788,20 +865,18 @@ public struct HardeningAndIdentityView: View {
     }
 
     private func persistenceWatchCard(lang: ResolvedLanguage) -> some View {
-        let sortedEntries = coordinator.persistenceEntries.sorted { lhs, rhs in
-            if lhs.isNewlyAddedOrChanged != rhs.isNewlyAddedOrChanged {
-                return lhs.isNewlyAddedOrChanged && !rhs.isNewlyAddedOrChanged
-            }
-            if lhs.isNewlyAddedOrChanged && lhs.modifiedAt != rhs.modifiedAt {
-                return lhs.modifiedAt > rhs.modifiedAt
-            }
-            return lhs.path < rhs.path
-        }
-        let changedCount = sortedEntries.filter(\.isNewlyAddedOrChanged).count
+        let sortedEntries = coordinator.persistenceEntries
+        let changedCount = coordinator.startupChangeCount
         let defaultLimit = max(10, changedCount)
-        let visibleEntries = showAllPersistenceEntries ? sortedEntries : Array(sortedEntries.prefix(defaultLimit))
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let filtering = needsReviewOnly || !query.isEmpty
+        let visibleEntries = filtering ? sortedEntries.filter { entry in
+            (!needsReviewOnly || entry.isNewlyAddedOrChanged)
+                && (query.isEmpty || entry.path.localizedCaseInsensitiveContains(query)
+                    || L10n.localizedPersistenceLocationType(entry.locationType, lang: lang).localizedCaseInsensitiveContains(query))
+        } : (showAllPersistenceEntries ? sortedEntries : Array(sortedEntries.prefix(defaultLimit)))
 
-        return VStack(alignment: .leading, spacing: 12) {
+        return LazyVStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 10) {
                 Label(
                     L10n.tr(
@@ -815,7 +890,7 @@ public struct HardeningAndIdentityView: View {
                     .lineLimit(1)
                 Spacer()
 
-                if sortedEntries.count > defaultLimit {
+                if !filtering && sortedEntries.count > defaultLimit {
                     Button(
                         showAllPersistenceEntries
                             ? L10n.tr("Show Less", "Pokaż mniej", lang: lang)
@@ -839,6 +914,7 @@ public struct HardeningAndIdentityView: View {
                     Button(buttonTitle) {
                         coordinator.acknowledgePersistenceChanges()
                     }
+                    .disabled(!query.isEmpty)
                     .buttonStyle(.borderedProminent)
                     .tint(TBTheme.warning)
                     .controlSize(.small)
@@ -856,6 +932,14 @@ public struct HardeningAndIdentityView: View {
                 }
             }
 
+            if !query.isEmpty && changedCount > 0 {
+                Text(L10n.tr("Clear search to review all changes.", "Wyczyść wyszukiwanie, aby sprawdzić wszystkie zmiany.", lang: lang))
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+            if filtering && visibleEntries.isEmpty {
+                Text(L10n.tr("No matching startup items.", "Brak pasujących wpisów autostartu.", lang: lang))
+                    .foregroundStyle(.secondary)
+            }
             ForEach(visibleEntries) { entry in
                 HStack(spacing: 10) {
                     Image(systemName: entry.isNewlyAddedOrChanged ? "exclamationmark.triangle.fill" : "checkmark.circle")
