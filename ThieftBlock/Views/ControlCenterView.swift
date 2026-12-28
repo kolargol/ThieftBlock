@@ -181,7 +181,6 @@ private struct LegacySettingsBanner: View {
                 Text(warning).font(.headline)
                 Text(L10n.tr("Your signed settings are active. Review the old config.json and recreate only the vaults and rules you trust.",
                              "Podpisane ustawienia są aktywne. Sprawdź stary plik config.json i odtwórz tylko zaufane sejfy i reguły.", lang: lang))
-                    .fixedSize(horizontal: false, vertical: true)
                 HStack {
                     Button(L10n.tr("Show Old File in Finder", "Pokaż stary plik w Finderze", lang: lang)) {
                         coordinator.refreshLegacySettingsWarning()

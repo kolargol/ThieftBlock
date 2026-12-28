@@ -8,6 +8,50 @@ import XCTest
 final class LocalizationTests: XCTestCase {
     private var tempRoot: URL!
 
+    func testLegacyReviewAndSettingsStayInsideControlCenterWindow() async throws {
+        let storage = tempRoot.appendingPathComponent("config")
+        try FileManager.default.createDirectory(at: storage, withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: storage.appendingPathComponent("config.json"))
+        let coordinator = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: storage, autoStartMonitoring: false)
+        XCTAssertTrue(coordinator.hasUnsignedLegacySettings)
+        let previousLanguage = coordinator.appLanguage
+        defer { coordinator.appLanguage = previousLanguage }
+
+        func splitView(in view: NSView) -> NSSplitView? {
+            if let split = view as? NSSplitView { return split }
+            for child in view.subviews {
+                if let split = splitView(in: child) { return split }
+            }
+            return nil
+        }
+
+        for language in [AppLanguage.english, .polish] {
+            coordinator.appLanguage = language
+            // Review opens directly on Settings. Reuse the same window for sidebar navigation.
+            coordinator.selectedTab = .settings
+            let host = NSHostingController(rootView: ControlCenterView(coordinator: coordinator))
+            host.sizingOptions = []
+            let window = NSWindow(contentRect: NSRect(origin: .zero, size: MenuBarController.minimumWindowSize),
+                                  styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentViewController = host
+            defer { window.close() }
+
+            for (tab, size) in [(ControlCenterTab.settings, MenuBarController.minimumWindowSize),
+                                (.rules, MenuBarController.defaultWindowSize),
+                                (.settings, NSSize(width: 1460, height: 800))] {
+                window.setContentSize(size)
+                coordinator.selectedTab = tab
+                await Task.yield()
+                host.view.layoutSubtreeIfNeeded()
+                let split = try XCTUnwrap(splitView(in: host.view))
+                let frame = split.convert(split.bounds, to: host.view)
+                XCTAssertGreaterThanOrEqual(frame.minY, -1, "\(language) \(tab)")
+                XCTAssertLessThanOrEqual(frame.maxY, host.view.bounds.maxY + 1, "\(language) \(tab)")
+            }
+        }
+    }
+
     override func setUpWithError() throws {
         try super.setUpWithError()
         tempRoot = FileManager.default.temporaryDirectory
