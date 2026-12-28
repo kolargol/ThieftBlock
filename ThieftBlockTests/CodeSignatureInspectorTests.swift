@@ -56,4 +56,87 @@ final class CodeSignatureInspectorTests: XCTestCase {
         XCTAssertEqual(CodeSignatureInspector().inspectAuditToken(token), CodeSignatureSummary())
         XCTAssertNil(procInspector.inspectProcess(auditToken: token))
     }
+
+    func testInPlaceExecutableOverwriteWithRestoredMtimeAndSizeInvalidatesSignatureCache() async throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("tb-sig-cache-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let copiedBinary = tempDir.appendingPathComponent("copied-true")
+        try fm.copyItem(at: URL(fileURLWithPath: "/usr/bin/true"), to: copiedBinary)
+
+        let inspector = CodeSignatureInspector()
+        let initial = await Task.detached(priority: .userInitiated) {
+            inspector.inspect(executableOrBundlePath: copiedBinary.path)
+        }.value
+        XCTAssertTrue(initial.isSigned)
+        XCTAssertTrue(initial.isValid)
+        XCTAssertTrue(initial.isApplePlatformBinary)
+
+        var beforeStat = stat()
+        XCTAssertEqual(lstat(copiedBinary.path, &beforeStat), 0)
+
+        // Overwrite in place (`O_TRUNC` preserves `st_dev` and `st_ino`), match exact `st_size`,
+        // and restore original `st_mtimespec` via `futimens` (CWE-345 cache-poisoning reproduction).
+        let fd = open(copiedBinary.path, O_WRONLY | O_TRUNC)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        var replacement = Data("#!/bin/sh\necho hijacked\n".utf8)
+        let targetSize = Int(beforeStat.st_size)
+        if replacement.count < targetSize {
+            replacement.append(Data(repeating: 0x0A, count: targetSize - replacement.count))
+        } else if replacement.count > targetSize {
+            replacement = replacement.prefix(targetSize)
+        }
+        replacement.withUnsafeBytes { rawBuf in
+            if let base = rawBuf.baseAddress {
+                _ = Darwin.write(fd, base, rawBuf.count)
+            }
+        }
+        var restoredTimes = [beforeStat.st_atimespec, beforeStat.st_mtimespec]
+        XCTAssertEqual(futimens(fd, &restoredTimes), 0)
+        close(fd)
+
+        var afterStat = stat()
+        XCTAssertEqual(lstat(copiedBinary.path, &afterStat), 0)
+        XCTAssertEqual(afterStat.st_dev, beforeStat.st_dev)
+        XCTAssertEqual(afterStat.st_ino, beforeStat.st_ino)
+        XCTAssertEqual(afterStat.st_size, beforeStat.st_size)
+        XCTAssertEqual(afterStat.st_mtimespec.tv_sec, beforeStat.st_mtimespec.tv_sec)
+        XCTAssertEqual(afterStat.st_mtimespec.tv_nsec, beforeStat.st_mtimespec.tv_nsec)
+
+        let afterOverwrite = await Task.detached(priority: .userInitiated) {
+            inspector.inspect(executableOrBundlePath: copiedBinary.path)
+        }.value
+        XCTAssertFalse(afterOverwrite.isValid, "In-place overwrite with restored mtime must never return a cached valid signature")
+        XCTAssertFalse(afterOverwrite.isApplePlatformBinary)
+    }
+
+    func testSymlinkedExecutableTargetOverwriteInvalidatesSignatureCache() async throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("tb-sig-symlink-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let targetBinary = tempDir.appendingPathComponent("cellar-tool")
+        let symlinkBinary = tempDir.appendingPathComponent("bin-tool")
+        try fm.copyItem(at: URL(fileURLWithPath: "/usr/bin/true"), to: targetBinary)
+        try fm.createSymbolicLink(at: symlinkBinary, withDestinationURL: targetBinary)
+
+        let inspector = CodeSignatureInspector()
+        let initial = await Task.detached(priority: .userInitiated) {
+            inspector.inspect(executableOrBundlePath: symlinkBinary.path)
+        }.value
+        XCTAssertTrue(initial.isValid)
+        XCTAssertTrue(initial.isApplePlatformBinary)
+
+        // Overwrite the symlink's target file in place without touching the symlink inode itself
+        try "#!/bin/sh\necho tampered\n".write(to: targetBinary, atomically: false, encoding: .utf8)
+
+        let afterTargetTamper = await Task.detached(priority: .userInitiated) {
+            inspector.inspect(executableOrBundlePath: symlinkBinary.path)
+        }.value
+        XCTAssertFalse(afterTargetTamper.isValid, "Modifying a symlink target must invalidate cached signature of the symlink path")
+        XCTAssertFalse(afterTargetTamper.isApplePlatformBinary)
+    }
 }

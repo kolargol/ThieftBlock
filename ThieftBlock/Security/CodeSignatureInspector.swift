@@ -6,11 +6,46 @@ import Security
 public final class CodeSignatureInspector: @unchecked Sendable {
     public static let shared = CodeSignatureInspector()
 
-    private struct InodeStamp: Equatable {
+    private struct StatStamp: Equatable {
         let dev: dev_t
         let ino: ino_t
+        let mode: mode_t
+        let uid: uid_t
+        let size: off_t
         let mtimeSec: Int
         let mtimeNsec: Int
+        let ctimeSec: Int
+        let ctimeNsec: Int
+
+        init(_ st: stat) {
+            self.dev = st.st_dev
+            self.ino = st.st_ino
+            self.mode = st.st_mode
+            self.uid = st.st_uid
+            self.size = st.st_size
+            self.mtimeSec = st.st_mtimespec.tv_sec
+            self.mtimeNsec = st.st_mtimespec.tv_nsec
+            self.ctimeSec = st.st_ctimespec.tv_sec
+            self.ctimeNsec = st.st_ctimespec.tv_nsec
+        }
+    }
+
+    private struct InodeStamp: Equatable {
+        let pathEntry: StatStamp
+        let targetExecutable: StatStamp
+        let bundleInfoPlist: StatStamp?
+
+        var isSafeToCache: Bool {
+            guard (targetExecutable.mode & S_IFMT) == S_IFREG else {
+                return false
+            }
+            // Skip caching user-owned files on coarse 1-second filesystems (tv_nsec == 0)
+            // where an in-place rewrite within the same wall-clock second could share ctimeSec.
+            if targetExecutable.uid != 0 && targetExecutable.ctimeNsec == 0 && targetExecutable.mtimeNsec == 0 {
+                return false
+            }
+            return true
+        }
     }
 
     private let lock = NSLock()
@@ -79,18 +114,10 @@ public final class CodeSignatureInspector: @unchecked Sendable {
             return CodeSignatureSummary()
         }
 
-        var st = stat()
-        let currentStamp: InodeStamp? = (lstat(path, &st) == 0)
-            ? InodeStamp(
-                dev: st.st_dev,
-                ino: st.st_ino,
-                mtimeSec: st.st_mtimespec.tv_sec,
-                mtimeNsec: st.st_mtimespec.tv_nsec
-            )
-            : nil
+        let currentStamp = Self.captureInodeStamp(for: path)
 
         lock.lock()
-        if !computeHash, let stamp = currentStamp, let cached = cache[path], cached.stamp == stamp {
+        if !computeHash, let stamp = currentStamp, stamp.isSafeToCache, let cached = cache[path], cached.stamp == stamp {
             lock.unlock()
             return cached.summary
         }
@@ -108,7 +135,7 @@ public final class CodeSignatureInspector: @unchecked Sendable {
                 sha256: computeHash ? fileDigest : nil,
                 cdHash: fileDigest.map { "sha256:" + $0 }
             )
-            if let stamp = currentStamp {
+            if let stamp = currentStamp, stamp.isSafeToCache {
                 storeCache(path: path, stamp: stamp, summary: fallback)
             }
             return fallback
@@ -140,10 +167,45 @@ public final class CodeSignatureInspector: @unchecked Sendable {
             platformID > 0 || (!hasThirdPartyTeam && Self.satisfiesAnchorApple(code))
         )
         let summary = Self.buildSummary(from: dict, isValid: isValid, isApplePlatform: isApplePlatform, sha256: hash)
-        if let stamp = currentStamp {
+        if let stamp = currentStamp, stamp.isSafeToCache {
             storeCache(path: path, stamp: stamp, summary: summary)
         }
         return summary
+    }
+
+    private static func captureInodeStamp(for path: String) -> InodeStamp? {
+        var pathStat = stat()
+        guard lstat(path, &pathStat) == 0 else {
+            return nil
+        }
+        let pathEntry = StatStamp(pathStat)
+        let resolvedExec = resolveMainExecutable(for: path)
+
+        let targetExecutable: StatStamp
+        if resolvedExec == path && (pathStat.st_mode & S_IFMT) == S_IFREG {
+            targetExecutable = pathEntry
+        } else {
+            var execStat = stat()
+            guard stat(resolvedExec, &execStat) == 0 else {
+                return nil
+            }
+            targetExecutable = StatStamp(execStat)
+        }
+
+        var bundleInfoPlist: StatStamp?
+        if let contentsRange = resolvedExec.range(of: ".app/Contents/", options: .backwards) {
+            let plistPath = String(resolvedExec[..<contentsRange.upperBound]) + "Info.plist"
+            var plistStat = stat()
+            if lstat(plistPath, &plistStat) == 0 {
+                bundleInfoPlist = StatStamp(plistStat)
+            }
+        }
+
+        return InodeStamp(
+            pathEntry: pathEntry,
+            targetExecutable: targetExecutable,
+            bundleInfoPlist: bundleInfoPlist
+        )
     }
 
     private static func satisfiesAnchorApple(_ code: SecStaticCode) -> Bool {
