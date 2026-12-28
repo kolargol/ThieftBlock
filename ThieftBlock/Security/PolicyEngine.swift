@@ -2979,35 +2979,24 @@ public final class PolicyEngine: @unchecked Sendable {
         return false
     }
 
-    /// Rejects symlinked history targets or symlinked `~/.zsh_sessions` / `~/.bash_sessions` directories
-    /// so an attacker cannot plant `~/.zsh_sessions/out.history -> /tmp/stolen` and launder history via `/bin/cp`.
+    /// Check every existing component below the home directory, including the leaf.
+    /// A new session file may be absent, but its existing parents must be real directories.
     private static func isSymlinkOrEscapingSessionParent(
         _ normPath: String,
         normHome: String,
         sessionDirs: Set<String>
     ) -> Bool {
-        var st = stat()
-        if lstat(normPath, &st) == 0 && (st.st_mode & S_IFMT) == S_IFLNK {
-            return true
-        }
-        for dir in sessionDirs where normPath == dir || normPath.hasPrefix(dir + "/") {
-            var dirStat = stat()
-            if lstat(dir, &dirStat) == 0 {
-                if (dirStat.st_mode & S_IFMT) == S_IFLNK {
-                    return true
-                }
-                if let resolvedHome = Darwin.realpath(normHome, nil) {
-                    defer { free(resolvedHome) }
-                    if let resolvedDir = Darwin.realpath(dir, nil) {
-                        defer { free(resolvedDir) }
-                        let canonHome = normalizePath(String(cString: resolvedHome), homeDirectory: normHome)
-                        let canonDir = normalizePath(String(cString: resolvedDir), homeDirectory: normHome)
-                        if !canonDir.hasPrefix(canonHome + "/") {
-                            return true
-                        }
-                    }
-                }
-            }
+        guard normPath.hasPrefix(normHome + "/") else { return true }
+        let components = normPath.dropFirst(normHome.count + 1).split(separator: "/")
+        guard let first = components.first else { return true }
+        if components.count > 1 && !sessionDirs.contains(normHome + "/" + first) { return true }
+        var path = normHome
+        for (index, component) in components.enumerated() {
+            path += "/" + component
+            var info = stat()
+            guard lstat(path, &info) == 0 else { return errno != ENOENT }
+            let type = info.st_mode & S_IFMT
+            if type == S_IFLNK || (index + 1 < components.count && type != S_IFDIR) { return true }
         }
         return false
     }

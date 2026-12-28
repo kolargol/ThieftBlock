@@ -551,6 +551,32 @@ final class PolicyEngineTests: XCTestCase {
         XCTAssertEqual(suspiciousMdworkerDecision?.verdict, .held)
     }
 
+    func testSessionArchiverChecksEveryParentOfNewAndExistingFiles() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let outside = root.appendingPathComponent("outside")
+        try fm.createDirectory(at: outside, withIntermediateDirectories: true)
+        for shell in ["bash", "zsh"] {
+            let sessions = root.appendingPathComponent(".\(shell)_sessions")
+            let nested = sessions.appendingPathComponent("nested")
+            try fm.createDirectory(at: nested, withIntermediateDirectories: true)
+            let link = nested.appendingPathComponent("alias")
+            try fm.createSymbolicLink(at: link, withDestinationURL: outside)
+            func accepted(_ directory: URL) -> Bool {
+                PolicyEngine.isAppleTerminalShellSessionArchiverFast(
+                    executablePath: "/bin/cp",
+                    arguments: ["cp", root.path + "/.\(shell)_history", directory.path + "/session.history"],
+                    homeDirectory: root.path)
+            }
+            XCTAssertTrue(accepted(nested))
+            XCTAssertFalse(accepted(link))
+            try Data().write(to: outside.appendingPathComponent("session.history"))
+            XCTAssertFalse(accepted(link))
+            try fm.removeItem(at: outside.appendingPathComponent("session.history"))
+        }
+    }
+
     func testNetworkServiceProxyKeychainDaemonAndTerminalTabCloseHistorySessionArchiver() {
         // 1. Exact `networkserviceproxy` event observed in thieftblock-access-log.json (`ppid == 1`, Apple SSV `/usr/libexec/networkserviceproxy`)
         let networkServiceProxy = ProcessInfoRecord(
