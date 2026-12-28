@@ -319,6 +319,14 @@ public final class ProtectionCoordinator: ObservableObject {
         return latest
     }
     @Published public private(set) var configurationError: String?
+    private(set) var hasUnsignedLegacySettings = false
+
+    var configurationWarning: String? {
+        if let configurationError { return configurationError }
+        guard hasUnsignedLegacySettings else { return nil }
+        return L10n.tr("Unsigned config.json ignored. Recreate trusted settings, then move the old file out of the ThieftBlock folder.",
+                       "Pominięto niepodpisany config.json. Odtwórz zaufane ustawienia i przenieś stary plik poza folder ThieftBlock.")
+    }
     @Published public private(set) var canaryStatus: String?
     @Published public private(set) var workspaceActionError: String?
     @Published public var approvedTransferDrives: [ApprovedTransferDrive] = [] {
@@ -2899,20 +2907,12 @@ public final class ProtectionCoordinator: ObservableObject {
                       attributes[.ownerAccountID] as? UInt32 == getuid() else { throw CocoaError(.fileReadNoPermission) }
             }
             let (key, created) = try loadKey()
-            let legacy = storageDirectory.appendingPathComponent("config.json")
+            // A new key proves nothing about pre-existing settings. Leave the old file
+            // untouched for manual review and sign only the built-in defaults on first use.
+            hasUnsignedLegacySettings = fm.fileExists(atPath: storageDirectory.appendingPathComponent("config.json").path)
             if created {
-                let migrating = fm.fileExists(atPath: legacy.path)
-                if migrating {
-                    guard try fm.attributesOfItem(atPath: legacy.path)[.type] as? FileAttributeType == .typeRegular else {
-                        throw CocoaError(.fileReadNoPermission)
-                    }
-                    try applyConfiguration(Data(contentsOf: legacy))
-                }
                 configurationKey = key
                 persistConfiguration()
-                if configurationError == nil, migrating {
-                    try fm.removeItem(at: legacy)
-                }
             } else {
                 guard try fm.attributesOfItem(atPath: configFileURL.path)[.type] as? FileAttributeType == .typeRegular else {
                     throw CocoaError(.fileReadNoPermission)
