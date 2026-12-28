@@ -721,7 +721,12 @@ final class TransferAuditTests: XCTestCase {
         }
         let elapsed = start.duration(to: .now)
         XCTAssertEqual(matchedCount, 5_000)
-        XCTAssertLessThan(elapsed, .milliseconds(120), "5,000 transfer evaluations took too long: \(elapsed)")
+        #if DEBUG
+        let maxBudget: Duration = .milliseconds(200)
+        #else
+        let maxBudget: Duration = .milliseconds(120)
+        #endif
+        XCTAssertLessThan(elapsed, maxBudget, "5,000 transfer evaluations took too long: \(elapsed)")
     }
 
     // MARK: - 7. Incident Correlation & Schema-3 Redacted Export Safety

@@ -287,10 +287,12 @@ public final class ProtectionCoordinator: ObservableObject {
     @Published public private(set) var credentialActionError: String?
     @Published public private(set) var isHardeningCredentials = false
     @Published public private(set) var isScanningCredentials = false
-    private var credentialScan: Task<Void, Never>?
+    private var credentialScanGeneration: UInt64 = 0
+    nonisolated(unsafe) private var credentialScan: Task<Void, Never>?
     @Published private(set) var isCheckingSignatures = false
     @Published private(set) var lastSignatureCheck: Date?
-    private var persistenceScan: Task<Void, Never>?
+    nonisolated(unsafe) private var signatureScan: Task<Void, Never>?
+    nonisolated(unsafe) private var persistenceScan: Task<Void, Never>?
     @Published public private(set) var persistenceEntries: [PersistenceWatchEntry] = [] {
         didSet { startupChangeCount = persistenceEntries.lazy.filter(\.isNewlyAddedOrChanged).count }
     }
@@ -440,11 +442,21 @@ public final class ProtectionCoordinator: ObservableObject {
         syncLaunchAtLoginState()
         syncCanaryState()
         syncSnapshot()
-        refreshSecurityPosture()
-
-        if autoStartMonitoring { startMonitoring() }
+        if autoStartMonitoring {
+            refreshSecurityPosture()
+            startMonitoring()
+        } else {
+            refreshTransferDestinations()
+            refreshCredentialAudit()
+        }
         configurePeriodicAutoUpdateTimer()
         configureLogRetentionMaintenance()
+    }
+
+    deinit {
+        signatureScan?.cancel()
+        persistenceScan?.cancel()
+        credentialScan?.cancel()
     }
 
     // MARK: - Computed Dashboard Metrics
@@ -523,6 +535,7 @@ public final class ProtectionCoordinator: ObservableObject {
     }
 
     public func stopMonitoring() {
+        signatureScan?.cancel()
         persistenceScan?.cancel()
         credentialScan?.cancel()
         autoUpdateTimer?.cancel()
@@ -2198,12 +2211,15 @@ public final class ProtectionCoordinator: ObservableObject {
     private func refreshSignatures() {
         guard !isCheckingSignatures else { return }
         isCheckingSignatures = true
-        Task.detached(priority: .utility) { [weak self, hardener, homeDirectory, vaults] in
+        signatureScan = Task.detached(priority: .utility) { [weak self, hardener, homeDirectory, vaults] in
             let reports = hardener.verifyProtectedAppIdentities(vaults: vaults, homeDirectory: homeDirectory)
             await MainActor.run { [weak self] in
-                self?.identityReports = reports
-                self?.lastSignatureCheck = Date()
-                self?.isCheckingSignatures = false
+                guard let self else { return }
+                if !Task.isCancelled {
+                    self.identityReports = reports
+                    self.lastSignatureCheck = Date()
+                }
+                self.isCheckingSignatures = false
             }
         }
     }
@@ -2236,13 +2252,15 @@ public final class ProtectionCoordinator: ObservableObject {
 
     private func refreshCredentialAudit() {
         credentialScan?.cancel()
+        credentialScanGeneration &+= 1
+        let generation = credentialScanGeneration
         isScanningCredentials = true
-        credentialScan = Task.detached(priority: .utility) { [weak self, hardener, homeDirectory, vaults] in
+        credentialScan = Task.detached(priority: .userInitiated) { [weak self, hardener, homeDirectory, vaults] in
             let items = hardener.auditShellCredentials(homeDirectory: homeDirectory, vaults: vaults)
             await MainActor.run { [weak self] in
-                guard !Task.isCancelled else { return }
-                self?.credentialAuditItems = items
-                self?.isScanningCredentials = false
+                guard let self, !Task.isCancelled, self.credentialScanGeneration == generation else { return }
+                self.credentialAuditItems = items
+                self.isScanningCredentials = false
             }
         }
     }

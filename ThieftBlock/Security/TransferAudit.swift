@@ -1048,6 +1048,9 @@ public enum TransferAuditEngine {
               !rawDestBase.isEmpty, rawDestBase != "/" else {
             return false
         }
+        if rawSourceBase == rawDestBase {
+            return true
+        }
 
         let cleanSource = canonicalizeTransferArtifactName(rawSourceBase)
         let cleanDest = canonicalizeTransferArtifactName(rawDestBase)
