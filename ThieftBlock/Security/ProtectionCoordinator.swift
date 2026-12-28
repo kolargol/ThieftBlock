@@ -763,7 +763,8 @@ public final class ProtectionCoordinator: ObservableObject {
                         actor: actor,
                         vaults: snap.vaults,
                         rules: effectiveRules,
-                        globalMode: snap.globalMode
+                        globalMode: snap.globalMode,
+                        homeDirectory: snap.homeDirectory
                     )
                 } else if let match = payloadMatch {
                     candidateDecision = engine.evaluatePayloadMatch(
@@ -868,13 +869,19 @@ public final class ProtectionCoordinator: ObservableObject {
 
             // Post-policy log-flood cooldown: ONLY suppress redundant 15m re-open entries AFTER PolicyEngine verified
             // genuine built-in vault ownership (`.ownerAccess` with no user TrustRule involved) AND no unapproved transfer occurred.
-            if (layer == "VNode/libproc" || layer == "UNIX Socket/libproc"),
+            let eligibleForOwnerCooldown = layer == "VNode/libproc"
+                || layer == "UNIX Socket/libproc"
+                || (layer == "CLI Guard" && resolvedDecision.vault.id == "pm.keychain")
+            let ownerCooldownActorPath = (layer == "CLI Guard" && resolvedDecision.vault.id == "pm.keychain")
+                ? (actor.keychainCaller?.executablePath ?? actor.executablePath)
+                : actor.executablePath
+            if eligibleForOwnerCooldown,
                resolvedDecision.verdict == .allowed,
                resolvedDecision.threatKind == .ownerAccess,
                resolvedDecision.matchedRuleID == nil,
                observedTransfer == nil,
                box.shouldSuppressVerifiedOwnerLog(
-                   executablePath: actor.executablePath,
+                   executablePath: ownerCooldownActorPath,
                    touchedPath: resolvedDecision.touchedPath,
                    initialScan: initialScan
                ) {
@@ -1240,7 +1247,7 @@ public final class ProtectionCoordinator: ObservableObject {
         }
         let now = Date()
         let isResumingFrozenPID = event.isProcessCurrentlyHeld || interceptor.currentlyHeldPIDs().contains(event.actor.pid)
-        let lookup = KeychainLookupScope(event.actor)
+        let lookup = KeychainLookupScope(event.actor, isSessionBound: duration == .session)
 
         var resolvedWorkspaceScope: AgentWorkspaceScope? = nil
         var workspaceSessionTarget: AncestorProcess? = nil
@@ -1405,7 +1412,7 @@ public final class ProtectionCoordinator: ObservableObject {
         }
         if duration == .session {
             if let lookup {
-                watchSessionExit(ruleID: rule.id, caller: lookup.caller)
+                watchSessionExit(ruleID: rule.id, caller: lookup.watchedSessionCaller)
             } else if let wsSessionTarget = workspaceSessionTarget {
                 watchSessionExit(ruleID: rule.id, caller: wsSessionTarget)
             }

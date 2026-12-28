@@ -101,12 +101,145 @@ public struct AgentWorkspaceScope: Codable, Equatable, Sendable {
 struct KeychainLookupScope: Codable, Equatable, Sendable {
     let caller: AncestorProcess
     let argumentsDigest: Data
+    var sessionAnchor: AncestorProcess? = nil
+    var directCallerCDHash: String? = nil
+    var approvedService: String? = nil
 
-    init?(_ actor: ProcessInfoRecord) {
+    var watchedSessionCaller: AncestorProcess {
+        sessionAnchor ?? caller
+    }
+
+    static func computeArgumentsDigest(_ arguments: [String]) -> Data {
+        // argv cannot contain NUL. Preserve argument boundaries without storing account names in rules.
+        Data(SHA256.hash(data: Data(arguments.joined(separator: "\0").utf8)))
+    }
+
+    init?(
+        _ actor: ProcessInfoRecord,
+        isSessionBound: Bool = false,
+        callerInspector: (Int32, UInt64, UInt64, String) -> CodeSignatureSummary = { pid, sec, usec, path in
+            CodeSignatureInspector.shared.inspectLiveProcess(pid: pid, startSec: sec, startUsec: usec, executablePath: path)
+        }
+    ) {
         guard let caller = actor.keychainCaller else { return nil }
         self.caller = caller
-        // argv cannot contain NUL. Preserve argument boundaries without storing account names in rules.
-        argumentsDigest = Data(SHA256.hash(data: Data(actor.arguments.joined(separator: "\0").utf8)))
+        self.argumentsDigest = Self.computeArgumentsDigest(actor.arguments)
+
+        guard isSessionBound else { return }
+
+        let startUs = caller.startTimeMicroseconds ?? 0
+        let callerSig = callerInspector(
+            caller.pid,
+            startUs / 1_000_000,
+            startUs % 1_000_000,
+            caller.executablePath
+        )
+
+        if let anchor = Self.resolveSessionAnchor(
+            for: actor,
+            directCaller: caller,
+            callerHasVerifiedTeam: callerSig.hasVerifiedDeveloperTeam
+        ), anchor != caller {
+            self.sessionAnchor = anchor
+        }
+
+        if callerSig.hasVerifiedDeveloperTeam,
+           let cdHash = callerSig.cdHash,
+           !cdHash.isEmpty,
+           let parsed = PolicyEngine.parseSecurityPasswordQuery(actor.arguments),
+           !parsed.service.isEmpty,
+           !parsed.hasExtraOperands {
+            self.directCallerCDHash = cdHash
+            self.approvedService = "\(parsed.subcommand):\(parsed.service)"
+        } else if self.sessionAnchor != nil, let cdHash = callerSig.cdHash, !cdHash.isEmpty {
+            self.directCallerCDHash = cdHash
+        }
+    }
+
+    func matches(
+        _ actor: ProcessInfoRecord,
+        callerInspector: (Int32, UInt64, UInt64, String) -> CodeSignatureSummary = { pid, sec, usec, path in
+            CodeSignatureInspector.shared.inspectLiveProcess(pid: pid, startSec: sec, startUsec: usec, executablePath: path)
+        }
+    ) -> Bool {
+        guard let actualCaller = actor.keychainCaller,
+              actualCaller.executablePath == caller.executablePath else {
+            return false
+        }
+
+        if let anchor = sessionAnchor {
+            let matchesAnchor = (actualCaller == anchor) || actor.ancestry.contains { anc in
+                anc.pid == anchor.pid
+                    && anc.startTimeMicroseconds == anchor.startTimeMicroseconds
+                    && anc.executablePath == anchor.executablePath
+            }
+            guard matchesAnchor else { return false }
+        } else {
+            guard actualCaller == caller else { return false }
+        }
+
+        if let expectedHash = directCallerCDHash, !expectedHash.isEmpty {
+            let startUs = actualCaller.startTimeMicroseconds ?? 0
+            let sig = callerInspector(
+                actualCaller.pid,
+                startUs / 1_000_000,
+                startUs % 1_000_000,
+                actualCaller.executablePath
+            )
+            guard sig.cdHash == expectedHash else { return false }
+        }
+
+        if let expectedSvc = approvedService {
+            guard let parsed = PolicyEngine.parseSecurityPasswordQuery(actor.arguments),
+                  !parsed.hasExtraOperands,
+                  "\(parsed.subcommand):\(parsed.service)" == expectedSvc else {
+                return false
+            }
+            return true
+        }
+
+        return Self.computeArgumentsDigest(actor.arguments) == argumentsDigest
+    }
+
+    private static func outerAppBundlePath(of execPath: String) -> String? {
+        guard let range = execPath.range(of: ".app/") else { return nil }
+        return String(execPath[..<range.lowerBound]) + ".app"
+    }
+
+    private static func resolveSessionAnchor(
+        for actor: ProcessInfoRecord,
+        directCaller: AncestorProcess,
+        callerHasVerifiedTeam: Bool
+    ) -> AncestorProcess? {
+        let callerBundle = outerAppBundlePath(of: directCaller.executablePath)
+        let shellNames: Set<String> = ["sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh"]
+
+        for (idx, anc) in actor.ancestry.enumerated() {
+            guard anc.pid > 1,
+                  let start = anc.startTimeMicroseconds,
+                  start > 0,
+                  anc.executablePath.hasPrefix("/") else {
+                continue
+            }
+            if anc.executablePath == directCaller.executablePath {
+                return anc
+            }
+            if let cBundle = callerBundle, outerAppBundlePath(of: anc.executablePath) == cBundle {
+                return anc
+            }
+            if callerHasVerifiedTeam,
+               let ancBundle = outerAppBundlePath(of: anc.executablePath),
+               ancBundle.hasPrefix("/Applications/") {
+                let intermediate = actor.ancestry[(idx + 1)...]
+                let hasIntermediateShell = intermediate.dropLast().contains {
+                    shellNames.contains($0.name.lowercased())
+                }
+                if !hasIntermediateShell {
+                    return anc
+                }
+            }
+        }
+        return nil
     }
 }
 
@@ -265,7 +398,7 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
         }
         if action == .allow {
             if let keychainLookup {
-                guard keychainLookup == KeychainLookupScope(actor) else { return false }
+                guard keychainLookup.matches(actor) else { return false }
             } else if actor.isKeychainPasswordLookup && allowedPID == nil {
                 // A legacy grant for the shared Apple CLI says nothing about its caller.
                 return false

@@ -705,9 +705,14 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         "wc", "sort", "uniq", "tr", "cut", "tee"
     ]
 
+    private static let nonFileSystemStatusUtilities: Set<String> = [
+        "pmset", "sw_vers", "uname", "hostname", "whoami", "id", "date", "uptime", "arch", "sysctl", "scutil"
+    ]
+
     /// Selects the most recent executed actor that could plausibly have read `secretFile`, skipping standard file
     /// utilities (`cat`, `touch`, `mkdir`, `rm`, etc.) when they were invoked with explicit non-flag path operands
-    /// that all resolve outside `secretFile` (e.g. Powerlevel10k `cat -- /var/folders/.../p10k-instant-prompt-output-*`).
+    /// that all resolve outside `secretFile` (e.g. Powerlevel10k `cat -- /var/folders/.../p10k-instant-prompt-output-*`),
+    /// as well as pure OS power/kernel status queries (`pmset -g batt`).
     public static func findPlausibleAtimeCandidate(
         forSecretFile secretFile: String,
         in candidates: [ProcessInfoRecord],
@@ -719,6 +724,10 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
 
         for actor in candidates.reversed() {
             let lowerName = actor.processName.lowercased()
+            if nonFileSystemStatusUtilities.contains(lowerName),
+               !actor.arguments.dropFirst().contains(where: { $0.contains("/") || $0.contains("~") }) {
+                continue
+            }
             if explicitOperandFileUtilities.contains(lowerName) {
                 var operands: [String] = []
                 var afterDoubleDash = false

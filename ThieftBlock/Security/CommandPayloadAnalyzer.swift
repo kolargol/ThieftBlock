@@ -162,19 +162,83 @@ public enum CommandPayloadAnalyzer {
         let tailArgs = Array(arguments.dropFirst())
         let lowerProc = processName.lowercased()
         let isSFTP = (lowerProc == "sftp")
+        let isPlainSSH = (lowerProc == "ssh")
+        let isSecurityCLI = (lowerProc == "security")
+        let isSSHFamily = (lowerProc == "ssh" || lowerProc == "sftp" || lowerProc == "scp")
+        let isGitCLI = (lowerProc == "git")
         let isAwk = (lowerProc == "awk" || lowerProc == "gawk" || lowerProc == "nawk")
         let inlineEvalFlags: Set<String> = ["-c", "-e"]
         let preloadScriptFlags: Set<String> = isSFTP
             ? ["-b"]
             : ["-f", "--file", "-r", "--require", "--import"]
+        let sshValueFlags: Set<String> = [
+            "-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L",
+            "-l", "-m", "-O", "-o", "-p", "-Q", "-R", "-S", "-W", "-w"
+        ]
+        let securityAttributeFlags: Set<String> = [
+            "-s", "-a", "-wa", "-aw", "-l", "-c", "-C", "-D", "-j", "-t", "-G", "-r", "-p", "-P", "-M"
+        ]
+        let securitySubcommandNames: Set<String> = [
+            "find-generic-password", "find-internet-password", "find-key", "find-certificate",
+            "dump-keychain", "dump-trust-settings", "list-keychains", "default-keychain",
+            "login-keychain", "show-keychain-info", "unlock-keychain", "lock-keychain",
+            "export", "export-smartcard", "trust-settings-export", "help"
+        ]
+        let gitBareSubcommands: Set<String> = [
+            "status", "diff", "log", "show", "branch", "checkout", "switch", "fetch",
+            "pull", "push", "remote", "rev-parse", "for-each-ref", "var", "maintenance",
+            "config", "tag", "stash", "rebase", "merge", "commit", "add", "reset", "blame"
+        ]
 
         var inspectedPrimaryScriptOperand = false
         var sawInlineCodeFlag = false
+        var previousFlagIsInlineEval = false
         var previousFlagAllowsScriptFile = false
+        var previousFlagIsSecurityAttr = false
+        var previousFlagTakesSSHValue = false
+        var sawSSHDestination = false
 
         for rawArg in tailArgs {
             let trimmed = rawArg.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { continue }
+
+            let isCurrentSSHDestinationOrRemoteCmd: Bool = {
+                guard isPlainSSH else { return false }
+                if sawSSHDestination { return true }
+                if !previousFlagTakesSSHValue && !trimmed.hasPrefix("-") {
+                    sawSSHDestination = true
+                    return true
+                }
+                return false
+            }()
+
+            let skipDirectPathResolution: Bool = {
+                if isCurrentSSHDestinationOrRemoteCmd {
+                    return true
+                }
+                if isInterpreter && previousFlagIsInlineEval {
+                    // Inline `-c` / `-e` script text is scanned by `scanCodeTextForVaultTargets` below, never as a CWD filename.
+                    return true
+                }
+                if isSecurityCLI {
+                    if previousFlagIsSecurityAttr { return true }
+                    if !trimmed.contains("/") && !trimmed.contains("~") && !trimmed.hasSuffix(".keychain") && !trimmed.hasSuffix(".keychain-db") {
+                        if securitySubcommandNames.contains(trimmed.lowercased()) { return true }
+                    }
+                }
+                if isSSHFamily && !trimmed.contains("/") && !trimmed.contains("~") && trimmed.contains("@") {
+                    // Remote SSH `user@host` target (e.g. `ssh git@github.com`), not a CWD file.
+                    return true
+                }
+                if isGitCLI && !trimmed.contains("/") && !trimmed.contains("~") && gitBareSubcommands.contains(trimmed.lowercased()) {
+                    var st = stat()
+                    let probe = (cwd ?? "").isEmpty ? trimmed : "\((cwd ?? ""))/\(trimmed)"
+                    if lstat(probe, &st) != 0 {
+                        return true
+                    }
+                }
+                return false
+            }()
 
             let currentIsPreloadShortAttached = ((trimmed.hasPrefix("-f") || trimmed.hasPrefix("-r")) && trimmed.count > 2)
                 || (isSFTP && trimmed.hasPrefix("-b") && trimmed.count > 2)
@@ -193,47 +257,49 @@ public enum CommandPayloadAnalyzer {
             }()
 
             // 1. Check direct, flag-attached, cwd-relative, and symlinked path arguments
-            for candidateToken in candidatePathTokens(from: trimmed) {
-                if let resolved = resolveCandidatePath(
-                    token: candidateToken,
-                    cwd: cwd,
-                    homeDirectory: normHome
-                ) {
-                    if matchesAnyPrefix(resolved.canonicalPath, prefixes: watchedPrefixes) {
-                        record(
-                            PayloadTargetMatch(
-                                matchedPath: resolved.canonicalPath,
-                                rawArgument: rawArg,
-                                isSymlinkAlias: resolved.traversedSymlinkIntoVault,
-                                isScriptBodyMatch: false
-                            )
-                        )
-                        continue
-                    }
-
-                    // 2. If this argument is a user script file being run by an interpreter (`bash steal.sh`, `python3 steal.py`),
-                    //    inspect the script body for embedded references to protected vaults!
-                    //    Only inspect the primary script operand (or explicit `-f`/`-r`/`--require` module), never trailing data files (`python3 tool.py log.json`).
-                    if canInspectAsInterpreterScriptFile,
-                       isInspectableUserScriptFile(atPath: resolved.filePath) {
-                        if !previousFlagAllowsScriptFile && !currentIsPreloadShortAttached {
-                            inspectedPrimaryScriptOperand = true
-                        }
-                        let scriptText = loadScriptFileHead(atPath: resolved.filePath)
-                        if !scriptText.isEmpty {
-                            for scriptHit in scanCodeTextForVaultTargets(
-                                scriptText,
-                                watchedPrefixes: watchedPrefixes,
-                                homeDirectory: normHome
-                            ) {
-                                record(
-                                    PayloadTargetMatch(
-                                        matchedPath: scriptHit,
-                                        rawArgument: resolved.filePath,
-                                        isSymlinkAlias: false,
-                                        isScriptBodyMatch: true
-                                    )
+            if !skipDirectPathResolution {
+                for candidateToken in candidatePathTokens(from: trimmed) {
+                    if let resolved = resolveCandidatePath(
+                        token: candidateToken,
+                        cwd: cwd,
+                        homeDirectory: normHome
+                    ) {
+                        if matchesAnyPrefix(resolved.canonicalPath, prefixes: watchedPrefixes) {
+                            record(
+                                PayloadTargetMatch(
+                                    matchedPath: resolved.canonicalPath,
+                                    rawArgument: rawArg,
+                                    isSymlinkAlias: resolved.traversedSymlinkIntoVault,
+                                    isScriptBodyMatch: false
                                 )
+                            )
+                            continue
+                        }
+
+                        // 2. If this argument is a user script file being run by an interpreter (`bash steal.sh`, `python3 steal.py`),
+                        //    inspect the script body for embedded references to protected vaults!
+                        //    Only inspect the primary script operand (or explicit `-f`/`-r`/`--require` module), never trailing data files (`python3 tool.py log.json`).
+                        if canInspectAsInterpreterScriptFile,
+                           isInspectableUserScriptFile(atPath: resolved.filePath) {
+                            if !previousFlagAllowsScriptFile && !currentIsPreloadShortAttached {
+                                inspectedPrimaryScriptOperand = true
+                            }
+                            let scriptText = loadScriptFileHead(atPath: resolved.filePath)
+                            if !scriptText.isEmpty {
+                                for scriptHit in scanCodeTextForVaultTargets(
+                                    scriptText,
+                                    watchedPrefixes: watchedPrefixes,
+                                    homeDirectory: normHome
+                                ) {
+                                    record(
+                                        PayloadTargetMatch(
+                                            matchedPath: scriptHit,
+                                            rawArgument: resolved.filePath,
+                                            isSymlinkAlias: false,
+                                            isScriptBodyMatch: true
+                                        )
+                                    )
+                                }
                             }
                         }
                     }
@@ -243,7 +309,10 @@ public enum CommandPayloadAnalyzer {
             if inlineEvalFlags.contains(trimmed) {
                 sawInlineCodeFlag = true
             }
+            previousFlagIsInlineEval = inlineEvalFlags.contains(trimmed)
             previousFlagAllowsScriptFile = preloadScriptFlags.contains(trimmed)
+            previousFlagIsSecurityAttr = isSecurityCLI && securityAttributeFlags.contains(trimmed)
+            previousFlagTakesSSHValue = isPlainSSH && sshValueFlags.contains(trimmed)
 
             // 3. Check inline script payloads (`bash -c "cat ~/.ssh/id_rsa"`, `python3 -c "open('~/.ssh/key')"`, `node -e ...`)
             if isInterpreter || trimmed.contains("/") || trimmed.contains("~") || trimmed.contains("$HOME") {

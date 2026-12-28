@@ -786,6 +786,8 @@ public final class PolicyEngine: @unchecked Sendable {
         vaults: [ProtectedVault],
         rules: [TrustRule],
         globalMode: VaultProtectionMode = .armedHold,
+        homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path,
+        callerSignatureInspector: ((Int32, UInt64, UInt64, String) -> CodeSignatureSummary)? = nil,
         now: Date = Date()
     ) -> PolicyDecision? {
         guard globalMode != .disabled else { return nil }
@@ -817,6 +819,16 @@ public final class PolicyEngine: @unchecked Sendable {
                 now: now
             ) {
                 return ruleDecision
+            }
+
+            if let ownerDecision = Self.evaluateVerifiedFirstPartyKeychainCLIOwner(
+                actor: actor,
+                subcommand: sub,
+                vault: vault,
+                homeDirectory: homeDirectory,
+                callerSignatureInspector: callerSignatureInspector
+            ) {
+                return ownerDecision
             }
 
             return PolicyDecision(
@@ -1684,6 +1696,189 @@ public final class PolicyEngine: @unchecked Sendable {
     /// (`-i` or `-p <prompt>`, including clustered flags like `-qi` or `-vp`, per `security(1)` `getopt("hilp:qv")`).
     public static func isSecurityInteractiveStdinInvocation(arguments: [String]) -> Bool {
         parseDirectSecurityInvocation(arguments) == "interactive (-i)"
+    }
+
+    public struct SecurityPasswordQuery: Equatable, Sendable {
+        public let subcommand: String
+        public let service: String
+        public let account: String?
+        public let hasExtraOperands: Bool
+    }
+
+    /// Parses single-item `/usr/bin/security find-generic-password` / `find-internet-password` flags
+    /// (`getopt("a:c:C:D:gG:j:l:s:t:w")` / internet equivalents), extracting `-s <service>` and `-a <account>`
+    /// (including clustered forms like `-wa <account>`) and flagging any custom `.keychain` or trailing operands.
+    public static func parseSecurityPasswordQuery(_ arguments: [String]) -> SecurityPasswordQuery? {
+        guard arguments.count >= 3,
+              !isSecurityInteractiveStdinInvocation(arguments: arguments) else {
+            return nil
+        }
+        var idx = 1
+        while idx < arguments.count {
+            let tok = arguments[idx]
+            if tok == "--" {
+                idx += 1
+                break
+            }
+            guard tok.hasPrefix("-"), tok.count > 1 else { break }
+            idx += 1
+        }
+        guard idx < arguments.count else { return nil }
+        let sub = arguments[idx].lowercased()
+        guard sub == "find-generic-password" || sub == "find-internet-password" else {
+            return nil
+        }
+        idx += 1
+
+        let valueOptions: Set<Character> = [
+            "a", "c", "C", "D", "G", "j", "l", "s", "t", "d", "p", "P", "r", "M"
+        ]
+        let boolOptions: Set<Character> = ["g", "w", "A", "q", "v"]
+
+        var service: String?
+        var account: String?
+        var hasExtraOperands = false
+
+        while idx < arguments.count {
+            let arg = arguments[idx]
+            if arg == "--" {
+                if idx + 1 < arguments.count { hasExtraOperands = true }
+                break
+            }
+            guard arg.hasPrefix("-"), arg.count > 1 else {
+                hasExtraOperands = true
+                idx += 1
+                continue
+            }
+            let chars = Array(arg.dropFirst())
+            var cIdx = 0
+            while cIdx < chars.count {
+                let ch = chars[cIdx]
+                if valueOptions.contains(ch) {
+                    let attached = String(chars[(cIdx + 1)...])
+                    let val: String
+                    if !attached.isEmpty {
+                        val = attached
+                    } else if idx + 1 < arguments.count {
+                        idx += 1
+                        val = arguments[idx]
+                    } else {
+                        return nil
+                    }
+                    if ch == "s" { service = val }
+                    if ch == "a" { account = val }
+                    break
+                } else if boolOptions.contains(ch) {
+                    cIdx += 1
+                } else {
+                    hasExtraOperands = true
+                    break
+                }
+            }
+            idx += 1
+        }
+
+        guard let svc = service, !svc.isEmpty else { return nil }
+        return SecurityPasswordQuery(
+            subcommand: sub,
+            service: svc,
+            account: account,
+            hasExtraOperands: hasExtraOperands
+        )
+    }
+
+    /// Verifies first-party vendor-signed CLI helpers (such as Google LLC `EQHXZ8M8AV` Antigravity `language_server` and `agy`)
+    /// when reading strictly their own scoped Keychain items via `/usr/bin/security find-generic-password`.
+    private static func evaluateVerifiedFirstPartyKeychainCLIOwner(
+        actor: ProcessInfoRecord,
+        subcommand: String,
+        vault: ProtectedVault,
+        homeDirectory: String,
+        callerSignatureInspector: ((Int32, UInt64, UInt64, String) -> CodeSignatureSummary)?
+    ) -> PolicyDecision? {
+        guard subcommand == "find-generic-password",
+              vault.id == "pm.keychain",
+              actor.executablePath == "/usr/bin/security",
+              actor.codeSignature.isValid,
+              actor.codeSignature.isApplePlatformBinary,
+              !actor.codeSignature.isAdHoc,
+              !actor.hasInjectionOrDebugAbuse,
+              actor.supplyChainManager == nil,
+              let caller = actor.keychainCaller,
+              let query = parseSecurityPasswordQuery(actor.arguments),
+              !query.hasExtraOperands else {
+            return nil
+        }
+
+        let normHome = normalizePath(homeDirectory, homeDirectory: homeDirectory)
+        let untrustedCallerRoots = [
+            "/tmp/", "/private/tmp/", "/var/tmp/", "/private/var/tmp/", "\(normHome)/Downloads/"
+        ]
+        if actor.ancestry.contains(where: { anc in
+            untrustedCallerRoots.contains(where: { anc.executablePath.hasPrefix($0) })
+        }) {
+            return nil
+        }
+
+        // Google LLC (`EQHXZ8M8AV`) Antigravity / Gemini helpers reading Antigravity's own Keychain namespaces
+        let googleAntigravityCallers: Set<String> = [
+            "/Applications/Antigravity.app/Contents/Resources/bin/language_server",
+            "/Applications/Antigravity IDE.app/Contents/Resources/bin/language_server",
+            "/Applications/Gemini.app/Contents/Helpers/agy",
+            "\(normHome)/.gemini/bin/agy"
+        ]
+        guard googleAntigravityCallers.contains(caller.executablePath) else {
+            return nil
+        }
+
+        let isAntigravityOwnedService: Bool = {
+            switch query.service {
+            case "antigravity.plugins", "antigravity.byok":
+                return true
+            case "gemini":
+                guard let acct = query.account else { return false }
+                return acct == "antigravity-unified" || acct.hasPrefix("antigravity-")
+            default:
+                return false
+            }
+        }()
+        guard isAntigravityOwnedService else {
+            return nil
+        }
+
+        let startUs = caller.startTimeMicroseconds ?? 0
+        let inspectCaller = callerSignatureInspector ?? { pid, sec, usec, path in
+            CodeSignatureInspector.shared.inspectLiveProcess(pid: pid, startSec: sec, startUsec: usec, executablePath: path)
+        }
+        let callerSig = inspectCaller(
+            caller.pid,
+            startUs / 1_000_000,
+            startUs % 1_000_000,
+            caller.executablePath
+        )
+        guard callerSig.isSigned,
+              callerSig.isValid,
+              !callerSig.isAdHoc,
+              callerSig.teamID == "EQHXZ8M8AV" else {
+            return nil
+        }
+
+        // If `caller.pid` is a live local PID and no synthetic inspector was injected, also reject DYLD_*/hook env injection on the caller
+        if callerSignatureInspector == nil && caller.pid > 1 {
+            let callerEnv = ProcessInspector.argumentsAndEnvironment(for: caller.pid).env
+            if !ProcessInspector.detectSuspiciousEnvironmentFlags(in: callerEnv, isElectronExec: false).isEmpty {
+                return nil
+            }
+        }
+
+        return PolicyDecision(
+            vault: vault,
+            touchedPath: "Keychain query (\(query.service))",
+            operation: "queries",
+            verdict: .allowed,
+            threatKind: .ownerAccess,
+            reason: "Verified Google Antigravity helper (\(caller.name)) accessing its own Keychain service (\(query.service))."
+        )
     }
 
     public static func detectSecurityCLIExtractionMode(

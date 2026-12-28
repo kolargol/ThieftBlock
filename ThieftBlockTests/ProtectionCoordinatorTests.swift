@@ -171,6 +171,96 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertTrue(coordinator.trustRules.isEmpty)
     }
 
+    func testKeychainSessionScopeAnchorsToEnclosingAppSessionAndCoversSignedCallerServiceSubkeys() throws {
+        let vendorSig = CodeSignatureSummary(
+            isSigned: true,
+            isValid: true,
+            isAdHoc: false,
+            bundleID: "com.vendor.helper",
+            teamID: "VEND123456",
+            cdHash: "verified-helper-cdhash-01"
+        )
+        let appRoot = AncestorProcess(
+            pid: 31_000,
+            name: "VendorApp",
+            executablePath: "/Applications/VendorApp.app/Contents/MacOS/VendorApp",
+            startTimeMicroseconds: 1_700_000_000
+        )
+        let worker1 = AncestorProcess(
+            pid: 31_101,
+            name: "helper",
+            executablePath: "/Applications/VendorApp.app/Contents/Helpers/helper",
+            startTimeMicroseconds: 1_700_000_500
+        )
+        let worker2 = AncestorProcess(
+            pid: 31_205,
+            name: "helper",
+            executablePath: "/Applications/VendorApp.app/Contents/Helpers/helper",
+            startTimeMicroseconds: 1_700_005_000
+        )
+
+        let firstLookup = ProcessInfoRecord(
+            pid: 31_102,
+            ppid: worker1.pid,
+            executablePath: "/usr/bin/security",
+            arguments: ["/usr/bin/security", "find-generic-password", "-s", "vendor.plugins", "-wa", "account_DEFAULT"],
+            ancestry: [appRoot, worker1]
+        )
+        let scope = try XCTUnwrap(
+            KeychainLookupScope(firstLookup, isSessionBound: true, callerInspector: { _, _, _, _ in vendorSig })
+        )
+        // Session exit watcher must bind to the outer app session (`VendorApp` PID 31000), not ephemeral worker1 (`31101`)
+        XCTAssertEqual(scope.watchedSessionCaller, appRoot)
+
+        // Subsequent worker2 under the same `VendorApp` session querying another sub-key under `-s vendor.plugins` matches
+        let nextSubkeyLookup = ProcessInfoRecord(
+            pid: 31_206,
+            ppid: worker2.pid,
+            executablePath: "/usr/bin/security",
+            arguments: ["/usr/bin/security", "find-generic-password", "-s", "vendor.plugins", "-wa", "account_LABEL"],
+            ancestry: [appRoot, worker2]
+        )
+        XCTAssertTrue(scope.matches(nextSubkeyLookup, callerInspector: { _, _, _, _ in vendorSig }))
+
+        // Different service (`Chrome Safe Storage`) MUST NOT match
+        let crossServiceLookup = ProcessInfoRecord(
+            pid: 31_207,
+            ppid: worker2.pid,
+            executablePath: "/usr/bin/security",
+            arguments: ["/usr/bin/security", "find-generic-password", "-s", "Chrome Safe Storage", "-w"],
+            ancestry: [appRoot, worker2]
+        )
+        XCTAssertFalse(scope.matches(crossServiceLookup, callerInspector: { _, _, _, _ in vendorSig }))
+
+        // Modified/tampered helper binary (`cdHash` changed) MUST NOT match
+        var tamperedSig = vendorSig
+        tamperedSig.cdHash = "tampered-helper-cdhash-99"
+        XCTAssertFalse(scope.matches(nextSubkeyLookup, callerInspector: { _, _, _, _ in tamperedSig }))
+
+        // Different binary (`/bin/zsh`) running inside the same `VendorApp` session MUST NOT match
+        let shellChild = AncestorProcess(pid: 31_300, name: "zsh", executablePath: "/bin/zsh", startTimeMicroseconds: 1_700_006_000)
+        let shellLookup = ProcessInfoRecord(
+            pid: 31_301,
+            ppid: shellChild.pid,
+            executablePath: "/usr/bin/security",
+            arguments: ["/usr/bin/security", "find-generic-password", "-s", "vendor.plugins", "-wa", "account_LABEL"],
+            ancestry: [appRoot, shellChild]
+        )
+        XCTAssertFalse(scope.matches(shellLookup, callerInspector: { _, _, _, _ in vendorSig }))
+
+        // Restarted `VendorApp` instance (different `startTimeMicroseconds`) MUST NOT match
+        var restartedApp = appRoot
+        restartedApp.startTimeMicroseconds = 1_700_999_999
+        let restartedSessionLookup = ProcessInfoRecord(
+            pid: 31_401,
+            ppid: worker2.pid,
+            executablePath: "/usr/bin/security",
+            arguments: ["/usr/bin/security", "find-generic-password", "-s", "vendor.plugins", "-wa", "account_LABEL"],
+            ancestry: [restartedApp, worker2]
+        )
+        XCTAssertFalse(scope.matches(restartedSessionLookup, callerInspector: { _, _, _, _ in vendorSig }))
+    }
+
     func testTimestampAlertsDoNotAuthorizeActionsOrReportSuspension() async throws {
         let coordinator = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: tempRoot.appendingPathComponent("settings"),
                                                 autoStartMonitoring: false)

@@ -2141,4 +2141,193 @@ final class PolicyEngineTests: XCTestCase {
         let dockerBindMount = ownerActor("/Applications/Docker.app/Contents/Resources/bin/docker", ["docker", "run", "--rm", "--mount", "type=bind,source=~/.docker,target=/mnt", "alpine", "cat", "/mnt/config.json"], apple: false, team: "9BNSXJN65R")
         XCTAssertEqual(payloadVerdict(dockerBindMount, path: dockerCfg, raw: "type=bind,source=~/.docker,target=/mnt")?.verdict, .held)
     }
+
+    func testVerifiedGoogleAntigravityKeychainOwnerAllowsOwnServicesAndBlocksCrossServiceOrTamperedCallers() {
+        let appleSecuritySig = CodeSignatureSummary(
+            isSigned: true,
+            isValid: true,
+            isApplePlatformBinary: true,
+            bundleID: "com.apple.security",
+            cdHash: "apple-security-cdhash"
+        )
+        let googleCallerSig = CodeSignatureSummary(
+            isSigned: true,
+            isValid: true,
+            isAdHoc: false,
+            bundleID: "language_server",
+            teamID: "EQHXZ8M8AV",
+            cdHash: "google-ls-cdhash"
+        )
+
+        func makeSecurityLookup(
+            callerPath: String,
+            callerName: String = "language_server",
+            args: [String],
+            extraAncestors: [AncestorProcess] = [],
+            supplyChain: String? = nil
+        ) -> ProcessInfoRecord {
+            let caller = AncestorProcess(
+                pid: 41_200,
+                name: callerName,
+                executablePath: callerPath,
+                startTimeMicroseconds: 1_798_465_484_963_136
+            )
+            return ProcessInfoRecord(
+                pid: 41_299,
+                ppid: caller.pid,
+                executablePath: "/usr/bin/security",
+                processName: "security",
+                arguments: args,
+                ancestry: extraAncestors + [caller],
+                codeSignature: appleSecuritySig,
+                supplyChainManager: supplyChain
+            )
+        }
+
+        let appRoot = AncestorProcess(
+            pid: 41_100,
+            name: "Antigravity",
+            executablePath: "/Applications/Antigravity.app/Contents/MacOS/Antigravity",
+            startTimeMicroseconds: 1_798_465_484_199_586
+        )
+
+        // 1. Verified Google LLC (`EQHXZ8M8AV`) `language_server` and `agy` reading Antigravity's own Keychain items are ALLOWED (.ownerAccess)
+        for (callerPath, callerName, secArgs) in [
+            ("/Applications/Antigravity.app/Contents/Resources/bin/language_server", "language_server", ["/usr/bin/security", "find-generic-password", "-s", "antigravity.plugins", "-wa", "u47b490bd8e360ed5/oauth2:7df3395843dd0845_ACCOUNTS"]),
+            ("/Applications/Antigravity.app/Contents/Resources/bin/language_server", "language_server", ["/usr/bin/security", "find-generic-password", "-s", "antigravity.byok", "-wa", "gemini_api_key"]),
+            ("/Applications/Gemini.app/Contents/Helpers/agy", "agy", ["/usr/bin/security", "find-generic-password", "-s", "antigravity.plugins", "-wa", "agy-keychain-probe"]),
+            ("\(home)/.gemini/bin/agy", "agy", ["/usr/bin/security", "find-generic-password", "-s", "gemini", "-wa", "antigravity-unified"])
+        ] {
+            let actor = makeSecurityLookup(callerPath: callerPath, callerName: callerName, args: secArgs, extraAncestors: [appRoot])
+            let decision = engine.evaluateCommandLineThreat(
+                actor: actor,
+                vaults: vaults,
+                rules: [],
+                homeDirectory: home,
+                callerSignatureInspector: { _, _, _, _ in googleCallerSig }
+            )
+            XCTAssertEqual(decision?.verdict, .allowed, "Verified Google Antigravity caller \(callerPath) on \(secArgs) must be allowed")
+            XCTAssertEqual(decision?.threatKind, .ownerAccess)
+        }
+
+        // 2. Exact same Google-signed `language_server` querying Chrome, 1Password, GitHub CLI, or non-Antigravity `gemini` account MUST remain HELD
+        for forbiddenArgs in [
+            ["/usr/bin/security", "find-generic-password", "-s", "Chrome Safe Storage", "-w"],
+            ["/usr/bin/security", "find-generic-password", "-s", "gh:github.com", "-w"],
+            ["/usr/bin/security", "find-generic-password", "-s", "gemini", "-wa", "unrelated-account"],
+            ["/usr/bin/security", "dump-keychain"],
+            ["/usr/bin/security", "-i"]
+        ] {
+            let actor = makeSecurityLookup(
+                callerPath: "/Applications/Antigravity.app/Contents/Resources/bin/language_server",
+                args: forbiddenArgs,
+                extraAncestors: [appRoot]
+            )
+            let decision = engine.evaluateCommandLineThreat(
+                actor: actor,
+                vaults: vaults,
+                rules: [],
+                homeDirectory: home,
+                callerSignatureInspector: { _, _, _, _ in googleCallerSig }
+            )
+            XCTAssertEqual(decision?.verdict, .held, "Cross-service or batch extraction \(forbiddenArgs) must remain held")
+        }
+
+        // 3. Ad-hoc / wrong-Team-ID impersonator, shell `ppid`, supply-chain hook, or `/tmp` ancestor MUST remain HELD
+        let adHocSig = CodeSignatureSummary(isSigned: true, isValid: true, isAdHoc: true, cdHash: "adhoc-hash")
+        let wrongTeamSig = CodeSignatureSummary(isSigned: true, isValid: true, isAdHoc: false, teamID: "OTHER99999", cdHash: "other-hash")
+        let validLookup = makeSecurityLookup(
+            callerPath: "/Applications/Antigravity.app/Contents/Resources/bin/language_server",
+            args: ["/usr/bin/security", "find-generic-password", "-s", "antigravity.plugins", "-wa", "agy-keychain-probe"],
+            extraAncestors: [appRoot]
+        )
+        XCTAssertEqual(
+            engine.evaluateCommandLineThreat(actor: validLookup, vaults: vaults, rules: [], homeDirectory: home, callerSignatureInspector: { _, _, _, _ in adHocSig })?.verdict,
+            .held
+        )
+        XCTAssertEqual(
+            engine.evaluateCommandLineThreat(actor: validLookup, vaults: vaults, rules: [], homeDirectory: home, callerSignatureInspector: { _, _, _, _ in wrongTeamSig })?.verdict,
+            .held
+        )
+        let shellCaller = makeSecurityLookup(
+            callerPath: "/bin/zsh",
+            callerName: "zsh",
+            args: ["/usr/bin/security", "find-generic-password", "-s", "antigravity.plugins", "-wa", "agy-keychain-probe"],
+            extraAncestors: [appRoot]
+        )
+        XCTAssertEqual(
+            engine.evaluateCommandLineThreat(actor: shellCaller, vaults: vaults, rules: [], homeDirectory: home, callerSignatureInspector: { _, _, _, _ in googleCallerSig })?.verdict,
+            .held
+        )
+        let supplyChainLookup = makeSecurityLookup(
+            callerPath: "\(home)/.gemini/bin/agy",
+            callerName: "agy",
+            args: ["/usr/bin/security", "find-generic-password", "-s", "gemini", "-wa", "antigravity-unified"],
+            supplyChain: "npm"
+        )
+        XCTAssertEqual(
+            engine.evaluateCommandLineThreat(actor: supplyChainLookup, vaults: vaults, rules: [], homeDirectory: home, callerSignatureInspector: { _, _, _, _ in googleCallerSig })?.verdict,
+            .held
+        )
+
+        // 4. Explicit user Deny rule still overrides first-party owner authorization
+        let denyRule = TrustRule(executablePath: "/usr/bin/security", processName: "security", vaultID: "pm.keychain", action: .deny)
+        XCTAssertEqual(
+            engine.evaluateCommandLineThreat(actor: validLookup, vaults: vaults, rules: [denyRule], homeDirectory: home, callerSignatureInspector: { _, _, _, _ in googleCallerSig })?.verdict,
+            .stopped
+        )
+    }
+
+    func testWorkspacePayloadExtractionSkipsSecurityAttributesSSHHostsGitVerbsAndPmsetAtimeAttribution() throws {
+        let fm = FileManager.default
+        let wsDir = fm.temporaryDirectory.appendingPathComponent("tb-ws-phantom-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: wsDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: wsDir) }
+        let normWS = PolicyEngine.normalizePath(wsDir.path, homeDirectory: home)
+        let watched = [normWS]
+
+        for (procName, args) in [
+            ("security", ["/usr/bin/security", "find-generic-password", "-s", "gemini", "-wa", "antigravity-unified"]),
+            ("zsh", ["zsh", "-c", "git status -sb ; git log -n 5 --oneline"]),
+            ("ssh", ["/usr/bin/ssh", "git@github.com", "git-receive-pack 'org/repo.git'"]),
+            ("git", ["/opt/homebrew/bin/git", "status", "--porcelain=v2"]),
+            ("git", ["git", "diff"])
+        ] {
+            let matches = CommandPayloadAnalyzer.extractTargetedVaultPaths(
+                processName: procName,
+                arguments: args,
+                cwd: normWS,
+                watchedPrefixes: watched,
+                homeDirectory: home
+            )
+            XCTAssertTrue(matches.isEmpty, "Non-file tokens in \(args) must not fabricate workspace path matches (got \(matches))")
+        }
+
+        // Real script / file operands inside the workspace CWD still match
+        let scriptFile = wsDir.appendingPathComponent("run.sh")
+        try "#!/bin/sh\necho ok\n".write(to: scriptFile, atomically: true, encoding: .utf8)
+        let realMatches = CommandPayloadAnalyzer.extractTargetedVaultPaths(
+            processName: "bash",
+            arguments: ["bash", "./run.sh"],
+            cwd: normWS,
+            watchedPrefixes: watched,
+            homeDirectory: home
+        )
+        XCTAssertEqual(realMatches.first?.matchedPath, PolicyEngine.normalizePath(scriptFile.path, homeDirectory: home))
+
+        // `/usr/bin/pmset -g batt` must never be blamed by APFS atime attribution
+        let pmsetActor = ProcessInfoRecord(
+            pid: 51_001,
+            executablePath: "/usr/bin/pmset",
+            processName: "pmset",
+            arguments: ["/usr/bin/pmset", "-g", "batt"]
+        )
+        XCTAssertNil(
+            ProcessLifecycleMonitor.findPlausibleAtimeCandidate(
+                forSecretFile: "\(home)/.gnupg/private-keys-v1.d/test.key",
+                in: [pmsetActor],
+                homeDirectory: home
+            )
+        )
+    }
 }

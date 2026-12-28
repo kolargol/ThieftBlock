@@ -125,7 +125,11 @@ public struct ProcessInfoRecord: Codable, Equatable, Sendable {
     }
 
     var keychainService: String? {
-        guard isKeychainPasswordLookup, let index = arguments.firstIndex(of: "-s"),
+        guard isKeychainPasswordLookup else { return nil }
+        if let parsed = PolicyEngine.parseSecurityPasswordQuery(arguments), !parsed.service.isEmpty {
+            return parsed.service
+        }
+        guard let index = arguments.firstIndex(of: "-s"),
               index + 1 < arguments.count else { return nil }
         return arguments[index + 1]
     }
