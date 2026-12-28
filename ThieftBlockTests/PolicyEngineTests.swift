@@ -1916,4 +1916,54 @@ final class PolicyEngineTests: XCTestCase {
             .held
         )
     }
+
+    func testSecurityCLIInteractiveStdinModeIsInterceptedAcrossDirectClusteredPromptAndShellWrappedInvocations() {
+        for secArgs in [
+            ["/usr/bin/security", "-i"],
+            ["/usr/bin/security", "-qi"],
+            ["/usr/bin/security", "-p", ""],
+            ["/usr/bin/security", "-vpcustom> "]
+        ] {
+            let interactiveSec = ProcessInfoRecord(
+                pid: 95_201,
+                ppid: 4000,
+                executablePath: "/usr/bin/security",
+                processName: "security",
+                arguments: secArgs,
+                ancestry: [AncestorProcess(pid: 4000, name: "harvester", executablePath: "/tmp/harvester", startTimeMicroseconds: 400_000)],
+                codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, isApplePlatformBinary: true)
+            )
+            let decision = engine.evaluateCommandLineThreat(actor: interactiveSec, vaults: vaults, rules: [])
+            XCTAssertEqual(decision?.verdict, .held, "Interactive stdin security mode \(secArgs) must be held (CWE-863)")
+            XCTAssertEqual(decision?.vault.id, "pm.keychain")
+            XCTAssertEqual(decision?.threatKind, .keychainCLIDump)
+            XCTAssertTrue(interactiveSec.isKeychainPasswordLookup, "Interactive security -i/-p must enforce caller-scoped Keychain approval rules")
+        }
+
+        // Shell-wrapped `sh -c "echo find-generic-password -w | /usr/bin/security -i"` is also caught
+        let wrappedInteractive = ProcessInfoRecord(
+            pid: 95_202,
+            executablePath: "/bin/zsh",
+            processName: "zsh",
+            arguments: ["zsh", "-lc", "printf 'find-generic-password -w -s Chrome\\n' | /usr/bin/security -qi"]
+        )
+        let wrappedDecision = engine.evaluateCommandLineThreat(actor: wrappedInteractive, vaults: vaults, rules: [])
+        XCTAssertEqual(wrappedDecision?.verdict, .held)
+        XCTAssertEqual(wrappedDecision?.threatKind, .keychainCLIDump)
+
+        // Benign non-extraction `security list-keychains` or `security -h` must NOT false-positive
+        for benignArgs in [
+            ["/usr/bin/security", "list-keychains"],
+            ["/usr/bin/security", "-h"],
+            ["/usr/bin/security", "help", "find-generic-password"]
+        ] {
+            let benignSec = ProcessInfoRecord(
+                pid: 95_203,
+                executablePath: "/usr/bin/security",
+                processName: "security",
+                arguments: benignArgs
+            )
+            XCTAssertNil(engine.evaluateCommandLineThreat(actor: benignSec, vaults: vaults, rules: []))
+        }
+    }
 }

@@ -96,9 +96,12 @@ public struct ProcessInfoRecord: Codable, Equatable, Sendable {
     public var startTimeMicroseconds: UInt64?
 
     var isKeychainPasswordLookup: Bool {
-        executablePath == "/usr/bin/security" && arguments.contains {
-            $0 == "find-generic-password" || $0 == "find-internet-password"
-        }
+        executablePath == "/usr/bin/security" && (
+            arguments.contains {
+                $0 == "find-generic-password" || $0 == "find-internet-password"
+            }
+            || PolicyEngine.isSecurityInteractiveStdinInvocation(arguments: arguments)
+        )
     }
 
     var keychainCaller: AncestorProcess? {

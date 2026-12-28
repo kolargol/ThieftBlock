@@ -656,15 +656,13 @@ public final class ProtectionCoordinator: ObservableObject {
             // B. CLI credential-harvester & heuristic check (`security`, `osascript`, `gpg --export-secret*`, `op`, `git credential fill`, heuristics)
             let lowerName = processName.lowercased()
             let joinedLower = arguments.joined(separator: " ").lowercased()
-            let isSecDump = lowerName == "security" && (
-                joinedLower.contains("dump-keychain")
-                || joinedLower.contains("find-generic-password")
-                || joinedLower.contains("find-internet-password")
-                || joinedLower.contains("find-key")
-                || joinedLower.contains("dump-trust-settings")
-                || joinedLower.contains(" export")
-                || (joinedLower.contains("unlock-keychain") && joinedLower.contains(" -p"))
-            )
+            let isInlineShell = ["sh", "bash", "zsh", "dash", "ksh", "fish"].contains(lowerName)
+                && PolicyEngine.hasInlineShellCommandFlag(arguments)
+            let isSecDump = PolicyEngine.detectSecurityCLIExtractionMode(
+                processName: processName,
+                arguments: arguments,
+                isInlineShell: isInlineShell
+            ) != nil
             let isFakeDialog = lowerName == "osascript"
                 && joinedLower.contains("display dialog")
                 && joinedLower.contains("hidden answer")

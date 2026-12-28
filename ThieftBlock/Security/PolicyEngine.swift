@@ -655,54 +655,43 @@ public final class PolicyEngine: @unchecked Sendable {
         let name = actor.processName.lowercased()
         let fullArgs = actor.arguments.joined(separator: " ")
         let lowerArgs = fullArgs.lowercased()
-        let isInlineShell = ["sh", "bash", "zsh", "dash", "ksh", "fish"].contains(name) && lowerArgs.contains(" -c ")
+        let isInlineShell = ["sh", "bash", "zsh", "dash", "ksh", "fish"].contains(name)
+            && Self.hasInlineShellCommandFlag(actor.arguments)
 
-        // A. `/usr/bin/security` Keychain password & private-key extraction (direct or wrapped in `sh -c`)
-        if name == "security" || (isInlineShell && lowerArgs.contains("security ")) {
-            let dangerousSubcommands = [
-                "dump-keychain",
-                "find-generic-password",
-                "find-internet-password",
-                "find-key",
-                "dump-trust-settings",
-                "export"
-            ]
-            let isPasswordUnlock = lowerArgs.contains("unlock-keychain") && (lowerArgs.contains(" -p ") || lowerArgs.contains(" -p\""))
-            let matchedSub = dangerousSubcommands.first { lowerArgs.contains($0) } ?? (isPasswordUnlock ? "unlock-keychain" : nil)
-            if let sub = matchedSub {
-                let targetedVault = vaults.first { v in
-                    v.mode != .disabled && v.keychainServiceLabels.contains { label in
-                        lowerArgs.contains(label.lowercased())
-                    }
-                } ?? vaults.first { $0.id == "pm.keychain" && $0.mode != .disabled }
-
-                guard let vault = targetedVault else { return nil }
-                let effectiveMode = Self.resolveEffectiveMode(globalMode: globalMode, vaultMode: vault.mode)
-                guard effectiveMode != .disabled else { return nil }
-
-                if let ruleDecision = Self.evaluateCLITrustRules(
-                    actor: actor,
-                    vault: vault,
-                    effectiveMode: effectiveMode,
-                    touchedPath: "/usr/bin/security \(sub)",
-                    operation: "queries",
-                    rules: rules,
-                    now: now
-                ) {
-                    return ruleDecision
+        // A. `/usr/bin/security` Keychain password & private-key extraction (direct, `-i`/`-p` stdin batch mode, or wrapped in `sh -c`)
+        if let sub = Self.detectSecurityCLIExtractionMode(processName: name, arguments: actor.arguments, isInlineShell: isInlineShell) {
+            let targetedVault = vaults.first { v in
+                v.mode != .disabled && v.keychainServiceLabels.contains { label in
+                    lowerArgs.contains(label.lowercased())
                 }
+            } ?? vaults.first { $0.id == "pm.keychain" && $0.mode != .disabled }
 
-                return PolicyDecision(
-                    vault: vault,
-                    touchedPath: "Keychain query (\(sub))",
-                    operation: "extracts",
-                    verdict: Self.unauthorizedVerdict(for: effectiveMode),
-                    threatKind: .keychainCLIDump,
-                    reason: actor.isKeychainPasswordLookup
-                        ? "\(actor.displayChain) requested a Keychain lookup using `security \(sub)`. The Apple signature identifies the tool, not the requesting app."
-                        : "\(actor.displayChain) invoked `security \(sub)` to extract secrets from \(vault.name)."
-                )
+            guard let vault = targetedVault else { return nil }
+            let effectiveMode = Self.resolveEffectiveMode(globalMode: globalMode, vaultMode: vault.mode)
+            guard effectiveMode != .disabled else { return nil }
+
+            if let ruleDecision = Self.evaluateCLITrustRules(
+                actor: actor,
+                vault: vault,
+                effectiveMode: effectiveMode,
+                touchedPath: "/usr/bin/security \(sub)",
+                operation: "queries",
+                rules: rules,
+                now: now
+            ) {
+                return ruleDecision
             }
+
+            return PolicyDecision(
+                vault: vault,
+                touchedPath: "Keychain query (\(sub))",
+                operation: "extracts",
+                verdict: Self.unauthorizedVerdict(for: effectiveMode),
+                threatKind: .keychainCLIDump,
+                reason: actor.isKeychainPasswordLookup
+                    ? "\(actor.displayChain) requested a Keychain lookup using `security \(sub)`. The Apple signature identifies the tool, not the requesting app."
+                    : "\(actor.displayChain) invoked `security \(sub)` to extract secrets from \(vault.name)."
+            )
         }
 
         // B. `osascript` fake macOS password prompt (`display dialog ... hidden answer`, direct or wrapped in `sh -c`)
@@ -1516,6 +1505,114 @@ public final class PolicyEngine: @unchecked Sendable {
             return false
         }
         return allowedTeams.contains(team)
+    }
+
+    private static let dangerousSecuritySubcommands: Set<String> = [
+        "dump-keychain",
+        "find-generic-password",
+        "find-internet-password",
+        "find-key",
+        "dump-trust-settings",
+        "trust-settings-export",
+        "export",
+        "export-smartcard"
+    ]
+
+    static func hasInlineShellCommandFlag(_ arguments: [String]) -> Bool {
+        for arg in arguments.dropFirst() {
+            if arg == "--" || !arg.hasPrefix("-") {
+                return false
+            }
+            if arg == "--command" || arg.hasPrefix("--command=") {
+                return true
+            }
+            if !arg.hasPrefix("--") && arg.dropFirst().contains("c") {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Returns `true` when `/usr/bin/security` top-level options enable interactive/stdin command reading
+    /// (`-i` or `-p <prompt>`, including clustered flags like `-qi` or `-vp`, per `security(1)` `getopt("hilp:qv")`).
+    public static func isSecurityInteractiveStdinInvocation(arguments: [String]) -> Bool {
+        parseDirectSecurityInvocation(arguments) == "interactive (-i)"
+    }
+
+    public static func detectSecurityCLIExtractionMode(
+        processName: String,
+        arguments: [String],
+        isInlineShell: Bool = false
+    ) -> String? {
+        let lowerName = processName.lowercased()
+        if lowerName == "security" {
+            return parseDirectSecurityInvocation(arguments)
+        }
+        guard isInlineShell else { return nil }
+        for arg in arguments.dropFirst() {
+            let separators = CharacterSet(charactersIn: ";|&\n()")
+            for clause in arg.components(separatedBy: separators) {
+                let tokens = clause
+                    .split(whereSeparator: { $0 == " " || $0 == "\t" })
+                    .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "\"'")) }
+                guard let secIdx = tokens.firstIndex(where: {
+                    let low = $0.lowercased()
+                    return low == "security" || low.hasSuffix("/security")
+                }) else {
+                    continue
+                }
+                if let hit = parseDirectSecurityInvocation(Array(tokens[secIdx...])) {
+                    return hit
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func parseDirectSecurityInvocation(_ tokens: [String]) -> String? {
+        guard tokens.count >= 2 else { return nil }
+        var idx = 1
+        var sawHelpOption = false
+
+        // Parse top-level `security [-hilqv] [-p prompt]` options preceding the subcommand (CWE-863)
+        while idx < tokens.count {
+            let tok = tokens[idx]
+            if tok == "--" {
+                idx += 1
+                break
+            }
+            guard tok.hasPrefix("-"), tok.count > 1 else {
+                break
+            }
+            for ch in tok.dropFirst() {
+                if ch == "i" || ch == "p" {
+                    return "interactive (-i)"
+                }
+                if ch == "h" {
+                    sawHelpOption = true
+                }
+            }
+            idx += 1
+        }
+
+        if sawHelpOption || idx >= tokens.count {
+            return nil
+        }
+
+        let sub = tokens[idx].lowercased()
+        if sub == "help" {
+            return nil
+        }
+        if dangerousSecuritySubcommands.contains(sub) {
+            return sub
+        }
+        if sub == "unlock-keychain" {
+            let rest = tokens[(idx + 1)...]
+            if rest.contains(where: { $0 == "-p" || $0.hasPrefix("-p") }) {
+                return "unlock-keychain"
+            }
+        }
+        return nil
     }
 
     public static func isAppleSystemBinaryPath(_ execPath: String) -> Bool {
