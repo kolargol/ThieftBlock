@@ -2027,4 +2027,65 @@ final class PolicyEngineTests: XCTestCase {
         XCTAssertEqual(engine.evaluateCommandLineThreat(actor: sftpNormal, vaults: vaults, rules: [])?.verdict, .allowed)
         XCTAssertEqual(payloadVerdict(sftpNormal, path: key, raw: "~/.ssh/id_ed25519")?.verdict, .allowed)
     }
+
+    func testOwnerToolsCannotLaunderSecretsLocallyOrDumpToStdout() {
+        let sshKey = "\(home)/.ssh/id_ed25519"
+        let awsCreds = "\(home)/.aws/credentials"
+        let kubeconfig = "\(home)/.kube/config"
+        let gcloudDB = "\(home)/.config/gcloud/credentials.db"
+        let dockerCfg = "\(home)/.docker/config.json"
+
+        // 1. Local `scp ~/.ssh/id_ed25519 /tmp/k` (non-remote destination) MUST be held as a data leak (CWE-863)
+        let localScp = ownerActor("/usr/bin/scp", ["scp", "~/.ssh/id_ed25519", "/tmp/k"])
+        let localScpDecision = payloadVerdict(localScp, path: sshKey, raw: "~/.ssh/id_ed25519")
+        XCTAssertEqual(localScpDecision?.verdict, .held)
+        XCTAssertEqual(localScpDecision?.threatKind, .heuristicDataLeak)
+        XCTAssertEqual(
+            engine.evaluateFileAccess(actor: localScp, touchedPath: sshKey, vaults: vaults, rules: [], homeDirectory: home)?.verdict,
+            .held,
+            "Direct file open of ~/.ssh/id_ed25519 by scp itself must also be held"
+        )
+
+        // 2. Local `git diff --no-index /dev/null ~/.ssh/id_ed25519`, `git grep`, `git show`, and direct `~/.ssh` reads by git MUST be held
+        for gitArgs in [
+            ["git", "diff", "--no-index", "/dev/null", "~/.ssh/id_ed25519"],
+            ["git", "grep", "PRIVATE", "~/.ssh/id_ed25519"],
+            ["git", "-c", "include.path=~/.ssh/id_ed25519", "config", "--list"],
+            ["git", "-cinclude.path=~/.ssh/id_ed25519", "config", "--list"],
+            ["git", "-c", "alias.dump=!cat ~/.ssh/id_ed25519", "dump"]
+        ] {
+            let gitDump = ownerActor("/usr/bin/git", gitArgs)
+            let dec = payloadVerdict(gitDump, path: sshKey, raw: "~/.ssh/id_ed25519")
+            XCTAssertEqual(dec?.verdict, .held, "Local git credential dump \(gitArgs) must be held")
+            XCTAssertEqual(dec?.threatKind, .heuristicDataLeak)
+        }
+        let gitDirectSSHOpen = ownerActor("/usr/bin/git", ["git", "status"])
+        XCTAssertEqual(
+            engine.evaluateFileAccess(actor: gitDirectSSHOpen, touchedPath: sshKey, vaults: vaults, rules: [], homeDirectory: home)?.verdict,
+            .held
+        )
+
+        // 3. Local cloud/container CLI copies & dumps (`aws s3 cp ... /tmp/x`, `gsutil cat`, `kubectl config view --raw`, `docker run -v ~/.docker:/mnt`)
+        let localAwsCopy = ownerActor("/usr/local/bin/aws", ["aws", "s3", "cp", "~/.aws/credentials", "/tmp/local_copy"], apple: false, team: "94KV3E626L")
+        XCTAssertEqual(payloadVerdict(localAwsCopy, path: awsCreds, raw: "~/.aws/credentials")?.verdict, .held)
+
+        let gsutilCat = ownerActor("/opt/homebrew/bin/gsutil", ["gsutil", "cat", "~/.config/gcloud/credentials.db"], apple: false, team: "EQHXZ8M8AV")
+        XCTAssertEqual(payloadVerdict(gsutilCat, path: gcloudDB, raw: "~/.config/gcloud/credentials.db")?.verdict, .held)
+
+        let kubectlRaw = ownerActor("/opt/homebrew/bin/kubectl", ["kubectl", "config", "view", "--raw"], apple: false, team: "EQHXZ8M8AV")
+        XCTAssertEqual(
+            engine.evaluateFileAccess(actor: kubectlRaw, touchedPath: kubeconfig, vaults: vaults, rules: [], homeDirectory: home)?.verdict,
+            .held
+        )
+
+        let dockerMount = ownerActor("/Applications/Docker.app/Contents/Resources/bin/docker", ["docker", "run", "--rm", "-v", "~/.docker:/mnt", "alpine", "cat", "/mnt/config.json"], apple: false, team: "9BNSXJN65R")
+        XCTAssertEqual(payloadVerdict(dockerMount, path: dockerCfg, raw: "~/.docker:/mnt")?.verdict, .held)
+        XCTAssertEqual(
+            engine.evaluateFileAccess(actor: dockerMount, touchedPath: dockerCfg, vaults: vaults, rules: [], homeDirectory: home)?.verdict,
+            .held
+        )
+
+        let dockerBindMount = ownerActor("/Applications/Docker.app/Contents/Resources/bin/docker", ["docker", "run", "--rm", "--mount", "type=bind,source=~/.docker,target=/mnt", "alpine", "cat", "/mnt/config.json"], apple: false, team: "9BNSXJN65R")
+        XCTAssertEqual(payloadVerdict(dockerBindMount, path: dockerCfg, raw: "type=bind,source=~/.docker,target=/mnt")?.verdict, .held)
+    }
 }
