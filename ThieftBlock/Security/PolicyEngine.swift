@@ -1382,11 +1382,17 @@ public final class PolicyEngine: @unchecked Sendable {
            let bundleID = actor.codeSignature.bundleID,
            actor.codeSignature.isSigned,
            actor.codeSignature.isValid,
-           !actor.codeSignature.isAdHoc {
-            let is1PasswordAgent = (bundleID.hasPrefix("com.1password.") || bundleID.hasPrefix("com.agilebits.onepassword"))
+           !actor.codeSignature.isAdHoc,
+           !actor.hasInjectionOrDebugAbuse,
+           actor.supplyChainManager == nil {
+            let is1PasswordAgent = (bundleID == "com.1password.1password"
+                || bundleID.hasPrefix("com.1password.")
+                || bundleID.hasPrefix("com.agilebits.onepassword"))
                 && actor.codeSignature.teamID == "2BUA8C4S2C"
                 && (touchedPath.hasSuffix("/2BUA8C4S2C.com.1password/t/agent.sock") || touchedPath.hasSuffix("/.1password/agent.sock"))
-            let isSecretiveAgent = bundleID.hasPrefix("com.maxgoedjen.Secretive")
+            let isSecretiveAgent = (bundleID == "com.maxgoedjen.Secretive"
+                || bundleID.hasPrefix("com.maxgoedjen.Secretive."))
+                && actor.codeSignature.teamID == "Z72PRUAWF6"
                 && touchedPath.hasSuffix("/com.maxgoedjen.Secretive.SecretAgent/Data/socket.ssh")
             if is1PasswordAgent || isSecretiveAgent {
                 return .authorizedOwner("Verified signed SSH agent provider (\(bundleID)) for \(touchedPath).")

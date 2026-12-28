@@ -1769,4 +1769,47 @@ final class PolicyEngineTests: XCTestCase {
         )
         XCTAssertEqual(payloadVerdict(scpExfil, path: key, raw: "~/.ssh/id_ed25519", rules: [userRule])?.verdict, .allowed)
     }
+
+    func testSecretiveAnd1PasswordSSHAgentSocketOwnershipRequiresVerifiedVendorTeamID() {
+        let secretiveSocket = "\(home)/Library/Containers/com.maxgoedjen.Secretive.SecretAgent/Data/socket.ssh"
+
+        let genuineSecretive = ProcessInfoRecord(
+            pid: 95_001,
+            executablePath: "/Applications/Secretive.app/Contents/Library/LoginItems/SecretAgent.app/Contents/MacOS/SecretAgent",
+            processName: "SecretAgent",
+            codeSignature: CodeSignatureSummary(
+                isSigned: true,
+                isValid: true,
+                isAdHoc: false,
+                bundleID: "com.maxgoedjen.Secretive.SecretAgent",
+                teamID: "Z72PRUAWF6"
+            )
+        )
+        XCTAssertEqual(
+            engine.evaluateFileAccess(
+                actor: genuineSecretive,
+                touchedPath: secretiveSocket,
+                operation: "connects",
+                vaults: vaults,
+                rules: [],
+                homeDirectory: home
+            )?.verdict,
+            .allowed
+        )
+
+        // Spoofed bundle ID signed with an unrelated Developer ID certificate must be HELD as SSH agent abuse (CWE-290)
+        var spoofedTeamSecretive = genuineSecretive
+        spoofedTeamSecretive.pid = 95_002
+        spoofedTeamSecretive.codeSignature.teamID = "ROGUETEAM9"
+        let spoofedDecision = engine.evaluateFileAccess(
+            actor: spoofedTeamSecretive,
+            touchedPath: secretiveSocket,
+            operation: "connects",
+            vaults: vaults,
+            rules: [],
+            homeDirectory: home
+        )
+        XCTAssertEqual(spoofedDecision?.verdict, .held)
+        XCTAssertEqual(spoofedDecision?.threatKind, .sshAgentAbuse)
+    }
 }
