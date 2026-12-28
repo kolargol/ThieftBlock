@@ -77,6 +77,21 @@ public final class ProcessInspector: @unchecked Sendable {
         "--headless"
     ]
 
+    private static let maxProcArgsBytes: Int = {
+        var argMax: Int = 0
+        var sz = MemoryLayout<Int>.size
+        if sysctlbyname("kern.argmax", &argMax, &sz, nil, 0) == 0, argMax > 0 {
+            return min(max(argMax, 1024 * 1024), 4 * 1024 * 1024)
+        }
+        return 1024 * 1024
+    }()
+
+    private static let securityRelevantEnvBytePrefixes: [[UInt8]] = ([
+        "SSH_AUTH_SOCK=",
+        "NODE_OPTIONS=",
+        "ELECTRON_RUN_AS_NODE="
+    ] + dyldInjectionEnvPrefixes + untrustedStagingHookEnvKeys).map { Array($0.utf8) }
+
     private static let electronBundleCacheLock = NSLock()
     private static var electronBundleCache: [String: Bool] = [:]
 
@@ -944,7 +959,9 @@ public final class ProcessInspector: @unchecked Sendable {
     public static func argumentsOnly(for pid: Int32) -> [String] {
         var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
         var size: Int = 0
-        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size, size <= 512 * 1024 else {
+        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0,
+              size > MemoryLayout<Int32>.size,
+              size <= maxProcArgsBytes else {
             return []
         }
         var buffer = [UInt8](repeating: 0, count: size)
@@ -955,7 +972,7 @@ public final class ProcessInspector: @unchecked Sendable {
         let argc: Int32 = buffer.withUnsafeBytes { raw in
             raw.load(as: Int32.self)
         }
-        guard argc > 0, argc < 4096 else { return [] }
+        guard argc > 0, argc <= 65_536 else { return [] }
 
         var cursor = MemoryLayout<Int32>.size
         while cursor < size && buffer[cursor] != 0 { cursor += 1 }
@@ -980,10 +997,14 @@ public final class ProcessInspector: @unchecked Sendable {
     }
 
     /// Reads argv and environment variables of a same-UID process via `sysctl` `KERN_PROCARGS2`.
+    /// Scans the entire `KERN_PROCARGS2` buffer up to `kern.argmax` without stopping at 256 environment entries
+    /// so padded environment vectors cannot hide `DYLD_*`, `ELECTRON_RUN_AS_NODE`, `NODE_OPTIONS`, or hook variables (CWE-20).
     public static func argumentsAndEnvironment(for pid: Int32) -> (args: [String], env: [String]) {
         var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
         var size: Int = 0
-        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size, size <= 512 * 1024 else {
+        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0,
+              size > MemoryLayout<Int32>.size,
+              size <= maxProcArgsBytes else {
             return ([], [])
         }
         var buffer = [UInt8](repeating: 0, count: size)
@@ -994,7 +1015,7 @@ public final class ProcessInspector: @unchecked Sendable {
         let argc: Int32 = buffer.withUnsafeBytes { raw in
             raw.load(as: Int32.self)
         }
-        guard argc >= 0, argc < 4096 else { return ([], []) }
+        guard argc >= 0, argc <= 65_536 else { return ([], []) }
 
         var cursor = MemoryLayout<Int32>.size
         // Skip saved exec_path string
@@ -1010,23 +1031,38 @@ public final class ProcessInspector: @unchecked Sendable {
                 cursor += 1
             }
             if cursor > start {
-                let slice = buffer[start..<cursor]
-                if let text = String(bytes: slice, encoding: .utf8) {
-                    if args.count < Int(argc) {
-                        args.append(text)
-                    } else {
-                        env.append(text)
-                    }
+                if args.count < Int(argc) {
+                    let argText = String(bytes: buffer[start..<cursor], encoding: .utf8)
+                        ?? String(decoding: buffer[start..<cursor], as: UTF8.self)
+                    args.append(argText)
+                } else if env.count < 256 || sliceMatchesSecurityRelevantEnv(buffer, start: start, end: cursor) {
+                    let envText = String(bytes: buffer[start..<cursor], encoding: .utf8)
+                        ?? String(decoding: buffer[start..<cursor], as: UTF8.self)
+                    env.append(envText)
                 }
             }
             while cursor < size && buffer[cursor] == 0 {
                 cursor += 1
             }
-            if args.count >= Int(argc) && env.count >= 256 {
-                break
-            }
         }
         return (args, env)
+    }
+
+    @inline(__always)
+    private static func sliceMatchesSecurityRelevantEnv(_ buffer: [UInt8], start: Int, end: Int) -> Bool {
+        let len = end - start
+        guard len >= 8 else { return false }
+        for pref in securityRelevantEnvBytePrefixes where len >= pref.count {
+            var matched = true
+            for idx in 0..<pref.count where buffer[start + idx] != pref[idx] {
+                matched = false
+                break
+            }
+            if matched {
+                return true
+            }
+        }
+        return false
     }
 
     private static func buildAncestry(startingFromPPID startPPID: Int32) -> [AncestorProcess] {

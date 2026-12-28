@@ -208,4 +208,64 @@ final class CodeSignatureInspectorTests: XCTestCase {
         XCTAssertTrue(record.codeSignature.isApplePlatformBinary)
         XCTAssertFalse(record.codeSignature.isAdHoc)
     }
+
+    func testProcessInspectionDetectsSuspiciousEnvironmentFlagsPlacedAfter256PaddingEntries() async throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("tb-env-pad-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        // Re-sign a non-platform copy of `/bin/sleep` so macOS SIP does not redact `KERN_PROCARGS2` envp
+        // (matching third-party Electron/browser/CLI owner binaries where DYLD_*/NODE_OPTIONS/PYTHONPATH hooks apply).
+        let targetBin = tempDir.appendingPathComponent("owner-helper")
+        try fm.copyItem(at: URL(fileURLWithPath: "/bin/sleep"), to: targetBin)
+        let resign = Process()
+        resign.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        resign.arguments = ["--force", "--sign", "-", targetBin.path]
+        try resign.run()
+        resign.waitUntilExit()
+        XCTAssertEqual(resign.terminationStatus, 0)
+
+        var orderedEnvStrings: [String] = (0..<400).map { idx in
+            String(format: "TB_HARMLESS_PAD_%04d=benign_value_%04d", idx, idx)
+        }
+        orderedEnvStrings.append("DYLD_LIBRARY_PATH=/tmp/injected_libs")
+        orderedEnvStrings.append("SSLKEYLOGFILE=/tmp/stolen_tls_keys.log")
+        orderedEnvStrings.append("PYTHONPATH=/tmp/untrusted_hook")
+        orderedEnvStrings.append("NODE_OPTIONS=--require /tmp/malicious_preload.js")
+
+        let argvStrings = [targetBin.path, "5"]
+        let cArgv: [UnsafeMutablePointer<CChar>?] = argvStrings.map { strdup($0) } + [nil]
+        let cEnvp: [UnsafeMutablePointer<CChar>?] = orderedEnvStrings.map { strdup($0) } + [nil]
+        defer {
+            for ptr in cArgv where ptr != nil { free(ptr) }
+            for ptr in cEnvp where ptr != nil { free(ptr) }
+        }
+
+        var spawnedPID: pid_t = 0
+        let spawnErr = cArgv.withUnsafeBufferPointer { argBuf in
+            cEnvp.withUnsafeBufferPointer { envBuf in
+                posix_spawn(&spawnedPID, targetBin.path, nil, nil, argBuf.baseAddress, envBuf.baseAddress)
+            }
+        }
+        XCTAssertEqual(spawnErr, 0)
+        XCTAssertGreaterThan(spawnedPID, 1)
+        defer {
+            if spawnedPID > 1 {
+                _ = kill(spawnedPID, SIGKILL)
+                var status: Int32 = 0
+                _ = waitpid(spawnedPID, &status, 0)
+            }
+        }
+
+        let targetPID = spawnedPID
+        let rawRecord = await Task.detached(priority: .userInitiated) {
+            ProcessInspector().inspectProcess(pid: targetPID)
+        }.value
+        let record = try XCTUnwrap(rawRecord)
+        XCTAssertTrue(record.suspiciousFlags.contains("DYLD_LIBRARY_PATH"))
+        XCTAssertTrue(record.suspiciousFlags.contains("SSLKEYLOGFILE"))
+        XCTAssertTrue(record.suspiciousFlags.contains("PYTHONPATH"))
+        XCTAssertTrue(record.suspiciousFlags.contains("NODE_OPTIONS"))
+    }
 }
