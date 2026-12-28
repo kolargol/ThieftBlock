@@ -3,6 +3,9 @@ import Darwin
 import Foundation
 import Security
 
+@_silgen_name("csops")
+private func tb_csops(_ pid: pid_t, _ ops: UInt32, _ useraddr: UnsafeMutableRawPointer?, _ usersize: Int) -> Int32
+
 public final class CodeSignatureInspector: @unchecked Sendable {
     public static let shared = CodeSignatureInspector()
 
@@ -51,8 +54,13 @@ public final class CodeSignatureInspector: @unchecked Sendable {
     private let lock = NSLock()
     private var cache: [String: (stamp: InodeStamp, summary: CodeSignatureSummary)] = [:]
 
-    // SecCodeSignatureFlags bitmask constants from <Security/CSCommon.h>
-    private static let adhocFlag: UInt32 = 0x0002
+    // SecCodeSignatureFlags / <sys/codesign.h> bitmask & csops constants
+    private static let csOpsStatus: UInt32 = 0
+    private static let csOpsCDHash: UInt32 = 5
+    private static let csValidFlag: UInt32 = 0x0000_0001
+    private static let adhocFlag: UInt32 = 0x0000_0002
+    private static let csPlatformFlag: UInt32 = 0x0400_0000
+    private static let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
 
     /// Precompiled cryptographic `anchor apple` requirement (never inferred from certificate display names).
     private static let anchorAppleRequirement: SecRequirement? = {
@@ -141,11 +149,46 @@ public final class CodeSignatureInspector: @unchecked Sendable {
                 || PolicyEngine.isRootProtectedExecutablePath(executablePath)
         )
 
-        let vmMatch = Self.verifyLiveMappedExecutable(pid: pid, executablePath: executablePath)
+        let currentStamp = !executablePath.isEmpty ? Self.captureInodeStamp(for: executablePath) : nil
+        let vmMatch = Self.verifyLiveMappedExecutable(
+            pid: pid,
+            executablePath: executablePath,
+            precomputedTarget: currentStamp?.targetExecutable
+        )
         if vmMatch == .mismatched,
            Self.isSameProcessGenerationAlive(pid: pid, startSec: startSec, startUsec: startUsec) {
             // The file currently at `executablePath` on disk is not the binary mapped in `pid` (post-exec rename/unlink).
             return CodeSignatureSummary()
+        }
+
+        // Kernel-verified fast path (~5 µs vs ~3–6 ms for full SecCodeCheckValidity):
+        // Reuses a previously validated signature summary ONLY when:
+        //  1) On-disk InodeStamp (including .app/Contents/Info.plist) is unchanged,
+        //  2) Live VM __TEXT mapping matches that exact (dev, ino) (or immutable SSV/root path),
+        //  3) Live XNU `csops(CS_OPS_STATUS)` confirms dynamic `CS_VALID` is still active and ad-hoc/platform bits match,
+        //  4) Live XNU `csops(CS_OPS_CDHASH)` 20-byte in-kernel CDHash matches `cached.summary.cdHash` byte-for-byte,
+        //  5) Process birth timestamp `(startSec, startUsec)` is unchanged after the checks.
+        if let stamp = currentStamp,
+           stamp.isSafeToCache,
+           (vmMatch == .matched || isImmutableSystemOrRootPath) {
+            lock.lock()
+            let cachedEntry = cache[executablePath]
+            lock.unlock()
+
+            if let cached = cachedEntry,
+               cached.stamp == stamp,
+               cached.summary.isSigned,
+               cached.summary.isValid,
+               let expectedCDHash = cached.summary.cdHash,
+               expectedCDHash.utf8.count == 40,
+               let liveKernel = Self.queryLiveKernelCodeIdentity(pid: pid),
+               (liveKernel.flags & Self.csValidFlag) != 0,
+               ((liveKernel.flags & Self.adhocFlag) != 0) == cached.summary.isAdHoc,
+               (!cached.summary.isApplePlatformBinary || (liveKernel.flags & Self.csPlatformFlag) != 0 || PolicyEngine.isAppleSystemBinaryPath(executablePath)),
+               liveKernel.cdHashHex == expectedCDHash,
+               Self.isSameProcessGenerationAlive(pid: pid, startSec: startSec, startUsec: startUsec) {
+                return cached.summary
+            }
         }
 
         let attrs = [kSecGuestAttributePid: NSNumber(value: pid)] as CFDictionary
@@ -180,7 +223,14 @@ public final class CodeSignatureInspector: @unchecked Sendable {
                         || platformID > 0
                         || (!hasThirdPartyTeam && Self.satisfiesAnchorApple(dynamicAsStatic))
                 )
-                return Self.buildSummary(from: dict, isValid: isValid, isApplePlatform: isApplePlatform, sha256: nil)
+                let summary = Self.buildSummary(from: dict, isValid: isValid, isApplePlatform: isApplePlatform, sha256: nil)
+                if summary.isValid,
+                   let stamp = currentStamp,
+                   stamp.isSafeToCache,
+                   (vmMatch == .matched || isImmutableSystemOrRootPath) {
+                    storeCache(path: executablePath, stamp: stamp, summary: summary)
+                }
+                return summary
             }
         }
 
@@ -217,6 +267,30 @@ public final class CodeSignatureInspector: @unchecked Sendable {
         return CodeSignatureSummary()
     }
 
+    private static func queryLiveKernelCodeIdentity(pid: Int32) -> (flags: UInt32, cdHashHex: String)? {
+        var flags: UInt32 = 0
+        guard tb_csops(pid, csOpsStatus, &flags, MemoryLayout<UInt32>.size) == 0 else {
+            return nil
+        }
+        var rawHash: (UInt64, UInt64, UInt32) = (0, 0, 0)
+        let rc = withUnsafeMutableBytes(of: &rawHash) { buf in
+            tb_csops(pid, csOpsCDHash, buf.baseAddress, 20)
+        }
+        guard rc == 0 else {
+            return nil
+        }
+        let hex = withUnsafeBytes(of: &rawHash) { raw -> String in
+            var out = [UInt8](repeating: 0, count: 40)
+            for idx in 0..<20 {
+                let byte = raw[idx]
+                out[idx &* 2] = hexDigits[Int(byte >> 4)]
+                out[idx &* 2 &+ 1] = hexDigits[Int(byte & 0x0F)]
+            }
+            return String(decoding: out, as: UTF8.self)
+        }
+        return (flags, hex)
+    }
+
     private static func isSameProcessGenerationAlive(pid: Int32, startSec: UInt64, startUsec: UInt64) -> Bool {
         var bsd = proc_bsdinfo()
         let sz = Int32(MemoryLayout<proc_bsdinfo>.size)
@@ -229,23 +303,33 @@ public final class CodeSignatureInspector: @unchecked Sendable {
         return bsd.pbi_start_tvsec == startSec && bsd.pbi_start_tvusec == startUsec
     }
 
-    private static func verifyLiveMappedExecutable(pid: Int32, executablePath: String) -> VMMappingMatch {
+    private static func verifyLiveMappedExecutable(
+        pid: Int32,
+        executablePath: String,
+        precomputedTarget: StatStamp? = nil
+    ) -> VMMappingMatch {
         guard pid > 0, !executablePath.isEmpty, executablePath.hasPrefix("/") else {
             return .unavailable
         }
-        let resolvedExec = resolveMainExecutable(for: executablePath)
-        var diskStat = stat()
-        guard stat(resolvedExec, &diskStat) == 0 else {
-            // The path no longer exists on disk (e.g. unlinked after exec).
-            var probe = proc_regionwithpathinfo()
-            let probeSz = Int32(MemoryLayout<proc_regionwithpathinfo>.size)
-            return proc_pidinfo(pid, PROC_PIDREGIONPATHINFO, 0, &probe, probeSz) == probeSz
-                ? .mismatched
-                : .unavailable
+        let expectedDev: UInt32
+        let expectedIno: ino_t
+        if let target = precomputedTarget {
+            expectedDev = UInt32(bitPattern: target.dev)
+            expectedIno = target.ino
+        } else {
+            let resolvedExec = resolveMainExecutable(for: executablePath)
+            var diskStat = stat()
+            guard stat(resolvedExec, &diskStat) == 0 else {
+                // The path no longer exists on disk (e.g. unlinked after exec).
+                var probe = proc_regionwithpathinfo()
+                let probeSz = Int32(MemoryLayout<proc_regionwithpathinfo>.size)
+                return proc_pidinfo(pid, PROC_PIDREGIONPATHINFO, 0, &probe, probeSz) == probeSz
+                    ? .mismatched
+                    : .unavailable
+            }
+            expectedDev = UInt32(bitPattern: diskStat.st_dev)
+            expectedIno = diskStat.st_ino
         }
-
-        let expectedDev = UInt32(bitPattern: diskStat.st_dev)
-        let expectedIno = diskStat.st_ino
         let regionSize = Int32(MemoryLayout<proc_regionwithpathinfo>.size)
         var address: UInt64 = 0
         var sawAnyRegion = false

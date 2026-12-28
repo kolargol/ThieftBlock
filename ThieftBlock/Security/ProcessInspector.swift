@@ -958,16 +958,24 @@ public final class ProcessInspector: @unchecked Sendable {
     /// stops immediately after `argc` arguments without parsing or heap-allocating 200+ environment strings.
     public static func argumentsOnly(for pid: Int32) -> [String] {
         var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
-        var size: Int = 0
-        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0,
-              size > MemoryLayout<Int32>.size,
-              size <= maxProcArgsBytes else {
+        var queriedSize: Int = 0
+        guard sysctl(&mib, 3, nil, &queriedSize, nil, 0) == 0,
+              queriedSize > MemoryLayout<Int32>.size,
+              queriedSize <= maxProcArgsBytes else {
             return []
         }
-        var buffer = [UInt8](repeating: 0, count: size)
-        guard sysctl(&mib, 3, &buffer, &size, nil, 0) == 0 else {
+        var size = min(queriedSize + 512, maxProcArgsBytes)
+        let buffer = [UInt8](unsafeUninitializedCapacity: size) { buf, initializedCount in
+            if sysctl(&mib, 3, buf.baseAddress, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size {
+                initializedCount = size
+            } else {
+                initializedCount = 0
+            }
+        }
+        guard buffer.count > MemoryLayout<Int32>.size else {
             return []
         }
+        size = buffer.count
 
         let argc: Int32 = buffer.withUnsafeBytes { raw in
             raw.load(as: Int32.self)
@@ -1001,16 +1009,24 @@ public final class ProcessInspector: @unchecked Sendable {
     /// so padded environment vectors cannot hide `DYLD_*`, `ELECTRON_RUN_AS_NODE`, `NODE_OPTIONS`, or hook variables (CWE-20).
     public static func argumentsAndEnvironment(for pid: Int32) -> (args: [String], env: [String]) {
         var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
-        var size: Int = 0
-        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0,
-              size > MemoryLayout<Int32>.size,
-              size <= maxProcArgsBytes else {
+        var queriedSize: Int = 0
+        guard sysctl(&mib, 3, nil, &queriedSize, nil, 0) == 0,
+              queriedSize > MemoryLayout<Int32>.size,
+              queriedSize <= maxProcArgsBytes else {
             return ([], [])
         }
-        var buffer = [UInt8](repeating: 0, count: size)
-        guard sysctl(&mib, 3, &buffer, &size, nil, 0) == 0 else {
+        var size = min(queriedSize + 512, maxProcArgsBytes)
+        let buffer = [UInt8](unsafeUninitializedCapacity: size) { buf, initializedCount in
+            if sysctl(&mib, 3, buf.baseAddress, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size {
+                initializedCount = size
+            } else {
+                initializedCount = 0
+            }
+        }
+        guard buffer.count > MemoryLayout<Int32>.size else {
             return ([], [])
         }
+        size = buffer.count
 
         let argc: Int32 = buffer.withUnsafeBytes { raw in
             raw.load(as: Int32.self)

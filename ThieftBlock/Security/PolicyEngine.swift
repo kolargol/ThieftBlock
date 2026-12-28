@@ -484,13 +484,14 @@ public final class PolicyEngine: @unchecked Sendable {
             if tool == "sftp" || tool == "scp" {
                 return "opened \(displayPath) directly as a file-copy/transfer operand"
             }
-            let sshConfigured = normalizePath("\(normHome)/.ssh", homeDirectory: normHome)
-            let sshCanonical = canonicalVaultTargetPath(forNormalizedPath: sshConfigured, homeDirectory: normHome)
-            if tool == "git" && (
-                pathMatchesVaultPrefix(normMatched, vaultPrefix: sshConfigured)
-                || (sshCanonical.map { pathMatchesVaultPrefix(normMatched, vaultPrefix: $0) } ?? false)
-            ) {
-                return "opened SSH credential file \(displayPath) directly instead of delegating authentication to ssh"
+            if tool == "git" {
+                let sshConfigured = normalizePath("\(normHome)/.ssh", homeDirectory: normHome)
+                let matchesSSH = pathMatchesVaultPrefix(normMatched, vaultPrefix: sshConfigured)
+                    || (canonicalVaultTargetPath(forNormalizedPath: sshConfigured, homeDirectory: normHome)
+                        .map { pathMatchesVaultPrefix(normMatched, vaultPrefix: $0) } ?? false)
+                if matchesSSH {
+                    return "opened SSH credential file \(displayPath) directly instead of delegating authentication to ssh"
+                }
             }
         }
         guard arguments.count > 1 else { return nil }
@@ -2151,10 +2152,17 @@ public final class PolicyEngine: @unchecked Sendable {
         for cliTeams in verifiedCLIVendorTeamsByExecutable.values {
             teams.formUnion(cliTeams)
         }
-        // Additional verified major macOS desktop vendors whose native apps call Security.framework
+        // Additional verified Apple App Store & major macOS desktop vendors whose native apps call Security.framework
         teams.formUnion([
+            "59GAB85EFG", // Apple Inc. (Xcode.app — App Store / Developer distribution)
+            "JCRTNEU7GK", // Apple Inc. (Pages / Numbers / Keynote App Store distribution)
             "74K56878JF", // ThieftBlock
             "Z72PRUAWF6", // Secretive
+            "J6S6Q257EK", // ProtonVPN AG
+            "HKE973VLUW", // Duck Duck Go, Inc. (DuckDuckGo Browser)
+            "57T9237FN3", // WhatsApp Inc.
+            "L82V4Y2P3C", // WireGuard
+            "VBG97UB4TA", // Objective-See Foundation (LuLu / BlockBlock)
             "BQR82RBBHL", // Slack Technologies / Salesforce
             "BJ4HAAB9B3", // Zoom Video Communications
             "2ZEFAR8TH3", // JetBrains s.r.o.

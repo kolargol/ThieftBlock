@@ -268,4 +268,97 @@ final class CodeSignatureInspectorTests: XCTestCase {
         XCTAssertTrue(record.suspiciousFlags.contains("PYTHONPATH"))
         XCTAssertTrue(record.suspiciousFlags.contains("NODE_OPTIONS"))
     }
+
+    func testLiveProcessInspectionUsesKernelVerifiedCacheWithoutBreakingTOCTOU() throws {
+        let inspector = CodeSignatureInspector()
+
+        // Spawn a live Apple-signed `/bin/sleep` process and measure cold vs 100 warm `inspectLiveProcess` calls
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        proc.arguments = ["5"]
+        try proc.run()
+        defer {
+            if proc.isRunning {
+                proc.terminate()
+                proc.waitUntilExit()
+            }
+        }
+        let pid = proc.processIdentifier
+        var bsd = proc_bsdinfo()
+        let bsdSz = Int32(MemoryLayout<proc_bsdinfo>.size)
+        XCTAssertEqual(proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, bsdSz), bsdSz)
+
+        let coldSummary = inspector.inspectLiveProcess(
+            pid: pid,
+            startSec: bsd.pbi_start_tvsec,
+            startUsec: bsd.pbi_start_tvusec,
+            executablePath: "/bin/sleep"
+        )
+        XCTAssertTrue(coldSummary.isSigned)
+        XCTAssertTrue(coldSummary.isValid)
+        XCTAssertTrue(coldSummary.isApplePlatformBinary)
+        XCTAssertNotNil(coldSummary.cdHash)
+
+        let t0 = CFAbsoluteTimeGetCurrent()
+        for _ in 0..<100 {
+            let warm = inspector.inspectLiveProcess(
+                pid: pid,
+                startSec: bsd.pbi_start_tvsec,
+                startUsec: bsd.pbi_start_tvusec,
+                executablePath: "/bin/sleep"
+            )
+            XCTAssertEqual(warm, coldSummary)
+        }
+        let elapsedMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+        XCTAssertLessThan(
+            elapsedMs,
+            50.0,
+            "100 warm kernel-verified inspectLiveProcess calls must avoid repeated SecCodeCheckValidity overhead (got \(elapsedMs) ms)"
+        )
+
+        // Verify post-exec `rename()` TOCTOU STILL fails closed even when the replacement signed binary at `runnerPath` was pre-cached!
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("tb-cache-toctou-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let runnerURL = tempDir.appendingPathComponent("runner")
+        let decoySignedURL = tempDir.appendingPathComponent("decoy-signed")
+        try fm.copyItem(at: URL(fileURLWithPath: "/bin/sleep"), to: runnerURL)
+        try fm.copyItem(at: URL(fileURLWithPath: "/bin/cat"), to: decoySignedURL)
+
+        let resign = Process()
+        resign.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        resign.arguments = ["--force", "--sign", "-", runnerURL.path]
+        try resign.run()
+        resign.waitUntilExit()
+        XCTAssertEqual(resign.terminationStatus, 0)
+
+        let runnerProc = Process()
+        runnerProc.executableURL = runnerURL
+        runnerProc.arguments = ["5"]
+        try runnerProc.run()
+        defer {
+            if runnerProc.isRunning {
+                runnerProc.terminate()
+                runnerProc.waitUntilExit()
+            }
+        }
+
+        // Swap `runner` on disk with Apple-signed `/bin/cat` and warm the static path cache at `runnerURL.path`
+        XCTAssertEqual(Darwin.rename(decoySignedURL.path, runnerURL.path), 0)
+        let diskCached = inspector.inspect(executableOrBundlePath: runnerURL.path)
+        XCTAssertTrue(diskCached.isApplePlatformBinary)
+
+        var runnerBsd = proc_bsdinfo()
+        XCTAssertEqual(proc_pidinfo(runnerProc.processIdentifier, PROC_PIDTBSDINFO, 0, &runnerBsd, bsdSz), bsdSz)
+        let swappedLive = inspector.inspectLiveProcess(
+            pid: runnerProc.processIdentifier,
+            startSec: runnerBsd.pbi_start_tvsec,
+            startUsec: runnerBsd.pbi_start_tvusec,
+            executablePath: runnerURL.path
+        )
+        XCTAssertFalse(swappedLive.isValid, "Post-exec renamed binary must fail closed even if on-disk path is cached")
+        XCTAssertFalse(swappedLive.isApplePlatformBinary)
+    }
 }

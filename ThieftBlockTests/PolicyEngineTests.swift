@@ -1871,7 +1871,35 @@ final class PolicyEngineTests: XCTestCase {
             .held
         )
 
-        // 2. General-purpose Apple-signed toolchain binaries inside Xcode.app (`swift-frontend`, `lldb`, `git`) must NOT be treated as GUI Keychain clients
+        // 2. Genuine `/Applications/Xcode.app/Contents/MacOS/Xcode` GUI (`59GAB85EFG`), `ProtonVPN.app` (`J6S6Q257EK`),
+        //    and `DuckDuckGo.app` (`HKE973VLUW`) calling Security.framework are ALLOWED, whereas embedded Xcode toolchain
+        //    binaries (`swift-frontend`, `lldb`, `git`) MUST remain HELD even when signed by Apple/`59GAB85EFG`.
+        for (appPath, appName, bundleID, teamID) in [
+            ("/Applications/Xcode.app/Contents/MacOS/Xcode", "Xcode", "com.apple.dt.Xcode", "59GAB85EFG"),
+            ("/Applications/ProtonVPN.app/Contents/MacOS/ProtonVPN", "ProtonVPN", "ch.protonvpn.mac", "J6S6Q257EK"),
+            ("/Applications/DuckDuckGo.app/Contents/MacOS/DuckDuckGo", "DuckDuckGo", "com.duckduckgo.macos.browser", "HKE973VLUW")
+        ] {
+            let genuineGUIApp = ProcessInfoRecord(
+                pid: 95_100,
+                executablePath: appPath,
+                processName: appName,
+                arguments: [appPath],
+                codeSignature: CodeSignatureSummary(
+                    isSigned: true,
+                    isValid: true,
+                    isApplePlatformBinary: false,
+                    isAdHoc: false,
+                    bundleID: bundleID,
+                    teamID: teamID
+                )
+            )
+            XCTAssertEqual(
+                engine.evaluateFileAccess(actor: genuineGUIApp, touchedPath: keychainDB, vaults: vaults, rules: [], homeDirectory: home)?.verdict,
+                .allowed,
+                "Verified GUI app '\(appName)' (\(teamID)) must be allowed to access Keychain via Security.framework"
+            )
+        }
+
         for (toolPath, toolName) in [
             ("/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swift-frontend", "swift-frontend"),
             ("/Applications/Xcode.app/Contents/Developer/usr/bin/lldb", "lldb"),
@@ -1887,7 +1915,8 @@ final class PolicyEngineTests: XCTestCase {
                     isValid: true,
                     isApplePlatformBinary: true,
                     isAdHoc: false,
-                    bundleID: "com.apple.\(toolName)"
+                    bundleID: "com.apple.\(toolName)",
+                    teamID: "59GAB85EFG"
                 )
             )
             XCTAssertEqual(
