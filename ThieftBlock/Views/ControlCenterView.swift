@@ -106,10 +106,12 @@ public struct ControlCenterView: View {
             }
         } detail: {
             VStack(spacing: 0) {
-                if let error = coordinator.configurationWarning {
+                if let error = coordinator.configurationError {
                     Label(error, systemImage: "exclamationmark.shield.fill")
                         .foregroundStyle(TBTheme.critical)
                         .padding(8)
+                } else if let warning = coordinator.configurationWarning {
+                    LegacySettingsBanner(coordinator: coordinator, warning: warning, lang: lang)
                 }
                 switch coordinator.selectedTab {
                 case .accessLog: LiveAccessLogView(coordinator: coordinator)
@@ -126,6 +128,10 @@ public struct ControlCenterView: View {
             .background(TBTheme.canvas)
         }
         .navigationTitle("ThieftBlock")
+        .onAppear { coordinator.refreshLegacySettingsWarning() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            coordinator.refreshLegacySettingsWarning()
+        }
         .frame(minWidth: 1160, minHeight: 600)
     }
 
@@ -158,5 +164,58 @@ public struct ControlCenterView: View {
             Image(systemName: tab.symbolName)
         }
         .tag(tab)
+    }
+}
+
+private struct LegacySettingsBanner: View {
+    @ObservedObject var coordinator: ProtectionCoordinator
+    let warning: String
+    let lang: ResolvedLanguage
+    @State private var confirmingArchive = false
+    @State private var archiveError: String?
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: "exclamationmark.shield.fill").foregroundStyle(TBTheme.warning)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(warning).font(.headline)
+                Text(L10n.tr("Your signed settings are active. Review the old config.json and recreate only the vaults and rules you trust.",
+                             "Podpisane ustawienia są aktywne. Sprawdź stary plik config.json i odtwórz tylko zaufane sejfy i reguły.", lang: lang))
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Button(L10n.tr("Show Old File in Finder", "Pokaż stary plik w Finderze", lang: lang)) {
+                        coordinator.refreshLegacySettingsWarning()
+                        if coordinator.hasUnsignedLegacySettings {
+                            NSWorkspace.shared.activateFileViewerSelecting([coordinator.legacySettingsURL])
+                        }
+                    }
+                    Button(ControlCenterTab.vaults.localizedTitle(lang: lang)) { coordinator.selectedTab = .vaults }
+                    Button(ControlCenterTab.rules.localizedTitle(lang: lang)) { coordinator.selectedTab = .rules }
+                    Spacer()
+                    Button(L10n.tr("Archive Old File…", "Archiwizuj stary plik…", lang: lang)) {
+                        confirmingArchive = true
+                    }
+                }
+                if let archiveError { Text(archiveError).foregroundStyle(TBTheme.critical) }
+            }
+        }
+        .padding(12)
+        .background(TBTheme.warning.opacity(0.08))
+        .alert(L10n.tr("Archive previous settings?", "Zarchiwizować poprzednie ustawienia?", lang: lang),
+               isPresented: $confirmingArchive) {
+            Button(L10n.tr("Cancel", "Anuluj", lang: lang), role: .cancel) {}
+            Button(L10n.tr("Archive and Show in Finder", "Archiwizuj i pokaż w Finderze", lang: lang)) {
+                do {
+                    if let backup = try coordinator.archiveLegacySettings() {
+                        NSWorkspace.shared.activateFileViewerSelecting([backup])
+                    }
+                } catch {
+                    archiveError = L10n.tr("Couldn’t archive the old file. ", "Nie udało się zarchiwizować starego pliku. ", lang: lang) + error.localizedDescription
+                }
+            }
+        } message: {
+            Text(L10n.tr("ThieftBlock will rename the unsigned config.json in the same folder and clear this warning. Your current settings will stay unchanged. No rules will be imported.",
+                         "ThieftBlock zmieni nazwę niepodpisanego pliku config.json w tym samym folderze i usunie ostrzeżenie. Bieżące ustawienia pozostaną bez zmian. Reguły nie zostaną zaimportowane.", lang: lang))
+        }
     }
 }

@@ -319,13 +319,13 @@ public final class ProtectionCoordinator: ObservableObject {
         return latest
     }
     @Published public private(set) var configurationError: String?
-    private(set) var hasUnsignedLegacySettings = false
+    @Published private(set) var hasUnsignedLegacySettings = false
 
     var configurationWarning: String? {
         if let configurationError { return configurationError }
         guard hasUnsignedLegacySettings else { return nil }
-        return L10n.tr("Unsigned config.json ignored. Recreate trusted settings, then move the old file out of the ThieftBlock folder.",
-                       "Pominięto niepodpisany config.json. Odtwórz zaufane ustawienia i przenieś stary plik poza folder ThieftBlock.")
+        return L10n.tr("Previous settings were skipped because ThieftBlock couldn’t verify them.",
+                       "Pominięto poprzednie ustawienia, ponieważ ThieftBlock nie mógł ich zweryfikować.")
     }
     @Published public private(set) var canaryStatus: String?
     @Published public private(set) var workspaceActionError: String?
@@ -2832,6 +2832,44 @@ public final class ProtectionCoordinator: ObservableObject {
         storageDirectory.appendingPathComponent("Config/config.json")
     }
 
+    var legacySettingsURL: URL { storageDirectory.appendingPathComponent("config.json") }
+
+    func refreshLegacySettingsWarning() {
+        let exists = FileManager.default.fileExists(atPath: legacySettingsURL.path)
+        if exists != hasUnsignedLegacySettings { hasUnsignedLegacySettings = exists }
+    }
+
+    // Rename only the old directory entry. Never decode, sign or apply legacy bytes.
+    func archiveLegacySettings() throws -> URL? {
+        guard configurationError == nil, configurationKey != nil, hasUnsignedLegacySettings else {
+            throw CocoaError(.fileWriteNoPermission)
+        }
+        let path = storageDirectory.path
+        let physicalPath = path.hasPrefix("/var/") || path.hasPrefix("/tmp/") ? "/private" + path : path
+        let directory = open(physicalPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY)
+        guard directory >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { close(directory) }
+        var info = stat()
+        guard fstat(directory, &info) == 0, info.st_uid == getuid() else {
+            throw CocoaError(.fileWriteNoPermission)
+        }
+        let name = legacySettingsURL.lastPathComponent
+        if fstatat(directory, name, &info, AT_SYMLINK_NOFOLLOW) != 0 {
+            guard errno == ENOENT else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            hasUnsignedLegacySettings = false
+            return nil
+        }
+        guard info.st_mode & S_IFMT == S_IFREG, info.st_uid == getuid() else {
+            throw CocoaError(.fileWriteNoPermission)
+        }
+        let backup = "config.unsigned-\(UUID().uuidString).json"
+        guard renameatx_np(directory, name, directory, backup, UInt32(RENAME_EXCL)) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        refreshLegacySettingsWarning()
+        return storageDirectory.appendingPathComponent(backup)
+    }
+
     private struct SignedConfiguration: Codable {
         let payload: Data
         let mac: Data
@@ -2917,7 +2955,7 @@ public final class ProtectionCoordinator: ObservableObject {
             let (key, created) = try loadKey()
             // A new key proves nothing about pre-existing settings. Leave the old file
             // untouched for manual review and sign only the built-in defaults on first use.
-            hasUnsignedLegacySettings = fm.fileExists(atPath: storageDirectory.appendingPathComponent("config.json").path)
+            refreshLegacySettingsWarning()
             if created {
                 configurationKey = key
                 persistConfiguration()

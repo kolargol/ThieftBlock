@@ -66,8 +66,50 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertEqual(loadLegacy().globalMode, .armedHold)
         fresh.globalMode = .strictStop
         XCTAssertEqual(loadLegacy().globalMode, .strictStop)
-        try FileManager.default.removeItem(at: legacyFile)
+        let current = legacy.appendingPathComponent("Config/config.json")
+        let before = try Data(contentsOf: current)
+        let backup = try XCTUnwrap(fresh.archiveLegacySettings())
+        XCTAssertNil(fresh.configurationWarning)
+        XCTAssertEqual(try Data(contentsOf: backup), bytes)
+        XCTAssertEqual(try Data(contentsOf: current), before)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacyFile.path))
+        XCTAssertTrue(loadLegacy().trustRules.isEmpty)
+        XCTAssertEqual(loadLegacy().globalMode, .strictStop)
         XCTAssertNil(loadLegacy().configurationWarning)
+    }
+
+    func testLegacyWarningRefreshAndUnsafeArchiveTargets() throws {
+        let storage = tempRoot.appendingPathComponent("settings")
+        func load() -> ProtectionCoordinator {
+            ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: storage, autoStartMonitoring: false)
+        }
+        let coordinator = load()
+        let old = coordinator.legacySettingsURL
+        let current = storage.appendingPathComponent("Config/config.json")
+        let fm = FileManager.default
+        try fm.createSymbolicLink(at: old, withDestinationURL: current)
+        coordinator.refreshLegacySettingsWarning()
+        XCTAssertNotNil(coordinator.configurationWarning)
+        XCTAssertThrowsError(try coordinator.archiveLegacySettings())
+        XCTAssertTrue(coordinator.hasUnsignedLegacySettings)
+        XCTAssertNil(load().configurationError)
+        try fm.removeItem(at: old)
+        coordinator.refreshLegacySettingsWarning()
+        XCTAssertNil(coordinator.configurationWarning)
+
+        try Data("legacy".utf8).write(to: old)
+        coordinator.refreshLegacySettingsWarning()
+        try fm.removeItem(at: old)
+        XCTAssertNil(try coordinator.archiveLegacySettings())
+        XCTAssertNil(coordinator.configurationWarning)
+
+        try Data("legacy".utf8).write(to: old)
+        try Data("invalid".utf8).write(to: current)
+        let rejected = load()
+        XCTAssertNotNil(rejected.configurationError)
+        XCTAssertThrowsError(try rejected.archiveLegacySettings())
+        XCTAssertEqual(try Data(contentsOf: old), Data("legacy".utf8))
+        XCTAssertEqual(rejected.configurationWarning, rejected.configurationError)
     }
 
     func testKeychainApprovalMatchesOnlySameCallerInstanceAndExactLookup() throws {
