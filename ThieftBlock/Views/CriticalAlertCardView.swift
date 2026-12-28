@@ -242,8 +242,9 @@ public struct CriticalAlertCardView: View {
                         }
                     } else {
                         if let caller = event.actor.keychainCaller, event.detectionLayer == "CLI Guard" {
-                            Button(L10n.tr("Allow for This Session (until \(caller.name) exits)",
-                                           "Zezwól na tę sesję (do zakończenia procesu \(caller.name))", lang: lang)) {
+                            let session = KeychainLookupScope.gitHubSessionCandidate(event.actor) ?? caller
+                            Button(L10n.tr("Allow for This Session (until \(session.name) exits)",
+                                           "Zezwól na tę sesję (do zakończenia procesu \(session.name))", lang: lang)) {
                                 onAllow(.session, false)
                             }
                         }

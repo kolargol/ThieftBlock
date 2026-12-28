@@ -502,6 +502,9 @@ public struct RulesAndSettingsView: View {
                                     return "\(ws.scopeSummary(lang: lang)) → \(rule.executablePath)"
                                 }
                                 if let lookup = rule.keychainLookup {
+                                    if let agent = lookup.sessionAnchor {
+                                        return "\(agent.name) (PID \(agent.pid)) → \(lookup.caller.name) → \(rule.executablePath)"
+                                    }
                                     return "\(lookup.caller.name) (PID \(lookup.caller.pid)) → \(rule.executablePath)"
                                 }
                                 return rule.executablePath

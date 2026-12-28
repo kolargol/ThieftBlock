@@ -103,6 +103,7 @@ struct KeychainLookupScope: Codable, Equatable, Sendable {
     let argumentsDigest: Data
     var sessionAnchor: AncestorProcess? = nil
     var directCallerCDHash: String? = nil
+    private var gitHubAgentCDHash: String? = nil
     var approvedService: String? = nil
 
     var watchedSessionCaller: AncestorProcess {
@@ -117,6 +118,7 @@ struct KeychainLookupScope: Codable, Equatable, Sendable {
     init?(
         _ actor: ProcessInfoRecord,
         isSessionBound: Bool = false,
+        readArguments: (Int32) -> [String] = ProcessInspector.argumentsOnly(for:),
         callerInspector: (Int32, UInt64, UInt64, String) -> CodeSignatureSummary = { pid, sec, usec, path in
             CodeSignatureInspector.shared.inspectLiveProcess(pid: pid, startSec: sec, startUsec: usec, executablePath: path)
         }
@@ -134,6 +136,23 @@ struct KeychainLookupScope: Codable, Equatable, Sendable {
             startUs % 1_000_000,
             caller.executablePath
         )
+
+        // gh exits after each command. Never broaden its approval to an entire IDE or service.
+        if caller.executablePath.hasSuffix("/gh") {
+            guard let agent = Self.gitHubSessionCandidate(actor),
+                  callerSig.isSigned, callerSig.isValid,
+                  let hash = callerSig.cdHash, !hash.isEmpty,
+                  Self.supportedGitHubCommand(readArguments(caller.pid)),
+                  let start = agent.startTimeMicroseconds else { return }
+            let signature = callerInspector(agent.pid, start / 1_000_000, start % 1_000_000, agent.executablePath)
+            guard signature.hasVerifiedDeveloperTeam, signature.bundleID == agent.name,
+                  signature.teamID == (agent.name == "codex" ? "2DC432GLL2" : "UBF8T346G9"),
+                  let agentHash = signature.cdHash, !agentHash.isEmpty else { return }
+            sessionAnchor = agent
+            gitHubAgentCDHash = agentHash
+            directCallerCDHash = hash
+            return
+        }
 
         if let anchor = Self.resolveSessionAnchor(
             for: actor,
@@ -158,6 +177,7 @@ struct KeychainLookupScope: Codable, Equatable, Sendable {
 
     func matches(
         _ actor: ProcessInfoRecord,
+        readArguments: (Int32) -> [String] = ProcessInspector.argumentsOnly(for:),
         callerInspector: (Int32, UInt64, UInt64, String) -> CodeSignatureSummary = { pid, sec, usec, path in
             CodeSignatureInspector.shared.inspectLiveProcess(pid: pid, startSec: sec, startUsec: usec, executablePath: path)
         }
@@ -165,6 +185,14 @@ struct KeychainLookupScope: Codable, Equatable, Sendable {
         guard let actualCaller = actor.keychainCaller,
               actualCaller.executablePath == caller.executablePath else {
             return false
+        }
+
+        if let agentHash = gitHubAgentCDHash {
+            guard Self.computeArgumentsDigest(actor.arguments) == argumentsDigest,
+                  Self.gitHubSessionCandidate(actor) == sessionAnchor,
+                  let current = Self(actor, isSessionBound: true, readArguments: readArguments,
+                                     callerInspector: callerInspector) else { return false }
+            return current.gitHubAgentCDHash == agentHash && current.directCallerCDHash == directCallerCDHash
         }
 
         if let anchor = sessionAnchor {
@@ -199,6 +227,41 @@ struct KeychainLookupScope: Codable, Equatable, Sendable {
         }
 
         return Self.computeArgumentsDigest(actor.arguments) == argumentsDigest
+    }
+
+    // Used for the prompt too. Live code identities are checked at approval and on each reuse.
+    static func gitHubSessionCandidate(_ actor: ProcessInfoRecord) -> AncestorProcess? {
+        let args = actor.arguments
+        guard actor.codeSignature.isValid, actor.codeSignature.isApplePlatformBinary,
+              actor.suspiciousFlags.isEmpty, actor.supplyChainManager == nil,
+              let gh = actor.keychainCaller, gh.scriptPath == nil,
+              gh.executablePath.wholeMatch(of: #/\/(opt\/homebrew|usr\/local)\/Cellar\/gh\/[0-9][0-9._]*\/bin\/gh/#) != nil,
+              (5...6).contains(args.count), args[0] == "/usr/bin/security",
+              args[1] == "find-generic-password", args[2] == "-s",
+              args[3].hasPrefix("gh:"), args[3].count > 3, args[4] == "-wa" else { return nil }
+        var parents = actor.ancestry.dropLast()
+        if let shell = parents.last, shell.executablePath == "/bin/zsh" {
+            guard shell.isInteractiveShell == false, shell.scriptPath == nil else { return nil }
+            parents = parents.dropLast()
+        }
+        guard let agent = parents.last, agent.pid > 1, (agent.startTimeMicroseconds ?? 0) > 0,
+              agent.scriptPath == nil, ["codex", "copilot-runtime"].contains(agent.name),
+              agent.executablePath.hasPrefix("/"), agent.executablePath.hasSuffix("/" + agent.name) else { return nil }
+        return agent
+    }
+
+    // Token export, aliases, extensions and unreadable command lines retain per-process approval.
+    private static func supportedGitHubCommand(_ args: [String]) -> Bool {
+        guard args.count >= 3 else { return false }
+        switch args[1] {
+        case "api":
+            // Fields or an explicit method can turn an API read into a write.
+            return args.count == 3 && !args[2].hasPrefix("-") && args[2] != "graphql"
+        case "pr": return ["list", "view", "checks", "diff", "status"].contains(args[2])
+        case "run", "issue": return ["list", "view"].contains(args[2])
+        case "repo": return args[2] == "view"
+        default: return false
+        }
     }
 
     private static func outerAppBundlePath(of execPath: String) -> String? {

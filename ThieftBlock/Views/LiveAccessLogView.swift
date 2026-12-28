@@ -1385,17 +1385,18 @@ public struct LiveAccessLogView: View {
                             .disabled(!canTimedWorkspace)
                         } else if event.hasRepeatApprovalIdentity {
                             if let caller = event.actor.keychainCaller, event.detectionLayer == "CLI Guard" {
+                                let session = KeychainLookupScope.gitHubSessionCandidate(event.actor) ?? caller
                                 Button {
                                     coordinator.allowEvent(event, duration: .session)
                                 } label: {
-                                    Label(L10n.tr("Allow for This Session", "Zezwól na tę sesję", lang: lang),
+                                    Label(L10n.tr("Allow for This Session (\(session.name))", "Zezwól na tę sesję (\(session.name))", lang: lang),
                                           systemImage: "clock")
                                         .font(.system(size: 11, weight: .semibold, design: .monospaced))
                                         .frame(maxWidth: .infinity)
                                 }
                                 .buttonStyle(.bordered)
-                                .help(L10n.tr("Same lookup until \(caller.name) exits",
-                                              "To samo zapytanie do zakończenia procesu \(caller.name)", lang: lang))
+                                .help(L10n.tr("Same lookup until \(session.name) exits",
+                                              "To samo zapytanie do zakończenia procesu \(session.name)", lang: lang))
                             }
                             Button {
                                 coordinator.allowEvent(event, duration: .fiveMinutes)

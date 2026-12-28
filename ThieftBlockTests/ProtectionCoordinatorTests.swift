@@ -183,6 +183,94 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertTrue(coordinator.trustRules.isEmpty)
     }
 
+    func testGitHubSessionRequiresSameAgentBinaryAndExactKeychainLookup() throws {
+        let agent = AncestorProcess(pid: 40, name: "codex", executablePath: "/tools/codex", startTimeMicroseconds: 101)
+        let shell = AncestorProcess(pid: 41, name: "zsh", executablePath: "/bin/zsh",
+                                    startTimeMicroseconds: 102, isInteractiveShell: false)
+        let gh = AncestorProcess(pid: 42, name: "gh", executablePath: "/opt/homebrew/Cellar/gh/2.1/bin/gh",
+                                 startTimeMicroseconds: 103)
+        var first = ProcessInfoRecord(
+            pid: 43, ppid: gh.pid, executablePath: "/usr/bin/security",
+            arguments: ["/usr/bin/security", "find-generic-password", "-s", "gh:example.org", "-wa", "user"],
+            ancestry: [agent, shell, gh],
+            codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, isApplePlatformBinary: true)
+        )
+        var cli = CodeSignatureSummary(isSigned: true, isValid: true, isAdHoc: true, cdHash: "cli")
+        var vendor = CodeSignatureSummary(isSigned: true, isValid: true, bundleID: "codex",
+                                          teamID: "2DC432GLL2", cdHash: "agent")
+        let inspect: (Int32, UInt64, UInt64, String) -> CodeSignatureSummary = { pid, _, _, _ in
+            pid == agent.pid ? vendor : cli
+        }
+        var command = ["gh", "pr", "view"]
+        func grant(_ actor: ProcessInfoRecord) throws -> KeychainLookupScope {
+            try XCTUnwrap(KeychainLookupScope(actor, isSessionBound: true, readArguments: { _ in command },
+                                             callerInspector: inspect))
+        }
+        let scope = try grant(first)
+        XCTAssertEqual(scope.watchedSessionCaller, agent)
+        var next = first
+        next.pid = 45
+        next.ppid = 44
+        next.ancestry = [agent, gh]
+        next.ancestry[1].pid = 44
+        next.ancestry[1].startTimeMicroseconds = 104
+        func matches(_ actor: ProcessInfoRecord) -> Bool {
+            scope.matches(actor, readArguments: { _ in command }, callerInspector: inspect)
+        }
+        XCTAssertTrue(matches(next))
+        XCTAssertFalse(try XCTUnwrap(KeychainLookupScope(first)).matches(next))
+        for change: (inout ProcessInfoRecord) -> Void in [
+            { $0.arguments[5] = "other" }, { $0.arguments[3] = "gh:other.example" },
+            { $0.arguments.append("extra") }, { $0.ancestry[0].startTimeMicroseconds = 999 },
+            { $0.ancestry[0].pid = 500 }, { $0.ancestry[1].executablePath = "/tmp/gh" },
+            { $0.codeSignature.isApplePlatformBinary = false }, { $0.supplyChainManager = "npm" },
+            { $0.suspiciousFlags = ["injection"] }
+        ] {
+            var changed = next
+            change(&changed)
+            XCTAssertFalse(matches(changed))
+        }
+        first.ancestry[1].isInteractiveShell = true
+        XCTAssertFalse(matches(first))
+        first.ancestry[1].executablePath = "/bin/bash"
+        XCTAssertFalse(matches(first))
+        command = ["gh", "api", "repos/example/project"]
+        XCTAssertTrue(matches(next))
+        for unsupported in [[], ["gh", "auth", "token"], ["gh", "custom", "view"],
+                            ["gh", "api", "graphql"], ["gh", "api", "user", "-X", "PATCH"]] {
+            command = unsupported
+            XCTAssertFalse(matches(next))
+            XCTAssertNil(try grant(next).sessionAnchor)
+        }
+        command = ["gh", "run", "list"]
+        XCTAssertTrue(matches(next))
+        cli.cdHash = "changed"
+        XCTAssertFalse(matches(next))
+        cli.cdHash = "cli"
+        cli.isValid = false
+        XCTAssertFalse(matches(next))
+        cli.isValid = true
+        vendor.teamID = "OTHER"
+        XCTAssertFalse(matches(next))
+        XCTAssertNil(try grant(next).sessionAnchor)
+        vendor.teamID = "2DC432GLL2"
+        vendor.cdHash = "changed"
+        XCTAssertFalse(matches(next))
+
+        next.ancestry[0].name = "copilot-runtime"
+        next.ancestry[0].executablePath = "/tools/copilot-runtime"
+        next.arguments.removeLast()
+        vendor.bundleID = "copilot-runtime"
+        vendor.teamID = "UBF8T346G9"
+        let copilot = try grant(next)
+        XCTAssertEqual(copilot.watchedSessionCaller, next.ancestry[0])
+        next.ppid = 46
+        next.ancestry[1].pid = 46
+        XCTAssertTrue(copilot.matches(next, readArguments: { _ in command }, callerInspector: inspect))
+        next.arguments.append("user")
+        XCTAssertFalse(copilot.matches(next, readArguments: { _ in command }, callerInspector: inspect))
+    }
+
     func testKeychainSessionScopeAnchorsToEnclosingAppSessionAndCoversSignedCallerServiceSubkeys() throws {
         let vendorSig = CodeSignatureSummary(
             isSigned: true,
