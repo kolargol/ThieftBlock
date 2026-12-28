@@ -4,6 +4,17 @@ import XCTest
 @testable import ThieftBlock
 
 final class ProcessInterceptorTests: XCTestCase {
+    func testElectronNodeModeUsesAnyNonemptyValueOnlyForElectron() {
+        for value in ["1", "true", "0", "false", " ", "other"] {
+            let env = ["ELECTRON_RUN_AS_NODE=" + value]
+            XCTAssertEqual(ProcessInspector.detectSuspiciousEnvironmentFlags(in: env, isElectronExec: true),
+                           ["ELECTRON_RUN_AS_NODE"])
+            XCTAssertEqual(ProcessInspector.detectSuspiciousEnvironmentFlags(in: env, isElectronExec: false), [])
+        }
+        XCTAssertEqual(ProcessInspector.detectSuspiciousEnvironmentFlags(
+            in: ["ELECTRON_RUN_AS_NODE=", "OTHER_ELECTRON_RUN_AS_NODE=1"], isElectronExec: true), [])
+    }
+
     func testCriticalSystemProcessesAreNeverSignaled() {
         let interceptor = ProcessInterceptor()
         XCTAssertFalse(interceptor.isSafeToSignal(pid: 1, processName: "launchd"))
