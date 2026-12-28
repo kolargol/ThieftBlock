@@ -1848,4 +1848,72 @@ final class PolicyEngineTests: XCTestCase {
         XCTAssertEqual(spoofedDecision?.verdict, .held)
         XCTAssertEqual(spoofedDecision?.threatKind, .sshAgentAbuse)
     }
+
+    func testKeychainInstalledAppClientRejectsUnknownDeveloperIDAppsEmbeddedToolchainsAndExplicitKeychainArgs() {
+        let keychainDB = "\(home)/Library/Keychains/login.keychain-db"
+
+        // 1. Arbitrary unknown third-party Developer ID binary dropped into `/Applications` must NOT get silent Keychain DB access (CWE-863)
+        let unknownDevApp = ProcessInfoRecord(
+            pid: 95_101,
+            executablePath: "/Applications/RandomStealer.app/Contents/MacOS/RandomStealer",
+            processName: "RandomStealer",
+            arguments: ["/Applications/RandomStealer.app/Contents/MacOS/RandomStealer"],
+            codeSignature: CodeSignatureSummary(
+                isSigned: true,
+                isValid: true,
+                isAdHoc: false,
+                bundleID: "com.evil.stealer",
+                teamID: "STEALER999"
+            )
+        )
+        XCTAssertEqual(
+            engine.evaluateFileAccess(actor: unknownDevApp, touchedPath: keychainDB, vaults: vaults, rules: [], homeDirectory: home)?.verdict,
+            .held
+        )
+
+        // 2. General-purpose Apple-signed toolchain binaries inside Xcode.app (`swift-frontend`, `lldb`, `git`) must NOT be treated as GUI Keychain clients
+        for (toolPath, toolName) in [
+            ("/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swift-frontend", "swift-frontend"),
+            ("/Applications/Xcode.app/Contents/Developer/usr/bin/lldb", "lldb"),
+            ("/Applications/Xcode.app/Contents/Developer/usr/bin/git", "git")
+        ] {
+            let xcodeTool = ProcessInfoRecord(
+                pid: 95_102,
+                executablePath: toolPath,
+                processName: toolName,
+                arguments: [toolPath],
+                codeSignature: CodeSignatureSummary(
+                    isSigned: true,
+                    isValid: true,
+                    isApplePlatformBinary: true,
+                    isAdHoc: false,
+                    bundleID: "com.apple.\(toolName)"
+                )
+            )
+            XCTAssertEqual(
+                engine.evaluateFileAccess(actor: xcodeTool, touchedPath: keychainDB, vaults: vaults, rules: [], homeDirectory: home)?.verdict,
+                .held,
+                "Embedded Xcode toolchain binary '\(toolName)' must not automatically read login.keychain-db"
+            )
+        }
+
+        // 3. Even a verified vendor app passing `login.keychain-db` explicitly in `argv` (raw file operation rather than Security.framework) is HELD
+        let explicitArgApp = ProcessInfoRecord(
+            pid: 95_103,
+            executablePath: "/Applications/Proton Pass.app/Contents/MacOS/Proton Pass",
+            processName: "Proton Pass",
+            arguments: ["/Applications/Proton Pass.app/Contents/MacOS/Proton Pass", "--export", keychainDB],
+            codeSignature: CodeSignatureSummary(
+                isSigned: true,
+                isValid: true,
+                isAdHoc: false,
+                bundleID: "me.proton.pass.electron",
+                teamID: "2SB5Z68H26"
+            )
+        )
+        XCTAssertEqual(
+            engine.evaluateFileAccess(actor: explicitArgApp, touchedPath: keychainDB, vaults: vaults, rules: [], homeDirectory: home)?.verdict,
+            .held
+        )
+    }
 }

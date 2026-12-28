@@ -1870,11 +1870,34 @@ public final class PolicyEngine: @unchecked Sendable {
         return trustedPrefixes.contains { execPath.hasPrefix($0) }
     }
 
-    /// Authorizes genuine vendor-signed macOS `.app` bundles installed in `/Applications/` or `/System/Applications/`
+    private static let verifiedKeychainAppVendorTeamIDs: Set<String> = {
+        var teams = Set<String>()
+        for vault in VaultCatalog.defaultVaults() {
+            teams.formUnion(vault.ownerMatcher.allowedTeamIDs)
+        }
+        for cliTeams in verifiedCLIVendorTeamsByExecutable.values {
+            teams.formUnion(cliTeams)
+        }
+        // Additional verified major macOS desktop vendors whose native apps call Security.framework
+        teams.formUnion([
+            "74K56878JF", // ThieftBlock
+            "Z72PRUAWF6", // Secretive
+            "BQR82RBBHL", // Slack Technologies / Salesforce
+            "BJ4HAAB9B3", // Zoom Video Communications
+            "2ZEFAR8TH3", // JetBrains s.r.o.
+            "G7HH3F8CAK", // Dropbox, Inc.
+            "2FNC3A47ZF", // Spotify
+            "H7V7XYVQ7D"  // iTerm2
+        ])
+        return teams
+    }()
+
+    /// Authorizes genuine vendor-verified macOS `.app` bundles installed in `/Applications/` or `/System/Applications/`
     /// (e.g. Microsoft OneDrive, Chrome, Firefox, 1Password, Proton Pass, Slack, VS Code) accessing their own Keychain items
-    /// via Apple's `Security.framework` (`~/Library/Keychains/.fl*` & `login.keychain-db`), while NEVER authorizing CLI extractors
-    /// (`/usr/bin/security`), script interpreters (`Python.app`, `Ruby.app`), ad-hoc/unsigned binaries, `/tmp` or `~/Downloads` binaries,
-    /// or processes carrying runtime injection/debug flags.
+    /// via Apple's `Security.framework` (`~/Library/Keychains/.fl*` & `login.keychain-db`), while NEVER authorizing:
+    /// - unknown/unapproved third-party Developer ID binaries dropped into `/Applications` (CWE-863),
+    /// - embedded developer toolchains, compilers, or debuggers (`.app/Contents/Developer/`, `lldb`, `swift-frontend`, `git`),
+    /// - CLI extractors (`/usr/bin/security`), script interpreters (`Python.app`, `Ruby.app`), or processes naming Keychain files in `argv`.
     private static func isVerifiedInstalledMacAppKeychainClient(_ actor: ProcessInfoRecord) -> Bool {
         guard actor.codeSignature.isSigned,
               actor.codeSignature.isValid,
@@ -1886,8 +1909,16 @@ public final class PolicyEngine: @unchecked Sendable {
             return false
         }
 
-        let hasDeveloperTeam = (actor.codeSignature.teamID != nil && !actor.codeSignature.teamID!.isEmpty)
-        guard hasDeveloperTeam || actor.codeSignature.isApplePlatformBinary else {
+        let isTrustedVendorOrApple: Bool = {
+            if actor.codeSignature.isApplePlatformBinary {
+                return true
+            }
+            guard let team = actor.codeSignature.teamID, !team.isEmpty else {
+                return false
+            }
+            return verifiedKeychainAppVendorTeamIDs.contains(team)
+        }()
+        guard isTrustedVendorOrApple else {
             return false
         }
 
@@ -1895,9 +1926,24 @@ public final class PolicyEngine: @unchecked Sendable {
         let isSystemInstalledApp = path.hasPrefix("/Applications/")
             || path.hasPrefix("/System/Applications/")
             || path.hasPrefix("/Library/Application Support/")
+        let isBundleExecutable = path.contains(".app/Contents/MacOS/")
+            || path.contains(".xpc/Contents/MacOS/")
+            || path.contains(".appex/Contents/MacOS/")
+        let forbiddenBundleSubpaths = [
+            "/Contents/Resources/",
+            "/Contents/Developer/",
+            "/Contents/SharedSupport/",
+            "/Contents/usr/",
+            "/Contents/bin/"
+        ]
         guard isSystemInstalledApp,
-              path.contains(".app/Contents/"),
-              !path.contains("/Contents/Resources/") else {
+              isBundleExecutable,
+              !forbiddenBundleSubpaths.contains(where: { path.contains($0) }) else {
+            return false
+        }
+
+        // Security.framework opens Keychain databases implicitly in-process; any binary taking a Keychain path in argv is performing raw file/CLI access.
+        if actor.arguments.dropFirst().contains(where: { $0.lowercased().contains("keychain") }) {
             return false
         }
 
@@ -1910,7 +1956,11 @@ public final class PolicyEngine: @unchecked Sendable {
         let lowerName = actor.processName.lowercased()
         let forbiddenCLIExtractors: Set<String> = [
             "security", "osascript", "python", "python3", "node", "ruby", "perl",
-            "curl", "sh", "bash", "zsh", "cat", "cp", "sqlite3", "tar", "zip", "ditto"
+            "curl", "sh", "bash", "zsh", "fish", "cat", "cp", "mv", "dd", "rsync",
+            "scp", "sftp", "ssh", "git", "sqlite3", "tar", "zip", "ditto", "base64",
+            "openssl", "xxd", "hexdump", "strings", "awk", "sed", "grep", "rg", "find",
+            "lldb", "lldb-rpc-server", "swift", "swiftc", "swift-frontend", "clang", "clang++",
+            "bun", "deno", "java", "php", "pwsh"
         ]
         if forbiddenCLIExtractors.contains(lowerName) {
             return false
