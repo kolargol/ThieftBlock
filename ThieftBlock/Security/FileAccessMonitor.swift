@@ -293,24 +293,37 @@ public final class FileAccessMonitor: @unchecked Sendable {
             for resolved in vault.resolvedPaths(homeDirectory: homeDirectory) {
                 let norm = PolicyEngine.normalizePath(resolved, homeDirectory: homeDirectory)
                 // When monitoring an isolated sandbox homeDirectory (e.g. XCTest tempHome), never attach O_EVTONLY watchers
-                // to global host paths like `/Library/Keychains` outside that sandbox.
-                if isHermeticSandboxHome && !PolicyEngine.pathMatchesVaultPrefix(norm, vaultPrefix: normalizedActiveHome) {
+                // to global built-in host paths like `/Library/Keychains` outside that sandbox.
+                if isHermeticSandboxHome
+                    && vault.category != .custom
+                    && vault.category != .agentWorkspace
+                    && !PolicyEngine.pathMatchesVaultPrefix(norm, vaultPrefix: normalizedActiveHome) {
                     continue
                 }
-                if !prefixes.contains(norm) {
-                    prefixes.append(norm)
+                var watchTargets: [String] = [norm]
+                if let canon = PolicyEngine.canonicalVaultTargetPath(
+                    forNormalizedPath: norm,
+                    homeDirectory: homeDirectory
+                ), !watchTargets.contains(canon) {
+                    watchTargets.append(canon)
                 }
-                if fm.fileExists(atPath: resolved) {
-                    attachVNodeWatcherLocked(path: resolved, onDetection: onDetection)
-                } else {
-                    notYetInstalledPaths.insert(resolved)
-                }
-                if resolved.hasSuffix("/.gnupg") {
-                    let keys = (resolved as NSString).appendingPathComponent("private-keys-v1.d")
-                    if fm.fileExists(atPath: keys) {
-                        attachVNodeWatcherLocked(path: keys, onDetection: onDetection)
+
+                for target in watchTargets {
+                    if !prefixes.contains(target) {
+                        prefixes.append(target)
+                    }
+                    if fm.fileExists(atPath: target) {
+                        attachVNodeWatcherLocked(path: target, onDetection: onDetection)
                     } else {
-                        notYetInstalledPaths.insert(keys)
+                        notYetInstalledPaths.insert(target)
+                    }
+                    if resolved.hasSuffix("/.gnupg") || target.hasSuffix("/.gnupg") {
+                        let keys = (target as NSString).appendingPathComponent("private-keys-v1.d")
+                        if fm.fileExists(atPath: keys) {
+                            attachVNodeWatcherLocked(path: keys, onDetection: onDetection)
+                        } else {
+                            notYetInstalledPaths.insert(keys)
+                        }
                     }
                 }
             }
@@ -334,9 +347,26 @@ public final class FileAccessMonitor: @unchecked Sendable {
     }
 
     private func attachNewVaultPathsLocked(onDetection: @escaping DetectionCallback) {
+        var addedCanonical = false
         for path in notYetInstalledPaths where FileManager.default.fileExists(atPath: path) {
             notYetInstalledPaths.remove(path)
             attachVNodeWatcherLocked(path: path, onDetection: onDetection)
+            if let canon = PolicyEngine.canonicalVaultTargetPath(
+                forNormalizedPath: path,
+                homeDirectory: activeHomeDirectory
+            ) {
+                if !watchedPrefixes.contains(canon) {
+                    watchedPrefixes.append(canon)
+                    addedCanonical = true
+                }
+                if FileManager.default.fileExists(atPath: canon) {
+                    attachVNodeWatcherLocked(path: canon, onDetection: onDetection)
+                }
+            }
+        }
+        if addedCanonical {
+            watchedCPrefixes = ProcessInspector.buildWatchedCPrefixes(from: watchedPrefixes)
+            lifecycleMonitor.addWatchedSocketPaths(watchedPrefixes)
         }
     }
 

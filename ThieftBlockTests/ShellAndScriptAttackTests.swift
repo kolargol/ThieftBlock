@@ -650,4 +650,107 @@ final class ShellAndScriptAttackTests: XCTestCase {
         )
         XCTAssertEqual(socatMatches.first?.matchedPath, sockPath)
     }
+
+    func testSymlinkedSSHAndCustomVaultRootsAreProtectedThroughCanonicalRealPaths() throws {
+        let fm = FileManager.default
+        let home = PolicyEngine.normalizePath(tempHome.path, homeDirectory: tempHome.path)
+
+        // 1. Dotfiles setup: `~/.ssh` is a symlink to `~/dotfiles/ssh-store`
+        let realSSHDir = tempHome.appendingPathComponent("dotfiles/ssh-store", isDirectory: true)
+        try fm.createDirectory(at: realSSHDir, withIntermediateDirectories: true)
+        let realSSHKey = realSSHDir.appendingPathComponent("id_ed25519")
+        try Data("PRIVATE KEY".utf8).write(to: realSSHKey)
+
+        let symlinkedSSHDir = tempHome.appendingPathComponent(".ssh")
+        try fm.createSymbolicLink(at: symlinkedSSHDir, withDestinationURL: realSSHDir)
+
+        // 2. Custom vault setup: user registers symlink `~/my-vault-link` -> `~/backing-secrets`
+        let realCustomDir = tempHome.appendingPathComponent("backing-secrets", isDirectory: true)
+        try fm.createDirectory(at: realCustomDir, withIntermediateDirectories: true)
+        let realCustomSecret = realCustomDir.appendingPathComponent("api-token.txt")
+        try Data("SECRET_TOKEN".utf8).write(to: realCustomSecret)
+
+        let symlinkedCustomDir = tempHome.appendingPathComponent("my-vault-link")
+        try fm.createSymbolicLink(at: symlinkedCustomDir, withDestinationURL: realCustomDir)
+
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: tempHome.path,
+            storageDirectory: tempHome.appendingPathComponent("symlink-vault-storage", isDirectory: true),
+            autoStartMonitoring: false
+        )
+        coordinator.addCustomVault(name: "SymlinkedVault", path: symlinkedCustomDir.path, allowedExecutables: [])
+
+        let allWatchedPrefixes = coordinator.vaults.flatMap {
+            PolicyEngine.effectiveVaultPrefixes(for: $0, homeDirectory: home)
+        }
+        let cPrefixes = ProcessInspector.buildWatchedCPrefixes(from: allWatchedPrefixes)
+
+        // Verify live kernel FD inspection (`PROC_PIDFDVNODEPATHINFO`, which reports canonical real paths) catches opens via symlink AND via real path (CWE-41)
+        let sshHandle = try FileHandle(forReadingFrom: symlinkedSSHDir.appendingPathComponent("id_ed25519"))
+        defer { try? sshHandle.close() }
+        let customHandle = try FileHandle(forReadingFrom: realCustomSecret)
+        defer { try? customHandle.close() }
+
+        let openCandidates = ProcessInspector.openCandidateVaultPaths(for: getpid(), cPrefixes: cPrefixes)
+            .map { PolicyEngine.normalizePath($0, homeDirectory: home) }
+        let normRealSSHKey = PolicyEngine.normalizePath(realSSHKey.path, homeDirectory: home)
+        let normRealCustomSecret = PolicyEngine.normalizePath(realCustomSecret.path, homeDirectory: home)
+        XCTAssertTrue(openCandidates.contains(normRealSSHKey))
+        XCTAssertTrue(openCandidates.contains(normRealCustomSecret))
+
+        // Verify direct reads using the real canonical paths (never mentioning `.ssh` or `my-vault-link`) are HELD
+        let catActor = ProcessInfoRecord(
+            pid: 94_001,
+            executablePath: "/bin/cat",
+            processName: "cat",
+            arguments: ["cat", realSSHKey.path]
+        )
+        let sshDecision = try XCTUnwrap(
+            engine.evaluateFileAccess(
+                actor: catActor,
+                touchedPath: realSSHKey.path,
+                vaults: coordinator.vaults,
+                rules: [],
+                homeDirectory: home
+            )
+        )
+        XCTAssertEqual(sshDecision.vault.id, "shell.ssh")
+        XCTAssertEqual(sshDecision.verdict, .held)
+
+        let customDecision = try XCTUnwrap(
+            engine.evaluateFileAccess(
+                actor: catActor,
+                touchedPath: realCustomSecret.path,
+                vaults: coordinator.vaults,
+                rules: [],
+                homeDirectory: home
+            )
+        )
+        XCTAssertEqual(customDecision.vault.category, .custom)
+        XCTAssertEqual(customDecision.verdict, .held)
+
+        // Pre-exec freeze callback also catches direct real-path access
+        let preFreeze = coordinator.makePreExecFreezeCallback()
+        XCTAssertTrue(preFreeze(94_002, "/bin/cat", "cat", ["cat", realSSHKey.path], [realSSHKey.path]))
+        XCTAssertTrue(preFreeze(94_003, "/bin/cat", "cat", ["cat", realCustomSecret.path], [realCustomSecret.path]))
+
+        // Legitimate Apple `/usr/bin/ssh` owner reading the canonical real key path remains ALLOWED
+        let appleSSH = ProcessInfoRecord(
+            pid: 94_004,
+            executablePath: "/usr/bin/ssh",
+            processName: "ssh",
+            arguments: ["ssh", "git@github.com"],
+            codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, isApplePlatformBinary: true)
+        )
+        XCTAssertEqual(
+            engine.evaluateFileAccess(
+                actor: appleSSH,
+                touchedPath: realSSHKey.path,
+                vaults: coordinator.vaults,
+                rules: [],
+                homeDirectory: home
+            )?.verdict,
+            .allowed
+        )
+    }
 }

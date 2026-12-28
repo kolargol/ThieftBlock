@@ -27,9 +27,7 @@ private struct PolicySnapshot: Sendable {
         self.transferDestinations = transferDestinations
         // Avoid normalizing the entire catalog between exec notification and SIGSTOP.
         normalizedPrefixes = vaults.map { vault in
-            vault.resolvedPaths(homeDirectory: homeDirectory).map {
-                PolicyEngine.normalizePath($0, homeDirectory: homeDirectory)
-            }
+            PolicyEngine.effectiveVaultPrefixes(for: vault, homeDirectory: homeDirectory)
         }
     }
 }

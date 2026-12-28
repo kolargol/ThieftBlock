@@ -75,9 +75,10 @@ public final class PolicyEngine: @unchecked Sendable {
                 }
                 continue
             }
-            let prefixes = normalizedPrefixes?[index] ?? vault.resolvedPaths(homeDirectory: homeDirectory).map {
-                Self.normalizePath($0, homeDirectory: homeDirectory)
-            }
+            let prefixes = normalizedPrefixes?[index] ?? Self.effectiveVaultPrefixes(
+                for: vault,
+                homeDirectory: homeDirectory
+            )
             for normCandidate in prefixes {
                 if vault.isAgentWorkspace
                     ? AgentWorkspacePathPolicy.contains(normalized, root: normCandidate)
@@ -1522,6 +1523,100 @@ public final class PolicyEngine: @unchecked Sendable {
         return trustedPrefixes.contains { execPath.hasPrefix($0) }
     }
 
+    private static let broadForbiddenCanonicalRoots: Set<String> = [
+        "/", "/System", "/Library", "/Users", "/Applications", "/Volumes",
+        "/tmp", "/var", "/private", "/private/var", "/private/tmp", "/private/etc",
+        "/etc", "/bin", "/usr", "/sbin", "/opt", "/cores", "/dev"
+    ]
+
+    /// Resolves a normalized vault path through filesystem symlinks (walking up at most 2 missing leaf components
+    /// when e.g. `~/.s3cfg` does not exist yet inside a symlinked parent), returning `nil` if unchanged or if the
+    /// symlink points to an overly broad OS/home root (CWE-41).
+    public static func canonicalVaultTargetPath(
+        forNormalizedPath normPath: String,
+        homeDirectory: String
+    ) -> String? {
+        guard normPath.hasPrefix("/"), !normPath.utf8.contains(0) else { return nil }
+        let normHome = normalizePath(homeDirectory, homeDirectory: homeDirectory)
+
+        var probe = normPath
+        var missingTail: [String] = []
+        for _ in 0..<3 {
+            if let resolvedPtr = Darwin.realpath(probe, nil) {
+                defer { free(resolvedPtr) }
+                guard var canon = String(validatingUTF8: resolvedPtr) else { return nil }
+                for comp in missingTail.reversed() {
+                    canon = (canon as NSString).appendingPathComponent(comp)
+                }
+                let normCanon = normalizePath(canon, homeDirectory: homeDirectory)
+                guard !normCanon.isEmpty,
+                      normCanon != normPath,
+                      !broadForbiddenCanonicalRoots.contains(normCanon),
+                      normCanon != normHome else {
+                    return nil
+                }
+                if let resolvedHomePtr = Darwin.realpath(normHome, nil) {
+                    defer { free(resolvedHomePtr) }
+                    let canonHome = normalizePath(String(cString: resolvedHomePtr), homeDirectory: homeDirectory)
+                    if normCanon == canonHome {
+                        return nil
+                    }
+                }
+                return normCanon
+            }
+            let last = (probe as NSString).lastPathComponent
+            let parent = (probe as NSString).deletingLastPathComponent
+            guard !last.isEmpty, last != "/", !parent.isEmpty, parent != probe else {
+                break
+            }
+            missingTail.append(last)
+            probe = parent
+        }
+        return nil
+    }
+
+    /// Returns both the configured normalized vault prefixes AND any symlink-resolved canonical targets
+    /// so accesses via real paths (and kernel `PROC_PIDFDVNODEPATHINFO` canonical vnode paths) match watched vaults.
+    public static func effectiveVaultPrefixes(
+        for vault: ProtectedVault,
+        homeDirectory: String
+    ) -> [String] {
+        var result: [String] = []
+        for resolved in vault.resolvedPaths(homeDirectory: homeDirectory) {
+            let norm = normalizePath(resolved, homeDirectory: homeDirectory)
+            guard !norm.isEmpty else { continue }
+            if !result.contains(norm) {
+                result.append(norm)
+            }
+            if let canon = canonicalVaultTargetPath(forNormalizedPath: norm, homeDirectory: homeDirectory),
+               !result.contains(canon) {
+                result.append(canon)
+            }
+        }
+        return result
+    }
+
+    private static func matchesScopedSubvault(
+        _ normPath: String,
+        relativePaths: [String],
+        homeDirectory: String
+    ) -> Bool {
+        for rel in relativePaths {
+            let configured = normalizePath(
+                rel.hasPrefix("~/") ? homeDirectory + String(rel.dropFirst(1)) : rel,
+                homeDirectory: homeDirectory
+            )
+            if pathMatchesVaultPrefix(normPath, vaultPrefix: configured) {
+                return true
+            }
+            if let canon = canonicalVaultTargetPath(forNormalizedPath: configured, homeDirectory: homeDirectory),
+               pathMatchesVaultPrefix(normPath, vaultPrefix: canon) {
+                return true
+            }
+        }
+        return false
+    }
+
     private static func cliMatchesScopedVaultTarget(
         processName: String,
         vaultID: String,
@@ -1533,8 +1628,10 @@ public final class PolicyEngine: @unchecked Sendable {
             switch processName {
             case "kubectl", "helm", "k9s":
                 return normPath.contains("/.kube")
+                    || matchesScopedSubvault(normPath, relativePaths: ["~/.kube"], homeDirectory: homeDirectory)
             case "gcloud", "gsutil", "bq":
                 return normPath.contains("/.config/gcloud")
+                    || matchesScopedSubvault(normPath, relativePaths: ["~/.config/gcloud"], homeDirectory: homeDirectory)
             default:
                 return false
             }
@@ -1543,24 +1640,37 @@ public final class PolicyEngine: @unchecked Sendable {
             switch processName {
             case "npm", "pnpm", "yarn":
                 return normPath.hasSuffix("/.npmrc")
+                    || matchesScopedSubvault(normPath, relativePaths: ["~/.npmrc"], homeDirectory: homeDirectory)
             case "twine":
                 return normPath.hasSuffix("/.pypirc")
+                    || matchesScopedSubvault(normPath, relativePaths: ["~/.pypirc"], homeDirectory: homeDirectory)
             case "git", "git-credential-osxkeychain":
-                return normPath.hasSuffix("/.git-credentials") || normPath.hasSuffix("/.netrc") || normPath.hasPrefix("Git credential helper")
+                return normPath.hasSuffix("/.git-credentials")
+                    || normPath.hasSuffix("/.netrc")
+                    || normPath.hasPrefix("Git credential helper")
+                    || matchesScopedSubvault(normPath, relativePaths: ["~/.git-credentials", "~/.netrc"], homeDirectory: homeDirectory)
             case "docker":
-                return normPath.contains("/.docker/") || normPath.hasSuffix("/.docker/config.json")
+                return normPath.contains("/.docker/")
+                    || normPath.hasSuffix("/.docker/config.json")
+                    || matchesScopedSubvault(normPath, relativePaths: ["~/.docker/config.json"], homeDirectory: homeDirectory)
             case "gh":
                 return normPath.contains("/.config/gh/")
+                    || matchesScopedSubvault(normPath, relativePaths: ["~/.config/gh/hosts.yml"], homeDirectory: homeDirectory)
             case "cargo":
                 return normPath.contains("/.cargo/credentials")
+                    || matchesScopedSubvault(normPath, relativePaths: ["~/.cargo/credentials.toml"], homeDirectory: homeDirectory)
             case "gem", "bundle":
                 return normPath.contains("/.gem/credentials")
+                    || matchesScopedSubvault(normPath, relativePaths: ["~/.gem/credentials"], homeDirectory: homeDirectory)
             case "composer":
                 return normPath.contains("/.composer/auth.json")
+                    || matchesScopedSubvault(normPath, relativePaths: ["~/.composer/auth.json"], homeDirectory: homeDirectory)
             case "psql", "pg_dump", "pg_restore":
                 return normPath.hasSuffix("/.pgpass")
+                    || matchesScopedSubvault(normPath, relativePaths: ["~/.pgpass"], homeDirectory: homeDirectory)
             case "mysql", "mysqldump":
                 return normPath.hasSuffix("/.my.cnf")
+                    || matchesScopedSubvault(normPath, relativePaths: ["~/.my.cnf"], homeDirectory: homeDirectory)
             default:
                 return false
             }
@@ -1568,13 +1678,19 @@ public final class PolicyEngine: @unchecked Sendable {
         if vaultID == "shell.history" {
             switch processName {
             case "zsh":
-                return normPath.hasSuffix("/.zsh_history") || normPath.contains("/.zsh_sessions")
+                return normPath.hasSuffix("/.zsh_history")
+                    || normPath.contains("/.zsh_sessions")
+                    || matchesScopedSubvault(normPath, relativePaths: ["~/.zsh_history", "~/.zsh_sessions"], homeDirectory: homeDirectory)
             case "bash", "sh":
-                return normPath.hasSuffix("/.bash_history") || normPath.contains("/.bash_sessions")
+                return normPath.hasSuffix("/.bash_history")
+                    || normPath.contains("/.bash_sessions")
+                    || matchesScopedSubvault(normPath, relativePaths: ["~/.bash_history", "~/.bash_sessions"], homeDirectory: homeDirectory)
             case "psql":
                 return normPath.hasSuffix("/.psql_history")
+                    || matchesScopedSubvault(normPath, relativePaths: ["~/.psql_history"], homeDirectory: homeDirectory)
             case "mysql":
                 return normPath.hasSuffix("/.mysql_history")
+                    || matchesScopedSubvault(normPath, relativePaths: ["~/.mysql_history"], homeDirectory: homeDirectory)
             default:
                 return false
             }
