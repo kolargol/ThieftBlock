@@ -22,9 +22,34 @@ final class ProcessInterceptorTests: XCTestCase {
                 executablePath: "/System/Volumes/Preboot/Cryptexes/App/usr/libexec/SafariBookmarksSyncAgent"
             )
         )
-        XCTAssertFalse(ProcessInterceptor.isProtectedSystemExecutable("/usr/bin/ssh-agent") == false)
-        XCTAssertTrue(ProcessInterceptor.isProtectedSystemExecutable("/usr/local/MacGPG2/bin/gpg-agent"))
-        XCTAssertTrue(ProcessInterceptor.isProtectedSystemExecutable("/opt/homebrew/bin/gpg-agent"))
+        XCTAssertTrue(ProcessInterceptor.isProtectedSystemExecutable("/usr/bin/ssh-agent"))
+        XCTAssertTrue(
+            ProcessInterceptor.isProtectedSystemExecutable(
+                "/usr/local/MacGPG2/bin/gpg-agent",
+                rootOwnershipVerifier: { _ in true }
+            )
+        )
+        XCTAssertFalse(
+            ProcessInterceptor.isProtectedSystemExecutable(
+                "/usr/local/MacGPG2/bin/gpg-agent",
+                rootOwnershipVerifier: { _ in false }
+            )
+        )
+        // User-writable Homebrew gpg-agent must never receive unconditional signal immunity (CWE-863)
+        XCTAssertFalse(ProcessInterceptor.isProtectedSystemExecutable("/opt/homebrew/bin/gpg-agent"))
+        XCTAssertFalse(
+            ProcessInterceptor.isProtectedSystemExecutable(
+                "/opt/homebrew/bin/gpg-agent",
+                rootOwnershipVerifier: { _ in true }
+            )
+        )
+        XCTAssertTrue(
+            interceptor.isSafeToSignal(
+                pid: 99999,
+                processName: "gpg-agent",
+                executablePath: "/opt/homebrew/bin/gpg-agent"
+            )
+        )
 
         // Malware spoofing protected system or shell basenames from writable paths MUST NOT gain signal immunity!
         XCTAssertTrue(interceptor.isSafeToSignal(pid: 99999, processName: "Finder", executablePath: "/tmp/Finder"))
@@ -73,6 +98,39 @@ final class ProcessInterceptorTests: XCTestCase {
         // 4. Matching executable path terminates child cleanly via SIGKILL
         let killOutcome = interceptor.terminateProcess(pid: pid, processName: "sleep", executablePath: "/bin/sleep")
         XCTAssertEqual(killOutcome, .stopped)
+        child.waitUntilExit()
+        XCTAssertFalse(child.isRunning)
+    }
+
+    func testUserOwnedGPGAgentBinaryCanBeHeldAndTerminated() throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("tb-gpg-agent-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let fakeAgent = tempDir.appendingPathComponent("gpg-agent")
+        try fm.copyItem(at: URL(fileURLWithPath: "/bin/sleep"), to: fakeAgent)
+
+        let child = Process()
+        child.executableURL = fakeAgent
+        child.arguments = ["15"]
+        try child.run()
+        let pid = child.processIdentifier
+        defer {
+            if child.isRunning {
+                _ = kill(pid, SIGKILL)
+            }
+        }
+
+        let interceptor = ProcessInterceptor()
+        XCTAssertEqual(
+            interceptor.holdProcess(pid: pid, processName: "gpg-agent", executablePath: fakeAgent.path),
+            .held
+        )
+        XCTAssertEqual(
+            interceptor.terminateProcess(pid: pid, processName: "gpg-agent", executablePath: fakeAgent.path),
+            .stopped
+        )
         child.waitUntilExit()
         XCTAssertFalse(child.isRunning)
     }

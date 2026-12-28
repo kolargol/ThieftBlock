@@ -37,7 +37,7 @@ public final class ProcessInterceptor: @unchecked Sendable {
         "networkserviceproxy", "identityservicesd", "apsd", "rapportd", "sharingd",
         "bird", "passd", "CommCenter", "airportd", "symptomsd",
         "imagent", "IMDPersistenceAgent", "IMTransferAgent", "suggestd", "sociallayerd", "Notes",
-        "messagesescrowd", "AppleIDSettings", "cfprefsd", "ssh-agent", "gpg-agent",
+        "messagesescrowd", "AppleIDSettings", "cfprefsd", "ssh-agent",
         "mdworker_shared", "mdworker", "mds", "mds_stores", "corespotlightd",
         "backupd", "backupd-helper", "syspolicyd"
     ]
@@ -54,10 +54,7 @@ public final class ProcessInterceptor: @unchecked Sendable {
         "/sbin/"
     ]
 
-    private static let trustedGPGAgentPaths: Set<String> = [
-        "/usr/local/MacGPG2/bin/gpg-agent",
-        "/opt/homebrew/bin/gpg-agent"
-    ]
+    private static let rootManagedGPGAgentPath = "/usr/local/MacGPG2/bin/gpg-agent"
 
     private static let loginShellPaths: Set<String> = {
         var paths: Set<String> = [
@@ -82,22 +79,27 @@ public final class ProcessInterceptor: @unchecked Sendable {
     public init() {}
 
     /// Verifies that `execPath` is BOTH a protected system daemon name AND resides on a genuine macOS system path
-    /// (never trusting a basename in writable locations like `/tmp/Finder`, `/Users/Shared/secd`, or `/System/Volumes/Data/...`).
+    /// (never trusting a basename in writable locations like `/tmp/Finder`, `/Users/Shared/secd`, `/opt/homebrew/bin/gpg-agent`,
+    /// or `/System/Volumes/Data/...`).
     public static func isProtectedSystemExecutable(_ execPath: String) -> Bool {
+        isProtectedSystemExecutable(execPath, rootOwnershipVerifier: PolicyEngine.isRootProtectedExecutablePath)
+    }
+
+    static func isProtectedSystemExecutable(
+        _ execPath: String,
+        rootOwnershipVerifier: (String) -> Bool
+    ) -> Bool {
         guard !execPath.isEmpty, !execPath.hasPrefix("/System/Volumes/Data/") else {
             return false
+        }
+        if execPath == rootManagedGPGAgentPath {
+            return rootOwnershipVerifier(execPath)
         }
         let name = ProcessInspector.fastLastPathComponent(execPath)
         guard protectedSystemNames.contains(name) else {
             return false
         }
-        if protectedSystemPathPrefixes.contains(where: { execPath.hasPrefix($0) }) {
-            return true
-        }
-        if name == "gpg-agent" && trustedGPGAgentPaths.contains(execPath) {
-            return true
-        }
-        return false
+        return protectedSystemPathPrefixes.contains(where: { execPath.hasPrefix($0) })
     }
 
     public func isSafeToSignal(
