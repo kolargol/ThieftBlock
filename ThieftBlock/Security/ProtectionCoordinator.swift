@@ -319,6 +319,14 @@ public final class ProtectionCoordinator: ObservableObject {
         return latest
     }
     @Published public private(set) var configurationError: String?
+    private(set) var hasUnsignedLegacySettings = false
+
+    var configurationWarning: String? {
+        if let configurationError { return configurationError }
+        guard hasUnsignedLegacySettings else { return nil }
+        return L10n.tr("Unsigned config.json ignored. Recreate trusted settings, then move the old file out of the ThieftBlock folder.",
+                       "Pominięto niepodpisany config.json. Odtwórz zaufane ustawienia i przenieś stary plik poza folder ThieftBlock.")
+    }
     @Published public private(set) var canaryStatus: String?
     @Published public private(set) var workspaceActionError: String?
     @Published public var approvedTransferDrives: [ApprovedTransferDrive] = [] {
@@ -589,7 +597,7 @@ public final class ProtectionCoordinator: ObservableObject {
             guard procInterceptor.isSafeToSignal(pid: pid, processName: processName, executablePath: executablePath) else {
                 return false
             }
-            guard !ProcessInterceptor.isInteractiveShellSession(
+            guard !ProcessInterceptor.isTrustedInteractiveShell(
                 pid: pid,
                 executablePath: executablePath,
                 arguments: arguments
@@ -648,11 +656,7 @@ public final class ProtectionCoordinator: ObservableObject {
                     && PolicyEngine.shellHistoryInteractiveShellNames.contains(processName)
                 let isCandidateCLI = (vault.ownerMatcher.allowedExecutableNames.contains(processName)
                     || vault.ownerMatcher.allowedAppleProcessNames.contains(processName))
-                    && (!isShellOnHistoryVault || ProcessInterceptor.isInteractiveShellSession(
-                        pid: pid,
-                        executablePath: executablePath,
-                        arguments: arguments
-                    ))
+                    && !isShellOnHistoryVault
                 if isCandidateCLI && PolicyEngine.isTrustedCLIInstallLocation(executablePath, processName: processName) {
                     // Freeze owner tools that are about to ship the credential file itself to a remote destination
                     if PolicyEngine.ownerToolTransferReason(
@@ -968,10 +972,13 @@ public final class ProtectionCoordinator: ObservableObject {
 
             var intervention: InterventionOutcome? = finalVerdict.isThreat ? .alertOnly : nil
             var holdEvidence: HoldEvidence?
-            let isTopLevelInteractiveShell = ProcessInterceptor.isInteractiveShellSession(actor)
+            let isTrustedShell = finalVerdict.isThreat && !actor.hasInjectionOrDebugAbuse
+                && actor.supplyChainManager == nil && ProcessInterceptor.isTrustedInteractiveShell(
+                    pid: actor.pid, executablePath: actor.executablePath, arguments: actor.arguments
+                )
             // Post-hoc APFS atime heuristics lack direct causal FD/argv proof, so alert without signaling a bystander PID
 
-            if !isKernelPreOpen && !isTopLevelInteractiveShell && !isHeuristicAtimeOnly && !destinationOnly {
+            if !isKernelPreOpen && !isTrustedShell && !isHeuristicAtimeOnly && !destinationOnly {
                 switch resolvedDecision.verdict {
                 case .held:
                     if procInterceptor.currentlyHeldPIDs().contains(actor.pid) {
@@ -1708,10 +1715,18 @@ public final class ProtectionCoordinator: ObservableObject {
         }
     }
 
-    public func addCustomVault(name: String, path: String, allowedExecutables: [String]) {
+    static func isSupportedCustomVaultPath(_ path: String) -> Bool {
+        guard !path.isEmpty, !path.utf8.contains(0) else { return false }
+        // Directory separators must not hide a trailing space in the final component.
+        var candidate = path[...]
+        while candidate.count > 1 && candidate.last == "/" { candidate.removeLast() }
+        return candidate == candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    @discardableResult
+    public func addCustomVault(name: String, path: String, allowedExecutables: [String]) -> Bool {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedName.isEmpty, !trimmedPath.isEmpty else { return }
+        guard !trimmedName.isEmpty, Self.isSupportedCustomVaultPath(path) else { return false }
 
         let custom = ProtectedVault(
             id: "custom.\(UUID().uuidString.prefix(8))",
@@ -1720,7 +1735,7 @@ public final class ProtectionCoordinator: ObservableObject {
             category: .custom,
             iconSymbol: "lock.doc.fill",
             accentHex: "#BF5AF2",
-            monitoredPaths: [trimmedPath],
+            monitoredPaths: [path],
             ownerMatcher: OwnerMatcher(
                 allowedExecutableNames: Set(allowedExecutables.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }),
                 requireValidCodeSignatureForApps: false
@@ -1730,6 +1745,7 @@ public final class ProtectionCoordinator: ObservableObject {
         vaults.append(custom)
         refreshCredentialAudit()
         monitor.updateVaults(vaults, homeDirectory: homeDirectory, onDetection: makeTransferAwareDetectionCallback())
+        return true
     }
 
     public func removeCustomVault(id: String) {
@@ -2899,20 +2915,12 @@ public final class ProtectionCoordinator: ObservableObject {
                       attributes[.ownerAccountID] as? UInt32 == getuid() else { throw CocoaError(.fileReadNoPermission) }
             }
             let (key, created) = try loadKey()
-            let legacy = storageDirectory.appendingPathComponent("config.json")
+            // A new key proves nothing about pre-existing settings. Leave the old file
+            // untouched for manual review and sign only the built-in defaults on first use.
+            hasUnsignedLegacySettings = fm.fileExists(atPath: storageDirectory.appendingPathComponent("config.json").path)
             if created {
-                let migrating = fm.fileExists(atPath: legacy.path)
-                if migrating {
-                    guard try fm.attributesOfItem(atPath: legacy.path)[.type] as? FileAttributeType == .typeRegular else {
-                        throw CocoaError(.fileReadNoPermission)
-                    }
-                    try applyConfiguration(Data(contentsOf: legacy))
-                }
                 configurationKey = key
                 persistConfiguration()
-                if configurationError == nil, migrating {
-                    try fm.removeItem(at: legacy)
-                }
             } else {
                 guard try fm.attributesOfItem(atPath: configFileURL.path)[.type] as? FileAttributeType == .typeRegular else {
                     throw CocoaError(.fileReadNoPermission)

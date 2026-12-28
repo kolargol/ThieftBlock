@@ -319,6 +319,13 @@ public struct VaultsView: View {
                         }
                     }
                 }
+                if !customPath.isEmpty && !ProtectionCoordinator.isSupportedCustomVaultPath(customPath) {
+                    Text(L10n.tr("Unsupported path. Remove leading or trailing whitespace or line breaks before adding this vault.",
+                                 "Nieobsługiwana ścieżka. Usuń białe znaki na początku lub końcu ścieżki przed dodaniem sejfu.",
+                                 lang: lang))
+                        .font(.callout)
+                        .foregroundStyle(TBTheme.critical)
+                }
             }
 
             VStack(alignment: .leading, spacing: 6) {
@@ -342,11 +349,12 @@ public struct VaultsView: View {
                 }
                 Button(L10n.tr("Add Protected Secret", "Dodaj chroniony sekret", lang: lang)) {
                     let owners = customOwners.components(separatedBy: ",")
-                    coordinator.addCustomVault(name: customName, path: customPath, allowedExecutables: owners)
-                    showingAddCustomSheet = false
+                    if coordinator.addCustomVault(name: customName, path: customPath, allowedExecutables: owners) {
+                        showingAddCustomSheet = false
+                    }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(customName.trimmingCharacters(in: .whitespaces).isEmpty || customPath.trimmingCharacters(in: .whitespaces).isEmpty)
+                .disabled(customName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !ProtectionCoordinator.isSupportedCustomVaultPath(customPath))
             }
         }
         .padding(22)

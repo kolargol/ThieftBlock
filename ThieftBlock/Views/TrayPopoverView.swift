@@ -73,7 +73,7 @@ public struct TrayPopoverView: View {
                 .accessibilityLabel(L10n.tr("Protection mode", "Tryb ochrony", lang: lang))
                 .accessibilityValue(coordinator.globalMode.localizedTitle(lang: lang))
             }
-            if let error = coordinator.configurationError {
+            if let error = coordinator.configurationWarning {
                 Label(error, systemImage: "exclamationmark.triangle.fill")
                     .font(.callout)
                     .foregroundStyle(TBTheme.critical)

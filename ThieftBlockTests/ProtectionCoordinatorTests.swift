@@ -26,6 +26,7 @@ final class ProtectionCoordinatorTests: XCTestCase {
         }
         let first = load()
         first.globalMode = .disabled
+        first.trustRules = [TrustRule(executablePath: "/bin/cat", processName: "cat", action: .allow)]
         XCTAssertNil(first.configurationError)
         XCTAssertEqual(load().globalMode, .disabled)
         let url = storage.appendingPathComponent("Config/config.json")
@@ -50,12 +51,23 @@ final class ProtectionCoordinatorTests: XCTestCase {
         var oldConfig = try XCTUnwrap(JSONSerialization.jsonObject(with: payload) as? [String: Any])
         oldConfig.removeValue(forKey: "activityLogRetention")
         oldConfig["maxAccessLogEvents"] = 2_000
-        try JSONSerialization.data(withJSONObject: oldConfig).write(to: legacy.appendingPathComponent("config.json"))
-        let migrated = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: legacy, autoStartMonitoring: false)
-        XCTAssertEqual(migrated.globalMode, .disabled)
-        XCTAssertEqual(migrated.activityLogRetention, .threeDays)
-        XCTAssertNil(migrated.configurationError)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: legacy.appendingPathComponent("Config/config.json").path))
+        let legacyFile = legacy.appendingPathComponent("config.json")
+        let bytes = try JSONSerialization.data(withJSONObject: oldConfig)
+        try bytes.write(to: legacyFile)
+        func loadLegacy() -> ProtectionCoordinator {
+            ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: legacy, autoStartMonitoring: false)
+        }
+        let fresh = loadLegacy()
+        XCTAssertEqual(fresh.globalMode, .armedHold)
+        XCTAssertTrue(fresh.trustRules.isEmpty)
+        XCTAssertNotNil(fresh.configurationWarning)
+        XCTAssertNil(fresh.configurationError)
+        XCTAssertEqual(try Data(contentsOf: legacyFile), bytes)
+        XCTAssertEqual(loadLegacy().globalMode, .armedHold)
+        fresh.globalMode = .strictStop
+        XCTAssertEqual(loadLegacy().globalMode, .strictStop)
+        try FileManager.default.removeItem(at: legacyFile)
+        XCTAssertNil(loadLegacy().configurationWarning)
     }
 
     func testKeychainApprovalMatchesOnlySameCallerInstanceAndExactLookup() throws {
@@ -320,6 +332,20 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertTrue(try XCTUnwrap(coordinator.canaryStatus).contains("5"))
         coordinator.runLiveProtectionSelfTest()
         XCTAssertNil(coordinator.canaryStatus, "The previous probe should no longer be pending")
+    }
+
+    func testCustomVaultRejectsPathsThatWouldChangeWhenTrimmed() throws {
+        let c = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: tempRoot.appendingPathComponent("settings"),
+                                      autoStartMonitoring: false)
+        let initialCount = c.vaults.count
+        let path = tempRoot.appendingPathComponent("private records").path
+        for candidate in [path + " ", path + "\n", path + "\t/", " " + path, path + "\0"] {
+            XCTAssertFalse(c.addCustomVault(name: "Secret", path: candidate, allowedExecutables: []))
+        }
+        XCTAssertEqual(c.vaults.count, initialCount)
+        XCTAssertTrue(c.addCustomVault(name: " Secret ", path: path, allowedExecutables: []))
+        XCTAssertEqual(c.vaults.last?.monitoredPaths, [path])
+        XCTAssertEqual(c.vaults.last?.name, "Secret")
     }
 
     func testCustomCredentialAuditShowsOnlyRootsButHardensRecursively() async throws {

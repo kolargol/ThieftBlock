@@ -106,7 +106,7 @@ public struct ControlCenterView: View {
             }
         } detail: {
             VStack(spacing: 0) {
-                if let error = coordinator.configurationError {
+                if let error = coordinator.configurationWarning {
                     Label(error, systemImage: "exclamationmark.shield.fill")
                         .foregroundStyle(TBTheme.critical)
                         .padding(8)

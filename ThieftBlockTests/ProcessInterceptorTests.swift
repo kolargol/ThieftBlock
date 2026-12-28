@@ -4,6 +4,17 @@ import XCTest
 @testable import ThieftBlock
 
 final class ProcessInterceptorTests: XCTestCase {
+    func testElectronNodeModeUsesAnyNonemptyValueOnlyForElectron() {
+        for value in ["1", "true", "0", "false", " ", "other"] {
+            let env = ["ELECTRON_RUN_AS_NODE=" + value]
+            XCTAssertEqual(ProcessInspector.detectSuspiciousEnvironmentFlags(in: env, isElectronExec: true),
+                           ["ELECTRON_RUN_AS_NODE"])
+            XCTAssertEqual(ProcessInspector.detectSuspiciousEnvironmentFlags(in: env, isElectronExec: false), [])
+        }
+        XCTAssertEqual(ProcessInspector.detectSuspiciousEnvironmentFlags(
+            in: ["ELECTRON_RUN_AS_NODE=", "OTHER_ELECTRON_RUN_AS_NODE=1"], isElectronExec: true), [])
+    }
+
     func testCriticalSystemProcessesAreNeverSignaled() {
         let interceptor = ProcessInterceptor()
         XCTAssertFalse(interceptor.isSafeToSignal(pid: 1, processName: "launchd"))
@@ -142,6 +153,42 @@ final class ProcessInterceptorTests: XCTestCase {
         XCTAssertFalse(child.isRunning)
     }
 
+    func testTerminalHostRequiresVerifiedDirectLauncher() {
+        let apple = CodeSignatureSummary(isSigned: true, isValid: true, isApplePlatformBinary: true,
+                                         bundleID: "com.apple.Terminal")
+        let terminal = ProcessInfoRecord(pid: 100, executablePath: "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal",
+                                         codeSignature: apple)
+        var login = ProcessInfoRecord(pid: 101, ppid: 100, executablePath: "/usr/bin/login", codeSignature: apple)
+        func trusted(_ parent: ProcessInfoRecord, above: ProcessInfoRecord? = nil) -> Bool {
+            ProcessInterceptor.isTrustedTerminalHost(parentPID: parent.pid) { pid in
+                pid == parent.pid ? parent : above
+            }
+        }
+        XCTAssertTrue(trusted(terminal))
+        XCTAssertTrue(trusted(login, above: terminal))
+        login.executablePath = "/tmp/login"
+        XCTAssertFalse(trusted(login, above: terminal))
+        var ssh = ProcessInfoRecord(pid: 102, uid: 0, executablePath: "/usr/libexec/sshd-session", codeSignature: apple)
+        XCTAssertTrue(trusted(ssh))
+        ssh.uid = 501
+        XCTAssertFalse(trusted(ssh))
+        var iterm = ProcessInfoRecord(pid: 103, executablePath: "/Applications/iTerm.app/Contents/MacOS/iTerm2",
+            codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, bundleID: "com.googlecode.iterm2", teamID: "H7V7XYVQ7D"))
+        XCTAssertTrue(trusted(iterm))
+        iterm.codeSignature.teamID = "OTHER"
+        XCTAssertFalse(trusted(iterm))
+        let editor = ProcessInfoRecord(pid: 104, executablePath: "/Applications/Visual Studio Code.app/Contents/MacOS/Code",
+            codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, bundleID: "com.microsoft.VSCode", teamID: "UBF8T346G9"))
+        var helper = ProcessInfoRecord(pid: 105, ppid: 104,
+            executablePath: "/Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper.app/Contents/MacOS/Code Helper",
+            codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, bundleID: "com.microsoft.VSCode.helper", teamID: "UBF8T346G9"))
+        XCTAssertTrue(trusted(helper, above: editor))
+        XCTAssertFalse(trusted(helper))
+        helper.suspiciousFlags = ["ELECTRON_RUN_AS_NODE"]
+        XCTAssertFalse(trusted(helper, above: editor))
+    }
+
+    @MainActor
     func testInteractiveShellRequiresLiveTTYAndRejectsPipedBashStdinHarvester() throws {
         // 1. `/bin/bash -s` and `/bin/bash` with piped stdin must NOT be classified as interactive shells (CWE-863)
         for args in [["-s"], []] {
@@ -225,5 +272,24 @@ final class ProcessInterceptorTests: XCTestCase {
             usleep(15_000)
         }
         XCTAssertTrue(becameInteractiveZsh, "Real PTY-attached -zsh session must be recognized as an interactive shell")
+        guard becameInteractiveZsh else { return }
+        let actor = try XCTUnwrap(ProcessInspector.shared.inspectProcess(pid: spawnedZshPID))
+        XCTAssertFalse(ProcessInterceptor.isTrustedInteractiveShell(
+            pid: actor.pid, executablePath: actor.executablePath, arguments: actor.arguments))
+        XCTAssertFalse(PolicyEngine.isInteractiveHistoryShellOwner(actor))
+
+        // Exercise the real enforcement path on this isolated child, without reading any credentials.
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let interceptor = ProcessInterceptor()
+        let coordinator = ProtectionCoordinator(homeDirectory: root.path, storageDirectory: root.appendingPathComponent("settings"),
+                                                interceptor: interceptor, autoStartMonitoring: false)
+        let history = root.appendingPathComponent(".zsh_history").path
+        XCTAssertTrue(coordinator.makePreExecFreezeCallback()(actor.pid, actor.executablePath, actor.processName,
+                                                             actor.arguments, [history]))
+        let detect = coordinator.makeDetectionCallback()
+        XCTAssertFalse(detect(actor, history, "reads", "VNode/libproc", false, nil, false))
+        XCTAssertTrue(interceptor.currentlyHeldPIDs().contains(actor.pid))
+        XCTAssertEqual(interceptor.resumeProcess(pid: actor.pid), .resumed)
     }
 }

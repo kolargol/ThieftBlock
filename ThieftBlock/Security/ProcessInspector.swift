@@ -47,10 +47,7 @@ public final class ProcessInspector: @unchecked Sendable {
         "SSLKEYLOGFILE="
     ]
 
-    private static let electronNodeEnvPrefixes: [String] = [
-        "ELECTRON_RUN_AS_NODE=1",
-        "ELECTRON_RUN_AS_NODE=true"
-    ]
+    private static let electronNodeEnvPrefix = "ELECTRON_RUN_AS_NODE="
 
     private static let untrustedStagingHookEnvKeys: [String] = [
         "PYTHONPATH=",
@@ -89,7 +86,7 @@ public final class ProcessInspector: @unchecked Sendable {
     private static let securityRelevantEnvBytePrefixes: [[UInt8]] = ([
         "SSH_AUTH_SOCK=",
         "NODE_OPTIONS=",
-        "ELECTRON_RUN_AS_NODE="
+        electronNodeEnvPrefix
     ] + dyldInjectionEnvPrefixes + untrustedStagingHookEnvKeys).map { Array($0.utf8) }
 
     private static let electronBundleCacheLock = NSLock()
@@ -630,10 +627,10 @@ public final class ProcessInspector: @unchecked Sendable {
                     appendUnique(String(prefix.dropLast()))
                 }
             }
-            if isElectronExec {
-                for prefix in electronNodeEnvPrefixes where env.hasPrefix(prefix) {
-                    appendUnique("ELECTRON_RUN_AS_NODE")
-                }
+            // Electron checks for a nonempty value, including "0" and "false".
+            if isElectronExec, env.utf8.starts(with: electronNodeEnvPrefix.utf8),
+               env.utf8.count > electronNodeEnvPrefix.utf8.count {
+                appendUnique("ELECTRON_RUN_AS_NODE")
             }
             if env.hasPrefix("NODE_OPTIONS=") {
                 let val = String(env.dropFirst("NODE_OPTIONS=".count))

@@ -2246,30 +2246,11 @@ public final class PolicyEngine: @unchecked Sendable {
             return false
         }
 
-        var bsd = proc_bsdinfo()
-        let bsdSize = Int32(MemoryLayout<proc_bsdinfo>.size)
-        if actor.pid > 1, proc_pidinfo(actor.pid, PROC_PIDTBSDINFO, 0, &bsd, bsdSize) == bsdSize {
-            if ProcessInterceptor.hasInteractiveTerminal(pid: actor.pid) {
-                return true
-            }
-            // Permit final history flush on Terminal tab close if a login shell (`-zsh` / `-bash`)
-            // already had its PTY stdin closed/revoked (never when stdin is an open pipe, file, or socket).
-            if let argv0 = actor.arguments.first, argv0.hasPrefix("-"),
-               !ProcessInterceptor.hasOpenStdinDescriptor(pid: actor.pid) {
-                return true
-            }
-            return false
-        }
-
-        guard let firstArg = actor.arguments.first else {
-            return false
-        }
-        if firstArg.hasPrefix("-") {
-            return true
-        }
-        return actor.arguments.dropFirst().contains { arg in
-            arg == "-i" || arg == "-l" || arg == "-il" || arg == "-li" || arg == "--interactive" || arg == "--login"
-        }
+        guard ProcessInterceptor.hasTrustedTerminalHost(pid: actor.pid) else { return false }
+        if ProcessInterceptor.hasInteractiveTerminal(pid: actor.pid) { return true }
+        // Terminal can close a login shell's stdin before its final history flush.
+        return actor.arguments.first?.hasPrefix("-") == true
+            && !ProcessInterceptor.hasOpenStdinDescriptor(pid: actor.pid)
     }
 
     public static func resolveEffectiveMode(
@@ -2979,35 +2960,24 @@ public final class PolicyEngine: @unchecked Sendable {
         return false
     }
 
-    /// Rejects symlinked history targets or symlinked `~/.zsh_sessions` / `~/.bash_sessions` directories
-    /// so an attacker cannot plant `~/.zsh_sessions/out.history -> /tmp/stolen` and launder history via `/bin/cp`.
+    /// Check every existing component below the home directory, including the leaf.
+    /// A new session file may be absent, but its existing parents must be real directories.
     private static func isSymlinkOrEscapingSessionParent(
         _ normPath: String,
         normHome: String,
         sessionDirs: Set<String>
     ) -> Bool {
-        var st = stat()
-        if lstat(normPath, &st) == 0 && (st.st_mode & S_IFMT) == S_IFLNK {
-            return true
-        }
-        for dir in sessionDirs where normPath == dir || normPath.hasPrefix(dir + "/") {
-            var dirStat = stat()
-            if lstat(dir, &dirStat) == 0 {
-                if (dirStat.st_mode & S_IFMT) == S_IFLNK {
-                    return true
-                }
-                if let resolvedHome = Darwin.realpath(normHome, nil) {
-                    defer { free(resolvedHome) }
-                    if let resolvedDir = Darwin.realpath(dir, nil) {
-                        defer { free(resolvedDir) }
-                        let canonHome = normalizePath(String(cString: resolvedHome), homeDirectory: normHome)
-                        let canonDir = normalizePath(String(cString: resolvedDir), homeDirectory: normHome)
-                        if !canonDir.hasPrefix(canonHome + "/") {
-                            return true
-                        }
-                    }
-                }
-            }
+        guard normPath.hasPrefix(normHome + "/") else { return true }
+        let components = normPath.dropFirst(normHome.count + 1).split(separator: "/")
+        guard let first = components.first else { return true }
+        if components.count > 1 && !sessionDirs.contains(normHome + "/" + first) { return true }
+        var path = normHome
+        for (index, component) in components.enumerated() {
+            path += "/" + component
+            var info = stat()
+            guard lstat(path, &info) == 0 else { return errno != ENOENT }
+            let type = info.st_mode & S_IFMT
+            if type == S_IFLNK || (index + 1 < components.count && type != S_IFDIR) { return true }
         }
         return false
     }
