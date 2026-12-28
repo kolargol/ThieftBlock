@@ -1247,6 +1247,72 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertFalse(interceptor.isProcessSuspended(pid: pid))
     }
 
+    func testConcurrentDetectionsCannotShareSingleRemainingUseAllowNextRunOnceGrant() async throws {
+        let sshDir = tempRoot.appendingPathComponent(".ssh", isDirectory: true)
+        try FileManager.default.createDirectory(at: sshDir, withIntermediateDirectories: true)
+        let sshKey = sshDir.appendingPathComponent("id_ed25519")
+        try Data("SECRET".utf8).write(to: sshKey)
+
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: tempRoot.path,
+            storageDirectory: tempRoot.appendingPathComponent("single-use-race", isDirectory: true),
+            autoStartMonitoring: false
+        )
+
+        // Create an exited-process event (`isProcessCurrentlyHeld == false`) and approve `.once` ("Allow Next Run Once", `remainingUses == 1`)
+        let baseActor = ProcessInfoRecord(
+            pid: 777_000,
+            executablePath: "/bin/cat",
+            processName: "cat",
+            arguments: ["cat", sshKey.path],
+            codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, isApplePlatformBinary: true, cdHash: "cat-cdhash")
+        )
+        let exitedEvent = AccessEvent(
+            actor: baseActor,
+            vaultID: "shell.ssh",
+            vaultName: "SSH Keys (.ssh)",
+            vaultCategory: .shellCredential,
+            touchedPath: sshKey.path,
+            verdict: .watched,
+            threatKind: .unauthorizedVaultAccess,
+            reason: "Initial exited probe",
+            isProcessCurrentlyHeld: false
+        )
+        coordinator.allowEvent(exitedEvent, duration: .once)
+        XCTAssertEqual(coordinator.trustRules.first?.remainingUses, 1)
+
+        let callback = coordinator.makeDetectionCallback()
+        let concurrency = 16
+        let startGate = DispatchSemaphore(value: 0)
+
+        let outcomes = await withTaskGroup(of: Bool.self, returning: [Bool].self) { group in
+            for offset in 1...concurrency {
+                var actor = baseActor
+                actor.pid = Int32(777_100 + offset)
+                let path = sshKey.path
+                group.addTask {
+                    startGate.wait()
+                    // Pass `isKernelPreOpen: true` so synthetic non-existent PIDs do not invoke `kill(SIGSTOP)`
+                    // while returning `true` iff finalVerdict == .allowed.
+                    return callback(actor, path, "opens", "EndpointSecurity", true, nil, false)
+                }
+            }
+            for _ in 0..<concurrency {
+                startGate.signal()
+            }
+            var results: [Bool] = []
+            for await allowed in group {
+                results.append(allowed)
+            }
+            return results
+        }
+
+        let allowedCount = outcomes.filter { $0 }.count
+        let deniedCount = outcomes.filter { !$0 }.count
+        XCTAssertEqual(allowedCount, 1, "A remainingUses=1 grant must authorize strictly ONE concurrent invocation")
+        XCTAssertEqual(deniedCount, concurrency - 1)
+    }
+
     func testEarlyHoldsRequireVerificationOutsideSealedSystemLocations() {
         let coordinator = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: tempRoot.appendingPathComponent("holds"),
                                                 autoStartMonitoring: false)

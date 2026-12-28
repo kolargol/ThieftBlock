@@ -34,9 +34,16 @@ private struct PolicySnapshot: Sendable {
     }
 }
 
+private enum RuleConsumptionResult {
+    case notFiniteRule
+    case consumed
+    case exhausted
+}
+
 private final class SynchronizedSnapshotBox: @unchecked Sendable {
     private let lock = NSLock()
     private var snapshot: PolicySnapshot
+    private var exhaustedRuleIDs: Set<UUID> = []
     private var verifiedOwnerLogCooldown: [String: Date] = [:]
     private var seenWorkspaceSessions: [String: Date] = [:]
     private var sessionSlots: [String] = []
@@ -76,7 +83,15 @@ private final class SynchronizedSnapshotBox: @unchecked Sendable {
             verifiedOwnerLogCooldown.removeAll()
             clearWorkspaceSessions()
         }
-        snapshot = newValue
+        var adjusted = newValue
+        if !exhaustedRuleIDs.isEmpty {
+            let incomingIDs = Set(newValue.rules.map(\.id))
+            exhaustedRuleIDs.formIntersection(incomingIDs)
+            if !exhaustedRuleIDs.isEmpty {
+                adjusted.rules.removeAll { exhaustedRuleIDs.contains($0.id) }
+            }
+        }
+        snapshot = adjusted
         lock.unlock()
     }
 
@@ -157,20 +172,30 @@ private final class SynchronizedSnapshotBox: @unchecked Sendable {
         return false
     }
 
-    @discardableResult
-    func consumeRuleUse(id: UUID) -> Bool {
+    func consumeFiniteRuleUse(id: UUID) -> RuleConsumptionResult {
         lock.lock()
         defer { lock.unlock() }
-        guard let idx = snapshot.rules.firstIndex(where: { $0.id == id }),
-              let remaining = snapshot.rules[idx].remainingUses else {
-            return false
+        if exhaustedRuleIDs.contains(id) {
+            return .exhausted
         }
-        if remaining <= 1 {
+        guard let idx = snapshot.rules.firstIndex(where: { $0.id == id }) else {
+            return .exhausted
+        }
+        guard let remaining = snapshot.rules[idx].remainingUses else {
+            return .notFiniteRule
+        }
+        guard remaining > 0 else {
             snapshot.rules.remove(at: idx)
+            exhaustedRuleIDs.insert(id)
+            return .exhausted
+        }
+        if remaining == 1 {
+            snapshot.rules.remove(at: idx)
+            exhaustedRuleIDs.insert(id)
         } else {
             snapshot.rules[idx].remainingUses = remaining - 1
         }
-        return true
+        return .consumed
     }
 }
 
@@ -717,44 +742,81 @@ public final class ProtectionCoordinator: ObservableObject {
         let box = self.snapshotBox
 
         return { [weak self] actor, touchedPath, operation, layer, isKernelPreOpen, payloadMatch, initialScan, writableTransferPaths in
-            let snap = box.read()
-            let decision: PolicyDecision?
-            if layer == "CLI Guard" {
-                decision = engine.evaluateCommandLineThreat(
-                    actor: actor,
-                    vaults: snap.vaults,
-                    rules: snap.rules,
-                    globalMode: snap.globalMode
-                )
-            } else if let match = payloadMatch {
-                decision = engine.evaluatePayloadMatch(
-                    actor: actor,
-                    match: match,
-                    vaults: snap.vaults,
-                    rules: snap.rules,
-                    globalMode: snap.globalMode,
-                    homeDirectory: snap.homeDirectory
-                )
-            } else {
-                decision = engine.evaluateFileAccess(
-                    actor: actor,
-                    touchedPath: touchedPath,
-                    operation: operation,
-                    vaults: snap.vaults,
-                    rules: snap.rules,
-                    globalMode: snap.globalMode,
-                    homeDirectory: snap.homeDirectory
-                )
-            }
-
-            guard let resolvedDecision = decision else {
-                return true
-            }
-
             let isHeuristicAtimeOnly = (layer == "APFS Atime Sentinel")
             let destinationOnly = layer == FileAccessMonitor.transferOnlyLayer
-            let matchedRuleID = isHeuristicAtimeOnly || destinationOnly ? nil : resolvedDecision.matchedRuleID
-            let consumedUse = matchedRuleID.map { box.consumeRuleUse(id: $0) } ?? false
+
+            var snap = box.read()
+            var candidateDecision: PolicyDecision?
+            var matchedRuleID: UUID?
+            var consumedUse = false
+            var rejectedExhaustedIDs = Set<UUID>()
+
+            for _ in 0..<8 {
+                var effectiveRules = snap.rules
+                if !rejectedExhaustedIDs.isEmpty {
+                    effectiveRules.removeAll { rejectedExhaustedIDs.contains($0.id) }
+                }
+
+                if layer == "CLI Guard" {
+                    candidateDecision = engine.evaluateCommandLineThreat(
+                        actor: actor,
+                        vaults: snap.vaults,
+                        rules: effectiveRules,
+                        globalMode: snap.globalMode
+                    )
+                } else if let match = payloadMatch {
+                    candidateDecision = engine.evaluatePayloadMatch(
+                        actor: actor,
+                        match: match,
+                        vaults: snap.vaults,
+                        rules: effectiveRules,
+                        globalMode: snap.globalMode,
+                        homeDirectory: snap.homeDirectory
+                    )
+                } else {
+                    candidateDecision = engine.evaluateFileAccess(
+                        actor: actor,
+                        touchedPath: touchedPath,
+                        operation: operation,
+                        vaults: snap.vaults,
+                        rules: effectiveRules,
+                        globalMode: snap.globalMode,
+                        homeDirectory: snap.homeDirectory
+                    )
+                }
+
+                guard let evaluated = candidateDecision else {
+                    return true
+                }
+
+                let ruleID = (isHeuristicAtimeOnly || destinationOnly) ? nil : evaluated.matchedRuleID
+                guard let id = ruleID,
+                      effectiveRules.first(where: { $0.id == id })?.remainingUses != nil else {
+                    matchedRuleID = ruleID
+                    break
+                }
+
+                switch box.consumeFiniteRuleUse(id: id) {
+                case .consumed:
+                    matchedRuleID = id
+                    consumedUse = true
+                    candidateDecision = evaluated
+                case .notFiniteRule:
+                    matchedRuleID = id
+                    candidateDecision = evaluated
+                case .exhausted:
+                    // Another concurrent detection consumed the final token first: re-evaluate without this exhausted rule (CWE-362).
+                    rejectedExhaustedIDs.insert(id)
+                    snap = box.read()
+                    candidateDecision = nil
+                    continue
+                }
+                break
+            }
+
+            guard let resolvedDecision = candidateDecision else {
+                return false
+            }
 
             // Evaluate removable media, network share, and cloud-sync folder transfer evidence.
             // Query CWD lazily only for candidate copy/archive/redirect commands so non-transfer execs pay 0 extra syscalls.
