@@ -150,6 +150,30 @@ public final class PolicyEngine: @unchecked Sendable {
         homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path,
         now: Date = Date()
     ) -> PolicyDecision? {
+        evaluateFileAccessInternal(
+            actor: actor,
+            touchedPath: touchedPath,
+            operation: operation,
+            vaults: vaults,
+            rules: rules,
+            globalMode: globalMode,
+            homeDirectory: homeDirectory,
+            now: now,
+            fromPayloadMatch: false
+        )
+    }
+
+    private func evaluateFileAccessInternal(
+        actor: ProcessInfoRecord,
+        touchedPath: String,
+        operation: String,
+        vaults: [ProtectedVault],
+        rules: [TrustRule],
+        globalMode: VaultProtectionMode,
+        homeDirectory: String,
+        now: Date,
+        fromPayloadMatch: Bool
+    ) -> PolicyDecision? {
         guard globalMode != .disabled else { return nil }
         guard let initialVault = matchingVault(forPath: touchedPath, in: vaults, homeDirectory: homeDirectory) else {
             return nil
@@ -267,6 +291,23 @@ public final class PolicyEngine: @unchecked Sendable {
         // 4. Verify Genuine Vault Owner Identity
         switch verifyOwner(actor: actor, vault: vault, touchedPath: touchedPath, homeDirectory: homeDirectory) {
         case .authorizedOwner(let note):
+            if !fromPayloadMatch,
+               let transferReason = Self.ownerToolTransferReason(
+                   processName: actor.processName,
+                   arguments: actor.arguments,
+                   matchedPath: touchedPath,
+                   homeDirectory: homeDirectory,
+                   isDirectFileOpen: true
+               ) {
+                return PolicyDecision(
+                    vault: vault,
+                    touchedPath: touchedPath,
+                    operation: "exfiltrates",
+                    verdict: Self.unauthorizedVerdict(for: effectiveMode),
+                    threatKind: .heuristicDataLeak,
+                    reason: "Active data-leak block: \(actor.displayChain) is an owner of \(vault.name) but \(transferReason)."
+                )
+            }
             return PolicyDecision(
                 vault: vault,
                 touchedPath: touchedPath,
@@ -362,7 +403,7 @@ public final class PolicyEngine: @unchecked Sendable {
         homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path,
         now: Date = Date()
     ) -> PolicyDecision? {
-        guard var decision = evaluateFileAccess(
+        guard var decision = evaluateFileAccessInternal(
             actor: actor,
             touchedPath: match.matchedPath,
             operation: match.isScriptBodyMatch ? "scripts" : "reads",
@@ -370,22 +411,24 @@ public final class PolicyEngine: @unchecked Sendable {
             rules: rules,
             globalMode: globalMode,
             homeDirectory: homeDirectory,
-            now: now
+            now: now,
+            fromPayloadMatch: true
         ) else {
             return nil
         }
 
-        // Built-in vault owners (scp, git, aws, gh, kubectl, ...) are trusted to USE their credentials, not to ship the
-        // credential files themselves to a remote destination. User-created trust rules (`.trustedRule`) are not overridden.
+        // Built-in vault owners (scp, sftp, git, aws, gh, kubectl, ...) are trusted to USE their credentials, not to ship
+        // the credential files themselves to a remote destination. User-created trust rules (`.trustedRule`) are not overridden.
         if decision.verdict == .allowed,
            decision.threatKind == .ownerAccess,
-           !match.isScriptBodyMatch,
+           (!match.isScriptBodyMatch || actor.processName.lowercased() == "sftp"),
            let transferReason = Self.ownerToolTransferReason(
                processName: actor.processName,
                arguments: actor.arguments,
                matchedPath: match.matchedPath,
                rawArgument: match.rawArgument,
-               homeDirectory: homeDirectory
+               homeDirectory: homeDirectory,
+               isDirectFileOpen: match.isScriptBodyMatch && actor.processName.lowercased() == "sftp"
            ) {
             let effectiveMode = Self.resolveEffectiveMode(globalMode: globalMode, vaultMode: decision.vault.mode)
             decision.verdict = Self.unauthorizedVerdict(for: effectiveMode)
@@ -424,14 +467,23 @@ public final class PolicyEngine: @unchecked Sendable {
         arguments: [String],
         matchedPath: String,
         rawArgument: String? = nil,
-        homeDirectory: String
+        homeDirectory: String,
+        isDirectFileOpen: Bool = false
     ) -> String? {
         let tool = processName.lowercased()
         let transferTools: Set<String> = ["scp", "sftp", "git", "aws", "gh", "kubectl", "gsutil", "gcloud", "az", "docker"]
-        guard transferTools.contains(tool), arguments.count > 1 else { return nil }
-
+        guard transferTools.contains(tool) else { return nil }
         let normHome = normalizePath(homeDirectory, homeDirectory: homeDirectory)
         let normMatched = normalizePath(matchedPath, homeDirectory: normHome)
+        let displayPath = (normMatched as NSString).abbreviatingWithTildeInPath
+
+        // OpenSSH `sftp` delegates SSH key/config authentication to a child `/usr/bin/ssh` process;
+        // if `sftp` itself opens a vault file descriptor (or reads a batch script referencing one), it is transferring it (CWE-863).
+        if tool == "sftp" && isDirectFileOpen && !ProcessInspector.isSSHAgentSocketPath(normMatched, homeDirectory: normHome) {
+            return "opened \(displayPath) directly as an SFTP transfer or batch operand"
+        }
+        guard arguments.count > 1 else { return nil }
+
         let tokens = Array(arguments.dropFirst())
 
         func refersToVault(_ rawToken: String) -> Bool {
@@ -503,8 +555,6 @@ public final class PolicyEngine: @unchecked Sendable {
             return result
         }
 
-        let displayPath = (normMatched as NSString).abbreviatingWithTildeInPath
-
         switch tool {
         case "scp":
             let ops = operands(skippingValuesOf: ["-c", "-D", "-F", "-i", "-J", "-l", "-o", "-P", "-S", "-X"])
@@ -515,10 +565,13 @@ public final class PolicyEngine: @unchecked Sendable {
             return "was invoked to copy \(displayPath) to remote destination '\(dest)'"
 
         case "sftp":
+            if isSFTPStdinBatchMode(arguments) {
+                return "was invoked in stdin batch mode (-b -) while targeting \(displayPath)"
+            }
             let ops = operands(skippingValuesOf: ["-B", "-b", "-c", "-D", "-F", "-i", "-J", "-l", "-o", "-P", "-R", "-S", "-s", "-X"])
             let batchFileIsVault: Bool = {
-                guard let bIdx = tokens.firstIndex(of: "-b"), bIdx + 1 < tokens.count else { return false }
-                return refersToVault(tokens[bIdx + 1])
+                guard let batchArg = extractSFTPBatchFileOperand(arguments) else { return false }
+                return refersToVault(batchArg)
             }()
             guard ops.contains(where: refersToVault) || batchFileIsVault else { return nil }
             return "was invoked with \(displayPath) as a transfer operand"
@@ -1186,6 +1239,16 @@ public final class PolicyEngine: @unchecked Sendable {
                 reason: "\(actor.displayChain) attempted unauthorized SSH agent/key operation (\(touchedTarget))."
             )
         case .authorizedOwner:
+            if lowerName == "sftp" && Self.isSFTPStdinBatchMode(args) {
+                return PolicyDecision(
+                    vault: sshVault,
+                    touchedPath: "sftp batch stdin (-b -)",
+                    operation: "exfiltrates",
+                    verdict: Self.unauthorizedVerdict(for: effectiveMode),
+                    threatKind: .heuristicDataLeak,
+                    reason: "\(actor.displayChain) invoked `sftp -b -` reading uninspected transfer commands from standard input."
+                )
+            }
             var details: [String] = []
             if resolvedSock != nil {
                 details.append(forwardsAgent ? "via SSH_AUTH_SOCK with agent forwarding (-A)" : "via SSH_AUTH_SOCK")
@@ -1613,6 +1676,48 @@ public final class PolicyEngine: @unchecked Sendable {
             }
         }
         return nil
+    }
+
+    /// Returns the `<batchfile>` argument passed to `sftp -b <batchfile>` (including attached `-b-` or clustered `-qb -`), if any.
+    public static func extractSFTPBatchFileOperand(_ arguments: [String]) -> String? {
+        let sftpValueOptions: Set<Character> = ["B", "b", "c", "D", "F", "i", "J", "l", "o", "P", "R", "S", "s", "X"]
+        var idx = 1
+        while idx < arguments.count {
+            let arg = arguments[idx]
+            if arg == "--" {
+                break
+            }
+            if !arg.hasPrefix("-") || arg == "-" {
+                idx += 1
+                continue
+            }
+            let chars = Array(arg.dropFirst())
+            var cIdx = 0
+            while cIdx < chars.count {
+                let ch = chars[cIdx]
+                if ch == "b" {
+                    let remainder = String(chars[(cIdx + 1)...])
+                    if !remainder.isEmpty {
+                        return remainder
+                    }
+                    return (idx + 1 < arguments.count) ? arguments[idx + 1] : nil
+                }
+                if sftpValueOptions.contains(ch) {
+                    if cIdx + 1 == chars.count {
+                        idx += 1
+                    }
+                    break
+                }
+                cIdx += 1
+            }
+            idx += 1
+        }
+        return nil
+    }
+
+    public static func isSFTPStdinBatchMode(_ arguments: [String]) -> Bool {
+        guard let batch = extractSFTPBatchFileOperand(arguments) else { return false }
+        return batch == "-" || batch == "/dev/stdin" || batch == "/dev/fd/0"
     }
 
     public static func isAppleSystemBinaryPath(_ execPath: String) -> Bool {

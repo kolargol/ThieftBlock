@@ -675,7 +675,8 @@ public final class ProtectionCoordinator: ObservableObject {
                 || joinedLower.contains("document get")
             )
             let isGitCredentialDump = (lowerName == "git" && joinedLower.contains("credential") && joinedLower.contains("fill"))
-            let heuristicHit = (isSecDump || isFakeDialog || isGPGSecretExport || is1PasswordDump || isGitCredentialDump)
+            let isSFTPStdinBatch = (lowerName == "sftp" && PolicyEngine.isSFTPStdinBatchMode(arguments))
+            let heuristicHit = (isSecDump || isFakeDialog || isGPGSecretExport || is1PasswordDump || isGitCredentialDump || isSFTPStdinBatch)
                 ? nil
                 : ExfiltrationHeuristicEngine.evaluateCommandHeuristics(
                     processName: processName,
@@ -683,9 +684,10 @@ public final class ProtectionCoordinator: ObservableObject {
                     displayChain: processName
                 )
 
-            if isSecDump || isFakeDialog || isGPGSecretExport || is1PasswordDump || isGitCredentialDump || heuristicHit != nil {
+            if isSecDump || isFakeDialog || isGPGSecretExport || is1PasswordDump || isGitCredentialDump || isSFTPStdinBatch || heuristicHit != nil {
                 let targetVaultID: String = {
                     if let h = heuristicHit { return h.preferredVaultID }
+                    if isSFTPStdinBatch { return "shell.ssh" }
                     if isGPGSecretExport { return "shell.gnupg" }
                     if is1PasswordDump { return "pm.1password" }
                     if isGitCredentialDump { return "shell.tokens" }

@@ -217,7 +217,7 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         UInt32(bitPattern: NOTE_FORK) | UInt32(bitPattern: NOTE_EXEC) | NOTE_EXIT
 
     private static let preFreezeCLICandidateNames: Set<String> = [
-        "security", "osascript", "gpg", "gpg2", "op", "git", "git-credential-osxkeychain",
+        "security", "osascript", "gpg", "gpg2", "op", "git", "git-credential-osxkeychain", "sftp",
         "lldb", "gdb", "gcore", "frida", "frida-trace", "dtrace", "vmmap", "heap",
         "mdfind", "find", "grep", "egrep", "fgrep", "rg", "tmutil", "mount_apfs",
         "nc", "ncat", "netcat", "socat", "curl",
