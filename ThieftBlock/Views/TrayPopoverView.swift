@@ -74,10 +74,15 @@ public struct TrayPopoverView: View {
                 .accessibilityValue(coordinator.globalMode.localizedTitle(lang: lang))
             }
             if let error = coordinator.configurationWarning {
-                Label(error, systemImage: "exclamationmark.triangle.fill")
-                    .font(.callout)
-                    .foregroundStyle(TBTheme.critical)
-                    .lineLimit(3)
+                HStack {
+                    Label(error, systemImage: "exclamationmark.triangle.fill")
+                        .font(.callout)
+                        .foregroundStyle(coordinator.configurationError == nil ? TBTheme.warning : TBTheme.critical)
+                        .lineLimit(3)
+                    if coordinator.configurationError == nil {
+                        Button(L10n.tr("Review…", "Sprawdź…", lang: lang)) { onOpenControlCenter(.settings) }
+                    }
+                }
             }
             if let event = selectedPending {
                 Divider()
@@ -163,6 +168,7 @@ public struct TrayPopoverView: View {
         }
         .padding(16)
         .frame(width: 380)
+        .onAppear { coordinator.refreshLegacySettingsWarning() }
     }
 
     private func open(_ event: AccessEvent) {
