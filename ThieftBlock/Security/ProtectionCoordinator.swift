@@ -550,7 +550,11 @@ public final class ProtectionCoordinator: ObservableObject {
             guard procInterceptor.isSafeToSignal(pid: pid, processName: processName, executablePath: executablePath) else {
                 return false
             }
-            guard !ProcessInterceptor.isInteractiveShellSession(executablePath: executablePath, arguments: arguments) else {
+            guard !ProcessInterceptor.isInteractiveShellSession(
+                pid: pid,
+                executablePath: executablePath,
+                arguments: arguments
+            ) else {
                 return false
             }
             // The writable Data volume is not part of the sealed system volume.

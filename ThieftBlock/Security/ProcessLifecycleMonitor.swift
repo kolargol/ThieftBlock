@@ -411,11 +411,12 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         // A shell child may still have its parent's image, or exec may be publishing argv.
         // Retry immediately before yielding. Only poll longer for a shell fork handoff.
         let needsShellForkHandoff = isForkEvent && (
-            ProcessInterceptor.isInteractiveShellSession(executablePath: fastExecPath, arguments: fastArgs)
+            ProcessInterceptor.isKnownLoginShellPath(fastExecPath)
             || (fastArgs.isEmpty && !Self.isGUIBundleOrSystemDaemonPath(fastExecPath))
         )
         if needsShellForkHandoff || (!isForkEvent && fastArgs.isEmpty) {
             let initialForkPath = fastExecPath
+            let initialForkArgs = fastArgs
             var transitionedToCommand = false
             let attempts = needsShellForkHandoff ? 32 : 2
             for attempt in 0..<attempts {
@@ -425,7 +426,10 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
                 }
                 var updatedName = ProcessInspector.fastLastPathComponent(updatedPath)
                 let updatedArgs = ProcessInspector.argumentsOnly(for: pid)
-                if !updatedArgs.isEmpty && !ProcessInterceptor.isInteractiveShellSession(executablePath: updatedPath, arguments: updatedArgs) {
+                let hasTransitioned = needsShellForkHandoff
+                    ? (!updatedArgs.isEmpty && (updatedPath != initialForkPath || updatedArgs != initialForkArgs))
+                    : !updatedArgs.isEmpty
+                if hasTransitioned {
                     // Guard against split-read race where execve() completed between executablePath() and argumentsAndEnvironment()
                     if updatedPath == initialForkPath,
                        let postArgsPath = ProcessInspector.executablePath(for: pid),

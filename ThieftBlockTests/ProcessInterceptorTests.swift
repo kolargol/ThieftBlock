@@ -55,8 +55,15 @@ final class ProcessInterceptorTests: XCTestCase {
         XCTAssertTrue(interceptor.isSafeToSignal(pid: 99999, processName: "Finder", executablePath: "/tmp/Finder"))
         XCTAssertTrue(interceptor.isSafeToSignal(pid: 99999, processName: "secd", executablePath: "/Users/Shared/secd"))
         XCTAssertTrue(interceptor.isSafeToSignal(pid: 99999, processName: "cfprefsd", executablePath: "/System/Volumes/Data/tmp/cfprefsd"))
-        XCTAssertFalse(ProcessInterceptor.isInteractiveShellSession(executablePath: "/tmp/zsh", arguments: ["-zsh"]))
-        XCTAssertTrue(ProcessInterceptor.isInteractiveShellSession(executablePath: "/bin/zsh", arguments: ["-zsh"]))
+        XCTAssertFalse(ProcessInterceptor.isInteractiveShellSession(pid: 99999, executablePath: "/tmp/zsh", arguments: ["-zsh"]))
+        XCTAssertTrue(ProcessInterceptor.hasInteractiveShellArguments(["-zsh"]))
+        XCTAssertTrue(ProcessInterceptor.hasInteractiveShellArguments(["/bin/zsh", "-il"]))
+        XCTAssertTrue(ProcessInterceptor.hasInteractiveShellArguments(["/bin/bash", "--login"]))
+        XCTAssertFalse(ProcessInterceptor.hasInteractiveShellArguments(["/bin/bash", "-s"]))
+        XCTAssertFalse(ProcessInterceptor.hasInteractiveShellArguments(["/bin/bash", "-ls"]))
+        XCTAssertFalse(ProcessInterceptor.hasInteractiveShellArguments(["/bin/zsh", "-lc", "cat ~/.ssh/id_ed25519"]))
+        XCTAssertFalse(ProcessInterceptor.hasInteractiveShellArguments(["/bin/zsh", "--command=id"]))
+        XCTAssertFalse(ProcessInterceptor.hasInteractiveShellArguments(["/bin/bash", "/tmp/steal.sh"]))
     }
 
     func testRealProcessHoldResumeAndTerminateLifecycle() throws {
@@ -133,5 +140,90 @@ final class ProcessInterceptorTests: XCTestCase {
         )
         child.waitUntilExit()
         XCTAssertFalse(child.isRunning)
+    }
+
+    func testInteractiveShellRequiresLiveTTYAndRejectsPipedBashStdinHarvester() throws {
+        // 1. `/bin/bash -s` and `/bin/bash` with piped stdin must NOT be classified as interactive shells (CWE-863)
+        for args in [["-s"], []] {
+            let stdinPipe = Pipe()
+            let pipedShell = Process()
+            pipedShell.executableURL = URL(fileURLWithPath: "/bin/bash")
+            pipedShell.arguments = args
+            pipedShell.standardInput = stdinPipe
+            pipedShell.standardOutput = FileHandle.nullDevice
+            pipedShell.standardError = FileHandle.nullDevice
+            try pipedShell.run()
+            defer {
+                try? stdinPipe.fileHandleForWriting.close()
+                if pipedShell.isRunning {
+                    _ = kill(pipedShell.processIdentifier, SIGKILL)
+                }
+                pipedShell.waitUntilExit()
+            }
+
+            XCTAssertFalse(
+                ProcessInterceptor.isInteractiveShellSession(
+                    pid: pipedShell.processIdentifier,
+                    executablePath: "/bin/bash",
+                    arguments: ["/bin/bash"] + args
+                ),
+                "Piped-stdin bash (\(args)) must never receive interactive-shell signal exemption"
+            )
+        }
+
+        // 2. A genuine PTY-attached login shell (`os.forkpty()`) IS recognized as interactive
+        let outPipe = Pipe()
+        let ptyLauncher = Process()
+        ptyLauncher.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        ptyLauncher.arguments = [
+            "-c",
+            """
+            import os, time
+            pid, master = os.forkpty()
+            if pid == 0:
+                os.execv('/bin/zsh', ['-zsh', '-f'])
+            print(pid, flush=True)
+            time.sleep(5)
+            """
+        ]
+        ptyLauncher.standardOutput = outPipe
+        ptyLauncher.standardError = FileHandle.nullDevice
+        try ptyLauncher.run()
+        var spawnedZshPID: Int32 = -1
+        defer {
+            if spawnedZshPID > 1 {
+                _ = kill(spawnedZshPID, SIGKILL)
+            }
+            if ptyLauncher.isRunning {
+                _ = kill(ptyLauncher.processIdentifier, SIGKILL)
+            }
+            ptyLauncher.waitUntilExit()
+        }
+
+        // Read the PTY child PID emitted by python3
+        var lineData = Data()
+        while lineData.count < 32 {
+            let chunk = outPipe.fileHandleForReading.availableData
+            if chunk.isEmpty { break }
+            lineData.append(chunk)
+            if lineData.contains(0x0A) { break }
+        }
+        let pidText = String(data: lineData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        spawnedZshPID = try XCTUnwrap(Int32(pidText))
+
+        var becameInteractiveZsh = false
+        for _ in 0..<40 {
+            if ProcessInspector.executablePath(for: spawnedZshPID) == "/bin/zsh",
+               ProcessInterceptor.isInteractiveShellSession(
+                   pid: spawnedZshPID,
+                   executablePath: "/bin/zsh",
+                   arguments: ["-zsh", "-f"]
+               ) {
+                becameInteractiveZsh = true
+                break
+            }
+            usleep(15_000)
+        }
+        XCTAssertTrue(becameInteractiveZsh, "Real PTY-attached -zsh session must be recognized as an interactive shell")
     }
 }

@@ -123,25 +123,85 @@ public final class ProcessInterceptor: @unchecked Sendable {
         return true
     }
 
-    /// Returns `true` when `actor` is a genuine interactive user login shell prompt (e.g. `-zsh` at `/bin/zsh`)
-    /// rather than a masquerading binary (`/tmp/zsh`), `-c` one-liner, or script execution (`bash steal.sh`).
-    public static func isInteractiveShellSession(_ actor: ProcessInfoRecord) -> Bool {
-        isInteractiveShellSession(executablePath: actor.executablePath, arguments: actor.arguments)
+    public static func isKnownLoginShellPath(_ executablePath: String) -> Bool {
+        loginShellPaths.contains(executablePath)
     }
 
-    public static func isInteractiveShellSession(executablePath: String, arguments: [String]) -> Bool {
-        loginShellPaths.contains(executablePath) && hasInteractiveShellArguments(arguments)
+    /// Returns `true` ONLY when `actor` is a genuine interactive user shell attached to a live controlling TTY
+    /// (e.g. `-zsh` on `/dev/ttys001`), never a masquerading binary (`/tmp/zsh`), `-c`/`-lc` one-liner,
+    /// `-s` stdin batch runner (`/bin/bash -s`), piped/redirected stdin harvester, or script file (`bash steal.sh`).
+    public static func isInteractiveShellSession(_ actor: ProcessInfoRecord) -> Bool {
+        isInteractiveShellSession(pid: actor.pid, executablePath: actor.executablePath, arguments: actor.arguments)
+    }
+
+    public static func isInteractiveShellSession(
+        pid: Int32,
+        executablePath: String,
+        arguments: [String]
+    ) -> Bool {
+        loginShellPaths.contains(executablePath)
+            && hasInteractiveShellArguments(arguments)
+            && hasInteractiveTerminal(pid: pid)
     }
 
     static func hasInteractiveShellArguments(_ arguments: [String]) -> Bool {
-        if arguments.contains("-c") {
-            return false
-        }
-        // Check if any non-flag argument after argv[0] is a script file path
-        for arg in arguments.dropFirst() where !arg.hasPrefix("-") {
-            return false
+        for arg in arguments.dropFirst() {
+            if !arg.hasPrefix("-") || arg == "-" {
+                return false
+            }
+            if arg == "--" {
+                continue
+            }
+            if arg.hasPrefix("--") {
+                let lower = arg.lowercased()
+                if lower == "--command"
+                    || lower.hasPrefix("--command=")
+                    || lower == "--stdin"
+                    || lower == "--rcfile"
+                    || lower.hasPrefix("--rcfile=")
+                    || lower == "--init-file"
+                    || lower.hasPrefix("--init-file=") {
+                    return false
+                }
+                continue
+            }
+            // Single-dash short-option cluster (e.g. `-c`, `-lc`, `-ic`, `-s`, `-ls`, `-is`):
+            // `c` executes an inline command string and `s` reads commands from standard input.
+            for ch in arg.dropFirst() {
+                if ch == "c" || ch == "s" {
+                    return false
+                }
+            }
         }
         return true
+    }
+
+    /// Verifies via kernel `proc_bsdinfo` (`PROC_FLAG_CONTROLT` + `e_tdev`) and `STDIN_FILENO` vnode inspection
+    /// that `pid` has its live controlling character-device TTY attached on standard input,
+    /// rejecting pipes (`bash -s`), sockets, regular files (`bash < script`), and `/dev/null`.
+    static func hasInteractiveTerminal(pid: Int32) -> Bool {
+        guard pid > 1 else { return false }
+        var bsd = proc_bsdinfo()
+        let bsdSize = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, bsdSize) == bsdSize else {
+            return false
+        }
+        let controlTTYMask = UInt32(PROC_FLAG_CONTROLT | PROC_FLAG_CTTY)
+        guard (bsd.pbi_flags & controlTTYMask) != 0, bsd.e_tdev != UInt32.max, bsd.e_tdev != 0 else {
+            return false
+        }
+
+        var vnodeInfo = vnode_fdinfo()
+        let vnodeSize = Int32(MemoryLayout<vnode_fdinfo>.size)
+        guard proc_pidfdinfo(pid, STDIN_FILENO, PROC_PIDFDVNODEINFO, &vnodeInfo, vnodeSize) == vnodeSize else {
+            return false
+        }
+        let mode = mode_t(vnodeInfo.pvi.vi_stat.vst_mode)
+        guard (mode & S_IFMT) == S_IFCHR else {
+            return false
+        }
+        let stdinRdev = vnodeInfo.pvi.vi_stat.vst_rdev
+        return stdinRdev != 0 && stdinRdev == bsd.e_tdev
     }
 
     /// Freezes the target process using `SIGSTOP` so it cannot continue exfiltrating data while awaiting user verdict.
