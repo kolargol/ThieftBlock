@@ -438,7 +438,12 @@ public final class ProcessInspector: @unchecked Sendable {
             actorArgs: args,
             ancestry: ancestry
         )
-        let sig = signatureInspector.inspect(executableOrBundlePath: execPath)
+        let sig = signatureInspector.inspectLiveProcess(
+            pid: pid,
+            startSec: bsd.pbi_start_tvsec,
+            startUsec: bsd.pbi_start_tvusec,
+            executablePath: execPath
+        )
 
         let startTimeUs = bsd.pbi_start_tvsec * 1_000_000 + bsd.pbi_start_tvusec
         return ProcessInfoRecord(

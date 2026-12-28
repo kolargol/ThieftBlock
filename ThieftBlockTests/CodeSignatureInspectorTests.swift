@@ -50,6 +50,7 @@ final class CodeSignatureInspectorTests: XCTestCase {
         let procInspector = ProcessInspector()
         let validRecord = try XCTUnwrap(procInspector.inspectProcess(auditToken: token))
         XCTAssertEqual(validRecord.pid, getpid())
+        XCTAssertTrue(validRecord.codeSignature.isValid)
 
         // Increment PID generation counter (`val.7`) -> must reject stale/recycled audit token
         token.val.7 &+= 1
@@ -138,5 +139,73 @@ final class CodeSignatureInspectorTests: XCTestCase {
         }.value
         XCTAssertFalse(afterTargetTamper.isValid, "Modifying a symlink target must invalidate cached signature of the symlink path")
         XCTAssertFalse(afterTargetTamper.isApplePlatformBinary)
+    }
+
+    func testLiveProcessInspectionRejectsAtomicPostExecRenameToAppleOrApprovedBinary() throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("tb-toctou-live-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        // Build an ad-hoc signed running binary at `execURL` by copying `/bin/sleep` and stripping/re-signing ad-hoc
+        let execURL = tempDir.appendingPathComponent("ssh")
+        try fm.copyItem(at: URL(fileURLWithPath: "/bin/sleep"), to: execURL)
+        let resign = Process()
+        resign.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        resign.arguments = ["--force", "--sign", "-", execURL.path]
+        try resign.run()
+        resign.waitUntilExit()
+        XCTAssertEqual(resign.terminationStatus, 0)
+
+        // Stage a genuine Apple-signed platform binary ready to be renamed onto `execURL` after exec
+        let appleReplacementURL = tempDir.appendingPathComponent("apple-sleep")
+        try fm.copyItem(at: URL(fileURLWithPath: "/bin/sleep"), to: appleReplacementURL)
+        let appleSig = CodeSignatureInspector().inspect(executableOrBundlePath: appleReplacementURL.path)
+        XCTAssertTrue(appleSig.isValid)
+        XCTAssertTrue(appleSig.isApplePlatformBinary)
+
+        let child = Process()
+        child.executableURL = execURL
+        child.arguments = ["5"]
+        try child.run()
+        defer {
+            if child.isRunning { child.terminate() }
+            child.waitUntilExit()
+        }
+
+        // Verify live inspection of the undisturbed ad-hoc process sees its real ad-hoc identity (not Apple platform)
+        let procInspector = ProcessInspector()
+        let beforeSwap = try XCTUnwrap(procInspector.inspectProcess(pid: child.processIdentifier))
+        XCTAssertTrue(beforeSwap.codeSignature.isAdHoc)
+        XCTAssertFalse(beforeSwap.codeSignature.isApplePlatformBinary)
+
+        // CWE-367 TOCTOU attack: atomically rename the genuine Apple-signed binary over `execURL` while `child` runs
+        XCTAssertEqual(Darwin.rename(appleReplacementURL.path, execURL.path), 0)
+
+        let afterSwap = try XCTUnwrap(procInspector.inspectProcess(pid: child.processIdentifier))
+        XCTAssertFalse(afterSwap.codeSignature.isApplePlatformBinary, "Post-exec atomic rename must never grant the replacement binary's Apple signature")
+        XCTAssertFalse(afterSwap.codeSignature.isValid, "Post-exec atomic rename must invalidate trust for the mismatched running guest")
+        XCTAssertNotEqual(afterSwap.codeSignature.cdHash, appleSig.cdHash)
+    }
+
+    func testLiveProcessInspectionPreservesGenuineAppleProcessIdentity() async throws {
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        child.arguments = ["3"]
+        try child.run()
+        defer {
+            if child.isRunning { child.terminate() }
+            child.waitUntilExit()
+        }
+
+        let pid = child.processIdentifier
+        let rawRecord = await Task.detached(priority: .userInitiated) {
+            ProcessInspector().inspectProcess(pid: pid)
+        }.value
+        let record = try XCTUnwrap(rawRecord)
+        XCTAssertTrue(record.codeSignature.isSigned)
+        XCTAssertTrue(record.codeSignature.isValid)
+        XCTAssertTrue(record.codeSignature.isApplePlatformBinary)
+        XCTAssertFalse(record.codeSignature.isAdHoc)
     }
 }
