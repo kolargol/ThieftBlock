@@ -499,6 +499,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
             if !kernelBlocking {
                 let candidates = ProcessInspector.openDescriptorCandidates(
                     for: pid,
+                    hintFDCount: stamp.openFDCount,
                     buffer: &descriptorBuffer,
                     vaultCPrefixes: cPrefixes,
                     transferDestCPrefixes: destCPrefixes

@@ -1069,6 +1069,76 @@ final class ProtectionCoordinatorTests: XCTestCase {
         try next.close()
     }
 
+    func testDescriptorScannerDetectsVaultFilePast512DummyDescriptors() throws {
+        let secretDir = tempRoot.appendingPathComponent("fd-overflow-vault", isDirectory: true)
+        try FileManager.default.createDirectory(at: secretDir, withIntermediateDirectories: true)
+        let secretFile = secretDir.appendingPathComponent("id_ed25519")
+        try Data("SECRET".utf8).write(to: secretFile)
+
+        let readyPipe = Pipe()
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        child.arguments = [
+            "-c",
+            """
+            import os, resource, sys, time
+            soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+            target_limit = 2048 if hard == resource.RLIM_INFINITY else min(2048, hard)
+            if soft < target_limit:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (target_limit, hard))
+            dummies = [os.open('/dev/null', os.O_RDONLY) for _ in range(620)]
+            secret_fd = os.open(sys.argv[1], os.O_RDONLY)
+            print(f"READY:{secret_fd}", flush=True)
+            time.sleep(10)
+            """,
+            secretFile.path
+        ]
+        child.standardOutput = readyPipe
+        child.standardError = FileHandle.nullDevice
+        try child.run()
+        defer {
+            if child.isRunning {
+                _ = kill(child.processIdentifier, SIGKILL)
+            }
+            child.waitUntilExit()
+        }
+
+        var output = Data()
+        while output.count < 64 {
+            let chunk = readyPipe.fileHandleForReading.availableData
+            if chunk.isEmpty { break }
+            output.append(chunk)
+            if output.contains(0x0A) { break }
+        }
+        let banner = String(data: output, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        XCTAssertTrue(banner.hasPrefix("READY:"), "Unexpected helper output: \(banner)")
+        let secretFDNumber = try XCTUnwrap(Int(banner.dropFirst("READY:".count)))
+        XCTAssertGreaterThan(secretFDNumber, 512)
+
+        let normPrefix = PolicyEngine.normalizePath(secretDir.path, homeDirectory: tempRoot.path)
+        let cPrefixes = ProcessInspector.buildWatchedCPrefixes(from: [normPrefix])
+        var buffer = ProcessInspector.DescriptorBuffer()
+
+        // Test both without hintFDCount (saturation auto-expand) and with hintFDCount (pre-sized overflow)
+        let withoutHint = ProcessInspector.openCandidateVaultPaths(
+            for: child.processIdentifier,
+            hintFDCount: 0,
+            buffer: &buffer,
+            cPrefixes: cPrefixes
+        ).map { PolicyEngine.normalizePath($0, homeDirectory: tempRoot.path) }
+        XCTAssertTrue(withoutHint.contains("\(normPrefix)/id_ed25519"))
+        XCTAssertEqual(buffer.fastPathCapacity, 512, "Reusable fast-path buffer must not permanently bloat after overflow scan")
+
+        let stamp = try XCTUnwrap(ProcessInspector.queryActivityStamp(for: child.processIdentifier))
+        let withHint = ProcessInspector.openCandidateVaultPaths(
+            for: child.processIdentifier,
+            hintFDCount: stamp.openFDCount,
+            buffer: &buffer,
+            cPrefixes: cPrefixes
+        ).map { PolicyEngine.normalizePath($0, homeDirectory: tempRoot.path) }
+        XCTAssertTrue(withHint.contains("\(normPrefix)/id_ed25519"))
+    }
+
     func testEarlyHoldsRequireVerificationOutsideSealedSystemLocations() {
         let coordinator = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: tempRoot.appendingPathComponent("holds"),
                                                 autoStartMonitoring: false)

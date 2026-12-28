@@ -705,9 +705,13 @@ public final class ProcessInspector: @unchecked Sendable {
         return result
     }
 
+    private static let maxInspectableDescriptors = 65_536
+
     struct DescriptorBuffer {
-        // Match the existing per-process inspection limit, regardless of the size of the FD table.
+        // Zero-allocation fast-path capacity for typical processes (< 512 open FDs);
+        // overflow tables dynamically allocate a bounded temporary slice without bloating idle memory.
         fileprivate var entries = [proc_fdinfo](repeating: proc_fdinfo(), count: 512)
+        var fastPathCapacity: Int { entries.count }
     }
 
     struct OpenDescriptorCandidates {
@@ -718,20 +722,22 @@ public final class ProcessInspector: @unchecked Sendable {
 
     public static func openCandidateVaultPaths(
         for pid: Int32,
-        hintFDCount _: UInt32 = 0,
+        hintFDCount: UInt32 = 0,
         cPrefixes: [[UInt8]]
     ) -> [String] {
         var buffer = DescriptorBuffer()
-        return openCandidateVaultPaths(for: pid, buffer: &buffer, cPrefixes: cPrefixes)
+        return openCandidateVaultPaths(for: pid, hintFDCount: hintFDCount, buffer: &buffer, cPrefixes: cPrefixes)
     }
 
     static func openCandidateVaultPaths(
         for pid: Int32,
+        hintFDCount: UInt32 = 0,
         buffer: inout DescriptorBuffer,
         cPrefixes: [[UInt8]]
     ) -> [String] {
         openDescriptorCandidates(
             for: pid,
+            hintFDCount: hintFDCount,
             buffer: &buffer,
             vaultCPrefixes: cPrefixes,
             transferDestCPrefixes: []
@@ -739,19 +745,57 @@ public final class ProcessInspector: @unchecked Sendable {
     }
 
     /// Single-pass `PROC_PIDLISTFDS` scanner: matches protected vault paths AND (when `transferDestCPrefixes` is non-empty)
-    /// writable (`FWRITE`) destination descriptors in C stack memory without extra `proc_pidinfo` calls or heap allocations.
+    /// writable (`FWRITE`) destination descriptors in C stack memory without extra heap allocations on <=512-FD processes,
+    /// while dynamically expanding when a process holds >=512 descriptors (preventing dummy-FD padding bypasses, CWE-693).
     static func openDescriptorCandidates(
         for pid: Int32,
+        hintFDCount: UInt32 = 0,
         buffer: inout DescriptorBuffer,
         vaultCPrefixes: [[UInt8]],
         transferDestCPrefixes: [[UInt8]]
     ) -> OpenDescriptorCandidates {
         guard !vaultCPrefixes.isEmpty else { return OpenDescriptorCandidates() }
-        let actualBytes = buffer.entries.withUnsafeMutableBytes { rawBuf in
-            proc_pidinfo(pid, PROC_PIDLISTFDS, 0, rawBuf.baseAddress, Int32(rawBuf.count))
+        let stride = MemoryLayout<proc_fdinfo>.size
+
+        var overflowEntries: [proc_fdinfo] = []
+        var actualCount = 0
+
+        if Int(hintFDCount) < buffer.entries.count {
+            let actualBytes = buffer.entries.withUnsafeMutableBytes { rawBuf in
+                proc_pidinfo(pid, PROC_PIDLISTFDS, 0, rawBuf.baseAddress, Int32(rawBuf.count))
+            }
+            guard actualBytes > 0 else { return OpenDescriptorCandidates() }
+            actualCount = Int(actualBytes) / stride
         }
-        guard actualBytes > 0 else { return OpenDescriptorCandidates() }
-        let actualCount = Int(actualBytes) / MemoryLayout<proc_fdinfo>.size
+
+        if Int(hintFDCount) >= buffer.entries.count || actualCount >= buffer.entries.count {
+            // Buffer saturated (or pbi_nfiles >= 512): query full descriptor table size and retry with headroom
+            var capacity = min(
+                maxInspectableDescriptors,
+                max(Int(hintFDCount) + 64, buffer.entries.count * 2)
+            )
+            let queriedBytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
+            if queriedBytes > 0 {
+                capacity = min(maxInspectableDescriptors, max(capacity, (Int(queriedBytes) / stride) + 64))
+            }
+
+            for _ in 0..<3 {
+                overflowEntries = [proc_fdinfo](repeating: proc_fdinfo(), count: capacity)
+                let bytes = overflowEntries.withUnsafeMutableBytes { rawBuf in
+                    proc_pidinfo(pid, PROC_PIDLISTFDS, 0, rawBuf.baseAddress, Int32(rawBuf.count))
+                }
+                guard bytes > 0 else { return OpenDescriptorCandidates() }
+                actualCount = Int(bytes) / stride
+                if actualCount < capacity || capacity >= maxInspectableDescriptors {
+                    break
+                }
+                capacity = min(maxInspectableDescriptors, capacity * 2)
+            }
+        }
+
+        guard actualCount > 0 else { return OpenDescriptorCandidates() }
+        let useOverflow = !overflowEntries.isEmpty
+        let limit = min(actualCount, useOverflow ? overflowEntries.count : buffer.entries.count)
 
         var result = OpenDescriptorCandidates()
         let vnodeInfoSize = Int32(MemoryLayout<vnode_fdinfowithpath>.size)
@@ -761,8 +805,8 @@ public final class ProcessInspector: @unchecked Sendable {
         let checkTransfers = !transferDestCPrefixes.isEmpty
         let kernelFWriteFlag = UInt32(FWRITE) // 0x0002 in <sys/fcntl.h>
 
-        for idx in 0..<min(actualCount, buffer.entries.count) {
-            let fd = buffer.entries[idx]
+        for idx in 0..<limit {
+            let fd = useOverflow ? overflowEntries[idx] : buffer.entries[idx]
             if fd.proc_fdtype == 1 {
                 // PROX_FDTYPE_VNODE == 1
                 var vnodeInfo = vnode_fdinfowithpath()
@@ -858,7 +902,7 @@ public final class ProcessInspector: @unchecked Sendable {
     public static func openFilePaths(for pid: Int32) -> [String] {
         let byteSize = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
         guard byteSize > 0 else { return [] }
-        let fdCount = Int(byteSize) / MemoryLayout<proc_fdinfo>.size
+        let fdCount = min(maxInspectableDescriptors, Int(byteSize) / MemoryLayout<proc_fdinfo>.size)
         guard fdCount > 0 else { return [] }
 
         var fds = [proc_fdinfo](repeating: proc_fdinfo(), count: fdCount)
@@ -869,7 +913,7 @@ public final class ProcessInspector: @unchecked Sendable {
         let actualCount = Int(actualBytes) / MemoryLayout<proc_fdinfo>.size
 
         var paths: [String] = []
-        for idx in 0..<min(actualCount, 256) {
+        for idx in 0..<min(actualCount, fds.count) {
             let fd = fds[idx]
             // PROX_FDTYPE_VNODE == 1
             guard fd.proc_fdtype == 1 else { continue }
