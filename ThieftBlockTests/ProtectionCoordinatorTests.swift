@@ -334,6 +334,20 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertNil(coordinator.canaryStatus, "The previous probe should no longer be pending")
     }
 
+    func testCustomVaultRejectsPathsThatWouldChangeWhenTrimmed() throws {
+        let c = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: tempRoot.appendingPathComponent("settings"),
+                                      autoStartMonitoring: false)
+        let initialCount = c.vaults.count
+        let path = tempRoot.appendingPathComponent("private records").path
+        for candidate in [path + " ", path + "\n", path + "\t/", " " + path, path + "\0"] {
+            XCTAssertFalse(c.addCustomVault(name: "Secret", path: candidate, allowedExecutables: []))
+        }
+        XCTAssertEqual(c.vaults.count, initialCount)
+        XCTAssertTrue(c.addCustomVault(name: " Secret ", path: path, allowedExecutables: []))
+        XCTAssertEqual(c.vaults.last?.monitoredPaths, [path])
+        XCTAssertEqual(c.vaults.last?.name, "Secret")
+    }
+
     func testCustomCredentialAuditShowsOnlyRootsButHardensRecursively() async throws {
         let fm = FileManager.default
         let root = tempRoot.appendingPathComponent("TestVault")

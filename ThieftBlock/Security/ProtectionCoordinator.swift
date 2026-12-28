@@ -1716,10 +1716,18 @@ public final class ProtectionCoordinator: ObservableObject {
         }
     }
 
-    public func addCustomVault(name: String, path: String, allowedExecutables: [String]) {
+    static func isSupportedCustomVaultPath(_ path: String) -> Bool {
+        guard !path.isEmpty, !path.utf8.contains(0) else { return false }
+        // Directory separators must not hide a trailing space in the final component.
+        var candidate = path[...]
+        while candidate.count > 1 && candidate.last == "/" { candidate.removeLast() }
+        return candidate == candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    @discardableResult
+    public func addCustomVault(name: String, path: String, allowedExecutables: [String]) -> Bool {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedName.isEmpty, !trimmedPath.isEmpty else { return }
+        guard !trimmedName.isEmpty, Self.isSupportedCustomVaultPath(path) else { return false }
 
         let custom = ProtectedVault(
             id: "custom.\(UUID().uuidString.prefix(8))",
@@ -1728,7 +1736,7 @@ public final class ProtectionCoordinator: ObservableObject {
             category: .custom,
             iconSymbol: "lock.doc.fill",
             accentHex: "#BF5AF2",
-            monitoredPaths: [trimmedPath],
+            monitoredPaths: [path],
             ownerMatcher: OwnerMatcher(
                 allowedExecutableNames: Set(allowedExecutables.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }),
                 requireValidCodeSignatureForApps: false
@@ -1738,6 +1746,7 @@ public final class ProtectionCoordinator: ObservableObject {
         vaults.append(custom)
         refreshCredentialAudit()
         monitor.updateVaults(vaults, homeDirectory: homeDirectory, onDetection: makeTransferAwareDetectionCallback())
+        return true
     }
 
     public func removeCustomVault(id: String) {
