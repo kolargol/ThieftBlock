@@ -1340,7 +1340,20 @@ public final class ProtectionCoordinator: ObservableObject {
             }
         }
 
-        let resumeOutcome = isResumingFrozenPID ? interceptor.resumeProcess(pid: event.actor.pid) : nil
+        let coveredSamePIDEvents = pendingHeldEvents.filter { pending in
+            guard pending.actor.pid == event.actor.pid else { return false }
+            if pending.id == event.id || pending.vaultID == event.vaultID {
+                return true
+            }
+            return pendingEventMatchesRule(pending, rule: rule, isWorkspaceRule: isWorkspaceEvent, now: now)
+        }
+        let coveredSamePIDVaultIDs = Set(coveredSamePIDEvents.map(\.vaultID)).union([event.vaultID])
+        let hasRemainingHoldsOnSamePID = pendingHeldEvents.contains {
+            $0.actor.pid == event.actor.pid && !coveredSamePIDVaultIDs.contains($0.vaultID)
+        }
+
+        let shouldResumeFrozenPIDNow = isResumingFrozenPID && !hasRemainingHoldsOnSamePID
+        let resumeOutcome = shouldResumeFrozenPIDNow ? interceptor.resumeProcess(pid: event.actor.pid) : nil
 
         // Automatically reap ephemeral PID-pinned resume tokens once the resumed short-lived CLI process exits
         if let resumedPID = pinnedPID {
@@ -1354,8 +1367,8 @@ public final class ProtectionCoordinator: ObservableObject {
             }
         }
 
-        // If this PID was our benign self-test probe, terminate it cleanly shortly after resuming
-        if let testProc = selfTestProcesses.removeValue(forKey: event.actor.pid) {
+        // If this PID was our benign self-test probe and has no other pending holds, terminate it cleanly after resuming
+        if shouldResumeFrozenPIDNow, let testProc = selfTestProcesses.removeValue(forKey: event.actor.pid) {
             Task {
                 try? await Task.sleep(nanoseconds: 250_000_000)
                 if testProc.isRunning { testProc.terminate() }
@@ -1369,48 +1382,96 @@ public final class ProtectionCoordinator: ObservableObject {
         updateEventState(
             eventID: event.id,
             pid: event.actor.pid,
+            vaultID: event.vaultID,
+            resolveAllVaultsForPID: false,
             newVerdict: .allowed,
             note: resolutionMessage,
             outcome: resumeOutcome
         )
+        for extra in coveredSamePIDEvents where extra.id != event.id {
+            monitor.recordAllowedPathAccess(extra.touchedPath)
+            updateEventState(
+                eventID: extra.id,
+                pid: extra.actor.pid,
+                vaultID: extra.vaultID,
+                resolveAllVaultsForPID: false,
+                newVerdict: .allowed,
+                note: resolutionMessage,
+                outcome: resumeOutcome
+            )
+        }
 
         // When creating a timed or permanent trust rule, immediately resume and resolve any other already-queued
-        // held processes matching this rule so the user is never re-prompted for already-queued sibling PIDs.
+        // held processes matching this rule so the user is never re-prompted for already-queued sibling PIDs,
+        // without releasing any PID that still has an unrelated pending vault hold.
         if duration != .once {
             let matchingQueued = pendingHeldEvents.filter { pending in
-                if pending.vaultCategory == .agentWorkspace {
-                    guard isWorkspaceEvent else { return false }
-                    return PolicyEngine().evaluateFileAccess(
-                        actor: pending.actor, touchedPath: pending.touchedPath, vaults: vaults,
-                        rules: trustRules, homeDirectory: homeDirectory, now: now
-                    )?.matchedRuleID == rule.id
-                }
-                return rule.matches(
-                    actor: pending.actor,
-                    targetVaultID: pending.vaultID,
-                    touchedPath: pending.touchedPath,
-                    homeDirectory: homeDirectory,
-                    now: now
-                )
+                pendingEventMatchesRule(pending, rule: rule, isWorkspaceRule: isWorkspaceEvent, now: now)
             }
+            let matchingQueuedIDs = Set(matchingQueued.map(\.id))
+            var resumedSiblingPIDs = Set<Int32>()
+
             for pending in matchingQueued {
                 monitor.recordAllowedPathAccess(pending.touchedPath)
-                let siblingOutcome = interceptor.resumeProcess(pid: pending.actor.pid)
-                if let testProc = selfTestProcesses.removeValue(forKey: pending.actor.pid) {
-                    Task {
-                        try? await Task.sleep(nanoseconds: 250_000_000)
-                        if testProc.isRunning { testProc.terminate() }
+                let otherUnmatchedHoldsRemain = pendingHeldEvents.contains {
+                    $0.actor.pid == pending.actor.pid
+                        && $0.vaultID != pending.vaultID
+                        && !matchingQueuedIDs.contains($0.id)
+                }
+                let siblingOutcome: InterceptOutcome?
+                if !otherUnmatchedHoldsRemain && resumedSiblingPIDs.insert(pending.actor.pid).inserted {
+                    siblingOutcome = interceptor.resumeProcess(pid: pending.actor.pid)
+                    if let testProc = selfTestProcesses.removeValue(forKey: pending.actor.pid) {
+                        Task {
+                            try? await Task.sleep(nanoseconds: 250_000_000)
+                            if testProc.isRunning { testProc.terminate() }
+                        }
                     }
+                } else {
+                    siblingOutcome = nil
                 }
                 updateEventState(
                     eventID: pending.id,
                     pid: pending.actor.pid,
+                    vaultID: pending.vaultID,
+                    resolveAllVaultsForPID: false,
                     newVerdict: .allowed,
                     note: resolutionMessage,
                     outcome: siblingOutcome
                 )
             }
         }
+
+        if let nextPendingOnSamePID = pendingHeldEvents.first(where: { $0.actor.pid == event.actor.pid }) {
+            onCriticalAlert?(nextPendingOnSamePID)
+        }
+    }
+
+    private func pendingEventMatchesRule(
+        _ pending: AccessEvent,
+        rule: TrustRule,
+        isWorkspaceRule: Bool,
+        now: Date
+    ) -> Bool {
+        if pending.vaultCategory == .agentWorkspace {
+            guard isWorkspaceRule else { return false }
+            return policyEngine.evaluateFileAccess(
+                actor: pending.actor,
+                touchedPath: pending.touchedPath,
+                vaults: vaults,
+                rules: trustRules,
+                homeDirectory: homeDirectory,
+                now: now
+            )?.matchedRuleID == rule.id
+        }
+        guard !isWorkspaceRule else { return false }
+        return rule.matches(
+            actor: pending.actor,
+            targetVaultID: pending.vaultID,
+            touchedPath: pending.touchedPath,
+            homeDirectory: homeDirectory,
+            now: now
+        )
     }
 
     public func denyAndKillEvent(
@@ -1481,23 +1542,33 @@ public final class ProtectionCoordinator: ObservableObject {
     private func updateEventState(
         eventID: UUID,
         pid: Int32,
+        vaultID: String? = nil,
+        resolveAllVaultsForPID: Bool = true,
         newVerdict: AccessVerdict,
         note: String,
         outcome: InterceptOutcome?
     ) {
+        let matchesTarget: (AccessEvent) -> Bool = { entry in
+            if entry.id == eventID { return true }
+            guard entry.actor.pid == pid else { return false }
+            if resolveAllVaultsForPID { return true }
+            if let vaultID { return entry.vaultID == vaultID }
+            return false
+        }
+
         if case .permissionDenied(let code) = outcome, interceptor.currentlyHeldPIDs().contains(pid) {
-            for idx in accessLog.indices where accessLog[idx].actor.pid == pid && accessLog[idx].isProcessCurrentlyHeld {
+            for idx in accessLog.indices where matchesTarget(accessLog[idx]) && accessLog[idx].isProcessCurrentlyHeld {
                 accessLog[idx].intervention = .failed
                 accessLog[idx].resolutionNote = L10n.tr("Signal failed (\(code)); hold still pending.",
                                                        "Błąd sygnału (\(code)); sprawa nadal oczekuje na decyzję.")
             }
-            for idx in pendingHeldEvents.indices where pendingHeldEvents[idx].actor.pid == pid {
+            for idx in pendingHeldEvents.indices where matchesTarget(pendingHeldEvents[idx]) {
                 pendingHeldEvents[idx].intervention = .failed
             }
             return
         }
-        pendingHeldEvents.removeAll { $0.id == eventID || $0.actor.pid == pid }
-        for idx in accessLog.indices where accessLog[idx].id == eventID || (accessLog[idx].actor.pid == pid && accessLog[idx].isProcessCurrentlyHeld) {
+        pendingHeldEvents.removeAll { matchesTarget($0) }
+        for idx in accessLog.indices where accessLog[idx].id == eventID || (matchesTarget(accessLog[idx]) && accessLog[idx].isProcessCurrentlyHeld) {
             accessLog[idx].verdict = newVerdict
             accessLog[idx].isProcessCurrentlyHeld = false
             accessLog[idx].resolutionNote = note

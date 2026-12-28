@@ -1139,6 +1139,114 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertTrue(withHint.contains("\(normPrefix)/id_ed25519"))
     }
 
+    func testApprovingWorkspaceHoldDoesNotReleaseConcurrentCredentialHoldOnSamePID() throws {
+        let fm = FileManager.default
+        let wsDir = tempRoot.appendingPathComponent("Projects/agent-repo", isDirectory: true)
+        try fm.createDirectory(at: wsDir, withIntermediateDirectories: true)
+        let wsFile = wsDir.appendingPathComponent("main.swift")
+        try Data("print(1)\n".utf8).write(to: wsFile)
+
+        let sshDir = tempRoot.appendingPathComponent(".ssh", isDirectory: true)
+        try fm.createDirectory(at: sshDir, withIntermediateDirectories: true)
+        let sshKey = sshDir.appendingPathComponent("id_ed25519")
+        try Data("SECRET".utf8).write(to: sshKey)
+
+        let interceptor = ProcessInterceptor()
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: tempRoot.path,
+            storageDirectory: tempRoot.appendingPathComponent("multi-vault-hold", isDirectory: true),
+            interceptor: interceptor,
+            autoStartMonitoring: false
+        )
+        let workspace = try XCTUnwrap(
+            coordinator.addAgentWorkspace(name: "AgentRepo", path: wsDir.path, mode: .armedHold)
+        )
+
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        child.arguments = ["20"]
+        try child.run()
+        let pid = child.processIdentifier
+        defer {
+            if child.isRunning {
+                _ = kill(pid, SIGKILL)
+            }
+            child.waitUntilExit()
+        }
+
+        XCTAssertEqual(interceptor.holdProcess(pid: pid, processName: "sleep", executablePath: "/bin/sleep"), .held)
+        usleep(35_000)
+        XCTAssertTrue(interceptor.isProcessSuspended(pid: pid))
+
+        let actor = ProcessInfoRecord(
+            pid: pid,
+            ppid: 88_100,
+            executablePath: "/bin/sleep",
+            processName: "sleep",
+            arguments: ["sleep", "20"],
+            ancestry: [
+                AncestorProcess(
+                    pid: 88_100,
+                    name: "node",
+                    executablePath: "/opt/homebrew/bin/node",
+                    scriptPath: "/opt/homebrew/lib/node_modules/@anthropic-ai/claude-code/cli.js",
+                    startTimeMicroseconds: 881_000
+                )
+            ],
+            codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, isApplePlatformBinary: true, cdHash: "cdhash-sleep"),
+            startTimeMicroseconds: 882_000
+        )
+
+        let wsEvent = AccessEvent(
+            actor: actor,
+            vaultID: workspace.id,
+            vaultName: workspace.name,
+            vaultCategory: .agentWorkspace,
+            touchedPath: wsFile.path,
+            verdict: .held,
+            threatKind: .unauthorizedVaultAccess,
+            reason: "Workspace hold",
+            isProcessCurrentlyHeld: true,
+            intervention: .suspended
+        )
+        let sshEvent = AccessEvent(
+            actor: actor,
+            vaultID: "shell.ssh",
+            vaultName: "SSH Keys (.ssh)",
+            vaultCategory: .shellCredential,
+            touchedPath: sshKey.path,
+            verdict: .held,
+            threatKind: .unauthorizedVaultAccess,
+            reason: "SSH hold",
+            isProcessCurrentlyHeld: true,
+            intervention: .suspended
+        )
+
+        coordinator.ingestDetectedEvent(wsEvent)
+        coordinator.ingestDetectedEvent(sshEvent)
+        XCTAssertEqual(coordinator.pendingHeldEvents.count, 2)
+
+        // Approving ONLY the workspace hold must NOT resume the PID or clear the unrelated ~/.ssh hold (CWE-863)
+        coordinator.allowEvent(wsEvent, duration: .fifteenMinutes)
+        XCTAssertEqual(coordinator.pendingHeldEvents.map(\.id), [sshEvent.id])
+        XCTAssertTrue(interceptor.currentlyHeldPIDs().contains(pid))
+        XCTAssertTrue(interceptor.isProcessSuspended(pid: pid), "PID must stay suspended until its ~/.ssh hold is also resolved")
+
+        let loggedWS = try XCTUnwrap(coordinator.accessLog.first { $0.id == wsEvent.id })
+        let loggedSSH = try XCTUnwrap(coordinator.accessLog.first { $0.id == sshEvent.id })
+        XCTAssertEqual(loggedWS.verdict, .allowed)
+        XCTAssertFalse(loggedWS.isProcessCurrentlyHeld)
+        XCTAssertEqual(loggedSSH.verdict, .held)
+        XCTAssertTrue(loggedSSH.isProcessCurrentlyHeld)
+
+        // Once the remaining ~/.ssh hold is approved, the process is resumed and all pending holds clear
+        coordinator.allowEvent(sshEvent, duration: .once)
+        XCTAssertTrue(coordinator.pendingHeldEvents.isEmpty)
+        XCTAssertFalse(interceptor.currentlyHeldPIDs().contains(pid))
+        usleep(35_000)
+        XCTAssertFalse(interceptor.isProcessSuspended(pid: pid))
+    }
+
     func testEarlyHoldsRequireVerificationOutsideSealedSystemLocations() {
         let coordinator = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: tempRoot.appendingPathComponent("holds"),
                                                 autoStartMonitoring: false)
