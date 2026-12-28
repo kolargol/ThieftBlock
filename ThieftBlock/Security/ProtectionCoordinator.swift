@@ -276,6 +276,8 @@ public final class ProtectionCoordinator: ObservableObject {
     }
     @Published private(set) var activityHistoryError: String?
     @Published public private(set) var pendingHeldEvents: [AccessEvent] = []
+    // Keep partial one-time decisions out of the active policy until the final hold clears.
+    private var deferredResumeRules: [Int32: [TrustRule]] = [:]
     @Published public private(set) var identityReports: [AppIdentityReport] = [] {
         didSet { hijackedAppsCount = identityReports.lazy.filter { $0.health == .tamperedOrHijacked }.count }
     }
@@ -546,6 +548,7 @@ public final class ProtectionCoordinator: ObservableObject {
         monitor.stop()
         let outcomes = interceptor.resumeAllHeldProcesses()
         let unresolved = interceptor.currentlyHeldPIDs()
+        deferredResumeRules = deferredResumeRules.filter { unresolved.contains($0.key) }
         pendingHeldEvents.removeAll { !unresolved.contains($0.actor.pid) }
         for idx in pendingHeldEvents.indices {
             pendingHeldEvents[idx].intervention = .failed
@@ -1334,13 +1337,22 @@ public final class ProtectionCoordinator: ObservableObject {
             }
         }
 
+        // Validate before replacing existing grants or suppressing notifications. A next-run
+        // approval crosses process boundaries too, even though it has only one use.
+        let requiresPin = isWorkspaceEvent || !event.actor.hasBoundApprovalIdentity
+        let codeIdentityPin = requiresPin ? event.actor.approvalHash : nil
+        guard !requiresPin || codeIdentityPin != nil || (duration == .once && event.isProcessCurrentlyHeld) else {
+            NSLog("Rejected approval without a code identity for PID %d", event.actor.pid)
+            return
+        }
+
         // Suppress duplicate APFS atime notification when the resumed process finishes reading the file
         monitor.recordAllowedPathAccess(event.touchedPath)
 
         let pinnedPID: Int32? = (duration == .once && isResumingFrozenPID) ? event.actor.pid : nil
         let remainingUses: Int? = (duration == .once && !isResumingFrozenPID) ? 1 : nil
         let expiresAt: Date? = (duration == .once)
-            ? now.addingTimeInterval(isResumingFrozenPID ? 15 : 30)
+            ? (isResumingFrozenPID ? nil : now.addingTimeInterval(30))
             : duration.expirationDate(from: now)
 
         let targetVaultScope: String? = (applyToAllVaults && !isWorkspaceEvent) ? nil : event.vaultID
@@ -1365,19 +1377,6 @@ public final class ProtectionCoordinator: ObservableObject {
             }
         }
 
-        // Unsigned, ad-hoc, or user-writable binaries without a bound vendor Team ID cannot rely on signer identity alone,
-        // so pin the approval to their exact code identity (`cdHash`).
-        let actorSig = event.actor.codeSignature
-        let hasBoundVendorOrSystemIdentity = actorSig.isApplePlatformBinary
-            || (actorSig.hasVerifiedDeveloperTeam && (
-                !PolicyEngine.isTrustedCLIInstallLocation(event.actor.executablePath, processName: event.actor.processName)
-                || PolicyEngine.isRootProtectedExecutablePath(event.actor.executablePath)
-                || PolicyEngine.matchesVerifiedCLIVendorTeam(processName: event.actor.processName, teamID: actorSig.teamID)
-            ))
-        let codeIdentityPin: String? = (isWorkspaceEvent || !hasBoundVendorOrSystemIdentity)
-            ? actorSig.cdHash
-            : nil
-
         var rule = TrustRule(
             executablePath: event.actor.executablePath,
             processName: event.actor.processName,
@@ -1398,7 +1397,12 @@ public final class ProtectionCoordinator: ObservableObject {
             workspaceScope: resolvedWorkspaceScope
         )
         rule.keychainLookup = lookup
-        trustRules.insert(rule, at: 0)
+        if let pinnedPID {
+            deferredResumeRules[pinnedPID]?.removeAll { $0.vaultID == rule.vaultID }
+            deferredResumeRules[pinnedPID, default: []].append(rule)
+        } else {
+            trustRules.insert(rule, at: 0)
+        }
         if duration == .session {
             if let lookup {
                 watchSessionExit(ruleID: rule.id, caller: lookup.caller)
@@ -1420,19 +1424,7 @@ public final class ProtectionCoordinator: ObservableObject {
         }
 
         let shouldResumeFrozenPIDNow = isResumingFrozenPID && !hasRemainingHoldsOnSamePID
-        let resumeOutcome = shouldResumeFrozenPIDNow ? interceptor.resumeProcess(pid: event.actor.pid) : nil
-
-        // Automatically reap ephemeral PID-pinned resume tokens once the resumed short-lived CLI process exits
-        if let resumedPID = pinnedPID {
-            let ephemeralRuleID = rule.id
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 1_500_000_000)
-                guard let self else { return }
-                if kill(resumedPID, 0) != 0 && errno == ESRCH {
-                    self.trustRules.removeAll { $0.id == ephemeralRuleID }
-                }
-            }
-        }
+        let resumeOutcome = shouldResumeFrozenPIDNow ? resumeApprovedProcess(pid: event.actor.pid) : nil
 
         // If this PID was our benign self-test probe and has no other pending holds, terminate it cleanly after resuming
         if shouldResumeFrozenPIDNow, let testProc = selfTestProcesses.removeValue(forKey: event.actor.pid) {
@@ -1442,9 +1434,15 @@ public final class ProtectionCoordinator: ObservableObject {
             }
         }
 
-        let resolutionMessage = isWorkspaceEvent
-            ? "Workspace task allowed (\(duration.rawValue)) — rule added"
-            : "Allowed (\(duration.rawValue)) — rule added"
+        let resolutionMessage: String
+        if pinnedPID != nil && hasRemainingHoldsOnSamePID {
+            resolutionMessage = L10n.tr("Allowed once. Waiting for other vault decisions.",
+                                        "Zezwolono raz. Oczekiwanie na decyzje dotyczące innych sejfów.")
+        } else {
+            resolutionMessage = isWorkspaceEvent
+                ? "Workspace task allowed (\(duration.rawValue)) — rule added"
+                : "Allowed (\(duration.rawValue)) — rule added"
+        }
 
         updateEventState(
             eventID: event.id,
@@ -1487,7 +1485,7 @@ public final class ProtectionCoordinator: ObservableObject {
                 }
                 let siblingOutcome: InterceptOutcome?
                 if !otherUnmatchedHoldsRemain && resumedSiblingPIDs.insert(pending.actor.pid).inserted {
-                    siblingOutcome = interceptor.resumeProcess(pid: pending.actor.pid)
+                    siblingOutcome = resumeApprovedProcess(pid: pending.actor.pid)
                     if let testProc = selfTestProcesses.removeValue(forKey: pending.actor.pid) {
                         Task {
                             try? await Task.sleep(nanoseconds: 250_000_000)
@@ -1512,6 +1510,30 @@ public final class ProtectionCoordinator: ObservableObject {
         if let nextPendingOnSamePID = pendingHeldEvents.first(where: { $0.actor.pid == event.actor.pid }) {
             onCriticalAlert?(nextPendingOnSamePID)
         }
+    }
+
+    private func resumeApprovedProcess(pid: Int32) -> InterceptOutcome {
+        guard var rules = deferredResumeRules.removeValue(forKey: pid) else {
+            return interceptor.resumeProcess(pid: pid)
+        }
+        // Publish together before SIGCONT so even the first open sees every approved vault.
+        let deadline = Date().addingTimeInterval(15)
+        for index in rules.indices { rules[index].expiresAt = deadline }
+        trustRules.insert(contentsOf: rules, at: 0)
+        let outcome = interceptor.resumeProcess(pid: pid)
+        let ids = Set(rules.map(\.id))
+        if outcome != .resumed {
+            trustRules.removeAll { ids.contains($0.id) }
+            if case .permissionDenied = outcome { deferredResumeRules[pid] = rules }
+        } else {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                if kill(pid, 0) != 0 && errno == ESRCH {
+                    self?.trustRules.removeAll { ids.contains($0.id) }
+                }
+            }
+        }
+        return outcome
     }
 
     private func pendingEventMatchesRule(
@@ -1634,6 +1656,7 @@ public final class ProtectionCoordinator: ObservableObject {
             }
             return
         }
+        if resolveAllVaultsForPID { deferredResumeRules.removeValue(forKey: pid) }
         pendingHeldEvents.removeAll { matchesTarget($0) }
         for idx in accessLog.indices where accessLog[idx].id == eventID || (matchesTarget(accessLog[idx]) && accessLog[idx].isProcessCurrentlyHeld) {
             accessLog[idx].verdict = newVerdict

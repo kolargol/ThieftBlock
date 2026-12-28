@@ -62,6 +62,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
 
     private var vnodeSources: [String: DispatchSourceFileSystemObject] = [:]
     private var unavailablePaths: Set<String> = []
+    private var workspaceRoots: Set<String> = []
     private var notYetInstalledPaths: Set<String> = []
     private var scanTimer: DispatchSourceTimer?
     private var watchedPrefixes: [String] = []
@@ -252,6 +253,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
         vnodeSources.removeAll()
         unavailablePaths.removeAll()
         notYetInstalledPaths.removeAll()
+        workspaceRoots.removeAll()
 
         esBridge.stop()
         lifecycleMonitor.stop()
@@ -279,6 +281,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
         vnodeSources.removeAll()
         unavailablePaths.removeAll()
         notYetInstalledPaths.removeAll()
+        workspaceRoots.removeAll()
 
         activeHomeDirectory = homeDirectory
         sshVaultEnabled = vaults.contains { $0.id == "shell.ssh" && $0.mode != .disabled }
@@ -300,14 +303,8 @@ public final class FileAccessMonitor: @unchecked Sendable {
                     && !PolicyEngine.pathMatchesVaultPrefix(norm, vaultPrefix: normalizedActiveHome) {
                     continue
                 }
-                var watchTargets: [String] = [norm]
-                if let canon = PolicyEngine.canonicalVaultTargetPath(
-                    forNormalizedPath: norm,
-                    homeDirectory: homeDirectory
-                ), !watchTargets.contains(canon) {
-                    watchTargets.append(canon)
-                }
-
+                if vault.isAgentWorkspace { workspaceRoots.insert(norm) }
+                let watchTargets = PolicyEngine.watchTargets(for: vault, normalizedPath: norm, homeDirectory: homeDirectory)
                 for target in watchTargets {
                     if !prefixes.contains(target) {
                         prefixes.append(target)
@@ -317,7 +314,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
                     } else {
                         notYetInstalledPaths.insert(target)
                     }
-                    if resolved.hasSuffix("/.gnupg") || target.hasSuffix("/.gnupg") {
+                    if !vault.isAgentWorkspace && (resolved.hasSuffix("/.gnupg") || target.hasSuffix("/.gnupg")) {
                         let keys = (target as NSString).appendingPathComponent("private-keys-v1.d")
                         if fm.fileExists(atPath: keys) {
                             attachVNodeWatcherLocked(path: keys, onDetection: onDetection)
@@ -351,6 +348,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
         for path in notYetInstalledPaths where FileManager.default.fileExists(atPath: path) {
             notYetInstalledPaths.remove(path)
             attachVNodeWatcherLocked(path: path, onDetection: onDetection)
+            guard !workspaceRoots.contains(path) else { continue }
             if let canon = PolicyEngine.canonicalVaultTargetPath(
                 forNormalizedPath: path,
                 homeDirectory: activeHomeDirectory
@@ -384,7 +382,11 @@ public final class FileAccessMonitor: @unchecked Sendable {
             unavailablePaths.insert(path)
             return
         }
-        let fd = open(path, O_EVTONLY)
+        // Also cover reattachment after a rename/delete. Undo policy normalization of macOS aliases
+        // before asking the kernel to reject symlinks in every component of a registered workspace.
+        let workspace = workspaceRoots.contains(path)
+        let usePrivate = workspace && (path.hasPrefix("/var/") || path.hasPrefix("/tmp/"))
+        let fd = open(usePrivate ? "/private" + path : path, workspace ? O_EVTONLY | O_NOFOLLOW_ANY : O_EVTONLY)
         guard fd >= 0 else {
             unavailablePaths.insert(path)
             return

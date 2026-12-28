@@ -89,6 +89,50 @@ final class AgentProtectionTests: XCTestCase {
         XCTAssertTrue(changed.positions.isEmpty)
     }
 
+    func testWorkspaceWatcherRejectsReplacementLinkAndRecoversWhenRestored() async throws {
+        let c = ProtectionCoordinator(homeDirectory: tempHome.path, storageDirectory: storageDir, autoStartMonitoring: false)
+        let workspace = try XCTUnwrap(c.addAgentWorkspace(name: "Alpha", path: workspaceADir.path))
+        let monitor = FileAccessMonitor()
+        let fm = FileManager.default
+        let moved = tempHome.appendingPathComponent("moved")
+        try fm.moveItem(at: workspaceADir, to: moved)
+        try fm.createSymbolicLink(at: workspaceADir, withDestinationURL: personalDocsDir)
+        monitor.start(vaults: [workspace], homeDirectory: tempHome.path) { _, _, _, _, _, _, _, _ in true }
+        defer { monitor.stop() }
+        for _ in 0..<30 where monitor.snapshot().unavailableWatchers == 0 {
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        XCTAssertEqual(monitor.snapshot().watcherCount, 0)
+        XCTAssertEqual(monitor.snapshot().unavailableWatchers, 1)
+        try fm.removeItem(at: workspaceADir)
+        try fm.moveItem(at: moved, to: workspaceADir)
+        for _ in 0..<30 where monitor.snapshot().watcherCount == 0 {
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        XCTAssertEqual(monitor.snapshot().watcherCount, 1)
+        XCTAssertEqual(monitor.snapshot().unavailableWatchers, 0)
+    }
+
+    func testReplacedWorkspaceRootDoesNotAdoptUnrelatedDirectory() throws {
+        let c = ProtectionCoordinator(homeDirectory: tempHome.path, storageDirectory: storageDir, autoStartMonitoring: false)
+        let workspace = try XCTUnwrap(c.addAgentWorkspace(name: "Alpha", path: workspaceADir.path, mode: .armedHold))
+        let fm = FileManager.default
+        try fm.moveItem(at: workspaceADir, to: tempHome.appendingPathComponent("old"))
+        try fm.createSymbolicLink(at: workspaceADir, withDestinationURL: personalDocsDir)
+        let file = personalDocsDir.appendingPathComponent("taxes.txt").resolvingSymlinksInPath().path
+        let engine = PolicyEngine()
+        let prefixes = PolicyEngine.effectiveVaultPrefixes(for: workspace, homeDirectory: tempHome.path)
+        XCTAssertEqual(prefixes, workspace.monitoredPaths)
+        XCTAssertNil(engine.matchingVault(forPath: file, in: [workspace], homeDirectory: tempHome.path))
+        XCTAssertNil(engine.matchingVault(forPath: file, in: [workspace], homeDirectory: tempHome.path,
+                                          normalizedPrefixes: [prefixes]))
+        let linked = workspaceADir.appendingPathComponent("taxes.txt").path
+        let actor = ProcessInfoRecord(pid: 777000, executablePath: "/bin/cat")
+        let decision = engine.evaluateFileAccess(actor: actor, touchedPath: linked, vaults: [workspace],
+                                                 rules: [], homeDirectory: tempHome.path)
+        XCTAssertEqual(decision?.threatKind, .symlinkOrAliasBypass)
+    }
+
     func testWorkspaceRequiresDirectoryAndResolvedTarget() throws {
         let coordinator = ProtectionCoordinator(homeDirectory: tempHome.path, storageDirectory: storageDir, autoStartMonitoring: false)
         XCTAssertNil(coordinator.addAgentWorkspace(name: "File", path: workspaceADir.path + "/README.md"))

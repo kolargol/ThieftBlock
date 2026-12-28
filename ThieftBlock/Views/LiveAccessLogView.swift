@@ -1383,7 +1383,7 @@ public struct LiveAccessLogView: View {
                             }
                             .buttonStyle(.bordered)
                             .disabled(!canTimedWorkspace)
-                        } else {
+                        } else if event.hasRepeatApprovalIdentity {
                             if let caller = event.actor.keychainCaller, event.detectionLayer == "CLI Guard" {
                                 Button {
                                     coordinator.allowEvent(event, duration: .session)

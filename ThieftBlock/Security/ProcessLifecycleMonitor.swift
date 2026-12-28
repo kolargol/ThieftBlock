@@ -575,13 +575,7 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
                     && !PolicyEngine.pathMatchesVaultPrefix(norm, vaultPrefix: normalizedActiveHome) {
                     continue
                 }
-                var effectiveTargets: [String] = [norm]
-                if let canon = PolicyEngine.canonicalVaultTargetPath(
-                    forNormalizedPath: norm,
-                    homeDirectory: homeDirectory
-                ), !effectiveTargets.contains(canon) {
-                    effectiveTargets.append(canon)
-                }
+                let effectiveTargets = PolicyEngine.watchTargets(for: vault, normalizedPath: norm, homeDirectory: homeDirectory)
                 for target in effectiveTargets where !prefixes.contains(target) {
                     prefixes.append(target)
                 }

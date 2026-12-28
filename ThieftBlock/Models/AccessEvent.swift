@@ -252,8 +252,12 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
         AgentAttribution.analyze(actor, readerUnconfirmed: readerUnconfirmed)
     }
 
+    var hasRepeatApprovalIdentity: Bool {
+        actor.approvalHash != nil || (vaultCategory != .agentWorkspace && actor.hasBoundApprovalIdentity)
+    }
+
     func supportsWorkspaceTask(_ attribution: AgentAttribution) -> Bool {
-        vaultCategory == .agentWorkspace && !readerUnconfirmed && threatKind != .symlinkOrAliasBypass
+        vaultCategory == .agentWorkspace && hasRepeatApprovalIdentity && !readerUnconfirmed && threatKind != .symlinkOrAliasBypass
             && !attribution.hasAmbiguousAncestry
             && (attribution.agentState.isIdentifiedAgent || !actor.isScriptRunner || attribution.child.scriptPath != nil)
     }

@@ -194,7 +194,7 @@ public struct CriticalAlertCardView: View {
             let isWorkspace = (event.vaultCategory == .agentWorkspace)
             let canTimedWorkspaceGrant = event.supportsWorkspaceTask(attribution)
             let lookup = event.actor.isKeychainPasswordLookup
-            let repeatAllowed = isWorkspace ? canTimedWorkspaceGrant : (!lookup || event.actor.keychainCaller != nil)
+            let repeatAllowed = isWorkspace ? canTimedWorkspaceGrant : (event.hasRepeatApprovalIdentity && (!lookup || event.actor.keychainCaller != nil))
             let scope = lookup ? L10n.tr("same caller & lookup", "ten sam proces i zapytanie", lang: lang) : localizedVault
             HStack(spacing: 8) {
                 Menu {
@@ -207,7 +207,10 @@ public struct CriticalAlertCardView: View {
                             onAllow(.once, false)
                         }
                     }
-                    if isWorkspace {
+                    if !event.hasRepeatApprovalIdentity {
+                        Text(L10n.tr("Code identity unavailable. Repeat approval requires a verified identity.",
+                                     "Brak tożsamości kodu. Ponowna zgoda wymaga potwierdzenia tożsamości.", lang: lang))
+                    } else if isWorkspace {
                         if canTimedWorkspaceGrant {
                             Button(L10n.tr("Allow Task for This Session (\(localizedVault))",
                                            "Zezwól na zadanie w tej sesji (\(localizedVault))", lang: lang)) {

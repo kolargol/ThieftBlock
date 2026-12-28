@@ -598,9 +598,11 @@ public final class PolicyEngine: @unchecked Sendable {
             allowingValueOptions allowedValueOptions: Set<String> = [],
             allowingShortPrefixes allowedShortPrefixes: [String] = [],
             allowingEqualsKeys allowedEqualsKeys: [String] = [],
+            skippingSubcommand: String? = nil,
             optionValueFilter: ((String, String) -> Bool)? = nil
         ) -> Bool {
             var idx = 0
+            var subcommand = skippingSubcommand
             var afterDoubleDash = false
             while idx < tokens.count {
                 let tok = tokens[idx]
@@ -643,7 +645,9 @@ public final class PolicyEngine: @unchecked Sendable {
                         continue
                     }
                 }
-                if tokenOrStructuredFieldRefersToVault(tok) {
+                if tok == subcommand {
+                    subcommand = nil
+                } else if tokenOrStructuredFieldRefersToVault(tok) {
                     return true
                 }
                 idx += 1
@@ -724,16 +728,24 @@ public final class PolicyEngine: @unchecked Sendable {
                 : nil
 
         case "kubectl":
-            let lowerTokens = tokens.map { $0.lowercased() }
-            if lowerTokens.contains("config"),
-               lowerTokens.contains("view"),
-               lowerTokens.contains(where: { $0 == "--raw" || $0.hasPrefix("--raw=") || $0 == "--flatten" }) {
-                return "was invoked as 'kubectl config view --raw' to dump raw credentials from \(displayPath)"
-            }
             let kubeSafeValOpts: Set<String> = ["-n", "--namespace", "-c", "--container", "--context", "--kubeconfig", "--cluster", "--user"]
+            // The "config" subcommand otherwise looks like a relative operand for ~/.kube/config.
+            let isConfigView = operands(skippingValuesOf: kubeSafeValOpts).starts(with: ["config", "view"])
+            if isConfigView {
+                // kubectl uses Go boolean flags. The last occurrence of each flag wins.
+                let options = tokens.prefix { $0 != "--" }
+                for flag in ["--raw", "--flatten"] {
+                    guard let option = options.last(where: { $0 == flag || $0.hasPrefix(flag + "=") }) else { continue }
+                    let value = option.dropFirst(flag.count + 1).lowercased()
+                    if option == flag || ["true", "t", "1"].contains(value) {
+                        return "was invoked as 'kubectl config view \(flag)' on \(displayPath)"
+                    }
+                }
+            }
             if hasExplicitVaultOperand(
                 allowingValueOptions: kubeSafeValOpts,
-                allowingEqualsKeys: ["--namespace", "--container", "--context", "--kubeconfig", "--cluster", "--user"]
+                allowingEqualsKeys: ["--namespace", "--container", "--context", "--kubeconfig", "--cluster", "--user"],
+                skippingSubcommand: isConfigView ? "config" : nil
             ) {
                 return "was invoked with \(displayPath) as an explicit copy/secret operand"
             }
@@ -1899,6 +1911,14 @@ public final class PolicyEngine: @unchecked Sendable {
         return nil
     }
 
+    // Workspaces are canonicalized at registration. A replacement link must never move that boundary.
+    static func watchTargets(for vault: ProtectedVault, normalizedPath: String, homeDirectory: String) -> [String] {
+        guard !vault.isAgentWorkspace,
+              let target = canonicalVaultTargetPath(forNormalizedPath: normalizedPath, homeDirectory: homeDirectory)
+        else { return [normalizedPath] }
+        return [normalizedPath, target]
+    }
+
     /// Returns both the configured normalized vault prefixes AND any symlink-resolved canonical targets
     /// so accesses via real paths (and kernel `PROC_PIDFDVNODEPATHINFO` canonical vnode paths) match watched vaults.
     public static func effectiveVaultPrefixes(
@@ -1909,12 +1929,9 @@ public final class PolicyEngine: @unchecked Sendable {
         for resolved in vault.resolvedPaths(homeDirectory: homeDirectory) {
             let norm = normalizePath(resolved, homeDirectory: homeDirectory)
             guard !norm.isEmpty else { continue }
-            if !result.contains(norm) {
-                result.append(norm)
-            }
-            if let canon = canonicalVaultTargetPath(forNormalizedPath: norm, homeDirectory: homeDirectory),
-               !result.contains(canon) {
-                result.append(canon)
+            for target in watchTargets(for: vault, normalizedPath: norm, homeDirectory: homeDirectory)
+            where !result.contains(target) {
+                result.append(target)
             }
         }
         return result

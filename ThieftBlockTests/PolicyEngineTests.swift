@@ -2057,6 +2057,30 @@ final class PolicyEngineTests: XCTestCase {
         XCTAssertEqual(payloadVerdict(sftpNormal, path: key, raw: "~/.ssh/id_ed25519")?.verdict, .allowed)
     }
 
+    func testKubectlConfigViewRespectsBooleanOptions() {
+        func verdict(_ options: [String]) -> AccessVerdict? {
+            let actor = ownerActor("/opt/homebrew/bin/kubectl", ["kubectl", "config", "view"] + options,
+                                   apple: false, team: "EQHXZ8M8AV")
+            return engine.evaluateFileAccess(actor: actor, touchedPath: home + "/.kube/config",
+                                             vaults: vaults, rules: [], homeDirectory: home)?.verdict
+        }
+        for flag in ["--raw", "--flatten"] {
+            for suffix in ["", "=true", "=1", "=T"] {
+                XCTAssertEqual(verdict([flag + suffix]), .held, flag + suffix)
+            }
+            for suffix in ["=false", "=0", "=F"] {
+                XCTAssertEqual(verdict([flag + suffix]), .allowed, flag + suffix)
+            }
+            XCTAssertEqual(verdict([flag, flag + "=false"]), .allowed)
+            XCTAssertEqual(verdict([flag + "=false", flag]), .held)
+        }
+        XCTAssertEqual(verdict([]), .allowed)
+        XCTAssertEqual(verdict(["--raw=false", "--flatten=true"]), .held)
+        XCTAssertEqual(verdict(["--raw=false", "--kubeconfig", home + "/.kube/config"]), .allowed)
+        XCTAssertEqual(verdict(["--raw=false", home + "/.kube/config"]), .held)
+        XCTAssertEqual(verdict(["--raw=false", "--flatten=false"]), .allowed)
+    }
+
     func testOwnerToolsCannotLaunderSecretsLocallyOrDumpToStdout() {
         let sshKey = "\(home)/.ssh/id_ed25519"
         let awsCreds = "\(home)/.aws/credentials"
