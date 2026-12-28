@@ -611,6 +611,42 @@ final class PolicyEngineTests: XCTestCase {
             .held
         )
 
+        // Path traversal `cp ~/.zsh_history ~/.zsh_sessions/../stolen` or `-- -stolen` MUST ALSO BE REJECTED & HELD (CWE-22)
+        for traversalArgs in [
+            ["/bin/cp", "\(home)/.zsh_history", "\(home)/.zsh_sessions/../stolen"],
+            ["/bin/cp", "\(home)/.zsh_history", "~/.zsh_sessions/sub/../../stolen"],
+            ["/bin/cp", "--", "\(home)/.zsh_history", "-stolen"],
+            ["/bin/mv", "\(home)/.zsh_sessions/abc.history", "\(home)/.zsh_sessions/../leaked.history"]
+        ] {
+            let traversalCopy = ProcessInfoRecord(
+                pid: 31739,
+                ppid: 27415,
+                executablePath: traversalArgs[0],
+                processName: (traversalArgs[0] as NSString).lastPathComponent,
+                arguments: traversalArgs,
+                codeSignature: terminalExitCopy.codeSignature
+            )
+            XCTAssertFalse(
+                PolicyEngine.isAppleTerminalShellSessionArchiverFast(
+                    pid: 31739,
+                    executablePath: traversalArgs[0],
+                    arguments: traversalArgs,
+                    homeDirectory: home
+                ),
+                "Traversal arguments \(traversalArgs) must never bypass pre-exec freezing as Terminal history archiver"
+            )
+            XCTAssertEqual(
+                engine.evaluateFileAccess(
+                    actor: traversalCopy,
+                    touchedPath: "\(home)/.zsh_history",
+                    vaults: vaults,
+                    rules: [],
+                    homeDirectory: home
+                )?.verdict,
+                .held
+            )
+        }
+
         // Reading `~/.zsh_sessions/<UUID>.history` directly via `cat` MUST ALSO BE HELD!
         let catSessionHistory = ProcessInfoRecord(
             pid: 31737,

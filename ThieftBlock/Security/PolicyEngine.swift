@@ -1993,16 +1993,22 @@ public final class PolicyEngine: @unchecked Sendable {
             guard !confTargets.isEmpty else { return false }
             return confTargets.allSatisfy { raw in
                 let norm = normalizePath(raw, homeDirectory: normHome)
-                return norm.hasPrefix(gnupgRoot + "/") && norm.hasSuffix(".conf") && !norm.contains("/private-keys-")
+                return !Self.containsDotTraversalComponent(norm)
+                    && norm.hasPrefix(gnupgRoot + "/")
+                    && norm.hasSuffix(".conf")
+                    && !norm.contains("/private-keys-")
             }
 
         case "/bin/cp":
             // `addDefaultConfig` copies `/usr/local/MacGPG2/etc/skel/.gnupg/*.conf` INTO `$GNUPGHOME/` — never copies out of `~/.gnupg`!
             let operands = actor.arguments.dropFirst().filter { !$0.hasPrefix("-") && !$0.isEmpty }
-            guard operands.count == 2 else { return false }
+            guard operands.count == 2,
+                  !actor.arguments.dropFirst().contains("--") else { return false }
             let src = operands[0]
             let dst = normalizePath(operands[1], homeDirectory: normHome)
-            guard !src.contains(".gnupg/") || src.hasPrefix("/usr/local/MacGPG2/etc/skel/"),
+            guard !Self.containsDotTraversalComponent(src),
+                  !Self.containsDotTraversalComponent(dst),
+                  !src.contains(".gnupg/") || src.hasPrefix("/usr/local/MacGPG2/etc/skel/"),
                   src.hasSuffix(".conf"),
                   (dst == gnupgRoot || (dst.hasPrefix(gnupgRoot + "/") && dst.hasSuffix(".conf"))) else {
                 return false
@@ -2077,9 +2083,25 @@ public final class PolicyEngine: @unchecked Sendable {
             "\(normHome)/.bash_sessions"
         ]
 
-        let isSessionDirOrChild: (String) -> Bool = { raw in
+        let safeNormalizedHistoryPath: (String) -> String? = { raw in
             let norm = normalizePath(raw, homeDirectory: normHome)
+            guard norm.hasPrefix("/"),
+                  !norm.utf8.contains(0),
+                  !containsDotTraversalComponent(norm),
+                  !isSymlinkOrEscapingSessionParent(norm, normHome: normHome, sessionDirs: sessionDirs) else {
+                return nil
+            }
+            return norm
+        }
+
+        let isSessionDirOrChild: (String) -> Bool = { raw in
+            guard let norm = safeNormalizedHistoryPath(raw) else { return false }
             return sessionDirs.contains(norm) || sessionDirPrefixes.contains { norm.hasPrefix($0) }
+        }
+
+        let isStrictSessionChild: (String) -> Bool = { raw in
+            guard let norm = safeNormalizedHistoryPath(raw) else { return false }
+            return sessionDirPrefixes.contains { norm.hasPrefix($0) }
         }
 
         switch executablePath {
@@ -2157,10 +2179,7 @@ public final class PolicyEngine: @unchecked Sendable {
                 }
             }
             guard !lockFiles.isEmpty else { return false }
-            return lockFiles.allSatisfy { raw in
-                let norm = normalizePath(raw, homeDirectory: normHome)
-                return sessionDirPrefixes.contains { norm.hasPrefix($0) }
-            }
+            return lockFiles.allSatisfy(isStrictSessionChild)
 
         case "/bin/cat":
             // `/etc/zshrc_Apple_Terminal`:
@@ -2169,16 +2188,20 @@ public final class PolicyEngine: @unchecked Sendable {
             // Strictly require single input operand `*.historynew` inside `~/.zsh_sessions/` or `~/.bash_sessions/`,
             // AND verify stdout (`fd 1`) is redirected directly to `~/.zsh_history`, `~/.bash_history`, or `~/.zsh_sessions/*.history`
             // so `cat ~/.zsh_sessions/*.historynew` to a terminal, pipe, socket, or `/tmp` file remains 100% blocked!
+            guard !arguments.dropFirst().contains("--"),
+                  !arguments.dropFirst().contains(where: { $0.hasPrefix("-") && $0.contains("/") }) else {
+                return false
+            }
             let operands = arguments.dropFirst().filter { !$0.hasPrefix("-") && !$0.isEmpty }
-            guard operands.count == 1 else { return false }
-            let normSrc = normalizePath(operands[0], homeDirectory: normHome)
-            guard normSrc.hasSuffix(".historynew"),
+            guard operands.count == 1,
+                  let normSrc = safeNormalizedHistoryPath(operands[0]),
+                  normSrc.hasSuffix(".historynew"),
                   sessionDirPrefixes.contains(where: { normSrc.hasPrefix($0) }) else {
                 return false
             }
 
             let isValidCatHistoryDestination: (String) -> Bool = { rawDest in
-                let normDest = normalizePath(rawDest, homeDirectory: normHome)
+                guard let normDest = safeNormalizedHistoryPath(rawDest) else { return false }
                 if sharedHistoryFiles.contains(normDest) {
                     return true
                 }
@@ -2203,31 +2226,80 @@ public final class PolicyEngine: @unchecked Sendable {
 
         default:
             // `/bin/cp`, `/bin/mv`, `/usr/bin/touch`, `/bin/rm`
+            guard !arguments.dropFirst().contains("--"),
+                  !arguments.dropFirst().contains(where: { $0.hasPrefix("-") && $0.contains("/") }) else {
+                return false
+            }
             let pathArgs = arguments.dropFirst().filter { !$0.hasPrefix("-") && !$0.isEmpty }
             guard !pathArgs.isEmpty else { return false }
 
+            var normalizedOperands: [String] = []
+            normalizedOperands.reserveCapacity(pathArgs.count)
             for rawOperand in pathArgs {
-                let normOp = normalizePath(rawOperand, homeDirectory: normHome)
+                guard let normOp = safeNormalizedHistoryPath(rawOperand) else {
+                    return false
+                }
                 let insideHistory = allowedHistoryLocations.contains { loc in
                     normOp == loc || normOp.hasPrefix(loc + "/")
                 }
                 if !insideHistory {
                     return false
                 }
+                normalizedOperands.append(normOp)
             }
 
             if executablePath == "/bin/cp" || executablePath == "/bin/mv" {
-                guard pathArgs.count >= 2 else { return false }
-                return pathArgs.contains { raw in
-                    let norm = normalizePath(raw, homeDirectory: normHome)
-                    return sessionDirPrefixes.contains { norm.hasPrefix($0) }
+                guard normalizedOperands.count == 2 else { return false }
+                return normalizedOperands.contains { norm in
+                    sessionDirPrefixes.contains { norm.hasPrefix($0) }
                 }
             }
 
-            return pathArgs.allSatisfy { raw in
-                let norm = normalizePath(raw, homeDirectory: normHome)
-                return sessionDirPrefixes.contains { norm.hasPrefix($0) }
+            return normalizedOperands.allSatisfy { norm in
+                sessionDirPrefixes.contains { norm.hasPrefix($0) }
             }
         }
+    }
+
+    private static func containsDotTraversalComponent(_ path: String) -> Bool {
+        for comp in path.split(separator: "/", omittingEmptySubsequences: true) {
+            if comp == "." || comp == ".." {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Rejects symlinked history targets or symlinked `~/.zsh_sessions` / `~/.bash_sessions` directories
+    /// so an attacker cannot plant `~/.zsh_sessions/out.history -> /tmp/stolen` and launder history via `/bin/cp`.
+    private static func isSymlinkOrEscapingSessionParent(
+        _ normPath: String,
+        normHome: String,
+        sessionDirs: Set<String>
+    ) -> Bool {
+        var st = stat()
+        if lstat(normPath, &st) == 0 && (st.st_mode & S_IFMT) == S_IFLNK {
+            return true
+        }
+        for dir in sessionDirs where normPath == dir || normPath.hasPrefix(dir + "/") {
+            var dirStat = stat()
+            if lstat(dir, &dirStat) == 0 {
+                if (dirStat.st_mode & S_IFMT) == S_IFLNK {
+                    return true
+                }
+                if let resolvedHome = Darwin.realpath(normHome, nil) {
+                    defer { free(resolvedHome) }
+                    if let resolvedDir = Darwin.realpath(dir, nil) {
+                        defer { free(resolvedDir) }
+                        let canonHome = normalizePath(String(cString: resolvedHome), homeDirectory: normHome)
+                        let canonDir = normalizePath(String(cString: resolvedDir), homeDirectory: normHome)
+                        if !canonDir.hasPrefix(canonHome + "/") {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+        return false
     }
 }
