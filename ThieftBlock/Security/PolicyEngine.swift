@@ -1438,25 +1438,35 @@ public final class PolicyEngine: @unchecked Sendable {
                         "Binary '\(actor.processName)' at system path \(actor.executablePath) lacks a valid Apple platform signature."
                     )
                 }
-            } else if actor.executablePath.hasPrefix("/Applications/") {
+            } else if actor.executablePath.hasPrefix("/Applications/") || actor.executablePath.hasPrefix("/Library/Developer/") {
                 guard actor.codeSignature.isSigned && actor.codeSignature.isValid && !actor.codeSignature.isAdHoc else {
                     return .hijackedImpersonator(
                         "App-bundled CLI '\(actor.processName)' at \(actor.executablePath) lacks a valid vendor signature."
                     )
                 }
-                if actor.processName == "docker" && actor.codeSignature.teamID != "9BNSXJN65R" {
+                guard actor.codeSignature.isApplePlatformBinary
+                    || Self.matchesVerifiedCLIVendorTeam(
+                        processName: actor.processName,
+                        teamID: actor.codeSignature.teamID
+                    ) else {
                     return .hijackedImpersonator(
-                        "Docker CLI at \(actor.executablePath) failed Docker Inc. Team ID verification (9BNSXJN65R)."
+                        "App-bundled CLI '\(actor.processName)' at \(actor.executablePath) is signed by unrecognized team '\(actor.codeSignature.teamID ?? "none")'."
                     )
                 }
-            } else if !actor.codeSignature.hasVerifiedDeveloperTeam,
-                      !Self.isRootProtectedExecutablePath(actor.executablePath) {
-                // Homebrew (`/opt/homebrew`, user-owned) and similar prefixes are writable by any same-user process,
-                // and their bottles are only ad-hoc signed. A binary there merely NAMED like an owner tool is not proof
-                // of identity, so require an explicit approval pinned to this binary's code hash.
-                return .unverifiedUserWritableOwner(
-                    "Unsigned or ad-hoc signed '\(actor.processName)' in user-writable location \(actor.executablePath) is not yet approved for \(vault.name). Allowing it pins approval to this exact binary."
-                )
+            } else if !Self.isRootProtectedExecutablePath(actor.executablePath) {
+                // Homebrew (`/opt/homebrew`, user-owned) and similar prefixes are writable by any same-user process.
+                // Only trust automatic CLI ownership there when signed by the specific vendor Team ID bound to that tool;
+                // ad-hoc, unsigned, or unrelated third-party Developer ID binaries require explicit code-hash-pinned approval (CWE-863).
+                let isVerifiedToolVendor = actor.codeSignature.hasVerifiedDeveloperTeam
+                    && Self.matchesVerifiedCLIVendorTeam(
+                        processName: actor.processName,
+                        teamID: actor.codeSignature.teamID
+                    )
+                if !isVerifiedToolVendor {
+                    return .unverifiedUserWritableOwner(
+                        "'\(actor.processName)' in user-writable location \(actor.executablePath) lacks a verified vendor signature for \(vault.name). Allowing it pins approval to this exact binary."
+                    )
+                }
             }
             // Enforce per-tool credential scoping inside multi-tool vaults (`shell.tokens` & `shell.cloudkube`)
             // so e.g. `docker` cannot read `~/.npmrc` or `~/.pgpass`, and `kubectl` cannot read `~/.config/gcloud`.
@@ -1472,6 +1482,40 @@ public final class PolicyEngine: @unchecked Sendable {
         }
 
         return .notOwner
+    }
+
+    private static let verifiedCLIVendorTeamsByExecutable: [String: Set<String>] = [
+        // Amazon Web Services (`AWSCLIV2.pkg`, `aws-sam-cli`)
+        "aws": ["94KV3E626L"],
+        "sam": ["94KV3E626L"],
+        // Microsoft Corporation (`azure-cli`)
+        "az": ["UBF8T346G9"],
+        // Google LLC (`google-cloud-sdk`)
+        "gcloud": ["EQHXZ8M8AV"],
+        "gsutil": ["EQHXZ8M8AV"],
+        "bq": ["EQHXZ8M8AV"],
+        "kubectl": ["EQHXZ8M8AV"],
+        // Docker Inc.
+        "docker": ["9BNSXJN65R"],
+        // GitHub, Inc. (`gh`)
+        "gh": ["VEKTX9H2N7"],
+        // GPGTools GmbH (`MacGPG2` / GPG Suite)
+        "gpg": ["PKV8ZPD836"],
+        "gpg2": ["PKV8ZPD836"],
+        "gpg-agent": ["PKV8ZPD836"],
+        "gpgconf": ["PKV8ZPD836"],
+        "keyboxd": ["PKV8ZPD836"],
+        "pinentry-mac": ["PKV8ZPD836"],
+        // HashiCorp, Inc. (`terraform`)
+        "terraform": ["D38WU7D763"]
+    ]
+
+    public static func matchesVerifiedCLIVendorTeam(processName: String, teamID: String?) -> Bool {
+        guard let team = teamID, !team.isEmpty,
+              let allowedTeams = verifiedCLIVendorTeamsByExecutable[processName] else {
+            return false
+        }
+        return allowedTeams.contains(team)
     }
 
     public static func isAppleSystemBinaryPath(_ execPath: String) -> Bool {

@@ -1365,9 +1365,16 @@ public final class ProtectionCoordinator: ObservableObject {
             }
         }
 
-        // Unsigned / ad-hoc binaries cannot be identified by signer, so pin the approval to their exact code identity
+        // Unsigned, ad-hoc, or user-writable binaries without a bound vendor Team ID cannot rely on signer identity alone,
+        // so pin the approval to their exact code identity (`cdHash`).
         let actorSig = event.actor.codeSignature
-        let codeIdentityPin: String? = (isWorkspaceEvent || (!actorSig.isApplePlatformBinary && !actorSig.hasVerifiedDeveloperTeam))
+        let hasBoundVendorOrSystemIdentity = actorSig.isApplePlatformBinary
+            || (actorSig.hasVerifiedDeveloperTeam && (
+                !PolicyEngine.isTrustedCLIInstallLocation(event.actor.executablePath, processName: event.actor.processName)
+                || PolicyEngine.isRootProtectedExecutablePath(event.actor.executablePath)
+                || PolicyEngine.matchesVerifiedCLIVendorTeam(processName: event.actor.processName, teamID: actorSig.teamID)
+            ))
+        let codeIdentityPin: String? = (isWorkspaceEvent || !hasBoundVendorOrSystemIdentity)
             ? actorSig.cdHash
             : nil
 
