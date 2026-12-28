@@ -61,16 +61,24 @@ public final class PolicyEngine: @unchecked Sendable {
         var bestMatch: (vault: ProtectedVault, score: (Int, Int))?
 
         for (index, vault) in vaults.enumerated() where vault.mode != .disabled {
-            if isRuntimeCache && vault.category != .custom { continue }
+            // Runtime WebGL/shader/bytecode cache exclusions apply only to built-in app profile vaults
+            // (`.browser` / `.passwordManager`), never to `.agentWorkspace`, `.custom`, `.canaryTrap`,
+            // `.shellCredential`, or ThieftBlock's own signed configuration store (CWE-863).
+            if isRuntimeCache
+                && (vault.category == .browser || vault.category == .passwordManager)
+                && vault.id != "pm.thieftblock" {
+                continue
+            }
             if isAgentSocket && vault.id == "shell.ssh" {
                 if bestMatch == nil || bestMatch!.score.0 < 1 {
                     bestMatch = (vault, (1, 0))
                 }
                 continue
             }
-            let prefixes = normalizedPrefixes?[index] ?? vault.resolvedPaths(homeDirectory: homeDirectory).map {
-                Self.normalizePath($0, homeDirectory: homeDirectory)
-            }
+            let prefixes = normalizedPrefixes?[index] ?? Self.effectiveVaultPrefixes(
+                for: vault,
+                homeDirectory: homeDirectory
+            )
             for normCandidate in prefixes {
                 if vault.isAgentWorkspace
                     ? AgentWorkspacePathPolicy.contains(normalized, root: normCandidate)
@@ -141,6 +149,30 @@ public final class PolicyEngine: @unchecked Sendable {
         globalMode: VaultProtectionMode = .armedHold,
         homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path,
         now: Date = Date()
+    ) -> PolicyDecision? {
+        evaluateFileAccessInternal(
+            actor: actor,
+            touchedPath: touchedPath,
+            operation: operation,
+            vaults: vaults,
+            rules: rules,
+            globalMode: globalMode,
+            homeDirectory: homeDirectory,
+            now: now,
+            fromPayloadMatch: false
+        )
+    }
+
+    private func evaluateFileAccessInternal(
+        actor: ProcessInfoRecord,
+        touchedPath: String,
+        operation: String,
+        vaults: [ProtectedVault],
+        rules: [TrustRule],
+        globalMode: VaultProtectionMode,
+        homeDirectory: String,
+        now: Date,
+        fromPayloadMatch: Bool
     ) -> PolicyDecision? {
         guard globalMode != .disabled else { return nil }
         guard let initialVault = matchingVault(forPath: touchedPath, in: vaults, homeDirectory: homeDirectory) else {
@@ -259,6 +291,23 @@ public final class PolicyEngine: @unchecked Sendable {
         // 4. Verify Genuine Vault Owner Identity
         switch verifyOwner(actor: actor, vault: vault, touchedPath: touchedPath, homeDirectory: homeDirectory) {
         case .authorizedOwner(let note):
+            if !fromPayloadMatch,
+               let transferReason = Self.ownerToolTransferReason(
+                   processName: actor.processName,
+                   arguments: actor.arguments,
+                   matchedPath: touchedPath,
+                   homeDirectory: homeDirectory,
+                   isDirectFileOpen: true
+               ) {
+                return PolicyDecision(
+                    vault: vault,
+                    touchedPath: touchedPath,
+                    operation: "exfiltrates",
+                    verdict: Self.unauthorizedVerdict(for: effectiveMode),
+                    threatKind: .heuristicDataLeak,
+                    reason: "Active data-leak block: \(actor.displayChain) is an owner of \(vault.name) but \(transferReason)."
+                )
+            }
             return PolicyDecision(
                 vault: vault,
                 touchedPath: touchedPath,
@@ -354,7 +403,7 @@ public final class PolicyEngine: @unchecked Sendable {
         homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path,
         now: Date = Date()
     ) -> PolicyDecision? {
-        guard var decision = evaluateFileAccess(
+        guard var decision = evaluateFileAccessInternal(
             actor: actor,
             touchedPath: match.matchedPath,
             operation: match.isScriptBodyMatch ? "scripts" : "reads",
@@ -362,22 +411,24 @@ public final class PolicyEngine: @unchecked Sendable {
             rules: rules,
             globalMode: globalMode,
             homeDirectory: homeDirectory,
-            now: now
+            now: now,
+            fromPayloadMatch: true
         ) else {
             return nil
         }
 
-        // Built-in vault owners (scp, git, aws, gh, kubectl, ...) are trusted to USE their credentials, not to ship the
-        // credential files themselves to a remote destination. User-created trust rules (`.trustedRule`) are not overridden.
+        // Built-in vault owners (scp, sftp, git, aws, gh, kubectl, ...) are trusted to USE their credentials, not to ship
+        // the credential files themselves to a remote destination. User-created trust rules (`.trustedRule`) are not overridden.
         if decision.verdict == .allowed,
            decision.threatKind == .ownerAccess,
-           !match.isScriptBodyMatch,
+           (!match.isScriptBodyMatch || actor.processName.lowercased() == "sftp"),
            let transferReason = Self.ownerToolTransferReason(
                processName: actor.processName,
                arguments: actor.arguments,
                matchedPath: match.matchedPath,
                rawArgument: match.rawArgument,
-               homeDirectory: homeDirectory
+               homeDirectory: homeDirectory,
+               isDirectFileOpen: match.isScriptBodyMatch && actor.processName.lowercased() == "sftp"
            ) {
             let effectiveMode = Self.resolveEffectiveMode(globalMode: globalMode, vaultMode: decision.vault.mode)
             decision.verdict = Self.unauthorizedVerdict(for: effectiveMode)
@@ -416,14 +467,35 @@ public final class PolicyEngine: @unchecked Sendable {
         arguments: [String],
         matchedPath: String,
         rawArgument: String? = nil,
-        homeDirectory: String
+        homeDirectory: String,
+        isDirectFileOpen: Bool = false
     ) -> String? {
         let tool = processName.lowercased()
         let transferTools: Set<String> = ["scp", "sftp", "git", "aws", "gh", "kubectl", "gsutil", "gcloud", "az", "docker"]
-        guard transferTools.contains(tool), arguments.count > 1 else { return nil }
-
+        guard transferTools.contains(tool) else { return nil }
         let normHome = normalizePath(homeDirectory, homeDirectory: homeDirectory)
         let normMatched = normalizePath(matchedPath, homeDirectory: normHome)
+        let displayPath = (normMatched as NSString).abbreviatingWithTildeInPath
+
+        // OpenSSH `sftp` and `scp` delegate SSH authentication to a child `/usr/bin/ssh` process, and `git` delegates SSH
+        // transport/signing to `ssh`/`ssh-keygen`; if `sftp` or `scp` directly opens a vault file descriptor (or `git` directly
+        // opens a `~/.ssh` file), it is copying, staging, or dumping the credential file itself rather than authenticating (CWE-863).
+        if isDirectFileOpen && !ProcessInspector.isSSHAgentSocketPath(normMatched, homeDirectory: normHome) {
+            if tool == "sftp" || tool == "scp" {
+                return "opened \(displayPath) directly as a file-copy/transfer operand"
+            }
+            if tool == "git" {
+                let sshConfigured = normalizePath("\(normHome)/.ssh", homeDirectory: normHome)
+                let matchesSSH = pathMatchesVaultPrefix(normMatched, vaultPrefix: sshConfigured)
+                    || (canonicalVaultTargetPath(forNormalizedPath: sshConfigured, homeDirectory: normHome)
+                        .map { pathMatchesVaultPrefix(normMatched, vaultPrefix: $0) } ?? false)
+                if matchesSSH {
+                    return "opened SSH credential file \(displayPath) directly instead of delegating authentication to ssh"
+                }
+            }
+        }
+        guard arguments.count > 1 else { return nil }
+
         let tokens = Array(arguments.dropFirst())
 
         func refersToVault(_ rawToken: String) -> Bool {
@@ -453,13 +525,6 @@ public final class PolicyEngine: @unchecked Sendable {
             var rel = token
             while rel.hasPrefix("./") { rel = String(rel.dropFirst(2)) }
             return !rel.isEmpty && rel != "." && normMatched.hasSuffix("/" + rel)
-        }
-
-        func valueAfterEquals(_ token: String, keys: [String]) -> String? {
-            for key in keys where token.hasPrefix(key + "=") {
-                return String(token.dropFirst(key.count + 1))
-            }
-            return nil
         }
 
         func isRemoteSpec(_ token: String) -> Bool {
@@ -495,138 +560,218 @@ public final class PolicyEngine: @unchecked Sendable {
             return result
         }
 
-        let displayPath = (normMatched as NSString).abbreviatingWithTildeInPath
+        func tokenOrStructuredFieldRefersToVault(_ candidate: String) -> Bool {
+            if refersToVault(candidate) {
+                return true
+            }
+            for clause in candidate.split(separator: ",").map(String.init) {
+                if refersToVault(clause) {
+                    return true
+                }
+                if let eq = clause.firstIndex(of: "=") {
+                    let rhs = String(clause[clause.index(after: eq)...])
+                    if refersToVault(rhs) {
+                        return true
+                    }
+                    // Also handle `key=path` forms like `--from-file=cfg=~/.kube/config`
+                    if let secondEq = rhs.firstIndex(of: "=") {
+                        let tail = String(rhs[rhs.index(after: secondEq)...])
+                        if refersToVault(tail) {
+                            return true
+                        }
+                    }
+                }
+            }
+            if let colon = candidate.firstIndex(of: ":") {
+                let lhs = String(candidate[..<colon])
+                if (lhs.hasPrefix("/") || lhs.hasPrefix("~") || lhs.hasPrefix("$HOME") || lhs.hasPrefix("${HOME}"))
+                    && refersToVault(lhs) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        /// Returns `true` if any argument (other than designated identity/config flags in `allowedValueOptions` / `allowedEqualsKeys`)
+        /// explicitly names the protected vault file — catching both remote uploads and local copies/stdout dumps (CWE-863).
+        func hasExplicitVaultOperand(
+            allowingValueOptions allowedValueOptions: Set<String> = [],
+            allowingShortPrefixes allowedShortPrefixes: [String] = [],
+            allowingEqualsKeys allowedEqualsKeys: [String] = [],
+            skippingSubcommand: String? = nil,
+            optionValueFilter: ((String, String) -> Bool)? = nil
+        ) -> Bool {
+            var idx = 0
+            var subcommand = skippingSubcommand
+            var afterDoubleDash = false
+            while idx < tokens.count {
+                let tok = tokens[idx]
+                if !afterDoubleDash && tok == "--" {
+                    afterDoubleDash = true
+                    idx += 1
+                    continue
+                }
+                if !afterDoubleDash {
+                    if allowedValueOptions.contains(tok) {
+                        let val = (idx + 1 < tokens.count) ? tokens[idx + 1] : ""
+                        if let filter = optionValueFilter, !filter(tok, val) {
+                            if tokenOrStructuredFieldRefersToVault(val) {
+                                return true
+                            }
+                            for word in val.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+                            where tokenOrStructuredFieldRefersToVault(word) {
+                                return true
+                            }
+                        }
+                        idx += 2
+                        continue
+                    }
+                    if let matchedPrefix = allowedShortPrefixes.first(where: { tok.hasPrefix($0) && tok.count > $0.count }) {
+                        let val = String(tok.dropFirst(matchedPrefix.count))
+                        if let filter = optionValueFilter, !filter(matchedPrefix, val) {
+                            if tokenOrStructuredFieldRefersToVault(val) {
+                                return true
+                            }
+                            for word in val.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+                            where tokenOrStructuredFieldRefersToVault(word) {
+                                return true
+                            }
+                        }
+                        idx += 1
+                        continue
+                    }
+                    if allowedEqualsKeys.contains(where: { tok.hasPrefix($0 + "=") }) {
+                        idx += 1
+                        continue
+                    }
+                }
+                if tok == subcommand {
+                    subcommand = nil
+                } else if tokenOrStructuredFieldRefersToVault(tok) {
+                    return true
+                }
+                idx += 1
+            }
+            return false
+        }
 
         switch tool {
         case "scp":
-            let ops = operands(skippingValuesOf: ["-c", "-D", "-F", "-i", "-J", "-l", "-o", "-P", "-S", "-X"])
-            guard ops.count >= 2, let dest = ops.last, isRemoteSpec(dest),
-                  ops.dropLast().contains(where: refersToVault) else {
-                return nil
+            let scpOptions: Set<String> = ["-c", "-D", "-F", "-i", "-J", "-l", "-o", "-P", "-S", "-X"]
+            let ops = operands(skippingValuesOf: scpOptions)
+            if ops.count >= 2, let dest = ops.last, ops.dropLast().contains(where: refersToVault) {
+                let kind = isRemoteSpec(dest) ? "remote destination" : "destination"
+                return "was invoked to copy \(displayPath) to \(kind) '\(dest)'"
             }
-            return "was invoked to copy \(displayPath) to remote destination '\(dest)'"
+            if hasExplicitVaultOperand(
+                allowingValueOptions: scpOptions,
+                allowingShortPrefixes: ["-i", "-F", "-o", "-S", "-D", "-c", "-J", "-l", "-P", "-X"]
+            ) {
+                return "was invoked with \(displayPath) as a copy source operand"
+            }
+            return nil
 
         case "sftp":
+            if isSFTPStdinBatchMode(arguments) {
+                return "was invoked in stdin batch mode (-b -) while targeting \(displayPath)"
+            }
             let ops = operands(skippingValuesOf: ["-B", "-b", "-c", "-D", "-F", "-i", "-J", "-l", "-o", "-P", "-R", "-S", "-s", "-X"])
             let batchFileIsVault: Bool = {
-                guard let bIdx = tokens.firstIndex(of: "-b"), bIdx + 1 < tokens.count else { return false }
-                return refersToVault(tokens[bIdx + 1])
+                guard let batchArg = extractSFTPBatchFileOperand(arguments) else { return false }
+                return refersToVault(batchArg)
             }()
             guard ops.contains(where: refersToVault) || batchFileIsVault else { return nil }
             return "was invoked with \(displayPath) as a transfer operand"
 
         case "git":
-            var idx = 0
-            var subcommand: String?
-            var contextDirIsVault = false
-            let globalValueOptions: Set<String> = ["-c", "-C", "--git-dir", "--work-tree", "--namespace", "--exec-path"]
-            while idx < tokens.count {
-                let tok = tokens[idx]
-                if globalValueOptions.contains(tok) {
-                    if (tok == "-C" || tok == "--git-dir" || tok == "--work-tree"), idx + 1 < tokens.count,
-                       refersToVault(tokens[idx + 1]) {
-                        contextDirIsVault = true
-                    }
-                    idx += 2
-                    continue
-                }
-                if let value = valueAfterEquals(tok, keys: ["--git-dir", "--work-tree"]), refersToVault(value) {
-                    contextDirIsVault = true
-                }
-                if tok.hasPrefix("-") {
-                    idx += 1
-                    continue
-                }
-                subcommand = tok.lowercased()
-                break
-            }
-            let riskySubcommands: Set<String> = [
-                "add", "hash-object", "send-email", "commit", "notes", "archive", "bundle", "stash", "mv", "update-index"
+            // git reads ~/.ssh (via child ssh/ssh-keygen) and ~/.git-credentials / ~/.netrc implicitly, or takes
+            // `-c core.sshCommand="ssh -i <key>"`. Naming a credential vault file as `-C`/`--git-dir`/`--work-tree`,
+            // `-c include.path=...`/`-c alias.x=...`, or as an operand to ANY subcommand (`git diff --no-index`,
+            // `git grep`, `git show`, `git add`, `git config --file`) launders or stages raw secret contents (CWE-863).
+            let safeGitConfigKeys: Set<String> = [
+                "core.sshcommand",
+                "user.signingkey",
+                "gpg.ssh.allowedsignersfile",
+                "gpg.ssh.revocationfile"
             ]
-            guard let sub = subcommand, riskySubcommands.contains(sub) else { return nil }
-            let afterSub = tokens.drop(while: { $0.lowercased() != sub }).dropFirst()
-            let operandRefersToVault = afterSub.contains { tok in
-                refersToVault(tok) || (valueAfterEquals(tok, keys: ["--file", "-F"]).map(refersToVault) ?? false)
+            if hasExplicitVaultOperand(
+                allowingValueOptions: ["-c", "--namespace", "--exec-path"],
+                allowingShortPrefixes: ["-c"],
+                allowingEqualsKeys: ["--namespace", "--exec-path"],
+                optionValueFilter: { opt, val in
+                    guard opt == "-c" else { return true }
+                    guard let eq = val.firstIndex(of: "=") else { return false }
+                    let key = val[..<eq].trimmingCharacters(in: .whitespaces).lowercased()
+                    return safeGitConfigKeys.contains(key)
+                }
+            ) {
+                return "was invoked with \(displayPath) as an explicit repository/file operand"
             }
-            guard operandRefersToVault || contextDirIsVault else { return nil }
-            return "was invoked as 'git \(sub)' on \(displayPath), which stages credential material into a repository"
+            return nil
 
         case "aws":
             let lowerTokens = tokens.map { $0.lowercased() }
             if lowerTokens.contains("s3"),
                lowerTokens.contains(where: { ["cp", "mv", "sync"].contains($0) }),
-               tokens.contains(where: { $0.lowercased().hasPrefix("s3://") }),
-               tokens.contains(where: { !$0.lowercased().hasPrefix("s3://") && refersToVault($0) }) {
-                return "was invoked to upload \(displayPath) to S3"
+               hasExplicitVaultOperand() {
+                return "was invoked to copy \(displayPath) via 'aws s3'"
             }
-            if !lowerTokens.contains("configure"),
-               tokens.contains(where: { tok in
-                   let lower = tok.lowercased()
-                   let candidate = lower.hasPrefix("file://") || lower.hasPrefix("fileb://")
-                       ? tok
-                       : (tok.split(separator: "=", maxSplits: 1).count == 2 ? String(tok.split(separator: "=", maxSplits: 1)[1]) : "")
-                   let lc = candidate.lowercased()
-                   return (lc.hasPrefix("file://") || lc.hasPrefix("fileb://")) && refersToVault(candidate)
-               }) {
-                return "was invoked with \(displayPath) as a file:// request payload"
+            if !lowerTokens.contains("configure"), hasExplicitVaultOperand() {
+                return "was invoked with \(displayPath) as an explicit file/payload operand"
             }
             return nil
 
         case "gh":
             // gh reads ~/.config/gh/hosts.yml implicitly; naming a vault file explicitly is never needed for normal use.
-            let explicit = tokens.contains { tok in
-                if refersToVault(tok) { return true }
-                if let eq = tok.firstIndex(of: "=") {
-                    return refersToVault(String(tok[tok.index(after: eq)...]))
-                }
-                return false
-            }
-            return explicit ? "was invoked with \(displayPath) as an explicit upload/request argument" : nil
+            return hasExplicitVaultOperand()
+                ? "was invoked with \(displayPath) as an explicit upload/request argument"
+                : nil
 
         case "kubectl":
-            let ops = operands(skippingValuesOf: ["-n", "--namespace", "-c", "--container", "--context", "--kubeconfig", "--cluster", "--user"])
-            if ops.first?.lowercased() == "cp", ops.count >= 3, let dest = ops.last, dest.contains(":"),
-               ops.dropFirst().dropLast().contains(where: refersToVault) {
-                return "was invoked to copy \(displayPath) into a remote pod (\(dest))"
+            let kubeSafeValOpts: Set<String> = ["-n", "--namespace", "-c", "--container", "--context", "--kubeconfig", "--cluster", "--user"]
+            // The "config" subcommand otherwise looks like a relative operand for ~/.kube/config.
+            let isConfigView = operands(skippingValuesOf: kubeSafeValOpts).starts(with: ["config", "view"])
+            if isConfigView {
+                // kubectl uses Go boolean flags. The last occurrence of each flag wins.
+                let options = tokens.prefix { $0 != "--" }
+                for flag in ["--raw", "--flatten"] {
+                    guard let option = options.last(where: { $0 == flag || $0.hasPrefix(flag + "=") }) else { continue }
+                    let value = option.dropFirst(flag.count + 1).lowercased()
+                    if option == flag || ["true", "t", "1"].contains(value) {
+                        return "was invoked as 'kubectl config view \(flag)' on \(displayPath)"
+                    }
+                }
             }
-            if tokens.contains(where: { tok in
-                guard let value = valueAfterEquals(tok, keys: ["--from-file", "--from-env-file"]) else { return false }
-                let path = value.split(separator: "=", maxSplits: 1).last.map(String.init) ?? value
-                return refersToVault(path)
-            }) {
-                return "was invoked to embed \(displayPath) into a cluster Secret/ConfigMap"
+            if hasExplicitVaultOperand(
+                allowingValueOptions: kubeSafeValOpts,
+                allowingEqualsKeys: ["--namespace", "--container", "--context", "--kubeconfig", "--cluster", "--user"],
+                skippingSubcommand: isConfigView ? "config" : nil
+            ) {
+                return "was invoked with \(displayPath) as an explicit copy/secret operand"
             }
             return nil
 
         case "gsutil", "gcloud":
-            let lowerTokens = tokens.map { $0.lowercased() }
-            let isStorageCopy = lowerTokens.contains(where: { ["cp", "mv", "rsync"].contains($0) })
-                && (tool == "gsutil" || lowerTokens.contains("storage"))
-            if isStorageCopy,
-               tokens.contains(where: { $0.lowercased().hasPrefix("gs://") }),
-               tokens.contains(where: { !$0.lowercased().hasPrefix("gs://") && refersToVault($0) }) {
-                return "was invoked to upload \(displayPath) to Google Cloud Storage"
-            }
-            if tokens.contains(where: { valueAfterEquals($0, keys: ["--data-file"]).map(refersToVault) ?? false }) {
-                return "was invoked to store \(displayPath) as a remote secret payload"
+            if hasExplicitVaultOperand() {
+                return "was invoked with \(displayPath) as an explicit copy/payload operand"
             }
             return nil
 
         case "az":
-            let lowerTokens = tokens.map { $0.lowercased() }
-            guard lowerTokens.contains(where: { $0.hasPrefix("upload") }) else { return nil }
-            let explicit = tokens.contains { tok in
-                refersToVault(tok) || (valueAfterEquals(tok, keys: ["--file", "--source"]).map(refersToVault) ?? false)
+            if hasExplicitVaultOperand() {
+                return "was invoked with \(displayPath) as an explicit file/payload operand"
             }
-            return explicit ? "was invoked to upload \(displayPath) to Azure Storage" : nil
+            return nil
 
         case "docker":
-            let ops = operands(skippingValuesOf: ["-H", "--host", "--context", "--config", "-c"])
-            guard ops.first?.lowercased() == "cp", ops.count >= 3, let dest = ops.last, dest.contains(":"),
-                  ops.dropFirst().dropLast().contains(where: refersToVault) else {
-                return nil
+            let dockerSafeOpts: Set<String> = ["-H", "--host", "--context", "--config"]
+            if hasExplicitVaultOperand(
+                allowingValueOptions: dockerSafeOpts,
+                allowingEqualsKeys: ["--host", "--context", "--config"]
+            ) {
+                return "was invoked with \(displayPath) as an explicit container copy or volume-mount operand"
             }
-            return "was invoked to copy \(displayPath) into container '\(dest)'"
+            return nil
 
         default:
             return nil
@@ -647,54 +792,43 @@ public final class PolicyEngine: @unchecked Sendable {
         let name = actor.processName.lowercased()
         let fullArgs = actor.arguments.joined(separator: " ")
         let lowerArgs = fullArgs.lowercased()
-        let isInlineShell = ["sh", "bash", "zsh", "dash", "ksh", "fish"].contains(name) && lowerArgs.contains(" -c ")
+        let isInlineShell = ["sh", "bash", "zsh", "dash", "ksh", "fish"].contains(name)
+            && Self.hasInlineShellCommandFlag(actor.arguments)
 
-        // A. `/usr/bin/security` Keychain password & private-key extraction (direct or wrapped in `sh -c`)
-        if name == "security" || (isInlineShell && lowerArgs.contains("security ")) {
-            let dangerousSubcommands = [
-                "dump-keychain",
-                "find-generic-password",
-                "find-internet-password",
-                "find-key",
-                "dump-trust-settings",
-                "export"
-            ]
-            let isPasswordUnlock = lowerArgs.contains("unlock-keychain") && (lowerArgs.contains(" -p ") || lowerArgs.contains(" -p\""))
-            let matchedSub = dangerousSubcommands.first { lowerArgs.contains($0) } ?? (isPasswordUnlock ? "unlock-keychain" : nil)
-            if let sub = matchedSub {
-                let targetedVault = vaults.first { v in
-                    v.mode != .disabled && v.keychainServiceLabels.contains { label in
-                        lowerArgs.contains(label.lowercased())
-                    }
-                } ?? vaults.first { $0.id == "pm.keychain" && $0.mode != .disabled }
-
-                guard let vault = targetedVault else { return nil }
-                let effectiveMode = Self.resolveEffectiveMode(globalMode: globalMode, vaultMode: vault.mode)
-                guard effectiveMode != .disabled else { return nil }
-
-                if let ruleDecision = Self.evaluateCLITrustRules(
-                    actor: actor,
-                    vault: vault,
-                    effectiveMode: effectiveMode,
-                    touchedPath: "/usr/bin/security \(sub)",
-                    operation: "queries",
-                    rules: rules,
-                    now: now
-                ) {
-                    return ruleDecision
+        // A. `/usr/bin/security` Keychain password & private-key extraction (direct, `-i`/`-p` stdin batch mode, or wrapped in `sh -c`)
+        if let sub = Self.detectSecurityCLIExtractionMode(processName: name, arguments: actor.arguments, isInlineShell: isInlineShell) {
+            let targetedVault = vaults.first { v in
+                v.mode != .disabled && v.keychainServiceLabels.contains { label in
+                    lowerArgs.contains(label.lowercased())
                 }
+            } ?? vaults.first { $0.id == "pm.keychain" && $0.mode != .disabled }
 
-                return PolicyDecision(
-                    vault: vault,
-                    touchedPath: "Keychain query (\(sub))",
-                    operation: "extracts",
-                    verdict: Self.unauthorizedVerdict(for: effectiveMode),
-                    threatKind: .keychainCLIDump,
-                    reason: actor.isKeychainPasswordLookup
-                        ? "\(actor.displayChain) requested a Keychain lookup using `security \(sub)`. The Apple signature identifies the tool, not the requesting app."
-                        : "\(actor.displayChain) invoked `security \(sub)` to extract secrets from \(vault.name)."
-                )
+            guard let vault = targetedVault else { return nil }
+            let effectiveMode = Self.resolveEffectiveMode(globalMode: globalMode, vaultMode: vault.mode)
+            guard effectiveMode != .disabled else { return nil }
+
+            if let ruleDecision = Self.evaluateCLITrustRules(
+                actor: actor,
+                vault: vault,
+                effectiveMode: effectiveMode,
+                touchedPath: "/usr/bin/security \(sub)",
+                operation: "queries",
+                rules: rules,
+                now: now
+            ) {
+                return ruleDecision
             }
+
+            return PolicyDecision(
+                vault: vault,
+                touchedPath: "Keychain query (\(sub))",
+                operation: "extracts",
+                verdict: Self.unauthorizedVerdict(for: effectiveMode),
+                threatKind: .keychainCLIDump,
+                reason: actor.isKeychainPasswordLookup
+                    ? "\(actor.displayChain) requested a Keychain lookup using `security \(sub)`. The Apple signature identifies the tool, not the requesting app."
+                    : "\(actor.displayChain) invoked `security \(sub)` to extract secrets from \(vault.name)."
+            )
         }
 
         // B. `osascript` fake macOS password prompt (`display dialog ... hidden answer`, direct or wrapped in `sh -c`)
@@ -1189,6 +1323,16 @@ public final class PolicyEngine: @unchecked Sendable {
                 reason: "\(actor.displayChain) attempted unauthorized SSH agent/key operation (\(touchedTarget))."
             )
         case .authorizedOwner:
+            if lowerName == "sftp" && Self.isSFTPStdinBatchMode(args) {
+                return PolicyDecision(
+                    vault: sshVault,
+                    touchedPath: "sftp batch stdin (-b -)",
+                    operation: "exfiltrates",
+                    verdict: Self.unauthorizedVerdict(for: effectiveMode),
+                    threatKind: .heuristicDataLeak,
+                    reason: "\(actor.displayChain) invoked `sftp -b -` reading uninspected transfer commands from standard input."
+                )
+            }
             var details: [String] = []
             if resolvedSock != nil {
                 details.append(forwardsAgent ? "via SSH_AUTH_SOCK with agent forwarding (-A)" : "via SSH_AUTH_SOCK")
@@ -1305,9 +1449,14 @@ public final class PolicyEngine: @unchecked Sendable {
             }
         }
 
-        // 3. Check Apple Platform system process allowlist (never generic shells!)
+        // 3. Check Apple Platform system process allowlist (shells on `shell.history` must be interactive TTY sessions!)
         if matcher.allowedAppleProcessNames.contains(actor.processName),
            vault.category != .shellCredential || Self.isTrustedCLIInstallLocation(actor.executablePath, processName: actor.processName) {
+            if vault.id == "shell.history",
+               Self.shellHistoryInteractiveShellNames.contains(actor.processName),
+               !Self.isInteractiveHistoryShellOwner(actor) {
+                return .notOwner
+            }
             if actor.codeSignature.isValid && actor.codeSignature.isApplePlatformBinary {
                 if let pkg = actor.supplyChainManager, vault.category == .shellCredential {
                     return .supplyChainAbuse(pkg)
@@ -1369,11 +1518,17 @@ public final class PolicyEngine: @unchecked Sendable {
            let bundleID = actor.codeSignature.bundleID,
            actor.codeSignature.isSigned,
            actor.codeSignature.isValid,
-           !actor.codeSignature.isAdHoc {
-            let is1PasswordAgent = (bundleID.hasPrefix("com.1password.") || bundleID.hasPrefix("com.agilebits.onepassword"))
+           !actor.codeSignature.isAdHoc,
+           !actor.hasInjectionOrDebugAbuse,
+           actor.supplyChainManager == nil {
+            let is1PasswordAgent = (bundleID == "com.1password.1password"
+                || bundleID.hasPrefix("com.1password.")
+                || bundleID.hasPrefix("com.agilebits.onepassword"))
                 && actor.codeSignature.teamID == "2BUA8C4S2C"
                 && (touchedPath.hasSuffix("/2BUA8C4S2C.com.1password/t/agent.sock") || touchedPath.hasSuffix("/.1password/agent.sock"))
-            let isSecretiveAgent = bundleID.hasPrefix("com.maxgoedjen.Secretive")
+            let isSecretiveAgent = (bundleID == "com.maxgoedjen.Secretive"
+                || bundleID.hasPrefix("com.maxgoedjen.Secretive."))
+                && actor.codeSignature.teamID == "Z72PRUAWF6"
                 && touchedPath.hasSuffix("/com.maxgoedjen.Secretive.SecretAgent/Data/socket.ssh")
             if is1PasswordAgent || isSecretiveAgent {
                 return .authorizedOwner("Verified signed SSH agent provider (\(bundleID)) for \(touchedPath).")
@@ -1393,6 +1548,12 @@ public final class PolicyEngine: @unchecked Sendable {
 
         // 4. Check CLI tool executable names (e.g. `ssh`, `aws`, `az`, `git`, `kubectl`, `docker`, `gpg`)
         if matcher.allowedExecutableNames.contains(actor.processName) {
+            // Non-interactive shell scripts / `-c` one-liners / piped stdin shells must never inherit interactive history ownership
+            if vault.id == "shell.history",
+               Self.shellHistoryInteractiveShellNames.contains(actor.processName),
+               !Self.isInteractiveHistoryShellOwner(actor) {
+                return .notOwner
+            }
             // Guard against a poisoned npm/pip/cargo install running `aws` or `ssh` in a postinstall hook!
             if let pkg = actor.supplyChainManager,
                !matcher.allowedExecutableNames.contains(pkg) {
@@ -1413,25 +1574,35 @@ public final class PolicyEngine: @unchecked Sendable {
                         "Binary '\(actor.processName)' at system path \(actor.executablePath) lacks a valid Apple platform signature."
                     )
                 }
-            } else if actor.executablePath.hasPrefix("/Applications/") {
+            } else if actor.executablePath.hasPrefix("/Applications/") || actor.executablePath.hasPrefix("/Library/Developer/") {
                 guard actor.codeSignature.isSigned && actor.codeSignature.isValid && !actor.codeSignature.isAdHoc else {
                     return .hijackedImpersonator(
                         "App-bundled CLI '\(actor.processName)' at \(actor.executablePath) lacks a valid vendor signature."
                     )
                 }
-                if actor.processName == "docker" && actor.codeSignature.teamID != "9BNSXJN65R" {
+                guard actor.codeSignature.isApplePlatformBinary
+                    || Self.matchesVerifiedCLIVendorTeam(
+                        processName: actor.processName,
+                        teamID: actor.codeSignature.teamID
+                    ) else {
                     return .hijackedImpersonator(
-                        "Docker CLI at \(actor.executablePath) failed Docker Inc. Team ID verification (9BNSXJN65R)."
+                        "App-bundled CLI '\(actor.processName)' at \(actor.executablePath) is signed by unrecognized team '\(actor.codeSignature.teamID ?? "none")'."
                     )
                 }
-            } else if !actor.codeSignature.hasVerifiedDeveloperTeam,
-                      !Self.isRootProtectedExecutablePath(actor.executablePath) {
-                // Homebrew (`/opt/homebrew`, user-owned) and similar prefixes are writable by any same-user process,
-                // and their bottles are only ad-hoc signed. A binary there merely NAMED like an owner tool is not proof
-                // of identity, so require an explicit approval pinned to this binary's code hash.
-                return .unverifiedUserWritableOwner(
-                    "Unsigned or ad-hoc signed '\(actor.processName)' in user-writable location \(actor.executablePath) is not yet approved for \(vault.name). Allowing it pins approval to this exact binary."
-                )
+            } else if !Self.isRootProtectedExecutablePath(actor.executablePath) {
+                // Homebrew (`/opt/homebrew`, user-owned) and similar prefixes are writable by any same-user process.
+                // Only trust automatic CLI ownership there when signed by the specific vendor Team ID bound to that tool;
+                // ad-hoc, unsigned, or unrelated third-party Developer ID binaries require explicit code-hash-pinned approval (CWE-863).
+                let isVerifiedToolVendor = actor.codeSignature.hasVerifiedDeveloperTeam
+                    && Self.matchesVerifiedCLIVendorTeam(
+                        processName: actor.processName,
+                        teamID: actor.codeSignature.teamID
+                    )
+                if !isVerifiedToolVendor {
+                    return .unverifiedUserWritableOwner(
+                        "'\(actor.processName)' in user-writable location \(actor.executablePath) lacks a verified vendor signature for \(vault.name). Allowing it pins approval to this exact binary."
+                    )
+                }
             }
             // Enforce per-tool credential scoping inside multi-tool vaults (`shell.tokens` & `shell.cloudkube`)
             // so e.g. `docker` cannot read `~/.npmrc` or `~/.pgpass`, and `kubectl` cannot read `~/.config/gcloud`.
@@ -1447,6 +1618,190 @@ public final class PolicyEngine: @unchecked Sendable {
         }
 
         return .notOwner
+    }
+
+    private static let verifiedCLIVendorTeamsByExecutable: [String: Set<String>] = [
+        // Amazon Web Services (`AWSCLIV2.pkg`, `aws-sam-cli`)
+        "aws": ["94KV3E626L"],
+        "sam": ["94KV3E626L"],
+        // Microsoft Corporation (`azure-cli`)
+        "az": ["UBF8T346G9"],
+        // Google LLC (`google-cloud-sdk`)
+        "gcloud": ["EQHXZ8M8AV"],
+        "gsutil": ["EQHXZ8M8AV"],
+        "bq": ["EQHXZ8M8AV"],
+        "kubectl": ["EQHXZ8M8AV"],
+        // Docker Inc.
+        "docker": ["9BNSXJN65R"],
+        // GitHub, Inc. (`gh`)
+        "gh": ["VEKTX9H2N7"],
+        // GPGTools GmbH (`MacGPG2` / GPG Suite)
+        "gpg": ["PKV8ZPD836"],
+        "gpg2": ["PKV8ZPD836"],
+        "gpg-agent": ["PKV8ZPD836"],
+        "gpgconf": ["PKV8ZPD836"],
+        "keyboxd": ["PKV8ZPD836"],
+        "pinentry-mac": ["PKV8ZPD836"],
+        // HashiCorp, Inc. (`terraform`)
+        "terraform": ["D38WU7D763"]
+    ]
+
+    public static func matchesVerifiedCLIVendorTeam(processName: String, teamID: String?) -> Bool {
+        guard let team = teamID, !team.isEmpty,
+              let allowedTeams = verifiedCLIVendorTeamsByExecutable[processName] else {
+            return false
+        }
+        return allowedTeams.contains(team)
+    }
+
+    private static let dangerousSecuritySubcommands: Set<String> = [
+        "dump-keychain",
+        "find-generic-password",
+        "find-internet-password",
+        "find-key",
+        "dump-trust-settings",
+        "trust-settings-export",
+        "export",
+        "export-smartcard"
+    ]
+
+    static func hasInlineShellCommandFlag(_ arguments: [String]) -> Bool {
+        for arg in arguments.dropFirst() {
+            if arg == "--" || !arg.hasPrefix("-") {
+                return false
+            }
+            if arg == "--command" || arg.hasPrefix("--command=") {
+                return true
+            }
+            if !arg.hasPrefix("--") && arg.dropFirst().contains("c") {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Returns `true` when `/usr/bin/security` top-level options enable interactive/stdin command reading
+    /// (`-i` or `-p <prompt>`, including clustered flags like `-qi` or `-vp`, per `security(1)` `getopt("hilp:qv")`).
+    public static func isSecurityInteractiveStdinInvocation(arguments: [String]) -> Bool {
+        parseDirectSecurityInvocation(arguments) == "interactive (-i)"
+    }
+
+    public static func detectSecurityCLIExtractionMode(
+        processName: String,
+        arguments: [String],
+        isInlineShell: Bool = false
+    ) -> String? {
+        let lowerName = processName.lowercased()
+        if lowerName == "security" {
+            return parseDirectSecurityInvocation(arguments)
+        }
+        guard isInlineShell else { return nil }
+        for arg in arguments.dropFirst() {
+            let separators = CharacterSet(charactersIn: ";|&\n()")
+            for clause in arg.components(separatedBy: separators) {
+                let tokens = clause
+                    .split(whereSeparator: { $0 == " " || $0 == "\t" })
+                    .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "\"'")) }
+                guard let secIdx = tokens.firstIndex(where: {
+                    let low = $0.lowercased()
+                    return low == "security" || low.hasSuffix("/security")
+                }) else {
+                    continue
+                }
+                if let hit = parseDirectSecurityInvocation(Array(tokens[secIdx...])) {
+                    return hit
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func parseDirectSecurityInvocation(_ tokens: [String]) -> String? {
+        guard tokens.count >= 2 else { return nil }
+        var idx = 1
+        var sawHelpOption = false
+
+        // Parse top-level `security [-hilqv] [-p prompt]` options preceding the subcommand (CWE-863)
+        while idx < tokens.count {
+            let tok = tokens[idx]
+            if tok == "--" {
+                idx += 1
+                break
+            }
+            guard tok.hasPrefix("-"), tok.count > 1 else {
+                break
+            }
+            for ch in tok.dropFirst() {
+                if ch == "i" || ch == "p" {
+                    return "interactive (-i)"
+                }
+                if ch == "h" {
+                    sawHelpOption = true
+                }
+            }
+            idx += 1
+        }
+
+        if sawHelpOption || idx >= tokens.count {
+            return nil
+        }
+
+        let sub = tokens[idx].lowercased()
+        if sub == "help" {
+            return nil
+        }
+        if dangerousSecuritySubcommands.contains(sub) {
+            return sub
+        }
+        if sub == "unlock-keychain" {
+            let rest = tokens[(idx + 1)...]
+            if rest.contains(where: { $0 == "-p" || $0.hasPrefix("-p") }) {
+                return "unlock-keychain"
+            }
+        }
+        return nil
+    }
+
+    /// Returns the `<batchfile>` argument passed to `sftp -b <batchfile>` (including attached `-b-` or clustered `-qb -`), if any.
+    public static func extractSFTPBatchFileOperand(_ arguments: [String]) -> String? {
+        let sftpValueOptions: Set<Character> = ["B", "b", "c", "D", "F", "i", "J", "l", "o", "P", "R", "S", "s", "X"]
+        var idx = 1
+        while idx < arguments.count {
+            let arg = arguments[idx]
+            if arg == "--" {
+                break
+            }
+            if !arg.hasPrefix("-") || arg == "-" {
+                idx += 1
+                continue
+            }
+            let chars = Array(arg.dropFirst())
+            var cIdx = 0
+            while cIdx < chars.count {
+                let ch = chars[cIdx]
+                if ch == "b" {
+                    let remainder = String(chars[(cIdx + 1)...])
+                    if !remainder.isEmpty {
+                        return remainder
+                    }
+                    return (idx + 1 < arguments.count) ? arguments[idx + 1] : nil
+                }
+                if sftpValueOptions.contains(ch) {
+                    if cIdx + 1 == chars.count {
+                        idx += 1
+                    }
+                    break
+                }
+                cIdx += 1
+            }
+            idx += 1
+        }
+        return nil
+    }
+
+    public static func isSFTPStdinBatchMode(_ arguments: [String]) -> Bool {
+        guard let batch = extractSFTPBatchFileOperand(arguments) else { return false }
+        return batch == "-" || batch == "/dev/stdin" || batch == "/dev/fd/0"
     }
 
     public static func isAppleSystemBinaryPath(_ execPath: String) -> Bool {
@@ -1504,6 +1859,105 @@ public final class PolicyEngine: @unchecked Sendable {
         return trustedPrefixes.contains { execPath.hasPrefix($0) }
     }
 
+    private static let broadForbiddenCanonicalRoots: Set<String> = [
+        "/", "/System", "/Library", "/Users", "/Applications", "/Volumes",
+        "/tmp", "/var", "/private", "/private/var", "/private/tmp", "/private/etc",
+        "/etc", "/bin", "/usr", "/sbin", "/opt", "/cores", "/dev"
+    ]
+
+    /// Resolves a normalized vault path through filesystem symlinks (walking up at most 2 missing leaf components
+    /// when e.g. `~/.s3cfg` does not exist yet inside a symlinked parent), returning `nil` if unchanged or if the
+    /// symlink points to an overly broad OS/home root (CWE-41).
+    public static func canonicalVaultTargetPath(
+        forNormalizedPath normPath: String,
+        homeDirectory: String
+    ) -> String? {
+        guard normPath.hasPrefix("/"), !normPath.utf8.contains(0) else { return nil }
+        let normHome = normalizePath(homeDirectory, homeDirectory: homeDirectory)
+
+        var probe = normPath
+        var missingTail: [String] = []
+        for _ in 0..<3 {
+            if let resolvedPtr = Darwin.realpath(probe, nil) {
+                defer { free(resolvedPtr) }
+                guard var canon = String(validatingUTF8: resolvedPtr) else { return nil }
+                for comp in missingTail.reversed() {
+                    canon = (canon as NSString).appendingPathComponent(comp)
+                }
+                let normCanon = normalizePath(canon, homeDirectory: homeDirectory)
+                guard !normCanon.isEmpty,
+                      normCanon != normPath,
+                      !broadForbiddenCanonicalRoots.contains(normCanon),
+                      normCanon != normHome else {
+                    return nil
+                }
+                if let resolvedHomePtr = Darwin.realpath(normHome, nil) {
+                    defer { free(resolvedHomePtr) }
+                    let canonHome = normalizePath(String(cString: resolvedHomePtr), homeDirectory: homeDirectory)
+                    if normCanon == canonHome {
+                        return nil
+                    }
+                }
+                return normCanon
+            }
+            let last = (probe as NSString).lastPathComponent
+            let parent = (probe as NSString).deletingLastPathComponent
+            guard !last.isEmpty, last != "/", !parent.isEmpty, parent != probe else {
+                break
+            }
+            missingTail.append(last)
+            probe = parent
+        }
+        return nil
+    }
+
+    // Workspaces are canonicalized at registration. A replacement link must never move that boundary.
+    static func watchTargets(for vault: ProtectedVault, normalizedPath: String, homeDirectory: String) -> [String] {
+        guard !vault.isAgentWorkspace,
+              let target = canonicalVaultTargetPath(forNormalizedPath: normalizedPath, homeDirectory: homeDirectory)
+        else { return [normalizedPath] }
+        return [normalizedPath, target]
+    }
+
+    /// Returns both the configured normalized vault prefixes AND any symlink-resolved canonical targets
+    /// so accesses via real paths (and kernel `PROC_PIDFDVNODEPATHINFO` canonical vnode paths) match watched vaults.
+    public static func effectiveVaultPrefixes(
+        for vault: ProtectedVault,
+        homeDirectory: String
+    ) -> [String] {
+        var result: [String] = []
+        for resolved in vault.resolvedPaths(homeDirectory: homeDirectory) {
+            let norm = normalizePath(resolved, homeDirectory: homeDirectory)
+            guard !norm.isEmpty else { continue }
+            for target in watchTargets(for: vault, normalizedPath: norm, homeDirectory: homeDirectory)
+            where !result.contains(target) {
+                result.append(target)
+            }
+        }
+        return result
+    }
+
+    private static func matchesScopedSubvault(
+        _ normPath: String,
+        relativePaths: [String],
+        homeDirectory: String
+    ) -> Bool {
+        for rel in relativePaths {
+            let configured = normalizePath(
+                rel.hasPrefix("~/") ? homeDirectory + String(rel.dropFirst(1)) : rel,
+                homeDirectory: homeDirectory
+            )
+            if pathMatchesVaultPrefix(normPath, vaultPrefix: configured) {
+                return true
+            }
+            if let canon = canonicalVaultTargetPath(forNormalizedPath: configured, homeDirectory: homeDirectory),
+               pathMatchesVaultPrefix(normPath, vaultPrefix: canon) {
+                return true
+            }
+        }
+        return false
+    }
+
     private static func cliMatchesScopedVaultTarget(
         processName: String,
         vaultID: String,
@@ -1515,8 +1969,10 @@ public final class PolicyEngine: @unchecked Sendable {
             switch processName {
             case "kubectl", "helm", "k9s":
                 return normPath.contains("/.kube")
+                    || matchesScopedSubvault(normPath, relativePaths: ["~/.kube"], homeDirectory: homeDirectory)
             case "gcloud", "gsutil", "bq":
                 return normPath.contains("/.config/gcloud")
+                    || matchesScopedSubvault(normPath, relativePaths: ["~/.config/gcloud"], homeDirectory: homeDirectory)
             default:
                 return false
             }
@@ -1525,29 +1981,100 @@ public final class PolicyEngine: @unchecked Sendable {
             switch processName {
             case "npm", "pnpm", "yarn":
                 return normPath.hasSuffix("/.npmrc")
+                    || matchesScopedSubvault(normPath, relativePaths: ["~/.npmrc"], homeDirectory: homeDirectory)
             case "twine":
                 return normPath.hasSuffix("/.pypirc")
+                    || matchesScopedSubvault(normPath, relativePaths: ["~/.pypirc"], homeDirectory: homeDirectory)
             case "git", "git-credential-osxkeychain":
-                return normPath.hasSuffix("/.git-credentials") || normPath.hasSuffix("/.netrc") || normPath.hasPrefix("Git credential helper")
+                return normPath.hasSuffix("/.git-credentials")
+                    || normPath.hasSuffix("/.netrc")
+                    || normPath.hasPrefix("Git credential helper")
+                    || matchesScopedSubvault(normPath, relativePaths: ["~/.git-credentials", "~/.netrc"], homeDirectory: homeDirectory)
             case "docker":
-                return normPath.contains("/.docker/") || normPath.hasSuffix("/.docker/config.json")
+                return normPath.contains("/.docker/")
+                    || normPath.hasSuffix("/.docker/config.json")
+                    || matchesScopedSubvault(normPath, relativePaths: ["~/.docker/config.json"], homeDirectory: homeDirectory)
             case "gh":
                 return normPath.contains("/.config/gh/")
+                    || matchesScopedSubvault(normPath, relativePaths: ["~/.config/gh/hosts.yml"], homeDirectory: homeDirectory)
             case "cargo":
                 return normPath.contains("/.cargo/credentials")
+                    || matchesScopedSubvault(normPath, relativePaths: ["~/.cargo/credentials.toml"], homeDirectory: homeDirectory)
             case "gem", "bundle":
                 return normPath.contains("/.gem/credentials")
+                    || matchesScopedSubvault(normPath, relativePaths: ["~/.gem/credentials"], homeDirectory: homeDirectory)
             case "composer":
                 return normPath.contains("/.composer/auth.json")
+                    || matchesScopedSubvault(normPath, relativePaths: ["~/.composer/auth.json"], homeDirectory: homeDirectory)
             case "psql", "pg_dump", "pg_restore":
                 return normPath.hasSuffix("/.pgpass")
+                    || matchesScopedSubvault(normPath, relativePaths: ["~/.pgpass"], homeDirectory: homeDirectory)
             case "mysql", "mysqldump":
                 return normPath.hasSuffix("/.my.cnf")
+                    || matchesScopedSubvault(normPath, relativePaths: ["~/.my.cnf"], homeDirectory: homeDirectory)
+            default:
+                return false
+            }
+        }
+        if vaultID == "shell.history" {
+            switch processName {
+            case "zsh":
+                return normPath.hasSuffix("/.zsh_history")
+                    || normPath.contains("/.zsh_sessions")
+                    || matchesScopedSubvault(normPath, relativePaths: ["~/.zsh_history", "~/.zsh_sessions"], homeDirectory: homeDirectory)
+            case "bash", "sh":
+                return normPath.hasSuffix("/.bash_history")
+                    || normPath.contains("/.bash_sessions")
+                    || matchesScopedSubvault(normPath, relativePaths: ["~/.bash_history", "~/.bash_sessions"], homeDirectory: homeDirectory)
+            case "psql":
+                return normPath.hasSuffix("/.psql_history")
+                    || matchesScopedSubvault(normPath, relativePaths: ["~/.psql_history"], homeDirectory: homeDirectory)
+            case "mysql":
+                return normPath.hasSuffix("/.mysql_history")
+                    || matchesScopedSubvault(normPath, relativePaths: ["~/.mysql_history"], homeDirectory: homeDirectory)
             default:
                 return false
             }
         }
         return true
+    }
+
+    static let shellHistoryInteractiveShellNames: Set<String> = ["zsh", "bash", "sh", "fish"]
+
+    /// Authorizes `zsh`/`bash`/`sh` on `shell.history` ONLY when running as an interactive user shell session
+    /// (never for `-c` one-liners, `-s` stdin streams, piped stdin, or shell script files).
+    static func isInteractiveHistoryShellOwner(_ actor: ProcessInfoRecord) -> Bool {
+        guard ProcessInterceptor.isKnownLoginShellPath(actor.executablePath),
+              ProcessInterceptor.hasInteractiveShellArguments(actor.arguments),
+              actor.supplyChainManager == nil,
+              !actor.hasInjectionOrDebugAbuse else {
+            return false
+        }
+
+        var bsd = proc_bsdinfo()
+        let bsdSize = Int32(MemoryLayout<proc_bsdinfo>.size)
+        if actor.pid > 1, proc_pidinfo(actor.pid, PROC_PIDTBSDINFO, 0, &bsd, bsdSize) == bsdSize {
+            if ProcessInterceptor.hasInteractiveTerminal(pid: actor.pid) {
+                return true
+            }
+            // Permit final history flush on Terminal tab close if a login shell (`-zsh` / `-bash`)
+            // already had its PTY stdin closed/revoked (never when stdin is an open pipe, file, or socket).
+            if let argv0 = actor.arguments.first, argv0.hasPrefix("-"),
+               !ProcessInterceptor.hasOpenStdinDescriptor(pid: actor.pid) {
+                return true
+            }
+            return false
+        }
+
+        guard let firstArg = actor.arguments.first else {
+            return false
+        }
+        if firstArg.hasPrefix("-") {
+            return true
+        }
+        return actor.arguments.dropFirst().contains { arg in
+            arg == "-i" || arg == "-l" || arg == "-il" || arg == "-li" || arg == "--interactive" || arg == "--login"
+        }
     }
 
     public static func resolveEffectiveMode(
@@ -1634,11 +2161,41 @@ public final class PolicyEngine: @unchecked Sendable {
         return trustedPrefixes.contains { execPath.hasPrefix($0) }
     }
 
-    /// Authorizes genuine vendor-signed macOS `.app` bundles installed in `/Applications/` or `/System/Applications/`
+    private static let verifiedKeychainAppVendorTeamIDs: Set<String> = {
+        var teams = Set<String>()
+        for vault in VaultCatalog.defaultVaults() {
+            teams.formUnion(vault.ownerMatcher.allowedTeamIDs)
+        }
+        for cliTeams in verifiedCLIVendorTeamsByExecutable.values {
+            teams.formUnion(cliTeams)
+        }
+        // Additional verified Apple App Store & major macOS desktop vendors whose native apps call Security.framework
+        teams.formUnion([
+            "59GAB85EFG", // Apple Inc. (Xcode.app — App Store / Developer distribution)
+            "JCRTNEU7GK", // Apple Inc. (Pages / Numbers / Keynote App Store distribution)
+            "74K56878JF", // ThieftBlock
+            "Z72PRUAWF6", // Secretive
+            "J6S6Q257EK", // ProtonVPN AG
+            "HKE973VLUW", // Duck Duck Go, Inc. (DuckDuckGo Browser)
+            "57T9237FN3", // WhatsApp Inc.
+            "L82V4Y2P3C", // WireGuard
+            "VBG97UB4TA", // Objective-See Foundation (LuLu / BlockBlock)
+            "BQR82RBBHL", // Slack Technologies / Salesforce
+            "BJ4HAAB9B3", // Zoom Video Communications
+            "2ZEFAR8TH3", // JetBrains s.r.o.
+            "G7HH3F8CAK", // Dropbox, Inc.
+            "2FNC3A47ZF", // Spotify
+            "H7V7XYVQ7D"  // iTerm2
+        ])
+        return teams
+    }()
+
+    /// Authorizes genuine vendor-verified macOS `.app` bundles installed in `/Applications/` or `/System/Applications/`
     /// (e.g. Microsoft OneDrive, Chrome, Firefox, 1Password, Proton Pass, Slack, VS Code) accessing their own Keychain items
-    /// via Apple's `Security.framework` (`~/Library/Keychains/.fl*` & `login.keychain-db`), while NEVER authorizing CLI extractors
-    /// (`/usr/bin/security`), script interpreters (`Python.app`, `Ruby.app`), ad-hoc/unsigned binaries, `/tmp` or `~/Downloads` binaries,
-    /// or processes carrying runtime injection/debug flags.
+    /// via Apple's `Security.framework` (`~/Library/Keychains/.fl*` & `login.keychain-db`), while NEVER authorizing:
+    /// - unknown/unapproved third-party Developer ID binaries dropped into `/Applications` (CWE-863),
+    /// - embedded developer toolchains, compilers, or debuggers (`.app/Contents/Developer/`, `lldb`, `swift-frontend`, `git`),
+    /// - CLI extractors (`/usr/bin/security`), script interpreters (`Python.app`, `Ruby.app`), or processes naming Keychain files in `argv`.
     private static func isVerifiedInstalledMacAppKeychainClient(_ actor: ProcessInfoRecord) -> Bool {
         guard actor.codeSignature.isSigned,
               actor.codeSignature.isValid,
@@ -1650,8 +2207,16 @@ public final class PolicyEngine: @unchecked Sendable {
             return false
         }
 
-        let hasDeveloperTeam = (actor.codeSignature.teamID != nil && !actor.codeSignature.teamID!.isEmpty)
-        guard hasDeveloperTeam || actor.codeSignature.isApplePlatformBinary else {
+        let isTrustedVendorOrApple: Bool = {
+            if actor.codeSignature.isApplePlatformBinary {
+                return true
+            }
+            guard let team = actor.codeSignature.teamID, !team.isEmpty else {
+                return false
+            }
+            return verifiedKeychainAppVendorTeamIDs.contains(team)
+        }()
+        guard isTrustedVendorOrApple else {
             return false
         }
 
@@ -1659,9 +2224,24 @@ public final class PolicyEngine: @unchecked Sendable {
         let isSystemInstalledApp = path.hasPrefix("/Applications/")
             || path.hasPrefix("/System/Applications/")
             || path.hasPrefix("/Library/Application Support/")
+        let isBundleExecutable = path.contains(".app/Contents/MacOS/")
+            || path.contains(".xpc/Contents/MacOS/")
+            || path.contains(".appex/Contents/MacOS/")
+        let forbiddenBundleSubpaths = [
+            "/Contents/Resources/",
+            "/Contents/Developer/",
+            "/Contents/SharedSupport/",
+            "/Contents/usr/",
+            "/Contents/bin/"
+        ]
         guard isSystemInstalledApp,
-              path.contains(".app/Contents/"),
-              !path.contains("/Contents/Resources/") else {
+              isBundleExecutable,
+              !forbiddenBundleSubpaths.contains(where: { path.contains($0) }) else {
+            return false
+        }
+
+        // Security.framework opens Keychain databases implicitly in-process; any binary taking a Keychain path in argv is performing raw file/CLI access.
+        if actor.arguments.dropFirst().contains(where: { $0.lowercased().contains("keychain") }) {
             return false
         }
 
@@ -1674,7 +2254,11 @@ public final class PolicyEngine: @unchecked Sendable {
         let lowerName = actor.processName.lowercased()
         let forbiddenCLIExtractors: Set<String> = [
             "security", "osascript", "python", "python3", "node", "ruby", "perl",
-            "curl", "sh", "bash", "zsh", "cat", "cp", "sqlite3", "tar", "zip", "ditto"
+            "curl", "sh", "bash", "zsh", "fish", "cat", "cp", "mv", "dd", "rsync",
+            "scp", "sftp", "ssh", "git", "sqlite3", "tar", "zip", "ditto", "base64",
+            "openssl", "xxd", "hexdump", "strings", "awk", "sed", "grep", "rg", "find",
+            "lldb", "lldb-rpc-server", "swift", "swiftc", "swift-frontend", "clang", "clang++",
+            "bun", "deno", "java", "php", "pwsh"
         ]
         if forbiddenCLIExtractors.contains(lowerName) {
             return false
@@ -1923,16 +2507,22 @@ public final class PolicyEngine: @unchecked Sendable {
             guard !confTargets.isEmpty else { return false }
             return confTargets.allSatisfy { raw in
                 let norm = normalizePath(raw, homeDirectory: normHome)
-                return norm.hasPrefix(gnupgRoot + "/") && norm.hasSuffix(".conf") && !norm.contains("/private-keys-")
+                return !Self.containsDotTraversalComponent(norm)
+                    && norm.hasPrefix(gnupgRoot + "/")
+                    && norm.hasSuffix(".conf")
+                    && !norm.contains("/private-keys-")
             }
 
         case "/bin/cp":
             // `addDefaultConfig` copies `/usr/local/MacGPG2/etc/skel/.gnupg/*.conf` INTO `$GNUPGHOME/` — never copies out of `~/.gnupg`!
             let operands = actor.arguments.dropFirst().filter { !$0.hasPrefix("-") && !$0.isEmpty }
-            guard operands.count == 2 else { return false }
+            guard operands.count == 2,
+                  !actor.arguments.dropFirst().contains("--") else { return false }
             let src = operands[0]
             let dst = normalizePath(operands[1], homeDirectory: normHome)
-            guard !src.contains(".gnupg/") || src.hasPrefix("/usr/local/MacGPG2/etc/skel/"),
+            guard !Self.containsDotTraversalComponent(src),
+                  !Self.containsDotTraversalComponent(dst),
+                  !src.contains(".gnupg/") || src.hasPrefix("/usr/local/MacGPG2/etc/skel/"),
                   src.hasSuffix(".conf"),
                   (dst == gnupgRoot || (dst.hasPrefix(gnupgRoot + "/") && dst.hasSuffix(".conf"))) else {
                 return false
@@ -2007,9 +2597,25 @@ public final class PolicyEngine: @unchecked Sendable {
             "\(normHome)/.bash_sessions"
         ]
 
-        let isSessionDirOrChild: (String) -> Bool = { raw in
+        let safeNormalizedHistoryPath: (String) -> String? = { raw in
             let norm = normalizePath(raw, homeDirectory: normHome)
+            guard norm.hasPrefix("/"),
+                  !norm.utf8.contains(0),
+                  !containsDotTraversalComponent(norm),
+                  !isSymlinkOrEscapingSessionParent(norm, normHome: normHome, sessionDirs: sessionDirs) else {
+                return nil
+            }
+            return norm
+        }
+
+        let isSessionDirOrChild: (String) -> Bool = { raw in
+            guard let norm = safeNormalizedHistoryPath(raw) else { return false }
             return sessionDirs.contains(norm) || sessionDirPrefixes.contains { norm.hasPrefix($0) }
+        }
+
+        let isStrictSessionChild: (String) -> Bool = { raw in
+            guard let norm = safeNormalizedHistoryPath(raw) else { return false }
+            return sessionDirPrefixes.contains { norm.hasPrefix($0) }
         }
 
         switch executablePath {
@@ -2087,10 +2693,7 @@ public final class PolicyEngine: @unchecked Sendable {
                 }
             }
             guard !lockFiles.isEmpty else { return false }
-            return lockFiles.allSatisfy { raw in
-                let norm = normalizePath(raw, homeDirectory: normHome)
-                return sessionDirPrefixes.contains { norm.hasPrefix($0) }
-            }
+            return lockFiles.allSatisfy(isStrictSessionChild)
 
         case "/bin/cat":
             // `/etc/zshrc_Apple_Terminal`:
@@ -2099,16 +2702,20 @@ public final class PolicyEngine: @unchecked Sendable {
             // Strictly require single input operand `*.historynew` inside `~/.zsh_sessions/` or `~/.bash_sessions/`,
             // AND verify stdout (`fd 1`) is redirected directly to `~/.zsh_history`, `~/.bash_history`, or `~/.zsh_sessions/*.history`
             // so `cat ~/.zsh_sessions/*.historynew` to a terminal, pipe, socket, or `/tmp` file remains 100% blocked!
+            guard !arguments.dropFirst().contains("--"),
+                  !arguments.dropFirst().contains(where: { $0.hasPrefix("-") && $0.contains("/") }) else {
+                return false
+            }
             let operands = arguments.dropFirst().filter { !$0.hasPrefix("-") && !$0.isEmpty }
-            guard operands.count == 1 else { return false }
-            let normSrc = normalizePath(operands[0], homeDirectory: normHome)
-            guard normSrc.hasSuffix(".historynew"),
+            guard operands.count == 1,
+                  let normSrc = safeNormalizedHistoryPath(operands[0]),
+                  normSrc.hasSuffix(".historynew"),
                   sessionDirPrefixes.contains(where: { normSrc.hasPrefix($0) }) else {
                 return false
             }
 
             let isValidCatHistoryDestination: (String) -> Bool = { rawDest in
-                let normDest = normalizePath(rawDest, homeDirectory: normHome)
+                guard let normDest = safeNormalizedHistoryPath(rawDest) else { return false }
                 if sharedHistoryFiles.contains(normDest) {
                     return true
                 }
@@ -2133,31 +2740,80 @@ public final class PolicyEngine: @unchecked Sendable {
 
         default:
             // `/bin/cp`, `/bin/mv`, `/usr/bin/touch`, `/bin/rm`
+            guard !arguments.dropFirst().contains("--"),
+                  !arguments.dropFirst().contains(where: { $0.hasPrefix("-") && $0.contains("/") }) else {
+                return false
+            }
             let pathArgs = arguments.dropFirst().filter { !$0.hasPrefix("-") && !$0.isEmpty }
             guard !pathArgs.isEmpty else { return false }
 
+            var normalizedOperands: [String] = []
+            normalizedOperands.reserveCapacity(pathArgs.count)
             for rawOperand in pathArgs {
-                let normOp = normalizePath(rawOperand, homeDirectory: normHome)
+                guard let normOp = safeNormalizedHistoryPath(rawOperand) else {
+                    return false
+                }
                 let insideHistory = allowedHistoryLocations.contains { loc in
                     normOp == loc || normOp.hasPrefix(loc + "/")
                 }
                 if !insideHistory {
                     return false
                 }
+                normalizedOperands.append(normOp)
             }
 
             if executablePath == "/bin/cp" || executablePath == "/bin/mv" {
-                guard pathArgs.count >= 2 else { return false }
-                return pathArgs.contains { raw in
-                    let norm = normalizePath(raw, homeDirectory: normHome)
-                    return sessionDirPrefixes.contains { norm.hasPrefix($0) }
+                guard normalizedOperands.count == 2 else { return false }
+                return normalizedOperands.contains { norm in
+                    sessionDirPrefixes.contains { norm.hasPrefix($0) }
                 }
             }
 
-            return pathArgs.allSatisfy { raw in
-                let norm = normalizePath(raw, homeDirectory: normHome)
-                return sessionDirPrefixes.contains { norm.hasPrefix($0) }
+            return normalizedOperands.allSatisfy { norm in
+                sessionDirPrefixes.contains { norm.hasPrefix($0) }
             }
         }
+    }
+
+    private static func containsDotTraversalComponent(_ path: String) -> Bool {
+        for comp in path.split(separator: "/", omittingEmptySubsequences: true) {
+            if comp == "." || comp == ".." {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Rejects symlinked history targets or symlinked `~/.zsh_sessions` / `~/.bash_sessions` directories
+    /// so an attacker cannot plant `~/.zsh_sessions/out.history -> /tmp/stolen` and launder history via `/bin/cp`.
+    private static func isSymlinkOrEscapingSessionParent(
+        _ normPath: String,
+        normHome: String,
+        sessionDirs: Set<String>
+    ) -> Bool {
+        var st = stat()
+        if lstat(normPath, &st) == 0 && (st.st_mode & S_IFMT) == S_IFLNK {
+            return true
+        }
+        for dir in sessionDirs where normPath == dir || normPath.hasPrefix(dir + "/") {
+            var dirStat = stat()
+            if lstat(dir, &dirStat) == 0 {
+                if (dirStat.st_mode & S_IFMT) == S_IFLNK {
+                    return true
+                }
+                if let resolvedHome = Darwin.realpath(normHome, nil) {
+                    defer { free(resolvedHome) }
+                    if let resolvedDir = Darwin.realpath(dir, nil) {
+                        defer { free(resolvedDir) }
+                        let canonHome = normalizePath(String(cString: resolvedHome), homeDirectory: normHome)
+                        let canonDir = normalizePath(String(cString: resolvedDir), homeDirectory: normHome)
+                        if !canonDir.hasPrefix(canonHome + "/") {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+        return false
     }
 }

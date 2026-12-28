@@ -95,10 +95,26 @@ public struct ProcessInfoRecord: Codable, Equatable, Sendable {
     public var sshAuthSockPath: String?
     public var startTimeMicroseconds: UInt64?
 
+    var hasBoundApprovalIdentity: Bool {
+        if codeSignature.isApplePlatformBinary && codeSignature.isValid && !codeSignature.isAdHoc { return true }
+        guard codeSignature.hasVerifiedDeveloperTeam else { return false }
+        return !PolicyEngine.isTrustedCLIInstallLocation(executablePath, processName: processName)
+            || PolicyEngine.matchesVerifiedCLIVendorTeam(processName: processName, teamID: codeSignature.teamID)
+            || PolicyEngine.isRootProtectedExecutablePath(executablePath)
+    }
+
+    var approvalHash: String? {
+        guard let hash = codeSignature.cdHash, !hash.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return hash
+    }
+
     var isKeychainPasswordLookup: Bool {
-        executablePath == "/usr/bin/security" && arguments.contains {
-            $0 == "find-generic-password" || $0 == "find-internet-password"
-        }
+        executablePath == "/usr/bin/security" && (
+            arguments.contains {
+                $0 == "find-generic-password" || $0 == "find-internet-password"
+            }
+            || PolicyEngine.isSecurityInteractiveStdinInvocation(arguments: arguments)
+        )
     }
 
     var keychainCaller: AncestorProcess? {

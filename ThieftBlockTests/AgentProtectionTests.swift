@@ -89,6 +89,50 @@ final class AgentProtectionTests: XCTestCase {
         XCTAssertTrue(changed.positions.isEmpty)
     }
 
+    func testWorkspaceWatcherRejectsReplacementLinkAndRecoversWhenRestored() async throws {
+        let c = ProtectionCoordinator(homeDirectory: tempHome.path, storageDirectory: storageDir, autoStartMonitoring: false)
+        let workspace = try XCTUnwrap(c.addAgentWorkspace(name: "Alpha", path: workspaceADir.path))
+        let monitor = FileAccessMonitor()
+        let fm = FileManager.default
+        let moved = tempHome.appendingPathComponent("moved")
+        try fm.moveItem(at: workspaceADir, to: moved)
+        try fm.createSymbolicLink(at: workspaceADir, withDestinationURL: personalDocsDir)
+        monitor.start(vaults: [workspace], homeDirectory: tempHome.path) { _, _, _, _, _, _, _, _ in true }
+        defer { monitor.stop() }
+        for _ in 0..<30 where monitor.snapshot().unavailableWatchers == 0 {
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        XCTAssertEqual(monitor.snapshot().watcherCount, 0)
+        XCTAssertEqual(monitor.snapshot().unavailableWatchers, 1)
+        try fm.removeItem(at: workspaceADir)
+        try fm.moveItem(at: moved, to: workspaceADir)
+        for _ in 0..<30 where monitor.snapshot().watcherCount == 0 {
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        XCTAssertEqual(monitor.snapshot().watcherCount, 1)
+        XCTAssertEqual(monitor.snapshot().unavailableWatchers, 0)
+    }
+
+    func testReplacedWorkspaceRootDoesNotAdoptUnrelatedDirectory() throws {
+        let c = ProtectionCoordinator(homeDirectory: tempHome.path, storageDirectory: storageDir, autoStartMonitoring: false)
+        let workspace = try XCTUnwrap(c.addAgentWorkspace(name: "Alpha", path: workspaceADir.path, mode: .armedHold))
+        let fm = FileManager.default
+        try fm.moveItem(at: workspaceADir, to: tempHome.appendingPathComponent("old"))
+        try fm.createSymbolicLink(at: workspaceADir, withDestinationURL: personalDocsDir)
+        let file = personalDocsDir.appendingPathComponent("taxes.txt").resolvingSymlinksInPath().path
+        let engine = PolicyEngine()
+        let prefixes = PolicyEngine.effectiveVaultPrefixes(for: workspace, homeDirectory: tempHome.path)
+        XCTAssertEqual(prefixes, workspace.monitoredPaths)
+        XCTAssertNil(engine.matchingVault(forPath: file, in: [workspace], homeDirectory: tempHome.path))
+        XCTAssertNil(engine.matchingVault(forPath: file, in: [workspace], homeDirectory: tempHome.path,
+                                          normalizedPrefixes: [prefixes]))
+        let linked = workspaceADir.appendingPathComponent("taxes.txt").path
+        let actor = ProcessInfoRecord(pid: 777000, executablePath: "/bin/cat")
+        let decision = engine.evaluateFileAccess(actor: actor, touchedPath: linked, vaults: [workspace],
+                                                 rules: [], homeDirectory: tempHome.path)
+        XCTAssertEqual(decision?.threatKind, .symlinkOrAliasBypass)
+    }
+
     func testWorkspaceRequiresDirectoryAndResolvedTarget() throws {
         let coordinator = ProtectionCoordinator(homeDirectory: tempHome.path, storageDirectory: storageDir, autoStartMonitoring: false)
         XCTAssertNil(coordinator.addAgentWorkspace(name: "File", path: workspaceADir.path + "/README.md"))
@@ -1022,6 +1066,73 @@ final class AgentProtectionTests: XCTestCase {
                 XCTAssertFalse(output.contains("repo-alpha"))
                 XCTAssertTrue(output.contains("workspace-"))
             }
+        }
+    }
+
+    func testCacheNamedDirectoriesInsideAgentWorkspaceRemainProtected() throws {
+        let fm = FileManager.default
+        let engine = PolicyEngine()
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: tempHome.path,
+            storageDirectory: storageDir,
+            autoStartMonitoring: false
+        )
+        let ws = try XCTUnwrap(
+            coordinator.addAgentWorkspace(name: "Repo Alpha", path: workspaceADir.path, mode: .armedHold)
+        )
+
+        for cacheDirName in ["Code Cache", "GPUCache", "ShaderCache", "Crashpad"] {
+            let subdir = workspaceADir.appendingPathComponent(cacheDirName, isDirectory: true)
+            try fm.createDirectory(at: subdir, withIntermediateDirectories: true)
+            let targetFile = subdir.appendingPathComponent("notes.env")
+            try Data("TOKEN=123\n".utf8).write(to: targetFile)
+
+            let actor = ProcessInfoRecord(
+                pid: 9301,
+                executablePath: "/bin/cat",
+                processName: "cat",
+                arguments: ["cat", targetFile.path],
+                codeSignature: appleSigned("com.apple.cat"),
+                startTimeMicroseconds: 930_001
+            )
+
+            // 1. Direct file-access evaluation must match the Agent Workspace and return `.held` (CWE-863)
+            let fileDecision = try XCTUnwrap(
+                engine.evaluateFileAccess(
+                    actor: actor,
+                    touchedPath: targetFile.path,
+                    vaults: coordinator.vaults,
+                    rules: [],
+                    globalMode: .armedHold,
+                    homeDirectory: tempHome.path
+                ),
+                "Workspace subdirectory '\(cacheDirName)' must not be skipped by runtime-cache exclusions"
+            )
+            XCTAssertEqual(fileDecision.vault.id, ws.id)
+            XCTAssertEqual(fileDecision.verdict, .held)
+
+            // 2. Command payload extraction (`cat .../Code Cache/notes.env`) must also detect and enforce workspace policy
+            let watched = ws.resolvedPaths(homeDirectory: tempHome.path)
+                .map { PolicyEngine.normalizePath($0, homeDirectory: tempHome.path) }
+            let payloadMatches = CommandPayloadAnalyzer.extractTargetedVaultPaths(
+                actor: actor,
+                cwd: workspaceADir.path,
+                watchedPrefixes: watched,
+                homeDirectory: tempHome.path
+            )
+            let payloadMatch = try XCTUnwrap(payloadMatches.first)
+            let payloadDecision = try XCTUnwrap(
+                engine.evaluatePayloadMatch(
+                    actor: actor,
+                    match: payloadMatch,
+                    vaults: coordinator.vaults,
+                    rules: [],
+                    globalMode: .armedHold,
+                    homeDirectory: tempHome.path
+                )
+            )
+            XCTAssertEqual(payloadDecision.vault.id, ws.id)
+            XCTAssertEqual(payloadDecision.verdict, .held)
         }
     }
 }

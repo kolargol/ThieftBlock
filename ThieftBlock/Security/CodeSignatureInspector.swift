@@ -3,21 +3,64 @@ import Darwin
 import Foundation
 import Security
 
+@_silgen_name("csops")
+private func tb_csops(_ pid: pid_t, _ ops: UInt32, _ useraddr: UnsafeMutableRawPointer?, _ usersize: Int) -> Int32
+
 public final class CodeSignatureInspector: @unchecked Sendable {
     public static let shared = CodeSignatureInspector()
 
-    private struct InodeStamp: Equatable {
+    private struct StatStamp: Equatable {
         let dev: dev_t
         let ino: ino_t
+        let mode: mode_t
+        let uid: uid_t
+        let size: off_t
         let mtimeSec: Int
         let mtimeNsec: Int
+        let ctimeSec: Int
+        let ctimeNsec: Int
+
+        init(_ st: stat) {
+            self.dev = st.st_dev
+            self.ino = st.st_ino
+            self.mode = st.st_mode
+            self.uid = st.st_uid
+            self.size = st.st_size
+            self.mtimeSec = st.st_mtimespec.tv_sec
+            self.mtimeNsec = st.st_mtimespec.tv_nsec
+            self.ctimeSec = st.st_ctimespec.tv_sec
+            self.ctimeNsec = st.st_ctimespec.tv_nsec
+        }
+    }
+
+    private struct InodeStamp: Equatable {
+        let pathEntry: StatStamp
+        let targetExecutable: StatStamp
+        let bundleInfoPlist: StatStamp?
+
+        var isSafeToCache: Bool {
+            guard (targetExecutable.mode & S_IFMT) == S_IFREG else {
+                return false
+            }
+            // Skip caching user-owned files on coarse 1-second filesystems (tv_nsec == 0)
+            // where an in-place rewrite within the same wall-clock second could share ctimeSec.
+            if targetExecutable.uid != 0 && targetExecutable.ctimeNsec == 0 && targetExecutable.mtimeNsec == 0 {
+                return false
+            }
+            return true
+        }
     }
 
     private let lock = NSLock()
     private var cache: [String: (stamp: InodeStamp, summary: CodeSignatureSummary)] = [:]
 
-    // SecCodeSignatureFlags bitmask constants from <Security/CSCommon.h>
-    private static let adhocFlag: UInt32 = 0x0002
+    // SecCodeSignatureFlags / <sys/codesign.h> bitmask & csops constants
+    private static let csOpsStatus: UInt32 = 0
+    private static let csOpsCDHash: UInt32 = 5
+    private static let csValidFlag: UInt32 = 0x0000_0001
+    private static let adhocFlag: UInt32 = 0x0000_0002
+    private static let csPlatformFlag: UInt32 = 0x0400_0000
+    private static let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
 
     /// Precompiled cryptographic `anchor apple` requirement (never inferred from certificate display names).
     private static let anchorAppleRequirement: SecRequirement? = {
@@ -60,18 +103,256 @@ public final class CodeSignatureInspector: @unchecked Sendable {
 
         guard SecCodeCopyGuestWithAttributes(nil, attrs, [], &guest) == errSecSuccess,
               let liveGuest = guest,
-              SecCodeCheckValidity(liveGuest, [], nil) == errSecSuccess,
-              SecCodeCopySigningInformation(unsafeBitCast(liveGuest, to: SecStaticCode.self), flags, &infoRef) == errSecSuccess,
+              SecCodeCheckValidity(liveGuest, [], nil) == errSecSuccess else {
+            return CodeSignatureSummary()
+        }
+        let dynamicAsStatic = unsafeBitCast(liveGuest, to: SecStaticCode.self)
+        guard SecCodeCopySigningInformation(dynamicAsStatic, flags, &infoRef) == errSecSuccess,
               let dict = infoRef as? [String: Any],
               let status = dict[kSecCodeInfoStatus as String] as? UInt32,
               (status & SecCodeStatus.valid.rawValue) != 0 else {
             return CodeSignatureSummary()
         }
 
-        let staticCode = unsafeBitCast(liveGuest, to: SecStaticCode.self)
-        let isApplePlatform = ((status & SecCodeStatus.platform.rawValue) != 0)
-            || Self.satisfiesAnchorApple(staticCode)
+        let csFlags = (dict[kSecCodeInfoFlags as String] as? UInt32) ?? 0
+        let isAdHoc = (csFlags & Self.adhocFlag) != 0
+        let platformID = (dict[kSecCodeInfoPlatformIdentifier as String] as? Int) ?? 0
+        let hasThirdPartyTeam = ((dict[kSecCodeInfoTeamIdentifier as String] as? String)?.isEmpty == false)
+        let isApplePlatform = !isAdHoc && (
+            ((status & SecCodeStatus.platform.rawValue) != 0)
+                || platformID > 0
+                || (!hasThirdPartyTeam && Self.satisfiesAnchorApple(dynamicAsStatic))
+        )
         return Self.buildSummary(from: dict, isValid: true, isApplePlatform: isApplePlatform, sha256: nil)
+    }
+
+    private enum VMMappingMatch {
+        case matched
+        case mismatched
+        case unavailable
+    }
+
+    /// Inspects the running process's loaded code identity (`kSecGuestAttributePid` + VM text-vnode check)
+    /// rather than blindly trusting whatever file currently sits at `executablePath` on disk (CWE-367 TOCTOU defense).
+    public func inspectLiveProcess(
+        pid: Int32,
+        startSec: UInt64 = 0,
+        startUsec: UInt64 = 0,
+        executablePath: String
+    ) -> CodeSignatureSummary {
+        guard pid > 0 else {
+            return CodeSignatureSummary()
+        }
+
+        let isImmutableSystemOrRootPath = !executablePath.isEmpty && (
+            PolicyEngine.isAppleSystemBinaryPath(executablePath)
+                || PolicyEngine.isRootProtectedExecutablePath(executablePath)
+        )
+
+        let currentStamp = !executablePath.isEmpty ? Self.captureInodeStamp(for: executablePath) : nil
+        let vmMatch = Self.verifyLiveMappedExecutable(
+            pid: pid,
+            executablePath: executablePath,
+            precomputedTarget: currentStamp?.targetExecutable
+        )
+        if vmMatch == .mismatched,
+           Self.isSameProcessGenerationAlive(pid: pid, startSec: startSec, startUsec: startUsec) {
+            // The file currently at `executablePath` on disk is not the binary mapped in `pid` (post-exec rename/unlink).
+            return CodeSignatureSummary()
+        }
+
+        // Kernel-verified fast path (~5 µs vs ~3–6 ms for full SecCodeCheckValidity):
+        // Reuses a previously validated signature summary ONLY when:
+        //  1) On-disk InodeStamp (including .app/Contents/Info.plist) is unchanged,
+        //  2) Live VM __TEXT mapping matches that exact (dev, ino) (or immutable SSV/root path),
+        //  3) Live XNU `csops(CS_OPS_STATUS)` confirms dynamic `CS_VALID` is still active and ad-hoc/platform bits match,
+        //  4) Live XNU `csops(CS_OPS_CDHASH)` 20-byte in-kernel CDHash matches `cached.summary.cdHash` byte-for-byte,
+        //  5) Process birth timestamp `(startSec, startUsec)` is unchanged after the checks.
+        if let stamp = currentStamp,
+           stamp.isSafeToCache,
+           (vmMatch == .matched || isImmutableSystemOrRootPath) {
+            lock.lock()
+            let cachedEntry = cache[executablePath]
+            lock.unlock()
+
+            if let cached = cachedEntry,
+               cached.stamp == stamp,
+               cached.summary.isSigned,
+               cached.summary.isValid,
+               let expectedCDHash = cached.summary.cdHash,
+               expectedCDHash.utf8.count == 40,
+               let liveKernel = Self.queryLiveKernelCodeIdentity(pid: pid),
+               (liveKernel.flags & Self.csValidFlag) != 0,
+               ((liveKernel.flags & Self.adhocFlag) != 0) == cached.summary.isAdHoc,
+               (!cached.summary.isApplePlatformBinary || (liveKernel.flags & Self.csPlatformFlag) != 0 || PolicyEngine.isAppleSystemBinaryPath(executablePath)),
+               liveKernel.cdHashHex == expectedCDHash,
+               Self.isSameProcessGenerationAlive(pid: pid, startSec: startSec, startUsec: startUsec) {
+                return cached.summary
+            }
+        }
+
+        let attrs = [kSecGuestAttributePid: NSNumber(value: pid)] as CFDictionary
+        var guest: SecCode?
+        var infoRef: CFDictionary?
+        let infoFlags = SecCSFlags(rawValue: kSecCSSigningInformation | kSecCSDynamicInformation)
+
+        if SecCodeCopyGuestWithAttributes(nil, attrs, [], &guest) == errSecSuccess,
+           let liveGuest = guest {
+            let validStatus = SecCodeCheckValidity(liveGuest, [], nil)
+            let dynamicAsStatic = unsafeBitCast(liveGuest, to: SecStaticCode.self)
+            if SecCodeCopySigningInformation(dynamicAsStatic, infoFlags, &infoRef) == errSecSuccess,
+               let dict = infoRef as? [String: Any] {
+                guard Self.isSameProcessGenerationAlive(pid: pid, startSec: startSec, startUsec: startUsec) else {
+                    return isImmutableSystemOrRootPath
+                        ? inspect(executableOrBundlePath: executablePath)
+                        : CodeSignatureSummary()
+                }
+                if Self.verifyLiveMappedExecutable(pid: pid, executablePath: executablePath) == .mismatched {
+                    return CodeSignatureSummary()
+                }
+                let status = (dict[kSecCodeInfoStatus as String] as? UInt32) ?? 0
+                let hasValidDynamicFlag = (dict[kSecCodeInfoStatus as String] == nil)
+                    || ((status & SecCodeStatus.valid.rawValue) != 0)
+                let isValid = (validStatus == errSecSuccess) && hasValidDynamicFlag
+                let csFlags = (dict[kSecCodeInfoFlags as String] as? UInt32) ?? 0
+                let isAdHoc = (csFlags & Self.adhocFlag) != 0
+                let platformID = (dict[kSecCodeInfoPlatformIdentifier as String] as? Int) ?? 0
+                let hasThirdPartyTeam = ((dict[kSecCodeInfoTeamIdentifier as String] as? String)?.isEmpty == false)
+                let isApplePlatform = isValid && !isAdHoc && (
+                    ((status & SecCodeStatus.platform.rawValue) != 0)
+                        || platformID > 0
+                        || (!hasThirdPartyTeam && Self.satisfiesAnchorApple(dynamicAsStatic))
+                )
+                let summary = Self.buildSummary(from: dict, isValid: isValid, isApplePlatform: isApplePlatform, sha256: nil)
+                if summary.isValid,
+                   let stamp = currentStamp,
+                   stamp.isSafeToCache,
+                   (vmMatch == .matched || isImmutableSystemOrRootPath) {
+                    storeCache(path: executablePath, stamp: stamp, summary: summary)
+                }
+                return summary
+            }
+        }
+
+        // Safe fallback 1: Apple Signed System Volume or root-owned non-writable directory hierarchy
+        // (cannot be replaced by a user-space attacker; covers root daemons and ultra-fast exited system CLIs).
+        if isImmutableSystemOrRootPath {
+            return inspect(executableOrBundlePath: executablePath)
+        }
+
+        // Safe fallback 2: Genuinely unsigned live executable whose mapped VM text vnode still matches the on-disk inode.
+        if vmMatch == .matched,
+           !executablePath.isEmpty,
+           Self.isSameProcessGenerationAlive(pid: pid, startSec: startSec, startUsec: startUsec) {
+            let url = URL(fileURLWithPath: executablePath)
+            var diskCode: SecStaticCode?
+            guard SecStaticCodeCreateWithPath(url as CFURL, [], &diskCode) != errSecSuccess else {
+                // On-disk binary is signed, yet dynamic guest lookup/validation failed -> swapped or invalidated binary.
+                return CodeSignatureSummary()
+            }
+            let resolvedExec = Self.resolveMainExecutable(for: executablePath)
+            let digest = Self.sha256Hex(forFileAt: resolvedExec)
+            guard Self.isSameProcessGenerationAlive(pid: pid, startSec: startSec, startUsec: startUsec),
+                  Self.verifyLiveMappedExecutable(pid: pid, executablePath: executablePath) == .matched else {
+                return CodeSignatureSummary()
+            }
+            return CodeSignatureSummary(
+                isSigned: false,
+                isValid: false,
+                sha256: nil,
+                cdHash: digest.map { "sha256:" + $0 }
+            )
+        }
+
+        return CodeSignatureSummary()
+    }
+
+    private static func queryLiveKernelCodeIdentity(pid: Int32) -> (flags: UInt32, cdHashHex: String)? {
+        var flags: UInt32 = 0
+        guard tb_csops(pid, csOpsStatus, &flags, MemoryLayout<UInt32>.size) == 0 else {
+            return nil
+        }
+        var rawHash: (UInt64, UInt64, UInt32) = (0, 0, 0)
+        let rc = withUnsafeMutableBytes(of: &rawHash) { buf in
+            tb_csops(pid, csOpsCDHash, buf.baseAddress, 20)
+        }
+        guard rc == 0 else {
+            return nil
+        }
+        let hex = withUnsafeBytes(of: &rawHash) { raw -> String in
+            var out = [UInt8](repeating: 0, count: 40)
+            for idx in 0..<20 {
+                let byte = raw[idx]
+                out[idx &* 2] = hexDigits[Int(byte >> 4)]
+                out[idx &* 2 &+ 1] = hexDigits[Int(byte & 0x0F)]
+            }
+            return String(decoding: out, as: UTF8.self)
+        }
+        return (flags, hex)
+    }
+
+    private static func isSameProcessGenerationAlive(pid: Int32, startSec: UInt64, startUsec: UInt64) -> Bool {
+        var bsd = proc_bsdinfo()
+        let sz = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, sz) == sz else {
+            return false
+        }
+        if startSec == 0 && startUsec == 0 {
+            return true
+        }
+        return bsd.pbi_start_tvsec == startSec && bsd.pbi_start_tvusec == startUsec
+    }
+
+    private static func verifyLiveMappedExecutable(
+        pid: Int32,
+        executablePath: String,
+        precomputedTarget: StatStamp? = nil
+    ) -> VMMappingMatch {
+        guard pid > 0, !executablePath.isEmpty, executablePath.hasPrefix("/") else {
+            return .unavailable
+        }
+        let expectedDev: UInt32
+        let expectedIno: ino_t
+        if let target = precomputedTarget {
+            expectedDev = UInt32(bitPattern: target.dev)
+            expectedIno = target.ino
+        } else {
+            let resolvedExec = resolveMainExecutable(for: executablePath)
+            var diskStat = stat()
+            guard stat(resolvedExec, &diskStat) == 0 else {
+                // The path no longer exists on disk (e.g. unlinked after exec).
+                var probe = proc_regionwithpathinfo()
+                let probeSz = Int32(MemoryLayout<proc_regionwithpathinfo>.size)
+                return proc_pidinfo(pid, PROC_PIDREGIONPATHINFO, 0, &probe, probeSz) == probeSz
+                    ? .mismatched
+                    : .unavailable
+            }
+            expectedDev = UInt32(bitPattern: diskStat.st_dev)
+            expectedIno = diskStat.st_ino
+        }
+        let regionSize = Int32(MemoryLayout<proc_regionwithpathinfo>.size)
+        var address: UInt64 = 0
+        var sawAnyRegion = false
+
+        for _ in 0..<32 {
+            var reg = proc_regionwithpathinfo()
+            let ret = proc_pidinfo(pid, PROC_PIDREGIONPATHINFO, address, &reg, regionSize)
+            guard ret == regionSize else {
+                break
+            }
+            sawAnyRegion = true
+            let vstat = reg.prp_vip.vip_vi.vi_stat
+            if vstat.vst_ino != 0 && vstat.vst_dev == expectedDev && vstat.vst_ino == expectedIno {
+                return .matched
+            }
+            let nextAddr = reg.prp_prinfo.pri_address &+ reg.prp_prinfo.pri_size
+            if nextAddr <= address {
+                break
+            }
+            address = nextAddr
+        }
+
+        return sawAnyRegion ? .mismatched : .unavailable
     }
 
     public func inspect(executableOrBundlePath path: String, computeHash: Bool = false) -> CodeSignatureSummary {
@@ -79,18 +360,10 @@ public final class CodeSignatureInspector: @unchecked Sendable {
             return CodeSignatureSummary()
         }
 
-        var st = stat()
-        let currentStamp: InodeStamp? = (lstat(path, &st) == 0)
-            ? InodeStamp(
-                dev: st.st_dev,
-                ino: st.st_ino,
-                mtimeSec: st.st_mtimespec.tv_sec,
-                mtimeNsec: st.st_mtimespec.tv_nsec
-            )
-            : nil
+        let currentStamp = Self.captureInodeStamp(for: path)
 
         lock.lock()
-        if !computeHash, let stamp = currentStamp, let cached = cache[path], cached.stamp == stamp {
+        if !computeHash, let stamp = currentStamp, stamp.isSafeToCache, let cached = cache[path], cached.stamp == stamp {
             lock.unlock()
             return cached.summary
         }
@@ -108,7 +381,7 @@ public final class CodeSignatureInspector: @unchecked Sendable {
                 sha256: computeHash ? fileDigest : nil,
                 cdHash: fileDigest.map { "sha256:" + $0 }
             )
-            if let stamp = currentStamp {
+            if let stamp = currentStamp, stamp.isSafeToCache {
                 storeCache(path: path, stamp: stamp, summary: fallback)
             }
             return fallback
@@ -140,10 +413,45 @@ public final class CodeSignatureInspector: @unchecked Sendable {
             platformID > 0 || (!hasThirdPartyTeam && Self.satisfiesAnchorApple(code))
         )
         let summary = Self.buildSummary(from: dict, isValid: isValid, isApplePlatform: isApplePlatform, sha256: hash)
-        if let stamp = currentStamp {
+        if let stamp = currentStamp, stamp.isSafeToCache {
             storeCache(path: path, stamp: stamp, summary: summary)
         }
         return summary
+    }
+
+    private static func captureInodeStamp(for path: String) -> InodeStamp? {
+        var pathStat = stat()
+        guard lstat(path, &pathStat) == 0 else {
+            return nil
+        }
+        let pathEntry = StatStamp(pathStat)
+        let resolvedExec = resolveMainExecutable(for: path)
+
+        let targetExecutable: StatStamp
+        if resolvedExec == path && (pathStat.st_mode & S_IFMT) == S_IFREG {
+            targetExecutable = pathEntry
+        } else {
+            var execStat = stat()
+            guard stat(resolvedExec, &execStat) == 0 else {
+                return nil
+            }
+            targetExecutable = StatStamp(execStat)
+        }
+
+        var bundleInfoPlist: StatStamp?
+        if let contentsRange = resolvedExec.range(of: ".app/Contents/", options: .backwards) {
+            let plistPath = String(resolvedExec[..<contentsRange.upperBound]) + "Info.plist"
+            var plistStat = stat()
+            if lstat(plistPath, &plistStat) == 0 {
+                bundleInfoPlist = StatStamp(plistStat)
+            }
+        }
+
+        return InodeStamp(
+            pathEntry: pathEntry,
+            targetExecutable: targetExecutable,
+            bundleInfoPlist: bundleInfoPlist
+        )
     }
 
     private static func satisfiesAnchorApple(_ code: SecStaticCode) -> Bool {

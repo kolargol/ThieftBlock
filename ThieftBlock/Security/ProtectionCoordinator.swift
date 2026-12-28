@@ -27,16 +27,21 @@ private struct PolicySnapshot: Sendable {
         self.transferDestinations = transferDestinations
         // Avoid normalizing the entire catalog between exec notification and SIGSTOP.
         normalizedPrefixes = vaults.map { vault in
-            vault.resolvedPaths(homeDirectory: homeDirectory).map {
-                PolicyEngine.normalizePath($0, homeDirectory: homeDirectory)
-            }
+            PolicyEngine.effectiveVaultPrefixes(for: vault, homeDirectory: homeDirectory)
         }
     }
+}
+
+private enum RuleConsumptionResult {
+    case notFiniteRule
+    case consumed
+    case exhausted
 }
 
 private final class SynchronizedSnapshotBox: @unchecked Sendable {
     private let lock = NSLock()
     private var snapshot: PolicySnapshot
+    private var exhaustedRuleIDs: Set<UUID> = []
     private var verifiedOwnerLogCooldown: [String: Date] = [:]
     private var seenWorkspaceSessions: [String: Date] = [:]
     private var sessionSlots: [String] = []
@@ -76,7 +81,15 @@ private final class SynchronizedSnapshotBox: @unchecked Sendable {
             verifiedOwnerLogCooldown.removeAll()
             clearWorkspaceSessions()
         }
-        snapshot = newValue
+        var adjusted = newValue
+        if !exhaustedRuleIDs.isEmpty {
+            let incomingIDs = Set(newValue.rules.map(\.id))
+            exhaustedRuleIDs.formIntersection(incomingIDs)
+            if !exhaustedRuleIDs.isEmpty {
+                adjusted.rules.removeAll { exhaustedRuleIDs.contains($0.id) }
+            }
+        }
+        snapshot = adjusted
         lock.unlock()
     }
 
@@ -157,20 +170,30 @@ private final class SynchronizedSnapshotBox: @unchecked Sendable {
         return false
     }
 
-    @discardableResult
-    func consumeRuleUse(id: UUID) -> Bool {
+    func consumeFiniteRuleUse(id: UUID) -> RuleConsumptionResult {
         lock.lock()
         defer { lock.unlock() }
-        guard let idx = snapshot.rules.firstIndex(where: { $0.id == id }),
-              let remaining = snapshot.rules[idx].remainingUses else {
-            return false
+        if exhaustedRuleIDs.contains(id) {
+            return .exhausted
         }
-        if remaining <= 1 {
+        guard let idx = snapshot.rules.firstIndex(where: { $0.id == id }) else {
+            return .exhausted
+        }
+        guard let remaining = snapshot.rules[idx].remainingUses else {
+            return .notFiniteRule
+        }
+        guard remaining > 0 else {
             snapshot.rules.remove(at: idx)
+            exhaustedRuleIDs.insert(id)
+            return .exhausted
+        }
+        if remaining == 1 {
+            snapshot.rules.remove(at: idx)
+            exhaustedRuleIDs.insert(id)
         } else {
             snapshot.rules[idx].remainingUses = remaining - 1
         }
-        return true
+        return .consumed
     }
 }
 
@@ -253,6 +276,8 @@ public final class ProtectionCoordinator: ObservableObject {
     }
     @Published private(set) var activityHistoryError: String?
     @Published public private(set) var pendingHeldEvents: [AccessEvent] = []
+    // Keep partial one-time decisions out of the active policy until the final hold clears.
+    private var deferredResumeRules: [Int32: [TrustRule]] = [:]
     @Published public private(set) var identityReports: [AppIdentityReport] = [] {
         didSet { hijackedAppsCount = identityReports.lazy.filter { $0.health == .tamperedOrHijacked }.count }
     }
@@ -523,6 +548,7 @@ public final class ProtectionCoordinator: ObservableObject {
         monitor.stop()
         let outcomes = interceptor.resumeAllHeldProcesses()
         let unresolved = interceptor.currentlyHeldPIDs()
+        deferredResumeRules = deferredResumeRules.filter { unresolved.contains($0.key) }
         pendingHeldEvents.removeAll { !unresolved.contains($0.actor.pid) }
         for idx in pendingHeldEvents.indices {
             pendingHeldEvents[idx].intervention = .failed
@@ -550,7 +576,11 @@ public final class ProtectionCoordinator: ObservableObject {
             guard procInterceptor.isSafeToSignal(pid: pid, processName: processName, executablePath: executablePath) else {
                 return false
             }
-            guard !ProcessInterceptor.isInteractiveShellSession(executablePath: executablePath, arguments: arguments) else {
+            guard !ProcessInterceptor.isInteractiveShellSession(
+                pid: pid,
+                executablePath: executablePath,
+                arguments: arguments
+            ) else {
                 return false
             }
             // The writable Data volume is not part of the sealed system volume.
@@ -601,8 +631,15 @@ public final class ProtectionCoordinator: ObservableObject {
                           $0.action == .deny && !$0.isExpired() && ($0.vaultID == nil || $0.vaultID == vault.id)
                               && $0.executablePath == executablePath
                       }) else { return true }
-                let isCandidateCLI = vault.ownerMatcher.allowedExecutableNames.contains(processName)
-                    || vault.ownerMatcher.allowedAppleProcessNames.contains(processName)
+                let isShellOnHistoryVault = vault.id == "shell.history"
+                    && PolicyEngine.shellHistoryInteractiveShellNames.contains(processName)
+                let isCandidateCLI = (vault.ownerMatcher.allowedExecutableNames.contains(processName)
+                    || vault.ownerMatcher.allowedAppleProcessNames.contains(processName))
+                    && (!isShellOnHistoryVault || ProcessInterceptor.isInteractiveShellSession(
+                        pid: pid,
+                        executablePath: executablePath,
+                        arguments: arguments
+                    ))
                 if isCandidateCLI && PolicyEngine.isTrustedCLIInstallLocation(executablePath, processName: processName) {
                     // Freeze owner tools that are about to ship the credential file itself to a remote destination
                     if PolicyEngine.ownerToolTransferReason(
@@ -622,15 +659,13 @@ public final class ProtectionCoordinator: ObservableObject {
             // B. CLI credential-harvester & heuristic check (`security`, `osascript`, `gpg --export-secret*`, `op`, `git credential fill`, heuristics)
             let lowerName = processName.lowercased()
             let joinedLower = arguments.joined(separator: " ").lowercased()
-            let isSecDump = lowerName == "security" && (
-                joinedLower.contains("dump-keychain")
-                || joinedLower.contains("find-generic-password")
-                || joinedLower.contains("find-internet-password")
-                || joinedLower.contains("find-key")
-                || joinedLower.contains("dump-trust-settings")
-                || joinedLower.contains(" export")
-                || (joinedLower.contains("unlock-keychain") && joinedLower.contains(" -p"))
-            )
+            let isInlineShell = ["sh", "bash", "zsh", "dash", "ksh", "fish"].contains(lowerName)
+                && PolicyEngine.hasInlineShellCommandFlag(arguments)
+            let isSecDump = PolicyEngine.detectSecurityCLIExtractionMode(
+                processName: processName,
+                arguments: arguments,
+                isInlineShell: isInlineShell
+            ) != nil
             let isFakeDialog = lowerName == "osascript"
                 && joinedLower.contains("display dialog")
                 && joinedLower.contains("hidden answer")
@@ -643,7 +678,8 @@ public final class ProtectionCoordinator: ObservableObject {
                 || joinedLower.contains("document get")
             )
             let isGitCredentialDump = (lowerName == "git" && joinedLower.contains("credential") && joinedLower.contains("fill"))
-            let heuristicHit = (isSecDump || isFakeDialog || isGPGSecretExport || is1PasswordDump || isGitCredentialDump)
+            let isSFTPStdinBatch = (lowerName == "sftp" && PolicyEngine.isSFTPStdinBatchMode(arguments))
+            let heuristicHit = (isSecDump || isFakeDialog || isGPGSecretExport || is1PasswordDump || isGitCredentialDump || isSFTPStdinBatch)
                 ? nil
                 : ExfiltrationHeuristicEngine.evaluateCommandHeuristics(
                     processName: processName,
@@ -651,9 +687,10 @@ public final class ProtectionCoordinator: ObservableObject {
                     displayChain: processName
                 )
 
-            if isSecDump || isFakeDialog || isGPGSecretExport || is1PasswordDump || isGitCredentialDump || heuristicHit != nil {
+            if isSecDump || isFakeDialog || isGPGSecretExport || is1PasswordDump || isGitCredentialDump || isSFTPStdinBatch || heuristicHit != nil {
                 let targetVaultID: String = {
                     if let h = heuristicHit { return h.preferredVaultID }
+                    if isSFTPStdinBatch { return "shell.ssh" }
                     if isGPGSecretExport { return "shell.gnupg" }
                     if is1PasswordDump { return "pm.1password" }
                     if isGitCredentialDump { return "shell.tokens" }
@@ -706,44 +743,81 @@ public final class ProtectionCoordinator: ObservableObject {
         let box = self.snapshotBox
 
         return { [weak self] actor, touchedPath, operation, layer, isKernelPreOpen, payloadMatch, initialScan, writableTransferPaths in
-            let snap = box.read()
-            let decision: PolicyDecision?
-            if layer == "CLI Guard" {
-                decision = engine.evaluateCommandLineThreat(
-                    actor: actor,
-                    vaults: snap.vaults,
-                    rules: snap.rules,
-                    globalMode: snap.globalMode
-                )
-            } else if let match = payloadMatch {
-                decision = engine.evaluatePayloadMatch(
-                    actor: actor,
-                    match: match,
-                    vaults: snap.vaults,
-                    rules: snap.rules,
-                    globalMode: snap.globalMode,
-                    homeDirectory: snap.homeDirectory
-                )
-            } else {
-                decision = engine.evaluateFileAccess(
-                    actor: actor,
-                    touchedPath: touchedPath,
-                    operation: operation,
-                    vaults: snap.vaults,
-                    rules: snap.rules,
-                    globalMode: snap.globalMode,
-                    homeDirectory: snap.homeDirectory
-                )
-            }
-
-            guard let resolvedDecision = decision else {
-                return true
-            }
-
             let isHeuristicAtimeOnly = (layer == "APFS Atime Sentinel")
             let destinationOnly = layer == FileAccessMonitor.transferOnlyLayer
-            let matchedRuleID = isHeuristicAtimeOnly || destinationOnly ? nil : resolvedDecision.matchedRuleID
-            let consumedUse = matchedRuleID.map { box.consumeRuleUse(id: $0) } ?? false
+
+            var snap = box.read()
+            var candidateDecision: PolicyDecision?
+            var matchedRuleID: UUID?
+            var consumedUse = false
+            var rejectedExhaustedIDs = Set<UUID>()
+
+            for _ in 0..<8 {
+                var effectiveRules = snap.rules
+                if !rejectedExhaustedIDs.isEmpty {
+                    effectiveRules.removeAll { rejectedExhaustedIDs.contains($0.id) }
+                }
+
+                if layer == "CLI Guard" {
+                    candidateDecision = engine.evaluateCommandLineThreat(
+                        actor: actor,
+                        vaults: snap.vaults,
+                        rules: effectiveRules,
+                        globalMode: snap.globalMode
+                    )
+                } else if let match = payloadMatch {
+                    candidateDecision = engine.evaluatePayloadMatch(
+                        actor: actor,
+                        match: match,
+                        vaults: snap.vaults,
+                        rules: effectiveRules,
+                        globalMode: snap.globalMode,
+                        homeDirectory: snap.homeDirectory
+                    )
+                } else {
+                    candidateDecision = engine.evaluateFileAccess(
+                        actor: actor,
+                        touchedPath: touchedPath,
+                        operation: operation,
+                        vaults: snap.vaults,
+                        rules: effectiveRules,
+                        globalMode: snap.globalMode,
+                        homeDirectory: snap.homeDirectory
+                    )
+                }
+
+                guard let evaluated = candidateDecision else {
+                    return true
+                }
+
+                let ruleID = (isHeuristicAtimeOnly || destinationOnly) ? nil : evaluated.matchedRuleID
+                guard let id = ruleID,
+                      effectiveRules.first(where: { $0.id == id })?.remainingUses != nil else {
+                    matchedRuleID = ruleID
+                    break
+                }
+
+                switch box.consumeFiniteRuleUse(id: id) {
+                case .consumed:
+                    matchedRuleID = id
+                    consumedUse = true
+                    candidateDecision = evaluated
+                case .notFiniteRule:
+                    matchedRuleID = id
+                    candidateDecision = evaluated
+                case .exhausted:
+                    // Another concurrent detection consumed the final token first: re-evaluate without this exhausted rule (CWE-362).
+                    rejectedExhaustedIDs.insert(id)
+                    snap = box.read()
+                    candidateDecision = nil
+                    continue
+                }
+                break
+            }
+
+            guard let resolvedDecision = candidateDecision else {
+                return false
+            }
 
             // Evaluate removable media, network share, and cloud-sync folder transfer evidence.
             // Query CWD lazily only for candidate copy/archive/redirect commands so non-transfer execs pay 0 extra syscalls.
@@ -1263,13 +1337,22 @@ public final class ProtectionCoordinator: ObservableObject {
             }
         }
 
+        // Validate before replacing existing grants or suppressing notifications. A next-run
+        // approval crosses process boundaries too, even though it has only one use.
+        let requiresPin = isWorkspaceEvent || !event.actor.hasBoundApprovalIdentity
+        let codeIdentityPin = requiresPin ? event.actor.approvalHash : nil
+        guard !requiresPin || codeIdentityPin != nil || (duration == .once && event.isProcessCurrentlyHeld) else {
+            NSLog("Rejected approval without a code identity for PID %d", event.actor.pid)
+            return
+        }
+
         // Suppress duplicate APFS atime notification when the resumed process finishes reading the file
         monitor.recordAllowedPathAccess(event.touchedPath)
 
         let pinnedPID: Int32? = (duration == .once && isResumingFrozenPID) ? event.actor.pid : nil
         let remainingUses: Int? = (duration == .once && !isResumingFrozenPID) ? 1 : nil
         let expiresAt: Date? = (duration == .once)
-            ? now.addingTimeInterval(isResumingFrozenPID ? 15 : 30)
+            ? (isResumingFrozenPID ? nil : now.addingTimeInterval(30))
             : duration.expirationDate(from: now)
 
         let targetVaultScope: String? = (applyToAllVaults && !isWorkspaceEvent) ? nil : event.vaultID
@@ -1294,12 +1377,6 @@ public final class ProtectionCoordinator: ObservableObject {
             }
         }
 
-        // Unsigned / ad-hoc binaries cannot be identified by signer, so pin the approval to their exact code identity
-        let actorSig = event.actor.codeSignature
-        let codeIdentityPin: String? = (isWorkspaceEvent || (!actorSig.isApplePlatformBinary && !actorSig.hasVerifiedDeveloperTeam))
-            ? actorSig.cdHash
-            : nil
-
         var rule = TrustRule(
             executablePath: event.actor.executablePath,
             processName: event.actor.processName,
@@ -1320,7 +1397,12 @@ public final class ProtectionCoordinator: ObservableObject {
             workspaceScope: resolvedWorkspaceScope
         )
         rule.keychainLookup = lookup
-        trustRules.insert(rule, at: 0)
+        if let pinnedPID {
+            deferredResumeRules[pinnedPID]?.removeAll { $0.vaultID == rule.vaultID }
+            deferredResumeRules[pinnedPID, default: []].append(rule)
+        } else {
+            trustRules.insert(rule, at: 0)
+        }
         if duration == .session {
             if let lookup {
                 watchSessionExit(ruleID: rule.id, caller: lookup.caller)
@@ -1329,77 +1411,156 @@ public final class ProtectionCoordinator: ObservableObject {
             }
         }
 
-        let resumeOutcome = isResumingFrozenPID ? interceptor.resumeProcess(pid: event.actor.pid) : nil
-
-        // Automatically reap ephemeral PID-pinned resume tokens once the resumed short-lived CLI process exits
-        if let resumedPID = pinnedPID {
-            let ephemeralRuleID = rule.id
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 1_500_000_000)
-                guard let self else { return }
-                if kill(resumedPID, 0) != 0 && errno == ESRCH {
-                    self.trustRules.removeAll { $0.id == ephemeralRuleID }
-                }
+        let coveredSamePIDEvents = pendingHeldEvents.filter { pending in
+            guard pending.actor.pid == event.actor.pid else { return false }
+            if pending.id == event.id || pending.vaultID == event.vaultID {
+                return true
             }
+            return pendingEventMatchesRule(pending, rule: rule, isWorkspaceRule: isWorkspaceEvent, now: now)
+        }
+        let coveredSamePIDVaultIDs = Set(coveredSamePIDEvents.map(\.vaultID)).union([event.vaultID])
+        let hasRemainingHoldsOnSamePID = pendingHeldEvents.contains {
+            $0.actor.pid == event.actor.pid && !coveredSamePIDVaultIDs.contains($0.vaultID)
         }
 
-        // If this PID was our benign self-test probe, terminate it cleanly shortly after resuming
-        if let testProc = selfTestProcesses.removeValue(forKey: event.actor.pid) {
+        let shouldResumeFrozenPIDNow = isResumingFrozenPID && !hasRemainingHoldsOnSamePID
+        let resumeOutcome = shouldResumeFrozenPIDNow ? resumeApprovedProcess(pid: event.actor.pid) : nil
+
+        // If this PID was our benign self-test probe and has no other pending holds, terminate it cleanly after resuming
+        if shouldResumeFrozenPIDNow, let testProc = selfTestProcesses.removeValue(forKey: event.actor.pid) {
             Task {
                 try? await Task.sleep(nanoseconds: 250_000_000)
                 if testProc.isRunning { testProc.terminate() }
             }
         }
 
-        let resolutionMessage = isWorkspaceEvent
-            ? "Workspace task allowed (\(duration.rawValue)) — rule added"
-            : "Allowed (\(duration.rawValue)) — rule added"
+        let resolutionMessage: String
+        if pinnedPID != nil && hasRemainingHoldsOnSamePID {
+            resolutionMessage = L10n.tr("Allowed once. Waiting for other vault decisions.",
+                                        "Zezwolono raz. Oczekiwanie na decyzje dotyczące innych sejfów.")
+        } else {
+            resolutionMessage = isWorkspaceEvent
+                ? "Workspace task allowed (\(duration.rawValue)) — rule added"
+                : "Allowed (\(duration.rawValue)) — rule added"
+        }
 
         updateEventState(
             eventID: event.id,
             pid: event.actor.pid,
+            vaultID: event.vaultID,
+            resolveAllVaultsForPID: false,
             newVerdict: .allowed,
             note: resolutionMessage,
             outcome: resumeOutcome
         )
+        for extra in coveredSamePIDEvents where extra.id != event.id {
+            monitor.recordAllowedPathAccess(extra.touchedPath)
+            updateEventState(
+                eventID: extra.id,
+                pid: extra.actor.pid,
+                vaultID: extra.vaultID,
+                resolveAllVaultsForPID: false,
+                newVerdict: .allowed,
+                note: resolutionMessage,
+                outcome: resumeOutcome
+            )
+        }
 
         // When creating a timed or permanent trust rule, immediately resume and resolve any other already-queued
-        // held processes matching this rule so the user is never re-prompted for already-queued sibling PIDs.
+        // held processes matching this rule so the user is never re-prompted for already-queued sibling PIDs,
+        // without releasing any PID that still has an unrelated pending vault hold.
         if duration != .once {
             let matchingQueued = pendingHeldEvents.filter { pending in
-                if pending.vaultCategory == .agentWorkspace {
-                    guard isWorkspaceEvent else { return false }
-                    return PolicyEngine().evaluateFileAccess(
-                        actor: pending.actor, touchedPath: pending.touchedPath, vaults: vaults,
-                        rules: trustRules, homeDirectory: homeDirectory, now: now
-                    )?.matchedRuleID == rule.id
-                }
-                return rule.matches(
-                    actor: pending.actor,
-                    targetVaultID: pending.vaultID,
-                    touchedPath: pending.touchedPath,
-                    homeDirectory: homeDirectory,
-                    now: now
-                )
+                pendingEventMatchesRule(pending, rule: rule, isWorkspaceRule: isWorkspaceEvent, now: now)
             }
+            let matchingQueuedIDs = Set(matchingQueued.map(\.id))
+            var resumedSiblingPIDs = Set<Int32>()
+
             for pending in matchingQueued {
                 monitor.recordAllowedPathAccess(pending.touchedPath)
-                let siblingOutcome = interceptor.resumeProcess(pid: pending.actor.pid)
-                if let testProc = selfTestProcesses.removeValue(forKey: pending.actor.pid) {
-                    Task {
-                        try? await Task.sleep(nanoseconds: 250_000_000)
-                        if testProc.isRunning { testProc.terminate() }
+                let otherUnmatchedHoldsRemain = pendingHeldEvents.contains {
+                    $0.actor.pid == pending.actor.pid
+                        && $0.vaultID != pending.vaultID
+                        && !matchingQueuedIDs.contains($0.id)
+                }
+                let siblingOutcome: InterceptOutcome?
+                if !otherUnmatchedHoldsRemain && resumedSiblingPIDs.insert(pending.actor.pid).inserted {
+                    siblingOutcome = resumeApprovedProcess(pid: pending.actor.pid)
+                    if let testProc = selfTestProcesses.removeValue(forKey: pending.actor.pid) {
+                        Task {
+                            try? await Task.sleep(nanoseconds: 250_000_000)
+                            if testProc.isRunning { testProc.terminate() }
+                        }
                     }
+                } else {
+                    siblingOutcome = nil
                 }
                 updateEventState(
                     eventID: pending.id,
                     pid: pending.actor.pid,
+                    vaultID: pending.vaultID,
+                    resolveAllVaultsForPID: false,
                     newVerdict: .allowed,
                     note: resolutionMessage,
                     outcome: siblingOutcome
                 )
             }
         }
+
+        if let nextPendingOnSamePID = pendingHeldEvents.first(where: { $0.actor.pid == event.actor.pid }) {
+            onCriticalAlert?(nextPendingOnSamePID)
+        }
+    }
+
+    private func resumeApprovedProcess(pid: Int32) -> InterceptOutcome {
+        guard var rules = deferredResumeRules.removeValue(forKey: pid) else {
+            return interceptor.resumeProcess(pid: pid)
+        }
+        // Publish together before SIGCONT so even the first open sees every approved vault.
+        let deadline = Date().addingTimeInterval(15)
+        for index in rules.indices { rules[index].expiresAt = deadline }
+        trustRules.insert(contentsOf: rules, at: 0)
+        let outcome = interceptor.resumeProcess(pid: pid)
+        let ids = Set(rules.map(\.id))
+        if outcome != .resumed {
+            trustRules.removeAll { ids.contains($0.id) }
+            if case .permissionDenied = outcome { deferredResumeRules[pid] = rules }
+        } else {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                if kill(pid, 0) != 0 && errno == ESRCH {
+                    self?.trustRules.removeAll { ids.contains($0.id) }
+                }
+            }
+        }
+        return outcome
+    }
+
+    private func pendingEventMatchesRule(
+        _ pending: AccessEvent,
+        rule: TrustRule,
+        isWorkspaceRule: Bool,
+        now: Date
+    ) -> Bool {
+        if pending.vaultCategory == .agentWorkspace {
+            guard isWorkspaceRule else { return false }
+            return policyEngine.evaluateFileAccess(
+                actor: pending.actor,
+                touchedPath: pending.touchedPath,
+                vaults: vaults,
+                rules: trustRules,
+                homeDirectory: homeDirectory,
+                now: now
+            )?.matchedRuleID == rule.id
+        }
+        guard !isWorkspaceRule else { return false }
+        return rule.matches(
+            actor: pending.actor,
+            targetVaultID: pending.vaultID,
+            touchedPath: pending.touchedPath,
+            homeDirectory: homeDirectory,
+            now: now
+        )
     }
 
     public func denyAndKillEvent(
@@ -1470,23 +1631,34 @@ public final class ProtectionCoordinator: ObservableObject {
     private func updateEventState(
         eventID: UUID,
         pid: Int32,
+        vaultID: String? = nil,
+        resolveAllVaultsForPID: Bool = true,
         newVerdict: AccessVerdict,
         note: String,
         outcome: InterceptOutcome?
     ) {
+        let matchesTarget: (AccessEvent) -> Bool = { entry in
+            if entry.id == eventID { return true }
+            guard entry.actor.pid == pid else { return false }
+            if resolveAllVaultsForPID { return true }
+            if let vaultID { return entry.vaultID == vaultID }
+            return false
+        }
+
         if case .permissionDenied(let code) = outcome, interceptor.currentlyHeldPIDs().contains(pid) {
-            for idx in accessLog.indices where accessLog[idx].actor.pid == pid && accessLog[idx].isProcessCurrentlyHeld {
+            for idx in accessLog.indices where matchesTarget(accessLog[idx]) && accessLog[idx].isProcessCurrentlyHeld {
                 accessLog[idx].intervention = .failed
                 accessLog[idx].resolutionNote = L10n.tr("Signal failed (\(code)); hold still pending.",
                                                        "Błąd sygnału (\(code)); sprawa nadal oczekuje na decyzję.")
             }
-            for idx in pendingHeldEvents.indices where pendingHeldEvents[idx].actor.pid == pid {
+            for idx in pendingHeldEvents.indices where matchesTarget(pendingHeldEvents[idx]) {
                 pendingHeldEvents[idx].intervention = .failed
             }
             return
         }
-        pendingHeldEvents.removeAll { $0.id == eventID || $0.actor.pid == pid }
-        for idx in accessLog.indices where accessLog[idx].id == eventID || (accessLog[idx].actor.pid == pid && accessLog[idx].isProcessCurrentlyHeld) {
+        if resolveAllVaultsForPID { deferredResumeRules.removeValue(forKey: pid) }
+        pendingHeldEvents.removeAll { matchesTarget($0) }
+        for idx in accessLog.indices where accessLog[idx].id == eventID || (matchesTarget(accessLog[idx]) && accessLog[idx].isProcessCurrentlyHeld) {
             accessLog[idx].verdict = newVerdict
             accessLog[idx].isProcessCurrentlyHeld = false
             accessLog[idx].resolutionNote = note

@@ -154,17 +154,19 @@ public enum CommandPayloadAnalyzer {
         var seenPaths: Set<String> = []
 
         func record(_ match: PayloadTargetMatch) {
-            if !PolicyEngine.isNonSecretRuntimeCachePath(match.matchedPath),
-               seenPaths.insert(match.matchedPath).inserted {
+            if seenPaths.insert(match.matchedPath).inserted {
                 results.append(match)
             }
         }
 
         let tailArgs = Array(arguments.dropFirst())
         let lowerProc = processName.lowercased()
+        let isSFTP = (lowerProc == "sftp")
         let isAwk = (lowerProc == "awk" || lowerProc == "gawk" || lowerProc == "nawk")
         let inlineEvalFlags: Set<String> = ["-c", "-e"]
-        let preloadScriptFlags: Set<String> = ["-f", "--file", "-r", "--require", "--import"]
+        let preloadScriptFlags: Set<String> = isSFTP
+            ? ["-b"]
+            : ["-f", "--file", "-r", "--require", "--import"]
 
         var inspectedPrimaryScriptOperand = false
         var sawInlineCodeFlag = false
@@ -174,8 +176,12 @@ public enum CommandPayloadAnalyzer {
             let trimmed = rawArg.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { continue }
 
-            let currentIsPreloadShortAttached = (trimmed.hasPrefix("-f") || trimmed.hasPrefix("-r")) && trimmed.count > 2
+            let currentIsPreloadShortAttached = ((trimmed.hasPrefix("-f") || trimmed.hasPrefix("-r")) && trimmed.count > 2)
+                || (isSFTP && trimmed.hasPrefix("-b") && trimmed.count > 2)
             let canInspectAsInterpreterScriptFile: Bool = {
+                if isSFTP {
+                    return previousFlagAllowsScriptFile || (trimmed.hasPrefix("-b") && trimmed.count > 2)
+                }
                 guard isInterpreter else { return false }
                 if previousFlagAllowsScriptFile || currentIsPreloadShortAttached || trimmed.hasPrefix("--file=") || trimmed.hasPrefix("--require=") {
                     return true

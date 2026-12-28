@@ -37,7 +37,7 @@ public final class ProcessInterceptor: @unchecked Sendable {
         "networkserviceproxy", "identityservicesd", "apsd", "rapportd", "sharingd",
         "bird", "passd", "CommCenter", "airportd", "symptomsd",
         "imagent", "IMDPersistenceAgent", "IMTransferAgent", "suggestd", "sociallayerd", "Notes",
-        "messagesescrowd", "AppleIDSettings", "cfprefsd", "ssh-agent", "gpg-agent",
+        "messagesescrowd", "AppleIDSettings", "cfprefsd", "ssh-agent",
         "mdworker_shared", "mdworker", "mds", "mds_stores", "corespotlightd",
         "backupd", "backupd-helper", "syspolicyd"
     ]
@@ -54,10 +54,7 @@ public final class ProcessInterceptor: @unchecked Sendable {
         "/sbin/"
     ]
 
-    private static let trustedGPGAgentPaths: Set<String> = [
-        "/usr/local/MacGPG2/bin/gpg-agent",
-        "/opt/homebrew/bin/gpg-agent"
-    ]
+    private static let rootManagedGPGAgentPath = "/usr/local/MacGPG2/bin/gpg-agent"
 
     private static let loginShellPaths: Set<String> = {
         var paths: Set<String> = [
@@ -82,22 +79,27 @@ public final class ProcessInterceptor: @unchecked Sendable {
     public init() {}
 
     /// Verifies that `execPath` is BOTH a protected system daemon name AND resides on a genuine macOS system path
-    /// (never trusting a basename in writable locations like `/tmp/Finder`, `/Users/Shared/secd`, or `/System/Volumes/Data/...`).
+    /// (never trusting a basename in writable locations like `/tmp/Finder`, `/Users/Shared/secd`, `/opt/homebrew/bin/gpg-agent`,
+    /// or `/System/Volumes/Data/...`).
     public static func isProtectedSystemExecutable(_ execPath: String) -> Bool {
+        isProtectedSystemExecutable(execPath, rootOwnershipVerifier: PolicyEngine.isRootProtectedExecutablePath)
+    }
+
+    static func isProtectedSystemExecutable(
+        _ execPath: String,
+        rootOwnershipVerifier: (String) -> Bool
+    ) -> Bool {
         guard !execPath.isEmpty, !execPath.hasPrefix("/System/Volumes/Data/") else {
             return false
+        }
+        if execPath == rootManagedGPGAgentPath {
+            return rootOwnershipVerifier(execPath)
         }
         let name = ProcessInspector.fastLastPathComponent(execPath)
         guard protectedSystemNames.contains(name) else {
             return false
         }
-        if protectedSystemPathPrefixes.contains(where: { execPath.hasPrefix($0) }) {
-            return true
-        }
-        if name == "gpg-agent" && trustedGPGAgentPaths.contains(execPath) {
-            return true
-        }
-        return false
+        return protectedSystemPathPrefixes.contains(where: { execPath.hasPrefix($0) })
     }
 
     public func isSafeToSignal(
@@ -121,25 +123,100 @@ public final class ProcessInterceptor: @unchecked Sendable {
         return true
     }
 
-    /// Returns `true` when `actor` is a genuine interactive user login shell prompt (e.g. `-zsh` at `/bin/zsh`)
-    /// rather than a masquerading binary (`/tmp/zsh`), `-c` one-liner, or script execution (`bash steal.sh`).
-    public static func isInteractiveShellSession(_ actor: ProcessInfoRecord) -> Bool {
-        isInteractiveShellSession(executablePath: actor.executablePath, arguments: actor.arguments)
+    public static func isKnownLoginShellPath(_ executablePath: String) -> Bool {
+        loginShellPaths.contains(executablePath)
     }
 
-    public static func isInteractiveShellSession(executablePath: String, arguments: [String]) -> Bool {
-        loginShellPaths.contains(executablePath) && hasInteractiveShellArguments(arguments)
+    /// Returns `true` ONLY when `actor` is a genuine interactive user shell attached to a live controlling TTY
+    /// (e.g. `-zsh` on `/dev/ttys001`), never a masquerading binary (`/tmp/zsh`), `-c`/`-lc` one-liner,
+    /// `-s` stdin batch runner (`/bin/bash -s`), piped/redirected stdin harvester, or script file (`bash steal.sh`).
+    public static func isInteractiveShellSession(_ actor: ProcessInfoRecord) -> Bool {
+        isInteractiveShellSession(pid: actor.pid, executablePath: actor.executablePath, arguments: actor.arguments)
+    }
+
+    public static func isInteractiveShellSession(
+        pid: Int32,
+        executablePath: String,
+        arguments: [String]
+    ) -> Bool {
+        loginShellPaths.contains(executablePath)
+            && hasInteractiveShellArguments(arguments)
+            && hasInteractiveTerminal(pid: pid)
     }
 
     static func hasInteractiveShellArguments(_ arguments: [String]) -> Bool {
-        if arguments.contains("-c") {
-            return false
-        }
-        // Check if any non-flag argument after argv[0] is a script file path
-        for arg in arguments.dropFirst() where !arg.hasPrefix("-") {
-            return false
+        for arg in arguments.dropFirst() {
+            if !arg.hasPrefix("-") || arg == "-" {
+                return false
+            }
+            if arg == "--" {
+                continue
+            }
+            if arg.hasPrefix("--") {
+                let lower = arg.lowercased()
+                if lower == "--command"
+                    || lower.hasPrefix("--command=")
+                    || lower == "--stdin"
+                    || lower == "--rcfile"
+                    || lower.hasPrefix("--rcfile=")
+                    || lower == "--init-file"
+                    || lower.hasPrefix("--init-file=") {
+                    return false
+                }
+                continue
+            }
+            // Single-dash short-option cluster (e.g. `-c`, `-lc`, `-ic`, `-s`, `-ls`, `-is`):
+            // `c` executes an inline command string and `s` reads commands from standard input.
+            for ch in arg.dropFirst() {
+                if ch == "c" || ch == "s" {
+                    return false
+                }
+            }
         }
         return true
+    }
+
+    /// Verifies via kernel `proc_bsdinfo` (`PROC_FLAG_CONTROLT` + `e_tdev`) and `STDIN_FILENO` vnode inspection
+    /// that `pid` has its live controlling character-device TTY attached on standard input,
+    /// rejecting pipes (`bash -s`), sockets, regular files (`bash < script`), and `/dev/null`.
+    static func hasInteractiveTerminal(pid: Int32) -> Bool {
+        guard pid > 1 else { return false }
+        var bsd = proc_bsdinfo()
+        let bsdSize = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, bsdSize) == bsdSize else {
+            return false
+        }
+        let controlTTYMask = UInt32(PROC_FLAG_CONTROLT | PROC_FLAG_CTTY)
+        guard (bsd.pbi_flags & controlTTYMask) != 0, bsd.e_tdev != UInt32.max, bsd.e_tdev != 0 else {
+            return false
+        }
+
+        var vnodeInfo = vnode_fdinfo()
+        let vnodeSize = Int32(MemoryLayout<vnode_fdinfo>.size)
+        guard proc_pidfdinfo(pid, STDIN_FILENO, PROC_PIDFDVNODEINFO, &vnodeInfo, vnodeSize) == vnodeSize else {
+            return false
+        }
+        let mode = mode_t(vnodeInfo.pvi.vi_stat.vst_mode)
+        guard (mode & S_IFMT) == S_IFCHR else {
+            return false
+        }
+        let stdinRdev = vnodeInfo.pvi.vi_stat.vst_rdev
+        return stdinRdev != 0 && stdinRdev == bsd.e_tdev
+    }
+
+    /// Returns `true` if `STDIN_FILENO` (`fd 0`) is currently open on `pid` (whether vnode, pipe, or socket).
+    static func hasOpenStdinDescriptor(pid: Int32) -> Bool {
+        guard pid > 1 else { return false }
+        var fds = [proc_fdinfo](repeating: proc_fdinfo(), count: 16)
+        let bytes = fds.withUnsafeMutableBytes { rawBuf in
+            proc_pidinfo(pid, PROC_PIDLISTFDS, 0, rawBuf.baseAddress, Int32(rawBuf.count))
+        }
+        guard bytes > 0 else { return false }
+        let count = min(fds.count, Int(bytes) / MemoryLayout<proc_fdinfo>.size)
+        for idx in 0..<count where fds[idx].proc_fd == STDIN_FILENO {
+            return true
+        }
+        return false
     }
 
     /// Freezes the target process using `SIGSTOP` so it cannot continue exfiltrating data while awaiting user verdict.

@@ -217,7 +217,7 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         UInt32(bitPattern: NOTE_FORK) | UInt32(bitPattern: NOTE_EXEC) | NOTE_EXIT
 
     private static let preFreezeCLICandidateNames: Set<String> = [
-        "security", "osascript", "gpg", "gpg2", "op", "git", "git-credential-osxkeychain",
+        "security", "osascript", "gpg", "gpg2", "op", "git", "git-credential-osxkeychain", "sftp",
         "lldb", "gdb", "gcore", "frida", "frida-trace", "dtrace", "vmmap", "heap",
         "mdfind", "find", "grep", "egrep", "fgrep", "rg", "tmutil", "mount_apfs",
         "nc", "ncat", "netcat", "socat", "curl",
@@ -411,11 +411,12 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         // A shell child may still have its parent's image, or exec may be publishing argv.
         // Retry immediately before yielding. Only poll longer for a shell fork handoff.
         let needsShellForkHandoff = isForkEvent && (
-            ProcessInterceptor.isInteractiveShellSession(executablePath: fastExecPath, arguments: fastArgs)
+            ProcessInterceptor.isKnownLoginShellPath(fastExecPath)
             || (fastArgs.isEmpty && !Self.isGUIBundleOrSystemDaemonPath(fastExecPath))
         )
         if needsShellForkHandoff || (!isForkEvent && fastArgs.isEmpty) {
             let initialForkPath = fastExecPath
+            let initialForkArgs = fastArgs
             var transitionedToCommand = false
             let attempts = needsShellForkHandoff ? 32 : 2
             for attempt in 0..<attempts {
@@ -425,7 +426,10 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
                 }
                 var updatedName = ProcessInspector.fastLastPathComponent(updatedPath)
                 let updatedArgs = ProcessInspector.argumentsOnly(for: pid)
-                if !updatedArgs.isEmpty && !ProcessInterceptor.isInteractiveShellSession(executablePath: updatedPath, arguments: updatedArgs) {
+                let hasTransitioned = needsShellForkHandoff
+                    ? (!updatedArgs.isEmpty && (updatedPath != initialForkPath || updatedArgs != initialForkArgs))
+                    : !updatedArgs.isEmpty
+                if hasTransitioned {
                     // Guard against split-read race where execve() completed between executablePath() and argumentsAndEnvironment()
                     if updatedPath == initialForkPath,
                        let postArgsPath = ProcessInspector.executablePath(for: pid),
@@ -565,11 +569,15 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         for vault in vaults where vault.mode != .disabled {
             for resolved in vault.resolvedPaths(homeDirectory: homeDirectory) {
                 let norm = PolicyEngine.normalizePath(resolved, homeDirectory: homeDirectory)
-                if isHermeticSandboxHome && !PolicyEngine.pathMatchesVaultPrefix(norm, vaultPrefix: normalizedActiveHome) {
+                if isHermeticSandboxHome
+                    && vault.category != .custom
+                    && vault.category != .agentWorkspace
+                    && !PolicyEngine.pathMatchesVaultPrefix(norm, vaultPrefix: normalizedActiveHome) {
                     continue
                 }
-                if !prefixes.contains(norm) {
-                    prefixes.append(norm)
+                let effectiveTargets = PolicyEngine.watchTargets(for: vault, normalizedPath: norm, homeDirectory: homeDirectory)
+                for target in effectiveTargets where !prefixes.contains(target) {
+                    prefixes.append(target)
                 }
 
                 // Track discrete secret files for shell credentials, canary traps, and custom secret paths.
@@ -582,9 +590,11 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
                     continue
                 }
 
+                let scanRoot = effectiveTargets.last ?? norm
                 var isDir: ObjCBool = false
-                guard fm.fileExists(atPath: norm, isDirectory: &isDir) else { continue }
+                guard fm.fileExists(atPath: scanRoot, isDirectory: &isDir) else { continue }
                 func trackFile(_ path: String) {
+                    guard !discreteFiles.contains(path) else { return }
                     if vault.category == .custom {
                         customAtimeFiles.insert(path)
                     } else if !Self.isTrackableSecretFile(path) {
@@ -593,10 +603,10 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
                     discreteFiles.append(path)
                 }
                 if !isDir.boolValue {
-                    trackFile(norm)
-                } else if let children = try? fm.contentsOfDirectory(atPath: norm) {
+                    trackFile(scanRoot)
+                } else if let children = try? fm.contentsOfDirectory(atPath: scanRoot) {
                     for child in children.prefix(64) {
-                        let full = (norm as NSString).appendingPathComponent(child)
+                        let full = (scanRoot as NSString).appendingPathComponent(child)
                         var childDir: ObjCBool = false
                         guard fm.fileExists(atPath: full, isDirectory: &childDir) else { continue }
                         if !childDir.boolValue {
