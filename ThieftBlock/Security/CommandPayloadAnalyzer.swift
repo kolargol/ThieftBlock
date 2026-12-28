@@ -154,8 +154,7 @@ public enum CommandPayloadAnalyzer {
         var seenPaths: Set<String> = []
 
         func record(_ match: PayloadTargetMatch) {
-            if !PolicyEngine.isNonSecretRuntimeCachePath(match.matchedPath),
-               seenPaths.insert(match.matchedPath).inserted {
+            if seenPaths.insert(match.matchedPath).inserted {
                 results.append(match)
             }
         }

@@ -61,7 +61,14 @@ public final class PolicyEngine: @unchecked Sendable {
         var bestMatch: (vault: ProtectedVault, score: (Int, Int))?
 
         for (index, vault) in vaults.enumerated() where vault.mode != .disabled {
-            if isRuntimeCache && vault.category != .custom { continue }
+            // Runtime WebGL/shader/bytecode cache exclusions apply only to built-in app profile vaults
+            // (`.browser` / `.passwordManager`), never to `.agentWorkspace`, `.custom`, `.canaryTrap`,
+            // `.shellCredential`, or ThieftBlock's own signed configuration store (CWE-863).
+            if isRuntimeCache
+                && (vault.category == .browser || vault.category == .passwordManager)
+                && vault.id != "pm.thieftblock" {
+                continue
+            }
             if isAgentSocket && vault.id == "shell.ssh" {
                 if bestMatch == nil || bestMatch!.score.0 < 1 {
                     bestMatch = (vault, (1, 0))

@@ -1024,4 +1024,71 @@ final class AgentProtectionTests: XCTestCase {
             }
         }
     }
+
+    func testCacheNamedDirectoriesInsideAgentWorkspaceRemainProtected() throws {
+        let fm = FileManager.default
+        let engine = PolicyEngine()
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: tempHome.path,
+            storageDirectory: storageDir,
+            autoStartMonitoring: false
+        )
+        let ws = try XCTUnwrap(
+            coordinator.addAgentWorkspace(name: "Repo Alpha", path: workspaceADir.path, mode: .armedHold)
+        )
+
+        for cacheDirName in ["Code Cache", "GPUCache", "ShaderCache", "Crashpad"] {
+            let subdir = workspaceADir.appendingPathComponent(cacheDirName, isDirectory: true)
+            try fm.createDirectory(at: subdir, withIntermediateDirectories: true)
+            let targetFile = subdir.appendingPathComponent("notes.env")
+            try Data("TOKEN=123\n".utf8).write(to: targetFile)
+
+            let actor = ProcessInfoRecord(
+                pid: 9301,
+                executablePath: "/bin/cat",
+                processName: "cat",
+                arguments: ["cat", targetFile.path],
+                codeSignature: appleSigned("com.apple.cat"),
+                startTimeMicroseconds: 930_001
+            )
+
+            // 1. Direct file-access evaluation must match the Agent Workspace and return `.held` (CWE-863)
+            let fileDecision = try XCTUnwrap(
+                engine.evaluateFileAccess(
+                    actor: actor,
+                    touchedPath: targetFile.path,
+                    vaults: coordinator.vaults,
+                    rules: [],
+                    globalMode: .armedHold,
+                    homeDirectory: tempHome.path
+                ),
+                "Workspace subdirectory '\(cacheDirName)' must not be skipped by runtime-cache exclusions"
+            )
+            XCTAssertEqual(fileDecision.vault.id, ws.id)
+            XCTAssertEqual(fileDecision.verdict, .held)
+
+            // 2. Command payload extraction (`cat .../Code Cache/notes.env`) must also detect and enforce workspace policy
+            let watched = ws.resolvedPaths(homeDirectory: tempHome.path)
+                .map { PolicyEngine.normalizePath($0, homeDirectory: tempHome.path) }
+            let payloadMatches = CommandPayloadAnalyzer.extractTargetedVaultPaths(
+                actor: actor,
+                cwd: workspaceADir.path,
+                watchedPrefixes: watched,
+                homeDirectory: tempHome.path
+            )
+            let payloadMatch = try XCTUnwrap(payloadMatches.first)
+            let payloadDecision = try XCTUnwrap(
+                engine.evaluatePayloadMatch(
+                    actor: actor,
+                    match: payloadMatch,
+                    vaults: coordinator.vaults,
+                    rules: [],
+                    globalMode: .armedHold,
+                    homeDirectory: tempHome.path
+                )
+            )
+            XCTAssertEqual(payloadDecision.vault.id, ws.id)
+            XCTAssertEqual(payloadDecision.verdict, .held)
+        }
+    }
 }
