@@ -204,6 +204,21 @@ public final class ProcessInterceptor: @unchecked Sendable {
         return stdinRdev != 0 && stdinRdev == bsd.e_tdev
     }
 
+    /// Returns `true` if `STDIN_FILENO` (`fd 0`) is currently open on `pid` (whether vnode, pipe, or socket).
+    static func hasOpenStdinDescriptor(pid: Int32) -> Bool {
+        guard pid > 1 else { return false }
+        var fds = [proc_fdinfo](repeating: proc_fdinfo(), count: 16)
+        let bytes = fds.withUnsafeMutableBytes { rawBuf in
+            proc_pidinfo(pid, PROC_PIDLISTFDS, 0, rawBuf.baseAddress, Int32(rawBuf.count))
+        }
+        guard bytes > 0 else { return false }
+        let count = min(fds.count, Int(bytes) / MemoryLayout<proc_fdinfo>.size)
+        for idx in 0..<count where fds[idx].proc_fd == STDIN_FILENO {
+            return true
+        }
+        return false
+    }
+
     /// Freezes the target process using `SIGSTOP` so it cannot continue exfiltrating data while awaiting user verdict.
     @discardableResult
     public func holdProcess(

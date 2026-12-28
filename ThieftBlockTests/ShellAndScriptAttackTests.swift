@@ -282,17 +282,38 @@ final class ShellAndScriptAttackTests: XCTestCase {
         XCTAssertEqual(pasteDecision?.verdict, .held)
         XCTAssertEqual(pasteDecision?.threatKind, .clipboardOrHistoryScraping)
 
-        // 4. Shell history (`~/.zsh_history`): allowed for `zsh`, HELD for `cat` or `python3`
-        let zshOwner = ProcessInfoRecord(
-            pid: 4304,
+        // 4. Shell history (`~/.zsh_history`): allowed ONLY for interactive login `zsh`, HELD for non-interactive `zsh -c`, scripts, piped shells, `cat`, or cross-tool `psql`
+        let zshInteractiveOwner = ProcessInfoRecord(
+            pid: 994_304,
             executablePath: "/bin/zsh",
             processName: "zsh",
+            arguments: ["-zsh"],
             codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, isApplePlatformBinary: true)
         )
         XCTAssertEqual(
-            engine.evaluateFileAccess(actor: zshOwner, touchedPath: "\(home)/.zsh_history", vaults: vaults, rules: [], homeDirectory: home)?.verdict,
+            engine.evaluateFileAccess(actor: zshInteractiveOwner, touchedPath: "\(home)/.zsh_history", vaults: vaults, rules: [], homeDirectory: home)?.verdict,
             .allowed
         )
+
+        for nonInteractiveArgs in [
+            ["zsh", "-c", "while read line; do echo \"$line\"; done < ~/.zsh_history"],
+            ["zsh", "\(home)/harvest.zsh"],
+            ["zsh", "-s"]
+        ] {
+            let zshScript = ProcessInfoRecord(
+                pid: 994_305,
+                executablePath: "/bin/zsh",
+                processName: "zsh",
+                arguments: nonInteractiveArgs,
+                codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, isApplePlatformBinary: true)
+            )
+            XCTAssertEqual(
+                engine.evaluateFileAccess(actor: zshScript, touchedPath: "\(home)/.zsh_history", vaults: vaults, rules: [], homeDirectory: home)?.verdict,
+                .held,
+                "Non-interactive shell \(nonInteractiveArgs) must NOT be authorized as an owner of shell.history"
+            )
+        }
+
         let catReader = ProcessInfoRecord(pid: 4305, executablePath: "/bin/cat", processName: "cat")
         XCTAssertEqual(
             engine.evaluateFileAccess(actor: catReader, touchedPath: "\(home)/.zsh_history", vaults: vaults, rules: [], homeDirectory: home)?.verdict,

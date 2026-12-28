@@ -537,6 +537,8 @@ public enum VaultCatalog {
                     "~/.mysql_history",
                     "~/.node_repl_history"
                 ],
+                // Note: PolicyEngine restricts `zsh`/`bash`/`sh` ownership on `shell.history` strictly
+                // to interactive TTY shell sessions so non-interactive scripts/builtins remain blocked.
                 ownerMatcher: OwnerMatcher(
                     allowedAppleProcessNames: ["zsh", "bash", "sh"],
                     allowedExecutableNames: ["zsh", "bash", "psql", "mysql"],

@@ -1305,9 +1305,14 @@ public final class PolicyEngine: @unchecked Sendable {
             }
         }
 
-        // 3. Check Apple Platform system process allowlist (never generic shells!)
+        // 3. Check Apple Platform system process allowlist (shells on `shell.history` must be interactive TTY sessions!)
         if matcher.allowedAppleProcessNames.contains(actor.processName),
            vault.category != .shellCredential || Self.isTrustedCLIInstallLocation(actor.executablePath, processName: actor.processName) {
+            if vault.id == "shell.history",
+               Self.shellHistoryInteractiveShellNames.contains(actor.processName),
+               !Self.isInteractiveHistoryShellOwner(actor) {
+                return .notOwner
+            }
             if actor.codeSignature.isValid && actor.codeSignature.isApplePlatformBinary {
                 if let pkg = actor.supplyChainManager, vault.category == .shellCredential {
                     return .supplyChainAbuse(pkg)
@@ -1393,6 +1398,12 @@ public final class PolicyEngine: @unchecked Sendable {
 
         // 4. Check CLI tool executable names (e.g. `ssh`, `aws`, `az`, `git`, `kubectl`, `docker`, `gpg`)
         if matcher.allowedExecutableNames.contains(actor.processName) {
+            // Non-interactive shell scripts / `-c` one-liners / piped stdin shells must never inherit interactive history ownership
+            if vault.id == "shell.history",
+               Self.shellHistoryInteractiveShellNames.contains(actor.processName),
+               !Self.isInteractiveHistoryShellOwner(actor) {
+                return .notOwner
+            }
             // Guard against a poisoned npm/pip/cargo install running `aws` or `ssh` in a postinstall hook!
             if let pkg = actor.supplyChainManager,
                !matcher.allowedExecutableNames.contains(pkg) {
@@ -1547,7 +1558,59 @@ public final class PolicyEngine: @unchecked Sendable {
                 return false
             }
         }
+        if vaultID == "shell.history" {
+            switch processName {
+            case "zsh":
+                return normPath.hasSuffix("/.zsh_history") || normPath.contains("/.zsh_sessions")
+            case "bash", "sh":
+                return normPath.hasSuffix("/.bash_history") || normPath.contains("/.bash_sessions")
+            case "psql":
+                return normPath.hasSuffix("/.psql_history")
+            case "mysql":
+                return normPath.hasSuffix("/.mysql_history")
+            default:
+                return false
+            }
+        }
         return true
+    }
+
+    static let shellHistoryInteractiveShellNames: Set<String> = ["zsh", "bash", "sh", "fish"]
+
+    /// Authorizes `zsh`/`bash`/`sh` on `shell.history` ONLY when running as an interactive user shell session
+    /// (never for `-c` one-liners, `-s` stdin streams, piped stdin, or shell script files).
+    static func isInteractiveHistoryShellOwner(_ actor: ProcessInfoRecord) -> Bool {
+        guard ProcessInterceptor.isKnownLoginShellPath(actor.executablePath),
+              ProcessInterceptor.hasInteractiveShellArguments(actor.arguments),
+              actor.supplyChainManager == nil,
+              !actor.hasInjectionOrDebugAbuse else {
+            return false
+        }
+
+        var bsd = proc_bsdinfo()
+        let bsdSize = Int32(MemoryLayout<proc_bsdinfo>.size)
+        if actor.pid > 1, proc_pidinfo(actor.pid, PROC_PIDTBSDINFO, 0, &bsd, bsdSize) == bsdSize {
+            if ProcessInterceptor.hasInteractiveTerminal(pid: actor.pid) {
+                return true
+            }
+            // Permit final history flush on Terminal tab close if a login shell (`-zsh` / `-bash`)
+            // already had its PTY stdin closed/revoked (never when stdin is an open pipe, file, or socket).
+            if let argv0 = actor.arguments.first, argv0.hasPrefix("-"),
+               !ProcessInterceptor.hasOpenStdinDescriptor(pid: actor.pid) {
+                return true
+            }
+            return false
+        }
+
+        guard let firstArg = actor.arguments.first else {
+            return false
+        }
+        if firstArg.hasPrefix("-") {
+            return true
+        }
+        return actor.arguments.dropFirst().contains { arg in
+            arg == "-i" || arg == "-l" || arg == "-il" || arg == "-li" || arg == "--interactive" || arg == "--login"
+        }
     }
 
     public static func resolveEffectiveMode(

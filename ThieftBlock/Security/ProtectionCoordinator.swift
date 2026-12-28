@@ -605,8 +605,15 @@ public final class ProtectionCoordinator: ObservableObject {
                           $0.action == .deny && !$0.isExpired() && ($0.vaultID == nil || $0.vaultID == vault.id)
                               && $0.executablePath == executablePath
                       }) else { return true }
-                let isCandidateCLI = vault.ownerMatcher.allowedExecutableNames.contains(processName)
-                    || vault.ownerMatcher.allowedAppleProcessNames.contains(processName)
+                let isShellOnHistoryVault = vault.id == "shell.history"
+                    && PolicyEngine.shellHistoryInteractiveShellNames.contains(processName)
+                let isCandidateCLI = (vault.ownerMatcher.allowedExecutableNames.contains(processName)
+                    || vault.ownerMatcher.allowedAppleProcessNames.contains(processName))
+                    && (!isShellOnHistoryVault || ProcessInterceptor.isInteractiveShellSession(
+                        pid: pid,
+                        executablePath: executablePath,
+                        arguments: arguments
+                    ))
                 if isCandidateCLI && PolicyEngine.isTrustedCLIInstallLocation(executablePath, processName: processName) {
                     // Freeze owner tools that are about to ship the credential file itself to a remote destination
                     if PolicyEngine.ownerToolTransferReason(
