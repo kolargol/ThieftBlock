@@ -597,7 +597,7 @@ public final class ProtectionCoordinator: ObservableObject {
             guard procInterceptor.isSafeToSignal(pid: pid, processName: processName, executablePath: executablePath) else {
                 return false
             }
-            guard !ProcessInterceptor.isInteractiveShellSession(
+            guard !ProcessInterceptor.isTrustedInteractiveShell(
                 pid: pid,
                 executablePath: executablePath,
                 arguments: arguments
@@ -656,11 +656,7 @@ public final class ProtectionCoordinator: ObservableObject {
                     && PolicyEngine.shellHistoryInteractiveShellNames.contains(processName)
                 let isCandidateCLI = (vault.ownerMatcher.allowedExecutableNames.contains(processName)
                     || vault.ownerMatcher.allowedAppleProcessNames.contains(processName))
-                    && (!isShellOnHistoryVault || ProcessInterceptor.isInteractiveShellSession(
-                        pid: pid,
-                        executablePath: executablePath,
-                        arguments: arguments
-                    ))
+                    && !isShellOnHistoryVault
                 if isCandidateCLI && PolicyEngine.isTrustedCLIInstallLocation(executablePath, processName: processName) {
                     // Freeze owner tools that are about to ship the credential file itself to a remote destination
                     if PolicyEngine.ownerToolTransferReason(
@@ -976,10 +972,13 @@ public final class ProtectionCoordinator: ObservableObject {
 
             var intervention: InterventionOutcome? = finalVerdict.isThreat ? .alertOnly : nil
             var holdEvidence: HoldEvidence?
-            let isTopLevelInteractiveShell = ProcessInterceptor.isInteractiveShellSession(actor)
+            let isTrustedShell = finalVerdict.isThreat && !actor.hasInjectionOrDebugAbuse
+                && actor.supplyChainManager == nil && ProcessInterceptor.isTrustedInteractiveShell(
+                    pid: actor.pid, executablePath: actor.executablePath, arguments: actor.arguments
+                )
             // Post-hoc APFS atime heuristics lack direct causal FD/argv proof, so alert without signaling a bystander PID
 
-            if !isKernelPreOpen && !isTopLevelInteractiveShell && !isHeuristicAtimeOnly && !destinationOnly {
+            if !isKernelPreOpen && !isTrustedShell && !isHeuristicAtimeOnly && !destinationOnly {
                 switch resolvedDecision.verdict {
                 case .held:
                     if procInterceptor.currentlyHeldPIDs().contains(actor.pid) {

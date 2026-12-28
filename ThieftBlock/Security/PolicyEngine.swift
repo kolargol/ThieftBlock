@@ -2246,30 +2246,11 @@ public final class PolicyEngine: @unchecked Sendable {
             return false
         }
 
-        var bsd = proc_bsdinfo()
-        let bsdSize = Int32(MemoryLayout<proc_bsdinfo>.size)
-        if actor.pid > 1, proc_pidinfo(actor.pid, PROC_PIDTBSDINFO, 0, &bsd, bsdSize) == bsdSize {
-            if ProcessInterceptor.hasInteractiveTerminal(pid: actor.pid) {
-                return true
-            }
-            // Permit final history flush on Terminal tab close if a login shell (`-zsh` / `-bash`)
-            // already had its PTY stdin closed/revoked (never when stdin is an open pipe, file, or socket).
-            if let argv0 = actor.arguments.first, argv0.hasPrefix("-"),
-               !ProcessInterceptor.hasOpenStdinDescriptor(pid: actor.pid) {
-                return true
-            }
-            return false
-        }
-
-        guard let firstArg = actor.arguments.first else {
-            return false
-        }
-        if firstArg.hasPrefix("-") {
-            return true
-        }
-        return actor.arguments.dropFirst().contains { arg in
-            arg == "-i" || arg == "-l" || arg == "-il" || arg == "-li" || arg == "--interactive" || arg == "--login"
-        }
+        guard ProcessInterceptor.hasTrustedTerminalHost(pid: actor.pid) else { return false }
+        if ProcessInterceptor.hasInteractiveTerminal(pid: actor.pid) { return true }
+        // Terminal can close a login shell's stdin before its final history flush.
+        return actor.arguments.first?.hasPrefix("-") == true
+            && !ProcessInterceptor.hasOpenStdinDescriptor(pid: actor.pid)
     }
 
     public static func resolveEffectiveMode(

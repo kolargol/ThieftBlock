@@ -283,7 +283,7 @@ final class ShellAndScriptAttackTests: XCTestCase {
         XCTAssertEqual(pasteDecision?.threatKind, .clipboardOrHistoryScraping)
 
         // 4. Shell history (`~/.zsh_history`): allowed ONLY for interactive login `zsh`, HELD for non-interactive `zsh -c`, scripts, piped shells, `cat`, or cross-tool `psql`
-        let zshInteractiveOwner = ProcessInfoRecord(
+        let unverifiedLoginShell = ProcessInfoRecord(
             pid: 994_304,
             executablePath: "/bin/zsh",
             processName: "zsh",
@@ -291,8 +291,8 @@ final class ShellAndScriptAttackTests: XCTestCase {
             codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, isApplePlatformBinary: true)
         )
         XCTAssertEqual(
-            engine.evaluateFileAccess(actor: zshInteractiveOwner, touchedPath: "\(home)/.zsh_history", vaults: vaults, rules: [], homeDirectory: home)?.verdict,
-            .allowed
+            engine.evaluateFileAccess(actor: unverifiedLoginShell, touchedPath: "\(home)/.zsh_history", vaults: vaults, rules: [], homeDirectory: home)?.verdict,
+            .held, "A login-style argv without a live, verified terminal host is insufficient"
         )
 
         for nonInteractiveArgs in [

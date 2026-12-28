@@ -144,6 +144,64 @@ public final class ProcessInterceptor: @unchecked Sendable {
             && hasInteractiveTerminal(pid: pid)
     }
 
+    // A PTY proves interactivity for attribution, not who controls the session.
+    // Only the immediate host may grant the exemption, with one Apple login relay.
+    static func hasTrustedTerminalHost(pid: Int32) -> Bool {
+        var shell = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard pid > 1, proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &shell, size) == size,
+              shell.pbi_ppid > 1 else { return false }
+        let trusted = isTrustedTerminalHost(parentPID: Int32(shell.pbi_ppid)) {
+            ProcessInspector.shared.inspectProcess(pid: $0)
+        }
+        var current = proc_bsdinfo()
+        return trusted && proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &current, size) == size
+            && current.pbi_ppid == shell.pbi_ppid
+            && current.pbi_start_tvsec == shell.pbi_start_tvsec
+            && current.pbi_start_tvusec == shell.pbi_start_tvusec
+    }
+
+    static func isTrustedTerminalHost(
+        parentPID: Int32, inspect: (Int32) -> ProcessInfoRecord?
+    ) -> Bool {
+        func verified(_ pid: Int32) -> ProcessInfoRecord? {
+            guard pid > 1, let process = inspect(pid), process.pid == pid,
+                  process.codeSignature.isSigned, process.codeSignature.isValid,
+                  !process.codeSignature.isAdHoc, !process.hasInjectionOrDebugAbuse,
+                  process.supplyChainManager == nil else { return nil }
+            return process
+        }
+        guard var host = verified(parentPID) else { return false }
+        if host.executablePath == "/usr/bin/login" {
+            guard host.codeSignature.isApplePlatformBinary,
+                  let launcher = verified(host.ppid) else { return false }
+            host = launcher
+        }
+        let signature = host.codeSignature
+        switch host.executablePath {
+        case "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal":
+            return signature.isApplePlatformBinary && signature.bundleID == "com.apple.Terminal"
+        case "/usr/sbin/sshd", "/usr/libexec/sshd-session":
+            return signature.isApplePlatformBinary && host.uid == 0
+        case "/Applications/iTerm.app/Contents/MacOS/iTerm2":
+            return signature.teamID == "H7V7XYVQ7D" && signature.bundleID == "com.googlecode.iterm2"
+        case "/Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper.app/Contents/MacOS/Code Helper":
+            // Exclude extension hosts and standalone invocations of the helper.
+            guard signature.teamID == "UBF8T346G9", signature.bundleID == "com.microsoft.VSCode.helper",
+                  let editor = verified(host.ppid) else { return false }
+            return editor.executablePath == "/Applications/Visual Studio Code.app/Contents/MacOS/Code"
+                && editor.codeSignature.teamID == "UBF8T346G9"
+                && editor.codeSignature.bundleID == "com.microsoft.VSCode"
+        default:
+            return false
+        }
+    }
+
+    static func isTrustedInteractiveShell(pid: Int32, executablePath: String, arguments: [String]) -> Bool {
+        isInteractiveShellSession(pid: pid, executablePath: executablePath, arguments: arguments)
+            && hasTrustedTerminalHost(pid: pid)
+    }
+
     static func hasInteractiveShellArguments(_ arguments: [String]) -> Bool {
         for arg in arguments.dropFirst() {
             if !arg.hasPrefix("-") || arg == "-" {
