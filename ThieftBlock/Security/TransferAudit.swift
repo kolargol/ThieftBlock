@@ -871,9 +871,17 @@ public enum TransferAuditEngine {
     ) -> TransferObservation? {
         guard !writableDestinationPaths.isEmpty else { return nil }
         let normHome = snapshot.homeDirectory
-        let normSource = sourcePath.hasPrefix("/") && !sourcePath.contains("/.") && !sourcePath.hasPrefix("/private/") && !sourcePath.hasPrefix("/System/Volumes/")
-            ? sourcePath
-            : PolicyEngine.normalizePath(sourcePath, homeDirectory: normHome)
+        // A hidden component such as .ssh needs no rewriting. Avoid a full string search
+        // and Foundation trimming for absolute vnode paths with an ordinary filename.
+        let normSource: String
+        if sourcePath.hasPrefix("/"),
+           let last = sourcePath.utf8.last, last > 32, last < 127, last != UInt8(ascii: "/"),
+           !sourcePath.hasPrefix("/private/"), !sourcePath.hasPrefix("/System/Volumes/"),
+           !sourcePath.hasPrefix(PolicyEngine.localSnapshotsRoot) {
+            normSource = sourcePath
+        } else {
+            normSource = PolicyEngine.normalizePath(sourcePath, homeDirectory: normHome)
+        }
 
         var bestObservation: TransferObservation?
 

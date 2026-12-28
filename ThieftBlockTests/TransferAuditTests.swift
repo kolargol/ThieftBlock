@@ -635,6 +635,22 @@ final class TransferAuditTests: XCTestCase {
 
     // MARK: - 6. Live Kernel `FWRITE` Single-Pass Descriptor Filtering & CPU/Memory Throughput Budget
 
+    func testDescriptorTransferPreservesNormalizedHiddenSourcesAndAliases() throws {
+        let snapshot = TransferDestinationSnapshot(destinations: standardSyntheticDestinations(), homeDirectory: tempHome.path)
+        let vault = try XCTUnwrap(VaultCatalog.defaultVaults().first { $0.id == "shell.ssh" })
+        let actor = ProcessInfoRecord(pid: 7777, executablePath: "/bin/cp")
+        let destination = usbMountDir.appendingPathComponent("id_ed25519").path
+        let key = snapshot.homeDirectory + "/.ssh/id_ed25519"
+        for path in [key, "~/.ssh/id_ed25519", "/System/Volumes/Data" + key, key + "/", key + " ",
+                     "/private/var/tmp/.ssh/id_ed25519", "/Users/test/.ssh/clé"] {
+            let observation = try XCTUnwrap(TransferAuditEngine.detectOpenDescriptorTransfer(
+                actor: actor, sourcePath: path, vault: vault, sourceAccessAuthorized: false,
+                writableDestinationPaths: [destination], snapshot: snapshot, homeDirectory: tempHome.path
+            ))
+            XCTAssertEqual(observation.sourcePath, PolicyEngine.normalizePath(path, homeDirectory: tempHome.path))
+        }
+    }
+
     func testLiveSinglePassFWriteDescriptorScanningAndPerformanceBudget() throws {
         // Open 3 real descriptors in our own process:
         //  - fdSource (`O_RDONLY`): protected SSH file
@@ -726,6 +742,7 @@ final class TransferAuditTests: XCTestCase {
         #else
         let maxBudget: Duration = .milliseconds(120)
         #endif
+        print("5,000 transfer evaluations: \(elapsed) (budget \(maxBudget))")
         XCTAssertLessThan(elapsed, maxBudget, "5,000 transfer evaluations took too long: \(elapsed)")
     }
 
