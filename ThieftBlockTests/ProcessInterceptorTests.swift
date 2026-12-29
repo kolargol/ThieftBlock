@@ -292,4 +292,82 @@ final class ProcessInterceptorTests: XCTestCase {
         XCTAssertTrue(interceptor.currentlyHeldPIDs().contains(actor.pid))
         XCTAssertEqual(interceptor.resumeProcess(pid: actor.pid), .resumed)
     }
+
+    func testInteractiveShellExemptionRejectsUserWritableUnverifiedShellBinaryCWE290() throws {
+        let appleZshSig = CodeSignatureSummary(
+            isSigned: true,
+            isValid: true,
+            isApplePlatformBinary: true,
+            isAdHoc: false,
+            bundleID: "com.apple.zsh"
+        )
+        let adHocHomebrewSig = CodeSignatureSummary(
+            isSigned: true,
+            isValid: true,
+            isApplePlatformBinary: false,
+            isAdHoc: true,
+            bundleID: "zsh"
+        )
+
+        // 1. Sealed Apple `/bin/zsh` with valid Apple Platform signature passes shell binary identity verification
+        XCTAssertTrue(
+            ProcessInterceptor.hasVerifiedShellBinaryIdentity(
+                pid: -1,
+                executablePath: "/bin/zsh",
+                codeSignature: appleZshSig,
+                rootOwnershipVerifier: { _ in false }
+            )
+        )
+
+        // 2. Spoofed/unsigned binary claiming `/bin/zsh` fails
+        XCTAssertFalse(
+            ProcessInterceptor.hasVerifiedShellBinaryIdentity(
+                pid: -1,
+                executablePath: "/bin/zsh",
+                codeSignature: adHocHomebrewSig,
+                rootOwnershipVerifier: { _ in true }
+            )
+        )
+
+        // 3. User-writable `/opt/homebrew/bin/zsh` or `/usr/local/bin/fish` (where `isRootProtectedExecutablePath == false`)
+        //    MUST be rejected even if the binary carries an Apple or Developer ID signature from a copied executable (CWE-290)!
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("tb-cwe290-shell-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+        let writableShell = tempDir.appendingPathComponent("zsh")
+        try Data("fake".utf8).write(to: writableShell)
+
+        XCTAssertFalse(PolicyEngine.isRootProtectedExecutablePath(writableShell.path))
+        for path in ["/opt/homebrew/bin/zsh", "/usr/local/bin/fish", writableShell.path] {
+            XCTAssertFalse(
+                ProcessInterceptor.hasVerifiedShellBinaryIdentity(
+                    pid: -1,
+                    executablePath: path,
+                    codeSignature: adHocHomebrewSig,
+                    rootOwnershipVerifier: { _ in false }
+                ),
+                "User-writable shell path \(path) must not receive interactive-shell SIGSTOP immunity (CWE-290)"
+            )
+            XCTAssertFalse(
+                ProcessInterceptor.hasVerifiedShellBinaryIdentity(
+                    pid: -1,
+                    executablePath: path,
+                    codeSignature: appleZshSig,
+                    rootOwnershipVerifier: { _ in false }
+                ),
+                "Copied Apple binary in user-writable shell path \(path) must also be rejected unless root-protected"
+            )
+        }
+
+        // 4. Genuinely root-protected non-SSV shell path (`root:wheel`, no group/world write on binary or ancestors) is accepted
+        XCTAssertTrue(
+            ProcessInterceptor.hasVerifiedShellBinaryIdentity(
+                pid: -1,
+                executablePath: "/usr/local/bin/zsh",
+                codeSignature: adHocHomebrewSig,
+                rootOwnershipVerifier: { $0 == "/usr/local/bin/zsh" }
+            )
+        )
+    }
 }

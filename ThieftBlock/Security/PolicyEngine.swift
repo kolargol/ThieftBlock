@@ -2312,6 +2312,11 @@ public final class PolicyEngine: @unchecked Sendable {
     /// (never for `-c` one-liners, `-s` stdin streams, piped stdin, or shell script files).
     static func isInteractiveHistoryShellOwner(_ actor: ProcessInfoRecord) -> Bool {
         guard ProcessInterceptor.isKnownLoginShellPath(actor.executablePath),
+              ProcessInterceptor.hasVerifiedShellBinaryIdentity(
+                  pid: actor.pid,
+                  executablePath: actor.executablePath,
+                  codeSignature: actor.codeSignature
+              ),
               ProcessInterceptor.hasInteractiveShellArguments(actor.arguments),
               actor.supplyChainManager == nil,
               !actor.hasInjectionOrDebugAbuse else {

@@ -995,7 +995,10 @@ public final class ProtectionCoordinator: ObservableObject {
             var holdEvidence: HoldEvidence?
             let isTrustedShell = finalVerdict.isThreat && !actor.hasInjectionOrDebugAbuse
                 && actor.supplyChainManager == nil && ProcessInterceptor.isTrustedInteractiveShell(
-                    pid: actor.pid, executablePath: actor.executablePath, arguments: actor.arguments
+                    pid: actor.pid,
+                    executablePath: actor.executablePath,
+                    arguments: actor.arguments,
+                    codeSignature: actor.codeSignature
                 )
             // Post-hoc APFS atime heuristics lack direct causal FD/argv proof, so alert without signaling a bystander PID
 

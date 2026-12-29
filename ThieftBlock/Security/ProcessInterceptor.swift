@@ -198,9 +198,58 @@ public final class ProcessInterceptor: @unchecked Sendable {
         }
     }
 
-    static func isTrustedInteractiveShell(pid: Int32, executablePath: String, arguments: [String]) -> Bool {
-        isInteractiveShellSession(pid: pid, executablePath: executablePath, arguments: arguments)
-            && hasTrustedTerminalHost(pid: pid)
+    static func isTrustedInteractiveShell(
+        pid: Int32,
+        executablePath: String,
+        arguments: [String],
+        codeSignature: CodeSignatureSummary? = nil,
+        rootOwnershipVerifier: (String) -> Bool = PolicyEngine.isRootProtectedExecutablePath
+    ) -> Bool {
+        guard isInteractiveShellSession(pid: pid, executablePath: executablePath, arguments: arguments),
+              hasVerifiedShellBinaryIdentity(
+                  pid: pid,
+                  executablePath: executablePath,
+                  codeSignature: codeSignature,
+                  rootOwnershipVerifier: rootOwnershipVerifier
+              ),
+              hasTrustedTerminalHost(pid: pid) else {
+            return false
+        }
+        return true
+    }
+
+    /// Verifies that a login shell binary cannot have been planted or overwritten by a same-user process (CWE-290):
+    /// requires either a valid Apple Platform signature on a sealed Apple system path (`/bin/zsh`, `/bin/bash`, `/bin/sh`)
+    /// or a root-owned, non-writable executable and parent directory chain (`root:wheel`, no symlinks or `0022` write bits).
+    static func hasVerifiedShellBinaryIdentity(
+        pid: Int32,
+        executablePath: String,
+        codeSignature: CodeSignatureSummary? = nil,
+        rootOwnershipVerifier: (String) -> Bool = PolicyEngine.isRootProtectedExecutablePath
+    ) -> Bool {
+        let shellName = ProcessInspector.fastLastPathComponent(executablePath)
+        let allowedNames: Set<String> = ["zsh", "bash", "fish", "sh", "dash", "ksh", "csh", "tcsh"]
+        guard allowedNames.contains(shellName) else { return false }
+
+        if PolicyEngine.isApplePlatformInstallLocation(executablePath, processName: shellName) {
+            let sig: CodeSignatureSummary = {
+                if let explicit = codeSignature { return explicit }
+                var bsd = proc_bsdinfo()
+                let sz = Int32(MemoryLayout<proc_bsdinfo>.size)
+                if pid > 1, proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, sz) == sz {
+                    return CodeSignatureInspector.shared.inspectLiveProcess(
+                        pid: pid,
+                        startSec: bsd.pbi_start_tvsec,
+                        startUsec: bsd.pbi_start_tvusec,
+                        executablePath: executablePath
+                    )
+                }
+                return CodeSignatureSummary()
+            }()
+            return sig.isSigned && sig.isValid && !sig.isAdHoc && sig.isApplePlatformBinary
+        }
+
+        return rootOwnershipVerifier(executablePath)
     }
 
     static func hasInteractiveShellArguments(_ arguments: [String]) -> Bool {
