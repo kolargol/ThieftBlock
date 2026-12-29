@@ -1450,6 +1450,43 @@ public final class PolicyEngine: @unchecked Sendable {
             }
         }
 
+        // 1b. Standalone Mach-O helpers embedded inside the vault's own `.app/Contents/` bundle
+        //     (e.g. Electron/Chromium `chrome_crashpad_handler` or `ShipIt` whose Mach-O identifier is the helper basename
+        //     rather than the outer bundle's `CFBundleIdentifier`, while still signed by the vault's verified vendor Team ID).
+        if !vault.appBundlePaths.isEmpty,
+           !matcher.allowedTeamIDs.isEmpty || !matcher.allowedBundleIDPrefixes.isEmpty,
+           !actor.executablePath.contains("/Contents/Developer/") {
+            let normExec = Self.normalizePath(actor.executablePath, homeDirectory: homeDirectory)
+            let isInsideVaultBundle = vault.appBundlePaths.contains { rawBundle in
+                let expanded = rawBundle.hasPrefix("~/") ? homeDirectory + String(rawBundle.dropFirst(1)) : rawBundle
+                let normBundle = Self.normalizePath(expanded, homeDirectory: homeDirectory)
+                return !normBundle.isEmpty && normExec.hasPrefix(normBundle + "/Contents/")
+            }
+            if isInsideVaultBundle {
+                guard actor.codeSignature.isSigned && actor.codeSignature.isValid && !actor.codeSignature.isAdHoc else {
+                    return .hijackedImpersonator(
+                        "\(actor.processName) inside \(vault.name) app bundle has an invalid or ad-hoc code signature."
+                    )
+                }
+                if !matcher.allowedTeamIDs.isEmpty {
+                    guard let team = actor.codeSignature.teamID, matcher.allowedTeamIDs.contains(team) else {
+                        let actualTeam = actor.codeSignature.teamID ?? "none"
+                        return .hijackedImpersonator(
+                            "\(actor.processName) inside \(vault.name) failed Team ID verification (got \(actualTeam))."
+                        )
+                    }
+                    return .authorizedOwner("Verified vendor-signed embedded helper (\(actor.processName)) for \(vault.name).")
+                } else if matcher.allowedBundleIDPrefixes.contains(where: { $0.hasPrefix("com.apple.") }) {
+                    guard actor.codeSignature.isApplePlatformBinary else {
+                        return .hijackedImpersonator(
+                            "\(actor.processName) inside \(vault.name) is not signed as an Apple platform binary."
+                        )
+                    }
+                    return .authorizedOwner("Verified Apple embedded helper (\(actor.processName)) for \(vault.name).")
+                }
+            }
+        }
+
         // 2. Check if binary name impersonates a protected browser/mail client/password manager without matching bundle/signature!
         if vault.category == .browser || vault.category == .mailClient || vault.category == .passwordManager {
             let cleanVaultName = vault.name.lowercased()

@@ -299,7 +299,8 @@ final class VaultCatalogTests: XCTestCase {
             )
         }
 
-        // 4. Non-secret Electron GPU shader caches inside Proton Mail / Spark Desktop are ignored while real mail stores match
+        // 4. Non-secret Electron GPU shader caches & Crashpad (`chrome_crashpad_handler --database=.../Crashpad`)
+        //    inside Proton Mail / Spark Desktop are ignored while embedded vendor-signed helpers are recognized as owners
         XCTAssertNil(
             engine.matchingVault(
                 forPath: "\(home)/Library/Application Support/Proton Mail/GPUCache/data_0",
@@ -307,6 +308,72 @@ final class VaultCatalogTests: XCTestCase {
                 homeDirectory: home
             )
         )
+
+        let crashpadActor = ProcessInfoRecord(
+            pid: 48_676,
+            ppid: 1,
+            executablePath: "/Applications/Proton Mail.app/Contents/Frameworks/Electron Framework.framework/Versions/A/Helpers/chrome_crashpad_handler",
+            processName: "chrome_crashpad_handler",
+            arguments: [
+                "/Applications/Proton Mail.app/Contents/Frameworks/Electron Framework.framework/Helpers/chrome_crashpad_handler",
+                "--no-rate-limit",
+                "--monitor-self-annotation=ptype=crashpad-handler",
+                "--database=\(home)/Library/Application Support/Proton Mail/Crashpad",
+                "--disk-cache-dir=\(home)/Library/Application Support/Proton Mail/Code Cache",
+                "--annotation=_productName=Proton Mail"
+            ],
+            codeSignature: CodeSignatureSummary(
+                isSigned: true,
+                isValid: true,
+                isAdHoc: false,
+                bundleID: "chrome_crashpad_handler",
+                teamID: "2SB5Z68H26"
+            )
+        )
+        let watchedPrefixesForCrashpad = vaults.flatMap { $0.resolvedPaths(homeDirectory: home) }
+        let crashpadMatches = CommandPayloadAnalyzer.extractTargetedVaultPaths(
+            actor: crashpadActor,
+            cwd: "/",
+            watchedPrefixes: watchedPrefixesForCrashpad,
+            homeDirectory: home
+        )
+        // Must preserve full `/Crashpad` and `/Code Cache` suffixes (never truncate at spaces to `.../Proton Mail` or `.../Code`)
+        XCTAssertEqual(
+            crashpadMatches.map(\.matchedPath),
+            [
+                "\(home)/Library/Application Support/Proton Mail/Crashpad",
+                "\(home)/Library/Application Support/Proton Mail/Code Cache"
+            ]
+        )
+        for match in crashpadMatches {
+            XCTAssertNil(
+                engine.evaluatePayloadMatch(actor: crashpadActor, match: match, vaults: vaults, rules: [], homeDirectory: home),
+                "Crashpad --database argument must not trigger a hold on Proton Mail"
+            )
+        }
+        // Even if an embedded vendor-signed helper inside Proton Mail.app touches a real Proton Mail vault file, it is authorized
+        let embeddedHelperDirectDecision = engine.evaluateFileAccess(
+            actor: crashpadActor,
+            touchedPath: "\(home)/Library/Application Support/Proton Mail/config.json",
+            vaults: vaults,
+            rules: [],
+            homeDirectory: home
+        )
+        XCTAssertEqual(embeddedHelperDirectDecision?.verdict, .allowed)
+        XCTAssertEqual(embeddedHelperDirectDecision?.threatKind, .ownerAccess)
+
+        // Tampered / wrong-team embedded helper inside Proton Mail.app MUST still be flagged as hijacked/tampered
+        var tamperedCrashpad = crashpadActor
+        tamperedCrashpad.codeSignature.teamID = "WRONGTEAM9"
+        let tamperedEmbeddedDecision = engine.evaluateFileAccess(
+            actor: tamperedCrashpad,
+            touchedPath: "\(home)/Library/Application Support/Proton Mail/config.json",
+            vaults: vaults,
+            rules: [],
+            homeDirectory: home
+        )
+        XCTAssertEqual(tamperedEmbeddedDecision?.verdict, .held)
+        XCTAssertEqual(tamperedEmbeddedDecision?.threatKind, .hijackedOrTamperedApp)
 
         // 5. Inline script payload extraction catches embedded mail paths (including paths with spaces)
         let watchedPrefixes = vaults.flatMap { $0.resolvedPaths(homeDirectory: home) }
