@@ -370,7 +370,8 @@ public enum IncidentCorrelator {
             return false
         }
         // Preserve Watch Only (`.watched`) and alerted/intervened threats; exclude routine authorized `.allowed` activity.
-        return event.wasAlerted || event.verdict == .watched
+        // A notification mute must not remove evidence from an existing or future incident.
+        return (event.initialVerdict ?? event.verdict).isThreat || event.verdict == .watched
     }
 
     struct Index: Sendable {

@@ -49,7 +49,6 @@ public final class PolicyEngine: @unchecked Sendable {
     ) -> ProtectedVault? {
         let normalized = Self.normalizePath(rawPath, homeDirectory: homeDirectory)
         guard !normalized.isEmpty else { return nil }
-        let isRuntimeCache = Self.isNonSecretRuntimeCachePath(normalized)
 
         // Map active `SSH_AUTH_SOCK` UNIX domain sockets (`launchd` ssh-agent, `/tmp/ssh-*/agent.*`,
         // `gpg-agent --enable-ssh` `S.gpg-agent.ssh`, 1Password `agent.sock`, Secretive `socket.ssh`) directly to `shell.ssh`
@@ -61,20 +60,15 @@ public final class PolicyEngine: @unchecked Sendable {
         var bestMatch: (vault: ProtectedVault, score: (Int, Int))?
 
         for (index, vault) in vaults.enumerated() where vault.mode != .disabled {
-            // Runtime WebGL/shader/bytecode cache exclusions apply only to built-in app profile vaults
-            // (`.browser` / `.passwordManager`), never to `.agentWorkspace`, `.custom`, `.canaryTrap`,
-            // `.shellCredential`, or ThieftBlock's own signed configuration store (CWE-863).
-            if isRuntimeCache
-                && (vault.category == .browser || vault.category == .passwordManager)
-                && vault.id != "pm.thieftblock" {
-                continue
-            }
             if isAgentSocket && vault.id == "shell.ssh" {
                 if bestMatch == nil || bestMatch!.score.0 < 1 {
                     bestMatch = (vault, (1, 0))
                 }
                 continue
             }
+            let allowsRuntimeCacheSkip = (vault.category == .browser || vault.category == .mailClient || vault.category == .passwordManager)
+                && vault.id != "pm.thieftblock"
+                && !vault.isOwnerlessCustomVault
             let prefixes = normalizedPrefixes?[index] ?? Self.effectiveVaultPrefixes(
                 for: vault,
                 homeDirectory: homeDirectory
@@ -83,6 +77,14 @@ public final class PolicyEngine: @unchecked Sendable {
                 if vault.isAgentWorkspace
                     ? AgentWorkspacePathPolicy.contains(normalized, root: normCandidate)
                     : Self.pathMatchesVaultPrefix(normalized, vaultPrefix: normCandidate) {
+                    // Evaluate runtime cache exclusions strictly on the subpath relative to `normCandidate` (never on ancestor
+                    // components of `homeDirectory` or a symlink-relocated profile root such as `/tmp/Crashpad/Chrome` — CWE-863).
+                    if allowsRuntimeCacheSkip {
+                        let relativeSubpath = String(normalized.dropFirst(normCandidate.count))
+                        if Self.isNonSecretRuntimeCacheSubpath(relativeSubpath, vaultID: vault.id) {
+                            continue
+                        }
+                    }
                     let priority: Int
                     switch vault.category {
                     case .canaryTrap:
@@ -1450,26 +1452,68 @@ public final class PolicyEngine: @unchecked Sendable {
             }
         }
 
-        // 2. Check if binary name impersonates a protected browser/password manager without matching bundle/signature!
-        if vault.category == .browser || vault.category == .passwordManager {
+        // 1b. Standalone Mach-O helpers embedded inside the vault's own `.app/Contents/` bundle
+        //     (e.g. Electron/Chromium `chrome_crashpad_handler` or `ShipIt` whose Mach-O identifier is the helper basename
+        //     rather than the outer bundle's `CFBundleIdentifier`, while still signed by the vault's verified vendor Team ID).
+        if !vault.appBundlePaths.isEmpty,
+           !matcher.allowedTeamIDs.isEmpty || !matcher.allowedBundleIDPrefixes.isEmpty,
+           !actor.executablePath.contains("/Contents/Developer/") {
+            let normExec = Self.normalizePath(actor.executablePath, homeDirectory: homeDirectory)
+            let isInsideVaultBundle = vault.appBundlePaths.contains { rawBundle in
+                let expanded = rawBundle.hasPrefix("~/") ? homeDirectory + String(rawBundle.dropFirst(1)) : rawBundle
+                let normBundle = Self.normalizePath(expanded, homeDirectory: homeDirectory)
+                return !normBundle.isEmpty && normExec.hasPrefix(normBundle + "/Contents/")
+            }
+            if isInsideVaultBundle {
+                guard actor.codeSignature.isSigned && actor.codeSignature.isValid && !actor.codeSignature.isAdHoc else {
+                    return .hijackedImpersonator(
+                        "\(actor.processName) inside \(vault.name) app bundle has an invalid or ad-hoc code signature."
+                    )
+                }
+                if !matcher.allowedTeamIDs.isEmpty {
+                    guard let team = actor.codeSignature.teamID, matcher.allowedTeamIDs.contains(team) else {
+                        let actualTeam = actor.codeSignature.teamID ?? "none"
+                        return .hijackedImpersonator(
+                            "\(actor.processName) inside \(vault.name) failed Team ID verification (got \(actualTeam))."
+                        )
+                    }
+                    return .authorizedOwner("Verified vendor-signed embedded helper (\(actor.processName)) for \(vault.name).")
+                } else if matcher.allowedBundleIDPrefixes.contains(where: { $0.hasPrefix("com.apple.") }) {
+                    guard actor.codeSignature.isApplePlatformBinary else {
+                        return .hijackedImpersonator(
+                            "\(actor.processName) inside \(vault.name) is not signed as an Apple platform binary."
+                        )
+                    }
+                    return .authorizedOwner("Verified Apple embedded helper (\(actor.processName)) for \(vault.name).")
+                }
+            }
+        }
+
+        // 2. Check if binary name impersonates a protected browser/mail client/password manager without matching bundle/signature!
+        if vault.category == .browser || vault.category == .mailClient || vault.category == .passwordManager {
             let cleanVaultName = vault.name.lowercased()
             let cleanProcName = actor.processName.lowercased()
-            if cleanVaultName != "macos keychain" && (cleanProcName == cleanVaultName || cleanProcName.contains(cleanVaultName)) {
+            let matchesAppleMailImpersonation = vault.id == "mail.apple"
+                && cleanProcName == "mail"
+                && actor.executablePath != "/usr/bin/mail"
+            if matchesAppleMailImpersonation
+                || (cleanVaultName != "macos keychain" && (cleanProcName == cleanVaultName || cleanProcName.contains(cleanVaultName))) {
                 return .hijackedImpersonator(
                     "Unverified binary '\(actor.processName)' at \(actor.executablePath) is impersonating \(vault.name)."
                 )
             }
         }
 
-        // 3. Check Apple Platform system process allowlist (shells on `shell.history` must be interactive TTY sessions!)
+        // 3. Check Apple Platform system process allowlist (strictly pinned to sealed Apple system install paths for ALL vaults — CWE-290;
+        //    shells on `shell.history` must also be interactive TTY sessions!)
         if matcher.allowedAppleProcessNames.contains(actor.processName),
-           vault.category != .shellCredential || Self.isTrustedCLIInstallLocation(actor.executablePath, processName: actor.processName) {
+           Self.isApplePlatformInstallLocation(actor.executablePath, processName: actor.processName) {
             if vault.id == "shell.history",
                Self.shellHistoryInteractiveShellNames.contains(actor.processName),
                !Self.isInteractiveHistoryShellOwner(actor) {
                 return .notOwner
             }
-            if actor.codeSignature.isValid && actor.codeSignature.isApplePlatformBinary {
+            if actor.codeSignature.isSigned && actor.codeSignature.isValid && !actor.codeSignature.isAdHoc && actor.codeSignature.isApplePlatformBinary {
                 if let pkg = actor.supplyChainManager, vault.category == .shellCredential {
                     return .supplyChainAbuse(pkg)
                 }
@@ -2029,6 +2073,34 @@ public final class PolicyEngine: @unchecked Sendable {
         }
     }
 
+    /// Verifies that an Apple Platform process (`allowedAppleProcessNames`) executes strictly from a sealed/SIP-protected
+    /// macOS system path matching `processName` (preventing copies of `/bin/cat` or `/usr/bin/sqlite3` renamed to `secd`,
+    /// `cloudd`, `imagent`, `maild`, or `ssh-keygen` in `/tmp`, `~`, or `/opt/homebrew` from masquerading as Apple owners — CWE-290).
+    public static func isApplePlatformInstallLocation(_ execPath: String, processName: String) -> Bool {
+        guard !processName.isEmpty,
+              !execPath.hasPrefix(dataVolumeRoot + "/"),
+              !processName.contains("/"),
+              !execPath.contains("/../"),
+              ProcessInspector.fastLastPathComponent(execPath) == processName else {
+            return false
+        }
+        let appleSystemPrefixes = [
+            "/System/Library/",
+            "/System/Applications/",
+            "/System/Volumes/Preboot/Cryptexes/",
+            "/System/Cryptexes/",
+            "/System/iOSSupport/",
+            "/Applications/Safari.app/",
+            "/usr/libexec/",
+            "/usr/sbin/",
+            "/usr/bin/",
+            "/bin/",
+            "/sbin/",
+            "/Library/Apple/"
+        ]
+        return appleSystemPrefixes.contains { execPath.hasPrefix($0) }
+    }
+
     public static func isTrustedCLIInstallLocation(_ execPath: String, processName: String) -> Bool {
         guard !processName.isEmpty,
               !execPath.hasPrefix(dataVolumeRoot + "/"),
@@ -2240,6 +2312,11 @@ public final class PolicyEngine: @unchecked Sendable {
     /// (never for `-c` one-liners, `-s` stdin streams, piped stdin, or shell script files).
     static func isInteractiveHistoryShellOwner(_ actor: ProcessInfoRecord) -> Bool {
         guard ProcessInterceptor.isKnownLoginShellPath(actor.executablePath),
+              ProcessInterceptor.hasVerifiedShellBinaryIdentity(
+                  pid: actor.pid,
+                  executablePath: actor.executablePath,
+                  codeSignature: actor.codeSignature
+              ),
               ProcessInterceptor.hasInteractiveShellArguments(actor.arguments),
               actor.supplyChainManager == nil,
               !actor.hasInjectionOrDebugAbuse else {
@@ -2443,42 +2520,72 @@ public final class PolicyEngine: @unchecked Sendable {
         return true
     }
 
-    /// Excludes non-secret WebGL/Metal shader, bytecode, web-worker asset cache, crashpad, iMessage avatar cache,
-    /// and Safari icon/link-preview cache directories so actual credential stores (`Cookies`, `Login Data`, `History.db`, `chat.db`)
-    /// stand out without non-secret image/shader churn.
-    public static func isNonSecretRuntimeCachePath(_ normalizedPath: String) -> Bool {
-        let cacheSegments = [
-            "/GPUCache/",
-            "/GraphiteDawnCache/",
-            "/DawnGraphiteCache/",
-            "/DawnWebGPUCache/",
-            "/DawnCache/",
-            "/ShaderCache/",
-            "/GrShaderCache/",
-            "/Code Cache/",
-            "/Service Worker/CacheStorage/",
-            "/Cache/Cache_Data/",
-            "/Crashpad/",
-            "/Library/Messages/NickNameCache/",
-            "/Library/Messages/CollaborationNoticeCache/",
-            "/Library/Safari/Favicon Cache/",
-            "/Library/Safari/Touch Icons Cache/",
-            "/Library/Safari/Metadata Cache/",
-            "/Library/Safari/ReadingListArchives/"
-        ]
-        if cacheSegments.contains(where: { normalizedPath.contains($0) }) {
+    private static let genericRuntimeCacheSegments: [String] = [
+        "/GPUCache/",
+        "/GraphiteDawnCache/",
+        "/DawnGraphiteCache/",
+        "/DawnWebGPUCache/",
+        "/DawnCache/",
+        "/ShaderCache/",
+        "/GrShaderCache/",
+        "/Code Cache/",
+        "/Service Worker/CacheStorage/",
+        "/Cache/Cache_Data/",
+        "/Crashpad/"
+    ]
+
+    private static let messagesCacheSegments: [String] = [
+        "/NickNameCache/",
+        "/CollaborationNoticeCache/"
+    ]
+
+    private static let safariCacheSegments: [String] = [
+        "/Favicon Cache/",
+        "/Touch Icons Cache/",
+        "/Metadata Cache/",
+        "/ReadingListArchives/"
+    ]
+
+    /// Evaluates whether a vault-relative subpath (beginning with `"/"`, e.g. `"/Default/GPUCache/data_0"` or `"/Crashpad"`)
+    /// resides inside a non-secret WebGL/Metal shader, bytecode, web-worker asset cache, crashpad, iMessage avatar cache,
+    /// or Safari icon/link-preview cache directory.
+    static func isNonSecretRuntimeCacheSubpath(_ relativeSubpath: String, vaultID: String?) -> Bool {
+        guard relativeSubpath.hasPrefix("/"), relativeSubpath.count > 1 else {
+            return false
+        }
+        if matchesCacheSegments(relativeSubpath, segments: genericRuntimeCacheSegments) {
             return true
         }
-        return cacheSegments.contains { seg in
-            normalizedPath.hasSuffix(String(seg.dropLast()))
+        if (vaultID == nil || vaultID == "system.messages"),
+           matchesCacheSegments(relativeSubpath, segments: messagesCacheSegments) {
+            return true
         }
+        if (vaultID == nil || vaultID == "browser.safari"),
+           matchesCacheSegments(relativeSubpath, segments: safariCacheSegments) {
+            return true
+        }
+        return false
+    }
+
+    private static func matchesCacheSegments(_ subpath: String, segments: [String]) -> Bool {
+        for seg in segments {
+            if subpath.contains(seg) || subpath.hasSuffix(String(seg.dropLast())) {
+                return true
+            }
+        }
+        return false
+    }
+
+    public static func isNonSecretRuntimeCachePath(_ normalizedPath: String) -> Bool {
+        isNonSecretRuntimeCacheSubpath(normalizedPath, vaultID: nil)
     }
 
     private static let appleSystemVaultIDs: Set<String> = [
         "pm.keychain",
         "pm.applenotes",
         "system.messages",
-        "browser.safari"
+        "browser.safari",
+        "mail.apple"
     ]
 
     /// Verifies launchd-spawned (`ppid == 1`) Apple Signed System Volume background indexers/scanners

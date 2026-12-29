@@ -9,7 +9,7 @@ private struct PolicySnapshot: Sendable {
     var rules: [TrustRule]
     let globalMode: VaultProtectionMode
     let homeDirectory: String
-    let normalizedPrefixes: [[String]]
+    var normalizedPrefixes: [[String]]
     let transferDestinations: TransferDestinationSnapshot
 
     init(
@@ -26,6 +26,12 @@ private struct PolicySnapshot: Sendable {
         self.homeDirectory = homeDirectory
         self.transferDestinations = transferDestinations
         // Avoid normalizing the entire catalog between exec notification and SIGSTOP.
+        normalizedPrefixes = vaults.map { vault in
+            PolicyEngine.effectiveVaultPrefixes(for: vault, homeDirectory: homeDirectory)
+        }
+    }
+
+    mutating func refreshNormalizedPrefixes() {
         normalizedPrefixes = vaults.map { vault in
             PolicyEngine.effectiveVaultPrefixes(for: vault, homeDirectory: homeDirectory)
         }
@@ -98,6 +104,12 @@ private final class SynchronizedSnapshotBox: @unchecked Sendable {
         verifiedOwnerLogCooldown.removeAll()
         clearWorkspaceSessions()
         clearTransferCooldown()
+        lock.unlock()
+    }
+
+    func refreshNormalizedPrefixes() {
+        lock.lock()
+        snapshot.refreshNormalizedPrefixes()
         lock.unlock()
     }
 
@@ -223,6 +235,11 @@ public final class ProtectionCoordinator: ObservableObject {
                 sessionExitSources.removeValue(forKey: id)
             }
             syncSnapshot()
+            persistConfiguration()
+        }
+    }
+    @Published public var mutedAlerts: [MutedAlertRule] = [] {
+        didSet {
             persistConfiguration()
         }
     }
@@ -378,6 +395,7 @@ public final class ProtectionCoordinator: ObservableObject {
         var globalMode: VaultProtectionMode
         var vaults: [ProtectedVault]
         var trustRules: [TrustRule]
+        var mutedAlerts: [MutedAlertRule]?
         var persistenceBaselineHashes: [String: String]
         var baselineInitialized: Bool?
         var confirmBeforeQuit: Bool?
@@ -530,6 +548,9 @@ public final class ProtectionCoordinator: ObservableObject {
                     globalMode: snap.globalMode,
                     homeDirectory: snap.homeDirectory
                 )
+            },
+            onWatchedTopologyChanged: {
+                box.refreshNormalizedPrefixes()
             },
             onDetection: handler
         )
@@ -974,20 +995,27 @@ public final class ProtectionCoordinator: ObservableObject {
             var holdEvidence: HoldEvidence?
             let isTrustedShell = finalVerdict.isThreat && !actor.hasInjectionOrDebugAbuse
                 && actor.supplyChainManager == nil && ProcessInterceptor.isTrustedInteractiveShell(
-                    pid: actor.pid, executablePath: actor.executablePath, arguments: actor.arguments
+                    pid: actor.pid,
+                    executablePath: actor.executablePath,
+                    arguments: actor.arguments,
+                    codeSignature: actor.codeSignature
                 )
             // Post-hoc APFS atime heuristics lack direct causal FD/argv proof, so alert without signaling a bystander PID
 
             if !isKernelPreOpen && !isTrustedShell && !isHeuristicAtimeOnly && !destinationOnly {
                 switch resolvedDecision.verdict {
                 case .held:
-                    if procInterceptor.currentlyHeldPIDs().contains(actor.pid) {
+                    if procInterceptor.isHeldGeneration(
+                        pid: actor.pid,
+                        expectedStartTimeMicroseconds: actor.startTimeMicroseconds
+                    ) {
                         intervention = .stopSent
                     } else {
                         let outcome = procInterceptor.holdProcess(
                             pid: actor.pid,
                             processName: actor.processName,
-                            executablePath: actor.executablePath
+                            executablePath: actor.executablePath,
+                            expectedStartTimeMicroseconds: actor.startTimeMicroseconds
                         )
                         intervention = InterventionOutcome(outcome)
                     }
@@ -999,7 +1027,8 @@ public final class ProtectionCoordinator: ObservableObject {
                     let outcome = procInterceptor.terminateProcess(
                         pid: actor.pid,
                         processName: actor.processName,
-                        executablePath: actor.executablePath
+                        executablePath: actor.executablePath,
+                        expectedStartTimeMicroseconds: actor.startTimeMicroseconds
                     )
                     intervention = InterventionOutcome(outcome)
                 case .allowed, .watched, .alertOnly:
@@ -1084,12 +1113,23 @@ public final class ProtectionCoordinator: ObservableObject {
             }
         }
 
+        var event = event
+        let isMutedAlertOnly = isEventMuted(event)
+        if isMutedAlertOnly {
+            // Mute affects notification delivery. Activity groups repeated observations
+            // for display without discarding distinct readers or incident evidence.
+            event.isMuted = true
+            if event.resolutionNote == nil {
+                event.resolutionNote = "Muted by alert rule"
+            }
+        }
+
         // Detection callbacks can reach the main actor out of timestamp order.
         let insertionIndex = accessLog.firstIndex { $0.timestamp <= event.timestamp } ?? accessLog.endIndex
         accessLog.insert(event, at: insertionIndex)
         pruneAccessLog()
 
-        if event.verdict.isThreat {
+        if event.verdict.isThreat && !isMutedAlertOnly {
             if event.isProcessCurrentlyHeld {
                 pendingHeldEvents.removeAll { $0.actor.pid == event.actor.pid && $0.vaultID == event.vaultID }
                 pendingHeldEvents.insert(event, at: 0)
@@ -1619,6 +1659,11 @@ public final class ProtectionCoordinator: ObservableObject {
         }
 
         denyHeldProcess(event)
+        if !event.isProcessCurrentlyHeld, createdDenyRule != nil,
+           let index = accessLog.firstIndex(where: { $0.id == event.id }) {
+            // The new rule applies to future attempts. No intervention occurred on this event.
+            accessLog[index].resolutionNote = "Block rule added for future access"
+        }
         if let denyRule = createdDenyRule {
             let now = Date()
             let matchingQueued = pendingHeldEvents.filter { pending in
@@ -1750,6 +1795,7 @@ public final class ProtectionCoordinator: ObservableObject {
 
     public func removeCustomVault(id: String) {
         vaults.removeAll { $0.id == id && ($0.category == .custom || $0.category == .canaryTrap) }
+        mutedAlerts.removeAll { $0.vaultID == id }
         refreshCredentialAudit()
         monitor.updateVaults(vaults, homeDirectory: homeDirectory, onDetection: makeTransferAwareDetectionCallback())
     }
@@ -1819,6 +1865,7 @@ public final class ProtectionCoordinator: ObservableObject {
         workspaceActionError = nil
         vaults.removeAll { $0.id == id && $0.category == .agentWorkspace }
         trustRules.removeAll { $0.vaultID == id }
+        mutedAlerts.removeAll { $0.vaultID == id }
         monitor.updateVaults(vaults, homeDirectory: homeDirectory, onDetection: makeTransferAwareDetectionCallback())
     }
 
@@ -1939,6 +1986,61 @@ public final class ProtectionCoordinator: ObservableObject {
         trustRules.removeAll { $0.id == id }
     }
 
+    public func isEventMuted(_ event: AccessEvent) -> Bool {
+        guard event.isAlertOnlyEvent else { return false }
+        return mutedAlerts.contains { $0.matchesAlertOnlyEvent(event, homeDirectory: homeDirectory) }
+    }
+
+    @discardableResult
+    public func muteAlert(for event: AccessEvent, scope: MutedAlertScope) -> MutedAlertRule? {
+        guard event.isAlertOnlyEvent else { return nil }
+        let normalizedPath = scope == .targetPath
+            ? MutedAlertRule.normalizedTargetPath(event.touchedPath, homeDirectory: homeDirectory)
+            : nil
+        let effectiveScope: MutedAlertScope = (scope == .targetPath && (normalizedPath?.isEmpty ?? true)) ? .vault : scope
+
+        mutedAlerts.removeAll { existing in
+            guard existing.vaultID == event.vaultID else { return false }
+            if effectiveScope == .vault {
+                // Vault-wide mute supersedes narrower per-file mutes in the same vault
+                return true
+            }
+            return existing.scope == .targetPath && existing.targetPath == normalizedPath
+        }
+
+        if effectiveScope == .targetPath,
+           let existingVaultWide = mutedAlerts.first(where: { $0.vaultID == event.vaultID && $0.scope == .vault }) {
+            for idx in accessLog.indices where existingVaultWide.matchesAlertOnlyEvent(accessLog[idx], homeDirectory: homeDirectory) {
+                accessLog[idx].isMuted = true
+                if accessLog[idx].resolutionNote == nil {
+                    accessLog[idx].resolutionNote = "Muted by alert rule"
+                }
+            }
+            return existingVaultWide
+        }
+
+        let rule = MutedAlertRule(
+            vaultID: event.vaultID,
+            vaultName: event.vaultName,
+            scope: effectiveScope,
+            targetPath: effectiveScope == .targetPath ? normalizedPath : nil,
+            note: event.evidenceLabel(.english)
+        )
+        mutedAlerts.insert(rule, at: 0)
+
+        for idx in accessLog.indices where rule.matchesAlertOnlyEvent(accessLog[idx], homeDirectory: homeDirectory) {
+            accessLog[idx].isMuted = true
+            if accessLog[idx].resolutionNote == nil {
+                accessLog[idx].resolutionNote = "Muted by alert rule"
+            }
+        }
+        return rule
+    }
+
+    public func removeMutedAlert(id: UUID) {
+        mutedAlerts.removeAll { $0.id == id }
+    }
+
     public func purgeExpiredRules() {
         let now = Date()
         trustRules.removeAll { $0.isExpired(at: now) }
@@ -2033,10 +2135,17 @@ public final class ProtectionCoordinator: ObservableObject {
                 if let history = try store.load() {
                     launchKind = .restarted
                     accessLog = history.events.map { event in
-                        guard event.isProcessCurrentlyHeld else { return event }
                         var historical = event
-                        historical.isProcessCurrentlyHeld = false
-                        historical.intervention = .previousSession
+                        if historical.isProcessCurrentlyHeld {
+                            historical.isProcessCurrentlyHeld = false
+                            historical.intervention = .previousSession
+                        }
+                        if historical.isAlertOnlyEvent,
+                           (historical.resolutionNote == "Muted by alert rule"
+                            || historical.resolutionNote == "Wyciszono regułą alertów"
+                            || isEventMuted(historical)) {
+                            historical.isMuted = true
+                        }
                         return historical
                     }
                     activityMarkers = history.markers
@@ -2924,6 +3033,7 @@ public final class ProtectionCoordinator: ObservableObject {
                     && $0.keychainLookup == nil
                     && $0.workspaceScope?.isSessionBound != true
             },
+            mutedAlerts: mutedAlerts.isEmpty ? nil : mutedAlerts,
             persistenceBaselineHashes: persistenceBaselineHashes,
             baselineInitialized: baselineInitialized,
             confirmBeforeQuit: confirmBeforeQuit,
@@ -2997,6 +3107,7 @@ public final class ProtectionCoordinator: ObservableObject {
         }
         self.vaults = merged
         self.trustRules = decoded.trustRules.filter { !$0.isExpired() }
+        self.mutedAlerts = decoded.mutedAlerts ?? []
         self.persistenceBaselineHashes = decoded.persistenceBaselineHashes
         self.baselineInitialized = decoded.baselineInitialized ?? !decoded.persistenceBaselineHashes.isEmpty
         self.confirmBeforeQuit = decoded.confirmBeforeQuit ?? true

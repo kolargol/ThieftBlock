@@ -12,6 +12,16 @@ final class VaultCatalogTests: XCTestCase {
         XCTAssertTrue(ids.contains("browser.firefox"))
         XCTAssertTrue(ids.contains("browser.chrome"))
 
+        // Mail Clients: Apple Mail, Proton Mail, Thunderbird, Outlook, Spark, Superhuman, MailMate
+        for mailID in [
+            "mail.apple", "mail.protonmail", "mail.thunderbird",
+            "mail.outlook", "mail.spark", "mail.superhuman", "mail.mailmate"
+        ] {
+            let vault = vaults.first { $0.id == mailID }
+            XCTAssertNotNil(vault, "Missing built-in mail vault \(mailID)")
+            XCTAssertEqual(vault?.category, .mailClient)
+        }
+
         // Password Managers & Keychain: 1Password, Proton Pass, macOS Keychain
         XCTAssertTrue(ids.contains("pm.1password"))
         XCTAssertTrue(ids.contains("pm.protonpass"))
@@ -130,5 +140,333 @@ final class VaultCatalogTests: XCTestCase {
         let buildVersion = info?["CFBundleVersion"] as? String ?? ""
         XCTAssertFalse(shortVersion.isEmpty || shortVersion.contains("$("), "CFBundleShortVersionString must expand $(MARKETING_VERSION).")
         XCTAssertFalse(buildVersion.isEmpty || buildVersion.contains("$("), "CFBundleVersion must expand $(CURRENT_PROJECT_VERSION).")
+    }
+
+    func testMailIdentifiersNeedStorageContextInInlineCommands() {
+        let home = "/Users/fixture"
+        let prefixes = VaultCatalog.defaultVaults().filter { $0.category == .mailClient }
+            .flatMap { $0.resolvedPaths(homeDirectory: home) }
+        func matches(_ command: String) -> [String] {
+            CommandPayloadAnalyzer.extractTargetedVaultPaths(
+                processName: "zsh", executablePath: "/bin/zsh", arguments: ["zsh", "-c", command],
+                cwd: home, watchedPrefixes: prefixes, homeDirectory: home
+            ).map(\.matchedPath)
+        }
+        for id in ["com.apple.mail", "com.microsoft.Outlook", "com.readdle.smartemail"] {
+            XCTAssertTrue(matches("defaults read \(id)").isEmpty)
+            XCTAssertTrue(matches("rg '\(id)' Sources").isEmpty)
+        }
+        for path in [
+            "Library/Mail/V10/MailData/Accounts.plist",
+            "Library/Containers/com.apple.mail/Data/Library/Mail Downloads/item",
+            "Library/Containers/com.microsoft.Outlook/Data/Library/Application Support/Microsoft/item",
+            "Library/Group Containers/3L68KQB4HG.group.com.readdle.smartemail/item",
+            "Library/Containers/com.readdle.smartemail-Mac/Data/Library/Application Support/Spark/item"
+        ] {
+            let expected = "\(home)/\(path)"
+            XCTAssertTrue(matches("cat \"$HOME/\(path)\"").contains(expected), path)
+            XCTAssertTrue(matches("cat '\(path)'").contains(expected), path)
+        }
+    }
+
+    func testMailClientDetectionOwnerVerificationScriptInterceptionAndRecoveryGuidance() throws {
+        let fm = FileManager.default
+        let tempHome = fm.temporaryDirectory.appendingPathComponent("tb-mail-tests-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempHome, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempHome) }
+
+        let home = PolicyEngine.normalizePath(tempHome.path, homeDirectory: tempHome.path)
+        let engine = PolicyEngine()
+        let vaults = VaultCatalog.defaultVaults()
+
+        // 1. Automatic installation detection (`isInstalled(homeDirectory:)`) via either `~/Applications/*.app` or mail data store
+        var sandboxThunderbird = try XCTUnwrap(vaults.first { $0.id == "mail.thunderbird" })
+        sandboxThunderbird.appBundlePaths = ["~/Applications/Thunderbird.app"]
+        XCTAssertFalse(sandboxThunderbird.isInstalled(homeDirectory: home))
+
+        let tbProfilesDir = tempHome.appendingPathComponent("Library/Thunderbird/Profiles", isDirectory: true)
+        try fm.createDirectory(at: tbProfilesDir, withIntermediateDirectories: true)
+        XCTAssertTrue(sandboxThunderbird.isInstalled(homeDirectory: home))
+
+        // 2. Apple Mail (`mail.apple`): genuine `Mail.app` & launchd `maild` are allowed; `/usr/bin/sqlite3`, `/usr/bin/mail`, and `/tmp/Mail` impersonators are HELD
+        let envelopeIndex = "\(home)/Library/Mail/V10/MailData/Envelope Index"
+        let appleMailApp = ProcessInfoRecord(
+            pid: 5101,
+            ppid: 1,
+            executablePath: "/System/Applications/Mail.app/Contents/MacOS/Mail",
+            processName: "Mail",
+            codeSignature: CodeSignatureSummary(
+                isSigned: true,
+                isValid: true,
+                isApplePlatformBinary: true,
+                bundleID: "com.apple.mail"
+            )
+        )
+        let maildDaemon = ProcessInfoRecord(
+            pid: 5102,
+            ppid: 1,
+            executablePath: "/System/Library/PrivateFrameworks/EmailDaemon.framework/Versions/A/maild",
+            processName: "maild",
+            codeSignature: CodeSignatureSummary(
+                isSigned: true,
+                isValid: true,
+                isApplePlatformBinary: true,
+                bundleID: "com.apple.email.maild"
+            )
+        )
+        XCTAssertEqual(
+            engine.evaluateFileAccess(actor: appleMailApp, touchedPath: envelopeIndex, vaults: vaults, rules: [], homeDirectory: home)?.verdict,
+            .allowed
+        )
+        XCTAssertEqual(
+            engine.evaluateFileAccess(actor: maildDaemon, touchedPath: envelopeIndex, vaults: vaults, rules: [], homeDirectory: home)?.verdict,
+            .allowed
+        )
+        XCTAssertFalse(
+            ProcessInterceptor.shared.isSafeToSignal(
+                pid: 5102,
+                processName: "maild",
+                executablePath: "/System/Library/PrivateFrameworks/EmailDaemon.framework/Versions/A/maild"
+            )
+        )
+
+        let rogueMailImpersonator = ProcessInfoRecord(
+            pid: 5103,
+            executablePath: "/tmp/Mail",
+            processName: "Mail"
+        )
+        let impersonatorDecision = try XCTUnwrap(
+            engine.evaluateFileAccess(actor: rogueMailImpersonator, touchedPath: envelopeIndex, vaults: vaults, rules: [], homeDirectory: home)
+        )
+        XCTAssertEqual(impersonatorDecision.verdict, .held)
+        XCTAssertEqual(impersonatorDecision.threatKind, .hijackedOrTamperedApp)
+
+        let sqliteScraper = ProcessInfoRecord(
+            pid: 5104,
+            executablePath: "/usr/bin/sqlite3",
+            processName: "sqlite3",
+            arguments: ["sqlite3", envelopeIndex, "SELECT * FROM subjects;"],
+            codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, isApplePlatformBinary: true, bundleID: "com.apple.sqlite3"),
+            startTimeMicroseconds: 510_400
+        )
+        XCTAssertEqual(
+            engine.evaluateFileAccess(actor: sqliteScraper, touchedPath: envelopeIndex, vaults: vaults, rules: [], homeDirectory: home)?.verdict,
+            .held
+        )
+
+        // 3. Third-party verified mail clients require BOTH matching Bundle ID prefix AND verified vendor Team ID
+        let mailCases: [(id: String, path: String, bundleID: String, teamID: String)] = [
+            ("mail.protonmail", "\(home)/Library/Application Support/Proton Mail/IndexedDB/https_mail.proton.me_0.indexeddb.leveldb/000005.ldb", "ch.protonmail.desktop", "2SB5Z68H26"),
+            ("mail.protonmail", "\(home)/Library/Application Support/protonmail/bridge-v3/vault.enc", "com.protonmail.bridge", "2SB5Z68H26"),
+            ("mail.thunderbird", "\(home)/Library/Thunderbird/Profiles/abc123.default-release/ImapMail/imap.example.com/INBOX", "org.mozilla.thunderbird", "43AQ936H96"),
+            ("mail.outlook", "\(home)/Library/Group Containers/UBF8T346G9.Office/Outlook/Outlook 15 Profiles/Main Profile/Data/Outlook.sqlite", "com.microsoft.Outlook", "UBF8T346G9"),
+            ("mail.spark", "\(home)/Library/Application Support/Spark Desktop/core-data/messages.sqlite", "com.readdle.SparkDesktop", "3L68KQB4HG"),
+            ("mail.superhuman", "\(home)/Library/Application Support/Superhuman/IndexedDB/messages.ldb", "com.superhuman.electron", "6XHFYUTQGX"),
+            ("mail.mailmate", "\(home)/Library/Application Support/MailMate/Messages/IMAP/account/INBOX/42.eml", "com.freron.MailMate", "VP8UL4YCJC")
+        ]
+
+        for item in mailCases {
+            let validOwner = ProcessInfoRecord(
+                pid: 5200,
+                executablePath: "/Applications/MailClient.app/Contents/MacOS/MailClient",
+                processName: "MailClient",
+                codeSignature: CodeSignatureSummary(
+                    isSigned: true,
+                    isValid: true,
+                    isAdHoc: false,
+                    bundleID: item.bundleID,
+                    teamID: item.teamID
+                )
+            )
+            let ownerDecision = try XCTUnwrap(
+                engine.evaluateFileAccess(actor: validOwner, touchedPath: item.path, vaults: vaults, rules: [], homeDirectory: home),
+                item.id
+            )
+            XCTAssertEqual(ownerDecision.vault.id, item.id)
+            XCTAssertEqual(ownerDecision.verdict, .allowed, item.id)
+            XCTAssertEqual(ownerDecision.threatKind, .ownerAccess, item.id)
+
+            // Wrong Team ID with spoofed Bundle ID -> HELD as tampered/hijacked app
+            let wrongTeamActor = ProcessInfoRecord(
+                pid: 5201,
+                executablePath: "/Applications/MailClient.app/Contents/MacOS/MailClient",
+                processName: "MailClient",
+                codeSignature: CodeSignatureSummary(
+                    isSigned: true,
+                    isValid: true,
+                    isAdHoc: false,
+                    bundleID: item.bundleID,
+                    teamID: "SPOOF99999"
+                )
+            )
+            let wrongTeamDecision = try XCTUnwrap(
+                engine.evaluateFileAccess(actor: wrongTeamActor, touchedPath: item.path, vaults: vaults, rules: [], homeDirectory: home),
+                item.id
+            )
+            XCTAssertEqual(wrongTeamDecision.verdict, .held, item.id)
+            XCTAssertEqual(wrongTeamDecision.threatKind, .hijackedOrTamperedApp, item.id)
+
+            // Unrelated signed app (e.g. Chrome) attempting to read a mail vault -> HELD
+            let crossAppReader = ProcessInfoRecord(
+                pid: 5202,
+                executablePath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                processName: "Google Chrome",
+                codeSignature: CodeSignatureSummary(
+                    isSigned: true,
+                    isValid: true,
+                    isAdHoc: false,
+                    bundleID: "com.google.Chrome",
+                    teamID: "EQHXZ8M8AV"
+                )
+            )
+            XCTAssertEqual(
+                engine.evaluateFileAccess(actor: crossAppReader, touchedPath: item.path, vaults: vaults, rules: [], homeDirectory: home)?.verdict,
+                .held,
+                item.id
+            )
+        }
+
+        // 4. Non-secret Electron GPU shader caches & Crashpad (`chrome_crashpad_handler --database=.../Crashpad`)
+        //    inside Proton Mail / Spark Desktop are ignored while embedded vendor-signed helpers are recognized as owners
+        XCTAssertNil(
+            engine.matchingVault(
+                forPath: "\(home)/Library/Application Support/Proton Mail/GPUCache/data_0",
+                in: vaults,
+                homeDirectory: home
+            )
+        )
+
+        let crashpadActor = ProcessInfoRecord(
+            pid: 48_676,
+            ppid: 1,
+            executablePath: "/Applications/Proton Mail.app/Contents/Frameworks/Electron Framework.framework/Versions/A/Helpers/chrome_crashpad_handler",
+            processName: "chrome_crashpad_handler",
+            arguments: [
+                "/Applications/Proton Mail.app/Contents/Frameworks/Electron Framework.framework/Helpers/chrome_crashpad_handler",
+                "--no-rate-limit",
+                "--monitor-self-annotation=ptype=crashpad-handler",
+                "--database=\(home)/Library/Application Support/Proton Mail/Crashpad",
+                "--disk-cache-dir=\(home)/Library/Application Support/Proton Mail/Code Cache",
+                "--annotation=_productName=Proton Mail"
+            ],
+            codeSignature: CodeSignatureSummary(
+                isSigned: true,
+                isValid: true,
+                isAdHoc: false,
+                bundleID: "chrome_crashpad_handler",
+                teamID: "2SB5Z68H26"
+            )
+        )
+        let watchedPrefixesForCrashpad = vaults.flatMap { $0.resolvedPaths(homeDirectory: home) }
+        let crashpadMatches = CommandPayloadAnalyzer.extractTargetedVaultPaths(
+            actor: crashpadActor,
+            cwd: "/",
+            watchedPrefixes: watchedPrefixesForCrashpad,
+            homeDirectory: home
+        )
+        // Must preserve full `/Crashpad` and `/Code Cache` suffixes (never truncate at spaces to `.../Proton Mail` or `.../Code`)
+        XCTAssertEqual(
+            crashpadMatches.map(\.matchedPath),
+            [
+                "\(home)/Library/Application Support/Proton Mail/Crashpad",
+                "\(home)/Library/Application Support/Proton Mail/Code Cache"
+            ]
+        )
+        for match in crashpadMatches {
+            XCTAssertNil(
+                engine.evaluatePayloadMatch(actor: crashpadActor, match: match, vaults: vaults, rules: [], homeDirectory: home),
+                "Crashpad --database argument must not trigger a hold on Proton Mail"
+            )
+        }
+        // Even if an embedded vendor-signed helper inside Proton Mail.app touches a real Proton Mail vault file, it is authorized
+        let embeddedHelperDirectDecision = engine.evaluateFileAccess(
+            actor: crashpadActor,
+            touchedPath: "\(home)/Library/Application Support/Proton Mail/config.json",
+            vaults: vaults,
+            rules: [],
+            homeDirectory: home
+        )
+        XCTAssertEqual(embeddedHelperDirectDecision?.verdict, .allowed)
+        XCTAssertEqual(embeddedHelperDirectDecision?.threatKind, .ownerAccess)
+
+        // Tampered / wrong-team embedded helper inside Proton Mail.app MUST still be flagged as hijacked/tampered
+        var tamperedCrashpad = crashpadActor
+        tamperedCrashpad.codeSignature.teamID = "WRONGTEAM9"
+        let tamperedEmbeddedDecision = engine.evaluateFileAccess(
+            actor: tamperedCrashpad,
+            touchedPath: "\(home)/Library/Application Support/Proton Mail/config.json",
+            vaults: vaults,
+            rules: [],
+            homeDirectory: home
+        )
+        XCTAssertEqual(tamperedEmbeddedDecision?.verdict, .held)
+        XCTAssertEqual(tamperedEmbeddedDecision?.threatKind, .hijackedOrTamperedApp)
+
+        // 5. Inline script payload extraction catches embedded mail paths (including paths with spaces)
+        let watchedPrefixes = vaults.flatMap { $0.resolvedPaths(homeDirectory: home) }
+        for scriptCmd in [
+            "cat \"$HOME/Library/Application Support/Proton Mail/IndexedDB/mail.ldb\"",
+            "tar -czf /tmp/mail.tgz ~/Library/Thunderbird/Profiles",
+            "sqlite3 \"$HOME/Library/Mail/V10/MailData/Envelope Index\" .dump"
+        ] {
+            let matches = CommandPayloadAnalyzer.extractTargetedVaultPaths(
+                processName: "bash",
+                arguments: ["bash", "-c", scriptCmd],
+                cwd: home,
+                watchedPrefixes: watchedPrefixes,
+                homeDirectory: home
+            )
+            XCTAssertFalse(matches.isEmpty, "Expected inline mail access script to be detected: \(scriptCmd)")
+        }
+
+        // 6. Activity Log owner folder grouping & post-incident recovery guidance for mail exposure
+        let evMailApp = AccessEvent(
+            actor: appleMailApp,
+            vaultID: "mail.apple",
+            vaultName: "Apple Mail",
+            vaultCategory: .mailClient,
+            touchedPath: envelopeIndex,
+            verdict: .allowed,
+            threatKind: .ownerAccess,
+            reason: "Owner"
+        )
+        let evMailDaemon = AccessEvent(
+            actor: maildDaemon,
+            vaultID: "mail.apple",
+            vaultName: "Apple Mail",
+            vaultCategory: .mailClient,
+            touchedPath: envelopeIndex,
+            verdict: .allowed,
+            threatKind: .ownerAccess,
+            reason: "Owner"
+        )
+        let grouped = AccessLogGrouping.group(events: [evMailDaemon, evMailApp])
+        XCTAssertEqual(grouped.count, 1, "Mail.app and maild verified owner accesses should collapse into one folder row")
+
+        let unauthorizedMailEvent1 = AccessEvent(
+            actor: sqliteScraper,
+            vaultID: "mail.protonmail",
+            vaultName: "Proton Mail",
+            vaultCategory: .mailClient,
+            touchedPath: "\(home)/Library/Application Support/Proton Mail/IndexedDB/mail.ldb",
+            verdict: .held,
+            threatKind: .unauthorizedVaultAccess,
+            reason: "Unauthorized mail read",
+            isProcessCurrentlyHeld: true
+        )
+        let unauthorizedMailEvent2 = AccessEvent(
+            actor: sqliteScraper,
+            vaultID: "mail.apple",
+            vaultName: "Apple Mail",
+            vaultCategory: .mailClient,
+            touchedPath: envelopeIndex,
+            verdict: .held,
+            threatKind: .unauthorizedVaultAccess,
+            reason: "Unauthorized Apple Mail read",
+            isProcessCurrentlyHeld: true
+        )
+        let correlated = try XCTUnwrap(IncidentCorrelator.correlate(events: [unauthorizedMailEvent1, unauthorizedMailEvent2]).first)
+        let investigation = IncidentInvestigation(incident: correlated)
+        XCTAssertTrue(investigation.recoverySteps.contains { $0.kind == .reviewMailAccounts })
     }
 }

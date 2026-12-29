@@ -181,6 +181,7 @@ public struct RulesAndSettingsView: View {
                     .font(.title.bold())
                 if rules {
                     trustRulesCard(lang: lang)
+                    mutedAlertsCard(lang: lang)
                 } else {
                     preferencesCard(lang: lang)
                     if let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
@@ -552,6 +553,120 @@ public struct RulesAndSettingsView: View {
                                 .foregroundStyle(TBTheme.critical)
                         }
                         .buttonStyle(.plain)
+                    }
+                    .padding(.vertical, 6)
+                    Divider().overlay(TBTheme.hairline)
+                }
+            }
+        }
+        .padding(18)
+        .tbGlassCard(cornerRadius: 14)
+    }
+
+    private func mutedAlertsCard(lang: ResolvedLanguage) -> some View {
+        let muted = coordinator.mutedAlerts
+
+        return VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(
+                    L10n.tr(
+                        "Muted alert-only notifications (\(muted.count))",
+                        "Wyciszone powiadomienia 'tylko alert' (\(muted.count))",
+                        lang: lang
+                    )
+                )
+                    .font(.headline)
+                Text(
+                    L10n.tr(
+                        "Silences non-blocking 'alert only' popups (such as unknown-reader access time changes). Active process holds and blocks always alert.",
+                        "Wycisza nieblokujące okna 'tylko alert' (np. zmiany czasu dostępu bez znanego procesu). Wstrzymania i blokady procesów zawsze wyświetlają alert.",
+                        lang: lang
+                    )
+                )
+                    .font(.callout)
+                    .foregroundStyle(TBTheme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if muted.isEmpty {
+                Text(
+                    L10n.tr(
+                        "No muted alerts. Alert-only notifications you mute from an alert popup or Activity will appear here.",
+                        "Brak wyciszonych alertów. Tutaj pojawią się powiadomienia 'tylko alert' wyciszone w oknie alertu lub w Aktywności.",
+                        lang: lang
+                    )
+                )
+                    .font(.body)
+                    .foregroundStyle(TBTheme.textSecondary)
+                    .padding(.vertical, 10)
+            } else {
+                ForEach(muted) { rule in
+                    let vaultDisplay: String = {
+                        let rawName = coordinator.vaults.first(where: { $0.id == rule.vaultID })?.name ?? rule.vaultName
+                        return L10n.localizedVaultName(id: rule.vaultID, fallbackName: rawName, lang: lang)
+                    }()
+
+                    HStack(spacing: 12) {
+                        Text(L10n.tr("MUTED", "WYCISZONO", lang: lang))
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            .foregroundStyle(TBTheme.warning)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(TBTheme.warning.opacity(0.15), in: RoundedRectangle(cornerRadius: 6))
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            let primaryTitle: String = {
+                                if rule.scope == .targetPath, let path = rule.targetPath, !path.isEmpty {
+                                    let shortTarget = AccessEvent.shortTargetLabel(for: path)
+                                    if !shortTarget.isEmpty && shortTarget != vaultDisplay {
+                                        return "\(vaultDisplay) · \(shortTarget)"
+                                    }
+                                }
+                                return L10n.tr(
+                                    "\(vaultDisplay) — All alert-only notifications",
+                                    "\(vaultDisplay) — Wszystkie powiadomienia 'tylko alert'",
+                                    lang: lang
+                                )
+                            }()
+                            Text(primaryTitle)
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundStyle(TBTheme.textPrimary)
+                                .lineLimit(1)
+
+                            let subtitleText: String = {
+                                if rule.scope == .targetPath, let path = rule.targetPath, !path.isEmpty {
+                                    return (path as NSString).abbreviatingWithTildeInPath
+                                }
+                                return L10n.tr(
+                                    "Entire vault (alert-only / unknown reader)",
+                                    "Cały sejf (tylko alert / nieznany czytelnik)",
+                                    lang: lang
+                                )
+                            }()
+                            Text(subtitleText)
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(TBTheme.textSecondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                        Text(L10n.tr("Permanent", "Stałe", lang: lang))
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(TBTheme.textMuted)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+
+                        Button {
+                            coordinator.removeMutedAlert(id: rule.id)
+                        } label: {
+                            Image(systemName: "trash")
+                                .foregroundStyle(TBTheme.critical)
+                        }
+                        .buttonStyle(.plain)
+                        .help(L10n.tr("Unmute alert", "Przywróć alert", lang: lang))
                     }
                     .padding(.vertical, 6)
                     Divider().overlay(TBTheme.hairline)

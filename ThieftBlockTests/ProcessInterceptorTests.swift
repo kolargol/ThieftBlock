@@ -3,6 +3,25 @@ import Foundation
 import XCTest
 @testable import ThieftBlock
 
+private struct TestConditionTimeout: Error, CustomStringConvertible {
+    let description: String
+}
+
+/// Yield to monitor callbacks and process state changes, with a monotonic deadline for slow runners.
+@MainActor
+func waitForTestCondition(
+    _ description: String, timeout: Duration = .seconds(5),
+    file: StaticString = #filePath, line: UInt = #line, until condition: () throws -> Bool
+) async throws {
+    let deadline = ContinuousClock.now.advanced(by: timeout)
+    while try !condition() {
+        guard ContinuousClock.now < deadline else {
+            throw TestConditionTimeout(description: "\(file):\(line) timed out waiting for \(description)")
+        }
+        try await Task.sleep(for: .milliseconds(20))
+    }
+}
+
 final class ProcessInterceptorTests: XCTestCase {
     func testElectronNodeModeUsesAnyNonemptyValueOnlyForElectron() {
         for value in ["1", "true", "0", "false", " ", "other"] {
@@ -77,7 +96,8 @@ final class ProcessInterceptorTests: XCTestCase {
         XCTAssertFalse(ProcessInterceptor.hasInteractiveShellArguments(["/bin/bash", "/tmp/steal.sh"]))
     }
 
-    func testRealProcessHoldResumeAndTerminateLifecycle() throws {
+    @MainActor
+    func testRealProcessHoldResumeAndTerminateLifecycle() async throws {
         let interceptor = ProcessInterceptor()
         let child = Process()
         child.executableURL = URL(fileURLWithPath: "/bin/sleep")
@@ -95,16 +115,13 @@ final class ProcessInterceptorTests: XCTestCase {
         XCTAssertEqual(holdOutcome, .held)
         XCTAssertTrue(interceptor.currentlyHeldPIDs().contains(pid))
 
-        // Wait briefly for kernel process state transition to SSTOP
-        usleep(40_000)
-        XCTAssertTrue(interceptor.isProcessSuspended(pid: pid), "Child process must be in BSD SSTOP suspended state after SIGSTOP.")
+        try await waitForTestCondition("BSD SSTOP after SIGSTOP") { interceptor.isProcessSuspended(pid: pid) }
 
         // 2. Resume child via SIGCONT
         let resumeOutcome = interceptor.resumeProcess(pid: pid)
         XCTAssertEqual(resumeOutcome, .resumed)
         XCTAssertFalse(interceptor.currentlyHeldPIDs().contains(pid))
-        usleep(40_000)
-        XCTAssertFalse(interceptor.isProcessSuspended(pid: pid), "Child process must leave SSTOP state after SIGCONT.")
+        try await waitForTestCondition("child to leave SSTOP after SIGCONT") { !interceptor.isProcessSuspended(pid: pid) }
 
         // 3. Mismatched expected executable path (simulating recycled PID) must refuse SIGKILL
         XCTAssertEqual(
@@ -291,5 +308,171 @@ final class ProcessInterceptorTests: XCTestCase {
         XCTAssertFalse(detect(actor, history, "reads", "VNode/libproc", false, nil, false))
         XCTAssertTrue(interceptor.currentlyHeldPIDs().contains(actor.pid))
         XCTAssertEqual(interceptor.resumeProcess(pid: actor.pid), .resumed)
+    }
+
+    func testInteractiveShellExemptionRejectsUserWritableUnverifiedShellBinaryCWE290() throws {
+        let appleZshSig = CodeSignatureSummary(
+            isSigned: true,
+            isValid: true,
+            isApplePlatformBinary: true,
+            isAdHoc: false,
+            bundleID: "com.apple.zsh"
+        )
+        let adHocHomebrewSig = CodeSignatureSummary(
+            isSigned: true,
+            isValid: true,
+            isApplePlatformBinary: false,
+            isAdHoc: true,
+            bundleID: "zsh"
+        )
+
+        // 1. Sealed Apple `/bin/zsh` with valid Apple Platform signature passes shell binary identity verification
+        XCTAssertTrue(
+            ProcessInterceptor.hasVerifiedShellBinaryIdentity(
+                pid: -1,
+                executablePath: "/bin/zsh",
+                codeSignature: appleZshSig,
+                rootOwnershipVerifier: { _ in false }
+            )
+        )
+
+        // 2. Spoofed/unsigned binary claiming `/bin/zsh` fails
+        XCTAssertFalse(
+            ProcessInterceptor.hasVerifiedShellBinaryIdentity(
+                pid: -1,
+                executablePath: "/bin/zsh",
+                codeSignature: adHocHomebrewSig,
+                rootOwnershipVerifier: { _ in true }
+            )
+        )
+
+        // 3. User-writable `/opt/homebrew/bin/zsh` or `/usr/local/bin/fish` (where `isRootProtectedExecutablePath == false`)
+        //    MUST be rejected even if the binary carries an Apple or Developer ID signature from a copied executable (CWE-290)!
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("tb-cwe290-shell-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+        let writableShell = tempDir.appendingPathComponent("zsh")
+        try Data("fake".utf8).write(to: writableShell)
+
+        XCTAssertFalse(PolicyEngine.isRootProtectedExecutablePath(writableShell.path))
+        for path in ["/opt/homebrew/bin/zsh", "/usr/local/bin/fish", writableShell.path] {
+            XCTAssertFalse(
+                ProcessInterceptor.hasVerifiedShellBinaryIdentity(
+                    pid: -1,
+                    executablePath: path,
+                    codeSignature: adHocHomebrewSig,
+                    rootOwnershipVerifier: { _ in false }
+                ),
+                "User-writable shell path \(path) must not receive interactive-shell SIGSTOP immunity (CWE-290)"
+            )
+            XCTAssertFalse(
+                ProcessInterceptor.hasVerifiedShellBinaryIdentity(
+                    pid: -1,
+                    executablePath: path,
+                    codeSignature: appleZshSig,
+                    rootOwnershipVerifier: { _ in false }
+                ),
+                "Copied Apple binary in user-writable shell path \(path) must also be rejected unless root-protected"
+            )
+        }
+
+        // 4. Genuinely root-protected non-SSV shell path (`root:wheel`, no group/world write on binary or ancestors) is accepted
+        XCTAssertTrue(
+            ProcessInterceptor.hasVerifiedShellBinaryIdentity(
+                pid: -1,
+                executablePath: "/usr/local/bin/zsh",
+                codeSignature: adHocHomebrewSig,
+                rootOwnershipVerifier: { $0 == "/usr/local/bin/zsh" }
+            )
+        )
+    }
+
+    func testHoldAndTerminateRejectMismatchedBirthTimestampAndProtectedSystemDaemonCWE367() throws {
+        let interceptor = ProcessInterceptor()
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        child.arguments = ["30"]
+        try child.run()
+        let pid = child.processIdentifier
+        defer {
+            if child.isRunning {
+                _ = kill(pid, SIGKILL)
+            }
+            child.waitUntilExit()
+        }
+
+        let actualBirthUs = try XCTUnwrap(ProcessInspector.birthTimestampMicroseconds(for: pid))
+        let staleBirthUs = actualBirthUs &- 10_000
+
+        // 1. Same executablePath ("/bin/sleep") with a stale birth timestamp (PID recycled into another `/bin/sleep`)
+        //    must return `.targetProcessRecycled` WITHOUT suspending or latching the new process (CWE-367).
+        XCTAssertEqual(
+            interceptor.holdProcess(
+                pid: pid,
+                processName: "sleep",
+                executablePath: "/bin/sleep",
+                expectedStartTimeMicroseconds: staleBirthUs
+            ),
+            .targetProcessRecycled
+        )
+        XCTAssertFalse(interceptor.currentlyHeldPIDs().contains(pid))
+        XCTAssertFalse(interceptor.isProcessSuspended(pid: pid))
+
+        // 2. `terminateProcess` with stale birth timestamp must refuse `SIGKILL` even when `executablePath` matches!
+        XCTAssertEqual(
+            interceptor.terminateProcess(
+                pid: pid,
+                processName: "sleep",
+                executablePath: "/bin/sleep",
+                expectedStartTimeMicroseconds: staleBirthUs
+            ),
+            .targetProcessRecycled
+        )
+        XCTAssertTrue(child.isRunning)
+
+        // 3. Stale caller `executablePath` ("/tmp/evil") targeting a PID that recycled into a live user-UID protected
+        //    system daemon (e.g. `cfprefsd`, `Finder`, `secd`, `ssh-agent`) must be rejected via live `proc_pidpath`.
+        if let protectedDaemonPID = ProcessInspector.listUserPIDs().first(where: { candidate in
+            guard let livePath = ProcessInspector.executablePath(for: candidate) else { return false }
+            return ProcessInterceptor.isProtectedSystemExecutable(livePath)
+        }) {
+            let daemonBirth = ProcessInspector.birthTimestampMicroseconds(for: protectedDaemonPID)
+            XCTAssertEqual(
+                interceptor.holdProcess(
+                    pid: protectedDaemonPID,
+                    processName: "evil",
+                    executablePath: "/tmp/evil",
+                    expectedStartTimeMicroseconds: daemonBirth
+                ),
+                .permissionDenied(EPERM)
+            )
+            XCTAssertFalse(interceptor.isProcessSuspended(pid: protectedDaemonPID))
+        }
+
+        // 4. Matching birth timestamp freezes cleanly, `isHeldGeneration` validates/purges stale generations, and `terminateProcess` stops it.
+        XCTAssertEqual(
+            interceptor.holdProcess(
+                pid: pid,
+                processName: "sleep",
+                executablePath: "/bin/sleep",
+                expectedStartTimeMicroseconds: actualBirthUs
+            ),
+            .held
+        )
+        XCTAssertTrue(interceptor.isHeldGeneration(pid: pid, expectedStartTimeMicroseconds: actualBirthUs))
+        XCTAssertEqual(interceptor.resumeProcess(pid: pid), .resumed)
+
+        XCTAssertEqual(
+            interceptor.terminateProcess(
+                pid: pid,
+                processName: "sleep",
+                executablePath: "/bin/sleep",
+                expectedStartTimeMicroseconds: actualBirthUs
+            ),
+            .stopped
+        )
+        child.waitUntilExit()
+        XCTAssertFalse(child.isRunning)
     }
 }

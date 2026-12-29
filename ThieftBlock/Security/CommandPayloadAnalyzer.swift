@@ -32,7 +32,7 @@ public enum CommandPayloadAnalyzer {
 
     private static let optionPrefixes: [String] = [
         "if=", "of=", "--file=", "--in=", "--input=", "--key=",
-        "--identity=", "--config=", "--data=", "--data-binary=",
+        "--identity=", "--config=", "--database=", "--user-data-dir=", "--data=", "--data-binary=",
         "--data-raw=", "--data-urlencode=", "--upload-file=", "--unix-socket=",
         "unix-connect:", "unix-client:", "unix:", "file://"
     ]
@@ -95,14 +95,69 @@ public enum CommandPayloadAnalyzer {
         ("group.com.apple.notes", "Library/Group Containers/group.com.apple.notes"),
         ("NoteStore.sqlite", "Library/Group Containers/group.com.apple.notes"),
         ("Library/Messages", "Library/Messages"),
-        ("Messages/chat.db", "Library/Messages")
+        ("Messages/chat.db", "Library/Messages"),
+        ("Library/Mail", "Library/Mail"),
+        // A bundle identifier alone is also a preferences domain or source-code search term.
+        // Match container paths so an identifier cannot manufacture a mail storage access.
+        ("com.apple.mail/Data/Library/Mail Downloads", "Library/Containers/com.apple.mail/Data/Library/Mail Downloads"),
+        ("Application Support/Proton Mail", "Library/Application Support/Proton Mail"),
+        ("Application Support/protonmail", "Library/Application Support/protonmail"),
+        ("Library/Thunderbird", "Library/Thunderbird/Profiles"),
+        ("Thunderbird/Profiles", "Library/Thunderbird/Profiles"),
+        ("UBF8T346G9.Office/Outlook", "Library/Group Containers/UBF8T346G9.Office/Outlook"),
+        ("com.microsoft.Outlook/Data/Library/Application Support/Microsoft", "Library/Containers/com.microsoft.Outlook/Data/Library/Application Support/Microsoft"),
+        ("Application Support/Spark Desktop", "Library/Application Support/Spark Desktop"),
+        ("Group Containers/3L68KQB4HG.group.com.readdle.smartemail", "Library/Group Containers/3L68KQB4HG.group.com.readdle.smartemail"),
+        ("com.readdle.smartemail-Mac/Data/Library/Application Support/Spark", "Library/Containers/com.readdle.smartemail-Mac/Data/Library/Application Support/Spark"),
+        ("Application Support/Superhuman", "Library/Application Support/Superhuman"),
+        ("Application Support/MailMate", "Library/Application Support/MailMate")
     ]
+
+    /// Verifies that a metadata-only directory/inode listing command (`ls`, `stat`, `gls`, `gstat`, `exa`, `eza`)
+    /// is executing from its genuine system/package location rather than a renamed credential harvester such as `/tmp/ls` (CWE-290).
+    static func isTrustedMetadataListingTool(executablePath: String?, processName: String) -> Bool {
+        let lowerName = processName.lowercased()
+        guard metadataListingOnlyTools.contains(lowerName),
+              let execPath = executablePath,
+              !execPath.isEmpty,
+              !execPath.hasPrefix(PolicyEngine.dataVolumeRoot + "/"),
+              !execPath.contains("/../"),
+              ProcessInspector.fastLastPathComponent(execPath).lowercased() == lowerName else {
+            return false
+        }
+
+        switch lowerName {
+        case "ls":
+            return execPath == "/bin/ls"
+        case "stat":
+            return execPath == "/usr/bin/stat"
+        case "gls", "gstat", "exa", "eza":
+            let packagePrefixes = [
+                "/opt/homebrew/bin/",
+                "/opt/homebrew/Cellar/",
+                "/usr/local/bin/",
+                "/usr/local/Cellar/",
+                "/opt/local/bin/",
+                "/nix/store/"
+            ]
+            return packagePrefixes.contains { execPath.hasPrefix($0) }
+        default:
+            return false
+        }
+    }
 
     /// Cheap positive hint only. Full analysis still resolves symlinks, flags and script contents.
     static func directVaultOperand(
-        processName: String, arguments: [String], cwd: String?, watchedPrefixes: [String], homeDirectory: String
+        processName: String,
+        executablePath: String? = nil,
+        arguments: [String],
+        cwd: String?,
+        watchedPrefixes: [String],
+        homeDirectory: String
     ) -> String? {
-        guard !metadataListingOnlyTools.contains(processName) else { return nil }
+        guard !isTrustedMetadataListingTool(executablePath: executablePath, processName: processName) else {
+            return nil
+        }
         for operand in arguments.dropFirst() where !operand.isEmpty && !operand.hasPrefix("-") {
             let path: String
             if operand.hasPrefix("/") || operand.hasPrefix("~/") {
@@ -126,6 +181,7 @@ public enum CommandPayloadAnalyzer {
     ) -> [PayloadTargetMatch] {
         extractTargetedVaultPaths(
             processName: actor.processName,
+            executablePath: actor.executablePath,
             arguments: actor.arguments,
             cwd: cwd,
             watchedPrefixes: watchedPrefixes,
@@ -135,6 +191,7 @@ public enum CommandPayloadAnalyzer {
 
     public static func extractTargetedVaultPaths(
         processName: String,
+        executablePath: String? = nil,
         arguments: [String],
         cwd: String?,
         watchedPrefixes: [String],
@@ -143,8 +200,9 @@ public enum CommandPayloadAnalyzer {
         guard !watchedPrefixes.isEmpty, arguments.count > 1 else {
             return []
         }
-        // Skip pure directory/inode metadata commands (`ls -la ~/.s3cfg*`, `gls`) that never read secret file contents
-        if metadataListingOnlyTools.contains(processName.lowercased()) {
+        // Skip pure directory/inode metadata commands (`/bin/ls -la ~/.s3cfg*`, `/opt/homebrew/bin/gls`) ONLY when
+        // executing from verified system/package locations so masquerading binaries (`/tmp/ls ~/.ssh/id_rsa`) are caught (CWE-290).
+        if isTrustedMetadataListingTool(executablePath: executablePath, processName: processName) {
             return []
         }
 
@@ -257,6 +315,7 @@ public enum CommandPayloadAnalyzer {
             }()
 
             // 1. Check direct, flag-attached, cwd-relative, and symlinked path arguments
+            var directArgMatchedVault = false
             if !skipDirectPathResolution {
                 for candidateToken in candidatePathTokens(from: trimmed) {
                     if let resolved = resolveCandidatePath(
@@ -265,6 +324,7 @@ public enum CommandPayloadAnalyzer {
                         homeDirectory: normHome
                     ) {
                         if matchesAnyPrefix(resolved.canonicalPath, prefixes: watchedPrefixes) {
+                            directArgMatchedVault = true
                             record(
                                 PayloadTargetMatch(
                                     matchedPath: resolved.canonicalPath,
@@ -315,7 +375,14 @@ public enum CommandPayloadAnalyzer {
             previousFlagTakesSSHValue = isPlainSSH && sshValueFlags.contains(trimmed)
 
             // 3. Check inline script payloads (`bash -c "cat ~/.ssh/id_rsa"`, `python3 -c "open('~/.ssh/key')"`, `node -e ...`)
-            if isInterpreter || trimmed.contains("/") || trimmed.contains("~") || trimmed.contains("$HOME") {
+            //    Skip redundant whitespace-delimited code scanning when a non-interpreter argument was already resolved as a single
+            //    plain path or `--flag=/path` (preventing spaces in subpaths like `Code Cache` or `Envelope Index` from being split).
+            let hasInlineScriptSyntax = trimmed.contains(";") || trimmed.contains("|") || trimmed.contains("&")
+                || trimmed.contains("(") || trimmed.contains("<") || trimmed.contains(">")
+                || trimmed.contains("`") || trimmed.contains("\n") || trimmed.contains("\r")
+                || trimmed.contains("\"") || trimmed.contains("'")
+            if !(directArgMatchedVault && !isInterpreter && !hasInlineScriptSyntax),
+               (isInterpreter || trimmed.contains("/") || trimmed.contains("~") || trimmed.contains("$HOME")) {
                 if trimmed.count >= 4 && (trimmed.contains(" ") || trimmed.contains("(") || trimmed.contains("$HOME") || trimmed.contains("<") || trimmed.contains(";")) {
                     for inlineHit in scanCodeTextForVaultTargets(
                         trimmed,
@@ -345,9 +412,27 @@ public enum CommandPayloadAnalyzer {
         var stripped = arg
 
         let lowerStripped = stripped.lowercased()
+        var strippedOptionPrefix = false
         for prefix in optionPrefixes where lowerStripped.hasPrefix(prefix) {
             stripped = String(stripped.dropFirst(prefix.count))
+            strippedOptionPrefix = true
             break
+        }
+
+        // Generic `--flag=/path` / `-flag=~/path` extraction so arbitrary long options preserve full space-containing paths
+        if !strippedOptionPrefix, stripped.hasPrefix("-"),
+           let eqIdx = stripped.firstIndex(of: "=") {
+            let flagHead = stripped[..<eqIdx]
+            let rhs = String(stripped[stripped.index(after: eqIdx)...])
+            if flagHead.count >= 2,
+               flagHead.allSatisfy({ $0 == "-" || $0 == "_" || $0.isLetter || $0.isNumber }),
+               (rhs.hasPrefix("/") || rhs.hasPrefix("~/") || rhs.hasPrefix("$HOME/")
+                || rhs.hasPrefix("${HOME}/") || rhs.hasPrefix("@") || rhs.lowercased().hasPrefix("file://")) {
+                stripped = rhs
+                if stripped.lowercased().hasPrefix("file://") {
+                    stripped = String(stripped.dropFirst("file://".count))
+                }
+            }
         }
 
         // Handle curl `-F file=@/path/to/secret` or `--data @~/.ssh/id_rsa`
@@ -496,17 +581,23 @@ public enum CommandPayloadAnalyzer {
 
         // 2. Relative / `$HOME` / `~/` / `expanduser("~/.ssh/...")` marker match
         for marker in embeddedVaultMarkers where activeBody.contains(marker.needle) {
-            // Try extracting specific subfile after marker (e.g. `.ssh/id_ed25519` -> `/Users/alice/.ssh/id_ed25519`)
+            // Try extracting specific subfile after marker (e.g. `.ssh/id_ed25519` or `Application Support/Proton Mail/Crashpad`)
             var resolvedCandidate = (homeDirectory as NSString).appendingPathComponent(marker.relativeExpanded)
             if let range = activeBody.range(of: marker.needle) {
-                let tail = extractPathTokenStarting(at: range.lowerBound, in: activeBody)
-                let cleanedTail = tail.trimmingCharacters(in: CharacterSet(charactersIn: "~/"))
-                if cleanedTail.hasPrefix(marker.relativeExpanded) {
-                    resolvedCandidate = (homeDirectory as NSString).appendingPathComponent(cleanedTail)
+                let afterMarker = extractPathTokenStarting(at: range.upperBound, in: activeBody)
+                if afterMarker.hasPrefix("/") {
+                    resolvedCandidate += afterMarker
+                } else {
+                    let tail = extractPathTokenStarting(at: range.lowerBound, in: activeBody)
+                    let cleanedTail = tail.trimmingCharacters(in: CharacterSet(charactersIn: "~/"))
+                    if cleanedTail.hasPrefix(marker.relativeExpanded) {
+                        resolvedCandidate = (homeDirectory as NSString).appendingPathComponent(cleanedTail)
+                    }
                 }
             }
             let norm = PolicyEngine.normalizePath(resolvedCandidate, homeDirectory: homeDirectory)
-            if matchesAnyPrefix(norm, prefixes: watchedPrefixes), !hits.contains(norm) {
+            let shadowedByMoreSpecificHit = hits.contains { $0 == norm || $0.hasPrefix(norm + "/") }
+            if !shadowedByMoreSpecificHit, matchesAnyPrefix(norm, prefixes: watchedPrefixes), !hits.contains(norm) {
                 hits.append(norm)
             }
         }

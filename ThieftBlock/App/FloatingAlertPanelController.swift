@@ -91,6 +91,10 @@ public final class FloatingAlertPanelController {
                 coordinator?.denyAndKillEvent(event, createPermanentBlockRule: permanent)
                 self?.closeOrShowNext()
             },
+            onMute: { [weak self, weak coordinator] scope in
+                coordinator?.muteAlert(for: event, scope: scope)
+                self?.closeOrShowNext()
+            },
             onViewDetails: { [weak self] in
                 self?.onOpenDetails(event)
                 self?.dismissPanel()

@@ -189,6 +189,7 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
     public var observedOnInitialScan: Bool?
     public var isFirstWorkspaceAccess: Bool?
     public var transferObservation: TransferObservation?
+    public var isMuted: Bool?
 
     mutating func recordHoldObservation(_ evidence: HoldEvidence, outcome: InterceptOutcome) {
         holdEvidence = evidence
@@ -220,7 +221,8 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
         intervention: InterventionOutcome? = nil,
         observedOnInitialScan: Bool? = nil,
         isFirstWorkspaceAccess: Bool? = nil,
-        transferObservation: TransferObservation? = nil
+        transferObservation: TransferObservation? = nil,
+        isMuted: Bool? = nil
     ) {
         self.id = id
         self.timestamp = timestamp
@@ -234,6 +236,7 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
         self.observedOnInitialScan = observedOnInitialScan
         self.isFirstWorkspaceAccess = isFirstWorkspaceAccess
         self.transferObservation = transferObservation
+        self.isMuted = isMuted
         let recordedVerdict: AccessVerdict = intervention == .alertOnly ? .alertOnly : verdict
         self.verdict = recordedVerdict
         self.initialVerdict = recordedVerdict
@@ -245,8 +248,11 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
         self.intervention = intervention
     }
 
-    var wasAlerted: Bool { (initialVerdict ?? verdict).isThreat }
+    var wasAlerted: Bool { isMuted != true && (initialVerdict ?? verdict).isThreat }
     var readerUnconfirmed: Bool { detectionLayer == "APFS Atime Sentinel" }
+    public var isAlertOnlyEvent: Bool {
+        !isProcessCurrentlyHeld && (verdict == .alertOnly || intervention == .alertOnly || readerUnconfirmed)
+    }
 
     public var agentAttribution: AgentAttribution {
         AgentAttribution.analyze(actor, readerUnconfirmed: readerUnconfirmed)
@@ -348,7 +354,7 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
     public func localizedTargetSummary(lang: ResolvedLanguage = L10n.current) -> String {
         guard lang == .polish else { return targetSummary }
         let localizedVault = localizedVaultDisplayName(lang: lang)
-        let last = ProcessInspector.fastLastPathComponent(touchedPath)
+        let last = Self.shortTargetLabel(for: touchedPath)
         if last.isEmpty || last == vaultName || last == localizedVault {
             return localizedVault
         }
@@ -518,8 +524,36 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
         return String(data: data, encoding: .utf8)
     }
 
+    public static func shortTargetLabel(for rawPath: String) -> String {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+
+        // Structured SSH agent labels such as `SSH_AUTH_SOCK (/private/tmp/.../Listeners)` or `... [ForwardAgent -A]`
+        if trimmed.hasPrefix("SSH_AUTH_SOCK (") {
+            let forwarded = trimmed.contains("[ForwardAgent -A]")
+            let afterPrefix = trimmed.dropFirst("SSH_AUTH_SOCK (".count)
+            if let closeParen = afterPrefix.firstIndex(of: ")") {
+                let innerPath = String(afterPrefix[..<closeParen])
+                let innerBase = ProcessInspector.fastLastPathComponent(innerPath)
+                if !innerBase.isEmpty && innerBase != "Listeners" {
+                    return forwarded ? "SSH_AUTH_SOCK · \(innerBase) (-A)" : "SSH_AUTH_SOCK · \(innerBase)"
+                }
+            }
+            return forwarded ? "SSH_AUTH_SOCK (-A)" : "SSH_AUTH_SOCK"
+        }
+
+        // Preserve non-path descriptive targets (`Keychain query (...)`, `Git credential helper (https://...)`, `$SSH_AUTH_SOCK (ssh-add)`)
+        // without splitting on `/` inside parentheses.
+        if !trimmed.hasPrefix("/") && !trimmed.hasPrefix("~") {
+            return trimmed
+        }
+
+        let canonical = FileAccessMonitor.canonicalizeSQLiteSidecar(trimmed, forDisplay: true)
+        return ProcessInspector.fastLastPathComponent(canonical)
+    }
+
     public static func summarizeTarget(vaultName: String, path: String) -> String {
-        let last = ProcessInspector.fastLastPathComponent(path)
+        let last = shortTargetLabel(for: path)
         if last.isEmpty || last == vaultName {
             return vaultName
         }
@@ -556,6 +590,14 @@ public struct AllowedAccessGroup: Identifiable, Equatable, Sendable {
         events[0]
     }
 
+    public var isAlertOnlyGroup: Bool {
+        latestEvent.isAlertOnlyEvent
+    }
+
+    public var isAllMuted: Bool {
+        isAlertOnlyGroup && events.allSatisfy { $0.isMuted == true }
+    }
+
     public var actorTitle: String {
         if distinctProcessNames.count <= 1 {
             return primaryProcessName
@@ -565,6 +607,9 @@ public struct AllowedAccessGroup: Identifiable, Equatable, Sendable {
     }
 
     public func localizedActorTitle(lang: ResolvedLanguage = L10n.current) -> String {
+        if latestEvent.readerUnconfirmed && primaryProcessName == "Unknown reader" && distinctProcessNames.count <= 1 {
+            return L10n.tr("Unknown reader", "Nieznany czytelnik", lang: lang)
+        }
         if distinctProcessNames.count == 1, let service = latestEvent.backgroundServiceName(lang) {
             return service
         }
@@ -577,6 +622,12 @@ public struct AllowedAccessGroup: Identifiable, Equatable, Sendable {
     }
 
     public func localizedActorSubtitle(lang: ResolvedLanguage = L10n.current) -> String {
+        if isAlertOnlyGroup {
+            if isAllMuted {
+                return L10n.tr("Muted by alert rule", "Wyciszono regułą alertów", lang: lang)
+            }
+            return latestEvent.evidenceLabel(lang)
+        }
         if latestEvent.isRoutineInitialObservation { return latestEvent.evidenceLabel(lang) }
         return latestEvent.actor.codeSignature.localizedStatusBadge(lang: lang)
     }
@@ -585,8 +636,7 @@ public struct AllowedAccessGroup: Identifiable, Equatable, Sendable {
         var seen = Set<String>()
         var names: [String] = []
         for ev in events {
-            let path = FileAccessMonitor.canonicalizeSQLiteSidecar(ev.touchedPath, forDisplay: true)
-            let name = ProcessInspector.fastLastPathComponent(path)
+            let name = AccessEvent.shortTargetLabel(for: ev.touchedPath)
             let label = name.isEmpty ? ev.vaultName : name
             if seen.insert(label).inserted {
                 names.append(label)
@@ -760,7 +810,7 @@ public enum AccessLogGrouping {
             if let incident = index.incident(for: event.id) {
                 flushAllowed()
                 if shown.insert(incident.id).inserted { output.append(.incident(incident)) }
-            } else if groupByApp && isGroupableRoutineAllowedEvent(event) {
+            } else if groupByApp && isGroupableFolderEvent(event) {
                 currentAllowedSpan.append(event)
             } else {
                 flushAllowed()
@@ -787,8 +837,8 @@ public enum AccessLogGrouping {
 
         var seen = Set<Key>()
         var recent: [AccessEvent] = []
-        for event in events where !event.isProcessCurrentlyHeld && !event.isRoutineInitialObservation {
-            let actor = isGroupableRoutineAllowedEvent(event) ? folderKey(for: event) : event.actor.executablePath
+        for event in events where !event.isProcessCurrentlyHeld && !event.isRoutineInitialObservation && event.isMuted != true {
+            let actor = isGroupableFolderEvent(event) ? folderKey(for: event) : event.actor.executablePath
             let key = Key(actor: actor, vault: event.vaultID, operation: event.operation,
                           threat: event.threatKind, verdict: event.verdict, intervention: event.intervention,
                           service: event.actor.keychainService, caller: event.actor.keychainCaller?.executablePath)
@@ -853,7 +903,7 @@ public enum AccessLogGrouping {
         }
 
         for event in events {
-            if isGroupableRoutineAllowedEvent(event) {
+            if isGroupableFolderEvent(event) {
                 currentAllowedSpan.append(event)
             } else {
                 flushAllowedSpan()
@@ -863,6 +913,14 @@ public enum AccessLogGrouping {
         flushAllowedSpan()
 
         return output
+    }
+
+    public static func isGroupableFolderEvent(_ event: AccessEvent) -> Bool {
+        isGroupableRoutineAllowedEvent(event) || isGroupableAlertOnlyEvent(event)
+    }
+
+    public static func isGroupableAlertOnlyEvent(_ event: AccessEvent) -> Bool {
+        event.isAlertOnlyEvent && !event.isProcessCurrentlyHeld
     }
 
     public static func isGroupableRoutineAllowedEvent(_ event: AccessEvent) -> Bool {
@@ -877,13 +935,20 @@ public enum AccessLogGrouping {
     }
 
     private static func folderKey(for event: AccessEvent) -> String {
+        if isGroupableAlertOnlyEvent(event) {
+            return "alertOnly:\(event.detectionLayer)|\(event.vaultID)|\(event.actor.processName)"
+        }
         if event.isRoutineInitialObservation {
             return "initial:\(event.actor.executablePath)|\(event.vaultID)"
         }
-        // For verified owner accesses (e.g. Safari + SafariBookmarksSyncAgent, or Proton Pass + Proton Pass Helper),
+        // For verified owner accesses (e.g. Safari + SafariBookmarksSyncAgent, Mail + maild, or Proton Pass + Proton Pass Helper),
         // group under the application vault so an app + its own signed helpers collapse into one clean folder row.
         // For user trust-rule allowed CLI tools, group by (processName + vaultID).
-        if event.threatKind == .ownerAccess && (event.vaultCategory == .browser || event.vaultCategory == .passwordManager) {
+        if event.threatKind == .ownerAccess && (
+            event.vaultCategory == .browser
+                || event.vaultCategory == .mailClient
+                || event.vaultCategory == .passwordManager
+        ) {
             return "owner:\(event.vaultID)"
         }
         return "proc:\(event.actor.processName)|\(event.vaultID)"

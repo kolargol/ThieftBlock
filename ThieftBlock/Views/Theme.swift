@@ -71,16 +71,21 @@ public struct PulsingStatusDot: View {
 public struct VerdictChip: View {
     public let verdict: AccessVerdict
     private let intervention: InterventionOutcome?
+    private let isMuted: Bool
     private let wraps: Bool
     @ObservedObject private var l10n = LocalizationManager.shared
 
-    public init(verdict: AccessVerdict, intervention: InterventionOutcome? = nil, wraps: Bool = false) {
+    public init(verdict: AccessVerdict, intervention: InterventionOutcome? = nil, isMuted: Bool = false, wraps: Bool = false) {
         self.verdict = verdict
         self.intervention = intervention
+        self.isMuted = isMuted
         self.wraps = wraps
     }
 
     private var indicator: (symbol: String, color: Color) {
+        if isMuted {
+            return ("bell.slash.fill", .secondary)
+        }
         switch intervention {
         case .failed: return ("exclamationmark.triangle.fill", TBTheme.critical)
         case .killSent, .openDenied: return ("xmark.circle.fill", TBTheme.critical)
@@ -98,11 +103,14 @@ public struct VerdictChip: View {
     }
 
     public var body: some View {
-        HStack(spacing: 5) {
+        let labelText = isMuted
+            ? L10n.tr("Muted", "Wyciszono", lang: l10n.activeLanguage)
+            : (intervention?.label(l10n.activeLanguage) ?? verdict.localizedBadgeText(lang: l10n.activeLanguage).capitalized)
+        return HStack(spacing: 5) {
             Image(systemName: indicator.symbol)
                 .foregroundStyle(indicator.color)
                 .accessibilityHidden(true)
-            Text(intervention?.label(l10n.activeLanguage) ?? verdict.localizedBadgeText(lang: l10n.activeLanguage).capitalized)
+            Text(labelText)
                 .foregroundStyle(.primary)
                 .lineLimit(wraps ? 2 : 1)
         }

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>ThieftBlock — File access monitor for macOS</title>
-  <meta name="description" content="See which processes open SSH keys, browser profiles and other files on your Mac. Review alerts and possible copies from the menu bar.">
+  <meta name="description" content="Monitor access to SSH keys, browser profiles and local data from seven mail clients on your Mac. Review alerts and possible copies from the menu bar.">
   <meta name="theme-color" content="#f7f9fc">
   <link rel="icon" href="assets/app-icon.png">
   <link rel="stylesheet" href="styles.css">
@@ -33,9 +33,9 @@
       <div>
         <p class="kicker"><span class="dot"></span><span data-i18n="hero.badge">macOS 14+ · Apple silicon &amp; Intel</span></p>
         <h1 data-i18n="hero.title">Which apps open your files?</h1>
-        <p class="lead" data-i18n="hero.subtitle">ThieftBlock runs in the menu bar and watches files you choose, from SSH keys to browser profiles. In Armed mode, it can try to pause a process while you check what launched it.</p>
+        <p class="lead" data-i18n="hero.subtitle">ThieftBlock watches SSH keys, browser profiles and local mail files from the menu bar. In Armed mode, it can try to pause a process while you check what launched it.</p>
         <div class="actions">
-          <a class="button primary" href="https://saturn.onefellow.com/d/ThieftBlock-1.6.4-macOS.dmg" download>
+          <a class="button primary" href="https://saturn.onefellow.com/d/ThieftBlock-1.7.0-macOS.dmg" download>
             <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>
             <span data-i18n="hero.downloadCta">Download for macOS</span>
           </a>
@@ -101,10 +101,12 @@
       <div>
         <p class="kicker" data-i18n="checks.label">Control Center</p>
         <h2 data-i18n="vaults.title">What you can watch</h2>
-        <p data-i18n="vaults.desc">A vault is a file or folder ThieftBlock watches. Adding one doesn’t encrypt it or change its permissions.</p>
+        <p data-i18n="vaults.desc">A vault groups the files and folders ThieftBlock watches. Adding one doesn’t encrypt them or change their permissions.</p>
         <a class="text-link" href="https://github.com/kolargol/ThieftBlock/blob/main/SECURITY.md"><span data-i18n="footer.security">Security and limits</span> ↗</a>
       </div>
       <div class="checks">
+        <details open><summary data-i18n="mail.title">Mail clients</summary><p data-i18n="mail.body">ThieftBlock automatically detects local data for Apple Mail, Proton Mail, Thunderbird, Microsoft Outlook, Spark Mail, Superhuman and MailMate. Each built-in mail vault starts in Armed mode. Your global mode also applies.</p><p data-i18n="mail.review">Filter Activity by Mail Clients to see which processes opened mail files. If an incident involves mail, the recovery checklist covers account sessions, forwarding rules and recent verification messages.</p></details>
+        <details><summary data-i18n="mute.title">Repeated alerts</summary><p data-i18n="mute.body">Expand a group in Activity to inspect individual events, including those with an unknown reader. Mute alert-only popups for a file or vault without losing the activity history. Holds and blocks still trigger alerts. Manage mutes in Rules.</p></details>
         <details open><summary data-i18n="files.title">Files, credentials and rules</summary><p data-i18n="files.body">Watch SSH keys, AWS credentials, browser cookies, Keychain activity and local password manager files. Add a project’s .env file as a custom vault. Use Rules to review temporary approvals and remove exceptions.</p></details>
         <details><summary data-i18n="agents.title">AI workspaces</summary><p data-i18n="agents.body">Choose a project folder and start in Watch Only. Where possible, Activity separates the editor, agent, shell and child process. A task approval lasts for one use, 5 minutes, 15 minutes, an hour or a session. It doesn’t cover other projects or separate credential vaults. This isn’t a sandbox.</p></details>
         <details><summary data-i18n="transfers.title">External drives, shares and sync folders</summary><p data-i18n="transfers.body">Activity → Transfers shows possible copies, their destination and the evidence behind the confidence rating. A local sync folder doesn’t prove an upload. Approving a drive in Transfer Audit doesn’t grant access to files. Transfer detection alone never stops a process.</p></details>
@@ -151,10 +153,10 @@
 
     <section class="wrap section split" id="opensource">
       <div>
-        <p class="kicker" data-i18n="cta.version">v1.6.4 · macOS 14+</p>
+        <p class="kicker" data-i18n="cta.version">v1.7.0 · macOS 14+</p>
         <h2 data-i18n="cta.title">Install ThieftBlock</h2>
         <p data-i18n="cta.source">The examples show the current source. Your build may have different controls or fewer features.</p>
-        <a class="button primary" href="https://saturn.onefellow.com/d/ThieftBlock-1.6.4-macOS.dmg" download data-i18n="cta.downloadBtn">Download ThieftBlock-1.6.4-macOS.dmg</a>
+        <a class="button primary" href="https://saturn.onefellow.com/d/ThieftBlock-1.7.0-macOS.dmg" download data-i18n="cta.downloadBtn">Download ThieftBlock-1.7.0-macOS.dmg</a>
       </div>
       <ol>
         <li data-i18n="setup.install">Open the disk image and drag ThieftBlock into Applications. Launch it and click the shield in the menu bar.</li>

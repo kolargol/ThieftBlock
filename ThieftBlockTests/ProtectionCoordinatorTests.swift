@@ -731,13 +731,15 @@ final class ProtectionCoordinatorTests: XCTestCase {
         coordinator.ingestDetectedEvent(event)
         var alert: AccessEvent?
         coordinator.onCriticalAlert = { alert = $0 }
-        try await Task.sleep(nanoseconds: 350_000_000)
+        try await waitForTestCondition("watchdog to confirm suspension") {
+            coordinator.accessLog.first?.intervention == .suspended
+        }
         XCTAssertTrue(interceptor.isProcessSuspended(pid: pid))
         XCTAssertEqual(coordinator.accessLog.first?.intervention, .suspended)
         XCTAssertNil(alert)
         XCTAssertEqual(kill(pid, SIGCONT), 0)
-        for _ in 0..<30 where child.isRunning || alert == nil {
-            try await Task.sleep(nanoseconds: 50_000_000)
+        try await waitForTestCondition("watchdog termination and alert") {
+            !child.isRunning && alert != nil
         }
         guard !child.isRunning else { return XCTFail("Watchdog did not terminate resumed child") }
         XCTAssertEqual(child.terminationStatus, SIGKILL)
@@ -858,7 +860,9 @@ final class ProtectionCoordinatorTests: XCTestCase {
 
         // Enable canary trap and trigger live benign attack probe (`tail -f` on decoy credentials)
         coordinator.setCanaryTrapEnabled(true)
-        try await Task.sleep(nanoseconds: 350_000_000)
+        try await waitForTestCondition("initial canary scan") {
+            coordinator.monitorSnapshot().lastScan != nil
+        }
 
         coordinator.runLiveProtectionSelfTest()
 
@@ -876,7 +880,9 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertEqual(intercepted.verdict, .held)
         XCTAssertEqual(intercepted.threatKind, .canaryTripwire)
         XCTAssertTrue(intercepted.isProcessCurrentlyHeld)
-        XCTAssertTrue(ProcessInterceptor.shared.isProcessSuspended(pid: intercepted.actor.pid))
+        try await waitForTestCondition("canary probe suspension") {
+            ProcessInterceptor.shared.isProcessSuspended(pid: intercepted.actor.pid)
+        }
 
         // Terminate the frozen probe via Deny & Kill
         coordinator.denyAndKillEvent(intercepted, createPermanentBlockRule: false)
@@ -948,6 +954,100 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertEqual(alertFireCount, 1, "An already-held PID+vault must never fire repeated alert popups.")
         XCTAssertEqual(coordinator.accessLog.count, 1)
         XCTAssertEqual(coordinator.pendingHeldEvents.count, 1)
+    }
+
+    func testCustomJournalAndSidecarSingleFileVaultTargetsAreNotStrippedAwayCWE863() async throws {
+        // 1. Unit check: non-database filenames ending in `-journal` must NEVER be rewritten by `canonicalizeSQLiteSidecar`
+        XCTAssertEqual(
+            FileAccessMonitor.canonicalizeSQLiteSidecar("/Users/zbyszek/Secrets/api-token-journal"),
+            "/Users/zbyszek/Secrets/api-token-journal"
+        )
+        XCTAssertEqual(
+            FileAccessMonitor.canonicalizeSQLiteSidecar("/Users/zbyszek/Secrets/notes.txt-journal"),
+            "/Users/zbyszek/Secrets/notes.txt-journal"
+        )
+        // Whereas real SQLite `-journal` sidecars continue to collapse cleanly onto their primary DB
+        XCTAssertEqual(
+            FileAccessMonitor.canonicalizeSQLiteSidecar("/Users/zbyszek/Library/Safari/History.db-journal"),
+            "/Users/zbyszek/Library/Safari/History.db"
+        )
+        XCTAssertEqual(
+            FileAccessMonitor.canonicalizeSQLiteSidecar("/Volumes/T7/PsychoPacjent/vault.sqlite-journal"),
+            "/Volumes/T7/PsychoPacjent/vault.sqlite"
+        )
+
+        // 2. Live VNode/libproc open-FD check: custom single-file vaults targeting `secret-journal` AND `standalone.sqlite-wal`
+        //    must both be intercepted when opened via C `open()` with no protected path in `argv` (CWE-863).
+        let fm = FileManager.default
+        let journalFile = tempRoot.appendingPathComponent("secret-journal")
+        let walVaultFile = tempRoot.appendingPathComponent("standalone.sqlite-wal")
+        try "TOP-SECRET-JOURNAL-TOKEN".write(to: journalFile, atomically: true, encoding: .utf8)
+        try "STANDALONE-WAL-PAYLOAD".write(to: walVaultFile, atomically: true, encoding: .utf8)
+
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: tempRoot.path,
+            storageDirectory: tempRoot.appendingPathComponent("cwe863-journal-settings", isDirectory: true),
+            autoStartMonitoring: false
+        )
+        coordinator.addCustomVault(name: "TokenJournal", path: journalFile.path, allowedExecutables: [])
+        coordinator.addCustomVault(name: "StandaloneWal", path: walVaultFile.path, allowedExecutables: [])
+        coordinator.startMonitoring()
+        defer { coordinator.stopMonitoring() }
+        try await waitForTestCondition("initial single-file vault scan") {
+            coordinator.monitorSnapshot().lastScan != nil
+        }
+
+        let cSrc = tempRoot.appendingPathComponent("journal_reader.c")
+        let readerBin = tempRoot.appendingPathComponent("journal_reader")
+        let escJournal = journalFile.resolvingSymlinksInPath().path
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        let escWal = walVaultFile.resolvingSymlinksInPath().path
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        try """
+        #include <fcntl.h>
+        #include <unistd.h>
+        int main(void) {
+            int fd1 = open("\(escJournal)", O_RDONLY);
+            int fd2 = open("\(escWal)", O_RDONLY);
+            if (fd1 < 0 || fd2 < 0) return 2;
+            sleep(5);
+            return 0;
+        }
+        """.write(to: cSrc, atomically: true, encoding: .utf8)
+
+        let clang = Process()
+        clang.executableURL = URL(fileURLWithPath: "/usr/bin/clang")
+        clang.arguments = [cSrc.path, "-o", readerBin.path]
+        try clang.run()
+        clang.waitUntilExit()
+        XCTAssertEqual(clang.terminationStatus, 0)
+
+        let proc = Process()
+        proc.executableURL = readerBin
+        proc.environment = ["PATH": "/usr/bin:/bin"]
+        try proc.run()
+        let readerPID = proc.processIdentifier
+        defer {
+            _ = ProcessInterceptor.shared.terminateHeldProcess(pid: readerPID)
+            kill(readerPID, SIGKILL)
+            proc.waitUntilExit()
+        }
+
+        var caughtJournal = false
+        var caughtStandaloneWal = false
+        for _ in 0..<30 {
+            let pidEvents = coordinator.accessLog.filter { $0.actor.pid == readerPID }
+            caughtJournal = pidEvents.contains { $0.vaultName == "TokenJournal" && $0.verdict.isThreat }
+            caughtStandaloneWal = pidEvents.contains { $0.vaultName == "StandaloneWal" && $0.verdict.isThreat }
+            if caughtJournal && caughtStandaloneWal {
+                break
+            }
+            try await Task.sleep(nanoseconds: 80_000_000)
+        }
+        XCTAssertTrue(caughtJournal, "Open FD to custom single-file vault `secret-journal` must be intercepted (CWE-863)")
+        XCTAssertTrue(caughtStandaloneWal, "Open FD to custom single-file vault `standalone.sqlite-wal` must be intercepted (CWE-863)")
     }
 
     func testInitialNotesDescriptorsStayInActivityWithoutHidingLaterOpens() async throws {
@@ -1411,15 +1511,15 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertEqual(c.trustRules.first?.executableCDHash, "fresh")
     }
 
-    func testApprovingWorkspaceHoldDoesNotReleaseConcurrentCredentialHoldOnSamePID() throws {
-        try checkMultiVaultHold(firstApproval: .fifteenMinutes)
+    func testApprovingWorkspaceHoldDoesNotReleaseConcurrentCredentialHoldOnSamePID() async throws {
+        try await checkMultiVaultHold(firstApproval: .fifteenMinutes)
     }
 
-    func testAllowOnceBeginsWhenFinalHoldResumesProcess() throws {
-        try checkMultiVaultHold(firstApproval: .once)
+    func testAllowOnceBeginsWhenFinalHoldResumesProcess() async throws {
+        try await checkMultiVaultHold(firstApproval: .once)
     }
 
-    private func checkMultiVaultHold(firstApproval: RuleDuration) throws {
+    private func checkMultiVaultHold(firstApproval: RuleDuration) async throws {
         let fm = FileManager.default
         let wsDir = tempRoot.appendingPathComponent("Projects/agent-repo", isDirectory: true)
         try fm.createDirectory(at: wsDir, withIntermediateDirectories: true)
@@ -1455,8 +1555,7 @@ final class ProtectionCoordinatorTests: XCTestCase {
         }
 
         XCTAssertEqual(interceptor.holdProcess(pid: pid, processName: "sleep", executablePath: "/bin/sleep"), .held)
-        usleep(35_000)
-        XCTAssertTrue(interceptor.isProcessSuspended(pid: pid))
+        try await waitForTestCondition("multi-vault suspension") { interceptor.isProcessSuspended(pid: pid) }
 
         let actor = ProcessInfoRecord(
             pid: pid,
@@ -1534,8 +1633,7 @@ final class ProtectionCoordinatorTests: XCTestCase {
         }
         XCTAssertTrue(coordinator.pendingHeldEvents.isEmpty)
         XCTAssertFalse(interceptor.currentlyHeldPIDs().contains(pid))
-        usleep(35_000)
-        XCTAssertFalse(interceptor.isProcessSuspended(pid: pid))
+        try await waitForTestCondition("resume after final approval") { !interceptor.isProcessSuspended(pid: pid) }
     }
 
     func testConcurrentDetectionsCannotShareSingleRemainingUseAllowNextRunOnceGrant() async throws {
@@ -2158,5 +2256,349 @@ final class ProtectionCoordinatorTests: XCTestCase {
         coordinator.allowEvent(heldFirst, duration: .once, applyToAllVaults: false)
         XCTAssertFalse(alertController.isPanelVisible, "Floating alert popup must disappear when the held event is resolved from the tray popover.")
         XCTAssertNil(alertController.currentDisplayedEvent)
+    }
+
+    func testProcessGoneUnsignedAlertDisablesAllowMenuAndFormatsSSHAgentTargetCleanly() throws {
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: tempRoot.path,
+            storageDirectory: tempRoot.appendingPathComponent("settings"),
+            autoStartMonitoring: false
+        )
+        defer { coordinator.stopMonitoring() }
+
+        let alertController = FloatingAlertPanelController(
+            coordinator: coordinator,
+            onOpenDetails: { _ in }
+        )
+        defer { alertController.dismissPanel() }
+        coordinator.onCriticalAlert = { event in
+            alertController.presentAlert(for: event, playSound: false)
+        }
+
+        // Exact scenario from screenshot: unsigned `/private/var/folders/.../ssh` that already exited (`PROCESS GONE`),
+        // targeting `SSH_AUTH_SOCK (/private/tmp/com.apple.launchd.abc/Listeners)`
+        let unsignedExitedSSH = AccessEvent(
+            actor: ProcessInfoRecord(
+                pid: 47_878,
+                executablePath: "/private/var/folders/qv/8r-test/ssh",
+                processName: "ssh"
+            ),
+            vaultID: "shell.ssh",
+            vaultName: "SSH Keys (.ssh)",
+            vaultCategory: .shellCredential,
+            touchedPath: "SSH_AUTH_SOCK (/private/tmp/com.apple.launchd.abc/Listeners)",
+            operation: "authenticates",
+            verdict: .held,
+            threatKind: .sshAgentAbuse,
+            reason: "Unauthorized ssh binary",
+            detectionLayer: "CLI Guard",
+            isProcessCurrentlyHeld: false,
+            intervention: .exited
+        )
+
+        // 1. Target & headline formatting must never emit dangling `Listeners)` or double `(Listeners))`
+        XCTAssertEqual(AccessEvent.shortTargetLabel(for: unsignedExitedSSH.touchedPath), "SSH_AUTH_SOCK")
+        XCTAssertEqual(unsignedExitedSSH.targetSummary, "SSH Keys (.ssh) (SSH_AUTH_SOCK)")
+        XCTAssertFalse(unsignedExitedSSH.alertHeadline.contains("Listeners)"))
+        XCTAssertEqual(
+            AccessEvent.shortTargetLabel(for: "SSH_AUTH_SOCK (/Users/alice/.gnupg/S.gpg-agent.ssh) [ForwardAgent -A]"),
+            "SSH_AUTH_SOCK · S.gpg-agent.ssh (-A)"
+        )
+        XCTAssertEqual(
+            AccessEvent.shortTargetLabel(for: "Git credential helper (https://github.com/kolargol/ThieftBlock)"),
+            "Git credential helper (https://github.com/kolargol/ThieftBlock)"
+        )
+
+        // 2. Exited unsigned process has zero allow actions -> Allow is disabled (no grayed-out single-item menu) with inline notice
+        let exitedUnsignedState = AlertActionState(event: unsignedExitedSSH, lang: .english)
+        XCTAssertFalse(exitedUnsignedState.hasAnyAllowAction)
+        XCTAssertFalse(exitedUnsignedState.isAllowOnceOnly)
+        XCTAssertFalse(exitedUnsignedState.canAllowRepeat)
+        XCTAssertNotNil(exitedUnsignedState.inlineNotice)
+
+        // 3. Held unsigned process exposes direct 1-click `ALLOW ONCE` (`isAllowOnceOnly`) with inline explanation
+        var heldUnsignedSSH = unsignedExitedSSH
+        heldUnsignedSSH.isProcessCurrentlyHeld = true
+        heldUnsignedSSH.intervention = .suspended
+        let heldUnsignedState = AlertActionState(event: heldUnsignedSSH, lang: .english)
+        XCTAssertTrue(heldUnsignedState.hasAnyAllowAction)
+        XCTAssertTrue(heldUnsignedState.isAllowOnceOnly)
+        XCTAssertFalse(heldUnsignedState.canAllowRepeat)
+        XCTAssertNotNil(heldUnsignedState.inlineNotice)
+
+        // 4. Held signed process exposes full repeat menu with no inline warning banner clutter
+        var heldSignedTool = heldUnsignedSSH
+        heldSignedTool.actor.codeSignature = CodeSignatureSummary(
+            isSigned: true,
+            isValid: true,
+            isAdHoc: false,
+            bundleID: "com.example.tool",
+            teamID: "ABCDE12345",
+            cdHash: "deadbeef0123456789abcdef"
+        )
+        let heldSignedState = AlertActionState(event: heldSignedTool, lang: .english)
+        XCTAssertTrue(heldSignedState.canAllowRepeat)
+        XCTAssertTrue(heldSignedState.canAllowAlways)
+        XCTAssertNil(heldSignedState.inlineNotice)
+
+        // 5. Permanently blocking an exited (`PROCESS GONE`) event creates the deny rule, records resolutionNote, and closes the panel
+        coordinator.ingestDetectedEvent(unsignedExitedSSH)
+        XCTAssertTrue(alertController.isPanelVisible)
+        coordinator.denyAndKillEvent(unsignedExitedSSH, createPermanentBlockRule: true)
+        XCTAssertEqual(coordinator.trustRules.first?.action, .deny)
+        XCTAssertEqual(coordinator.accessLog.first?.verdict, unsignedExitedSSH.verdict)
+        XCTAssertEqual(coordinator.accessLog.first?.intervention, .exited)
+        XCTAssertNotNil(coordinator.accessLog.first?.resolutionNote)
+        XCTAssertFalse(alertController.isPanelVisible)
+    }
+
+    func testBlockingFutureAccessPreservesAlertOnlyHistory() throws {
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: tempRoot.path, storageDirectory: tempRoot.appendingPathComponent("settings"),
+            autoStartMonitoring: false
+        )
+        let event = AccessEvent(
+            actor: ProcessInfoRecord(pid: 10_001, executablePath: "/bin/zsh"),
+            vaultID: "mail.apple", vaultName: "Apple Mail", vaultCategory: .mailClient,
+            touchedPath: tempRoot.appendingPathComponent("index.db").path, verdict: .alertOnly,
+            threatKind: .unauthorizedVaultAccess, reason: "Test", detectionLayer: "CLI Guard",
+            intervention: .alertOnly
+        )
+        coordinator.ingestDetectedEvent(event)
+        coordinator.denyAndKillEvent(event, createPermanentBlockRule: true)
+        let rule = try XCTUnwrap(coordinator.trustRules.first)
+        XCTAssertEqual(rule.action, .deny)
+        XCTAssertEqual(rule.vaultID, event.vaultID)
+        XCTAssertEqual(rule.executablePath, event.actor.executablePath)
+        let recorded = try XCTUnwrap(coordinator.accessLog.first)
+        XCTAssertEqual(recorded.initialVerdict, .alertOnly)
+        XCTAssertEqual(recorded.verdict, .alertOnly)
+        XCTAssertEqual(recorded.intervention, .alertOnly)
+        XCTAssertEqual(recorded.resolutionNote, "Block rule added for future access")
+    }
+
+    func testMutedNotificationsRetainDistinctReadersAndIncidentEvidence() throws {
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: tempRoot.path, storageDirectory: tempRoot.appendingPathComponent("settings"),
+            autoStartMonitoring: false
+        )
+        var popups = 0
+        coordinator.onCriticalAlert = { _ in popups += 1 }
+        let first = AccessEvent(
+            actor: ProcessInfoRecord(
+                pid: 10_001, executablePath: "/bin/zsh",
+                codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, isApplePlatformBinary: true,
+                                                    bundleID: "com.apple.zsh", cdHash: "fixture"),
+                startTimeMicroseconds: 12_345
+            ),
+            vaultID: "mail.apple", vaultName: "Apple Mail", vaultCategory: .mailClient,
+            touchedPath: tempRoot.appendingPathComponent("index.db").path, verdict: .alertOnly,
+            threatKind: .unauthorizedVaultAccess, reason: "Test", detectionLayer: "CLI Guard",
+            intervention: .alertOnly
+        )
+        var otherVault = first
+        otherVault.id = UUID()
+        otherVault.vaultID = "mail.protonmail"
+        otherVault.vaultName = "Proton Mail"
+        otherVault.touchedPath = tempRoot.appendingPathComponent("other.db").path
+        coordinator.ingestDetectedEvent(first)
+        coordinator.ingestDetectedEvent(otherVault)
+        XCTAssertEqual(IncidentCorrelator.correlate(events: coordinator.accessLog).count, 1)
+        let mute = try XCTUnwrap(coordinator.muteAlert(for: first, scope: .targetPath))
+        XCTAssertEqual(IncidentCorrelator.correlate(events: coordinator.accessLog).count, 1)
+        var second = first
+        second.id = UUID()
+        second.actor.pid = 10_002
+        coordinator.ingestDetectedEvent(second)
+        XCTAssertEqual(popups, 2)
+        XCTAssertEqual(coordinator.alertsTodayCount, 1)
+        let muted = coordinator.accessLog.filter { $0.isMuted == true }
+        XCTAssertEqual(Set(muted.map(\.actor.pid)), [10_001, 10_002])
+        XCTAssertTrue(muted.allSatisfy(IncidentCorrelator.isEligibleForCorrelation))
+        coordinator.removeMutedAlert(id: mute.id)
+        second.id = UUID()
+        coordinator.ingestDetectedEvent(second)
+        XCTAssertEqual(popups, 3)
+    }
+
+    func testMutedAlertOnlyRulesPersistAcrossRestartsAndNeverSilenceRealProcessHolds() throws {
+        let storageDir = tempRoot.appendingPathComponent("muted-settings")
+        let customDir = tempRoot.appendingPathComponent("PsychoPacjent")
+        try FileManager.default.createDirectory(at: customDir, withIntermediateDirectories: true)
+        let sqlitePath = customDir.appendingPathComponent("vault.sqlite").path
+        let walPath = customDir.appendingPathComponent("vault.sqlite-wal").path
+        let otherFilePath = customDir.appendingPathComponent("backup.key").path
+
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: tempRoot.path,
+            storageDirectory: storageDir,
+            autoStartMonitoring: false
+        )
+        defer { coordinator.stopMonitoring() }
+        XCTAssertTrue(coordinator.addCustomVault(name: "PsychoPacjent", path: customDir.path, allowedExecutables: []))
+        let customVaultID = try XCTUnwrap(coordinator.vaults.last?.id)
+
+        var popupFireCount = 0
+        let alertController = FloatingAlertPanelController(coordinator: coordinator, onOpenDetails: { _ in })
+        defer { alertController.dismissPanel() }
+        coordinator.onCriticalAlert = { event in
+            popupFireCount += 1
+            alertController.presentAlert(for: event, playSound: false)
+        }
+
+        let unknownReaderAtime = AccessEvent(
+            actor: ProcessInfoRecord(pid: 0, executablePath: "", processName: "Unknown reader"),
+            vaultID: customVaultID,
+            vaultName: "PsychoPacjent",
+            vaultCategory: .custom,
+            touchedPath: sqlitePath,
+            verdict: .alertOnly,
+            threatKind: .unauthorizedVaultAccess,
+            reason: "Access time changed. Reader unknown.",
+            detectionLayer: "APFS Atime Sentinel",
+            isProcessCurrentlyHeld: false,
+            intervention: .alertOnly
+        )
+
+        // 1. First unmuted APFS Atime Sentinel event displays popup
+        coordinator.ingestDetectedEvent(unknownReaderAtime)
+        XCTAssertEqual(popupFireCount, 1)
+        XCTAssertTrue(alertController.isPanelVisible)
+        XCTAssertEqual(coordinator.alertsTodayCount, 1)
+
+        // 2. Mute target file (`vault.sqlite`): dismisses active popup, silences subsequent `vault.sqlite` & `vault.sqlite-wal`
+        //    alertOnly popups, and leaves `otherFilePath` unmuted
+        let targetMute = try XCTUnwrap(coordinator.muteAlert(for: unknownReaderAtime, scope: .targetPath))
+        XCTAssertEqual(targetMute.scope, .targetPath)
+        XCTAssertFalse(alertController.isPanelVisible)
+        XCTAssertEqual(coordinator.alertsTodayCount, 0, "Muted alertOnly events must not inflate unread alert counts")
+
+        var walAtime = unknownReaderAtime
+        walAtime.id = UUID()
+        walAtime.touchedPath = walPath
+        coordinator.ingestDetectedEvent(walAtime)
+        XCTAssertEqual(popupFireCount, 1, "SQLite -wal sidecar atime event must match vault.sqlite mute rule")
+        XCTAssertFalse(alertController.isPanelVisible)
+
+        var otherFileAtime = unknownReaderAtime
+        otherFileAtime.id = UUID()
+        otherFileAtime.touchedPath = otherFilePath
+        coordinator.ingestDetectedEvent(otherFileAtime)
+        XCTAssertEqual(popupFireCount, 2, "Per-target mute on vault.sqlite must still alert on backup.key")
+
+        // 3. Upgrade to vault-wide alertOnly mute -> supersedes per-file rule and persists across restart
+        let vaultMute = try XCTUnwrap(coordinator.muteAlert(for: otherFileAtime, scope: .vault))
+        XCTAssertEqual(coordinator.mutedAlerts.count, 1)
+        XCTAssertEqual(coordinator.mutedAlerts.first?.id, vaultMute.id)
+        XCTAssertEqual(coordinator.mutedAlerts.first?.scope, .vault)
+
+        // 4. Security invariant: active HELD / real process threats on the same vault CANNOT be muted and MUST still alert!
+        let realHeldReader = AccessEvent(
+            actor: ProcessInfoRecord(pid: 88_123, executablePath: "/usr/bin/sqlite3", processName: "sqlite3"),
+            vaultID: customVaultID,
+            vaultName: "PsychoPacjent",
+            vaultCategory: .custom,
+            touchedPath: sqlitePath,
+            verdict: .held,
+            threatKind: .unauthorizedVaultAccess,
+            reason: "sqlite3 opened vault.sqlite",
+            detectionLayer: "VNode/libproc",
+            isProcessCurrentlyHeld: true,
+            intervention: .suspended
+        )
+        XCTAssertNil(coordinator.muteAlert(for: realHeldReader, scope: .vault), "Active held events must never be mutable")
+        coordinator.ingestDetectedEvent(realHeldReader)
+        XCTAssertEqual(popupFireCount, 3, "Real process hold on a vault with muted alertOnly notifications must still pop up!")
+        XCTAssertEqual(coordinator.pendingHeldEvents.count, 1)
+        alertController.dismissPanel()
+
+        // 5. Restart persistence (HMAC-signed config) & Rules unmute (`removeMutedAlert`)
+        let reloaded = ProtectionCoordinator(
+            homeDirectory: tempRoot.path,
+            storageDirectory: storageDir,
+            autoStartMonitoring: false
+        )
+        defer { reloaded.stopMonitoring() }
+        XCTAssertEqual(reloaded.mutedAlerts.count, 1)
+        XCTAssertEqual(reloaded.mutedAlerts.first?.vaultID, customVaultID)
+        XCTAssertEqual(reloaded.mutedAlerts.first?.scope, .vault)
+        XCTAssertTrue(reloaded.isEventMuted(unknownReaderAtime))
+
+        reloaded.removeMutedAlert(id: vaultMute.id)
+        XCTAssertTrue(reloaded.mutedAlerts.isEmpty)
+        XCTAssertFalse(reloaded.isEventMuted(unknownReaderAtime))
+    }
+
+    func testRepeatedUnknownReaderAtimeEventsCollapseIntoSingleActivityFolder() throws {
+        let now = Date()
+        let e1 = AccessEvent(
+            timestamp: now,
+            actor: ProcessInfoRecord(pid: 0, executablePath: "", processName: "Unknown reader"),
+            vaultID: "custom.6F687578",
+            vaultName: "PsychoPacjent",
+            vaultCategory: .custom,
+            touchedPath: "/Volumes/T7/PsychoPacjent/vault.sqlite",
+            operation: "access time changed",
+            verdict: .alertOnly,
+            threatKind: .unauthorizedVaultAccess,
+            reason: "Access time changed. Reader unknown.",
+            detectionLayer: "APFS Atime Sentinel",
+            isProcessCurrentlyHeld: false,
+            resolutionNote: "Muted by alert rule",
+            intervention: .alertOnly,
+            isMuted: true
+        )
+        var e2 = e1
+        e2.id = UUID()
+        e2.timestamp = now.addingTimeInterval(-63)
+        var e3 = e1
+        e3.id = UUID()
+        e3.timestamp = now.addingTimeInterval(-66)
+
+        // Interleaved routine Safari allowed reads should NOT be split by unknown-reader atime events either
+        let safariActor = ProcessInfoRecord(
+            pid: 7001,
+            executablePath: "/Applications/Safari.app/Contents/MacOS/Safari",
+            processName: "Safari"
+        )
+        let s1 = AccessEvent(
+            timestamp: now.addingTimeInterval(-30),
+            actor: safariActor,
+            vaultID: "browser.safari",
+            vaultName: "Safari",
+            vaultCategory: .browser,
+            touchedPath: "/Users/test/Library/Safari/History.db",
+            verdict: .allowed,
+            threatKind: .ownerAccess,
+            reason: "Owner"
+        )
+        let s2 = AccessEvent(
+            timestamp: now.addingTimeInterval(-90),
+            actor: safariActor,
+            vaultID: "browser.safari",
+            vaultName: "Safari",
+            vaultCategory: .browser,
+            touchedPath: "/Users/test/Library/Cookies/Cookies.binarycookies",
+            verdict: .allowed,
+            threatKind: .ownerAccess,
+            reason: "Owner"
+        )
+
+        let timeline = AccessLogGrouping.timeline(events: [e1, s1, e2, e3, s2], markers: [], groupByApp: true)
+        XCTAssertEqual(timeline.count, 2, "3 PsychoPacjent unknown-reader events and 2 Safari events should collapse into 2 clean folder rows")
+
+        guard case .allowedFolder(let mutedFolder) = timeline[0],
+              case .allowedFolder(let safariFolder) = timeline[1] else {
+            return XCTFail("Expected two grouped folder items, got \(timeline)")
+        }
+        XCTAssertEqual(mutedFolder.vaultName, "PsychoPacjent")
+        XCTAssertEqual(mutedFolder.events.count, 3)
+        XCTAssertTrue(mutedFolder.isAlertOnlyGroup)
+        XCTAssertTrue(mutedFolder.isAllMuted)
+        XCTAssertEqual(mutedFolder.localizedActorTitle(lang: .english), "Unknown reader")
+        XCTAssertEqual(mutedFolder.localizedActorTitle(lang: .polish), "Nieznany czytelnik")
+        XCTAssertEqual(mutedFolder.localizedActorSubtitle(lang: .english), "Muted by alert rule")
+        XCTAssertEqual(mutedFolder.filesPreviewText, "vault.sqlite")
+        XCTAssertEqual(safariFolder.events.count, 2)
     }
 }

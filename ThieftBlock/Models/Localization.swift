@@ -185,6 +185,8 @@ public enum L10n {
     public static func localizedVaultName(id: String, fallbackName: String, lang: ResolvedLanguage = current) -> String {
         guard lang == .polish else { return fallbackName }
         switch id {
+        case "mail.apple":
+            return "Poczta Apple (Mail)"
         case "pm.keychain":
             return "Pęk kluczy macOS"
         case "pm.applenotes":
@@ -274,6 +276,12 @@ public enum L10n {
             return "Odrzucono i trwale zablokowano (SIGKILL)"
         case "Process exited before SIGSTOP landed":
             return "Proces zakończył się przed zatrzymaniem SIGSTOP"
+        case "Muted by alert rule":
+            return "Wyciszono regułą alertów"
+        case "Permanently blocked — rule added":
+            return "Zablokowano na stałe — dodano regułę"
+        case "Block rule added for future access":
+            return "Dodano regułę blokującą przyszłe próby dostępu"
         default:
             return note
         }

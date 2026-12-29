@@ -323,16 +323,46 @@ final class ShellAndScriptAttackTests: XCTestCase {
 
     func testDirectOperandHintRecognizesRelativePathsWithoutFollowingLinks() {
         let home = "/Users/test"
-        func hint(_ tool: String, _ operand: String) -> String? {
-            CommandPayloadAnalyzer.directVaultOperand(
-                processName: tool, arguments: [tool, "--", operand], cwd: home + "/work",
-                watchedPrefixes: [home + "/.ssh"], homeDirectory: home
+        func hint(_ tool: String, execPath: String? = nil, _ operand: String) -> String? {
+            let resolvedExec = execPath ?? (tool == "ls" ? "/bin/ls" : (tool == "stat" ? "/usr/bin/stat" : "/bin/\(tool)"))
+            return CommandPayloadAnalyzer.directVaultOperand(
+                processName: tool,
+                executablePath: resolvedExec,
+                arguments: [tool, "--", operand],
+                cwd: home + "/work",
+                watchedPrefixes: [home + "/.ssh"],
+                homeDirectory: home
             )
         }
         XCTAssertEqual(hint("cat", "../.ssh/key"), home + "/.ssh/key")
         XCTAssertEqual(hint("head", "/System/Volumes/Data/Users/test/.ssh/key"), home + "/.ssh/key")
         XCTAssertNil(hint("cat", "../.ssh-copy/key"))
-        XCTAssertNil(hint("ls", "../.ssh"))
+        XCTAssertNil(hint("ls", execPath: "/bin/ls", "../.ssh"))
+        XCTAssertNil(hint("stat", execPath: "/usr/bin/stat", "../.ssh/key"))
+
+        // CWE-290 (Alert #32): masquerading credential readers named `ls`, `stat`, or `gls` outside verified paths
+        // MUST NOT be skipped by directVaultOperand or extractTargetedVaultPaths!
+        XCTAssertEqual(hint("ls", execPath: "/tmp/ls", "../.ssh/key"), home + "/.ssh/key")
+        XCTAssertEqual(hint("stat", execPath: "\(home)/stat", "../.ssh/key"), home + "/.ssh/key")
+        XCTAssertEqual(hint("ls", execPath: "/opt/homebrew/bin/ls", "../.ssh/key"), home + "/.ssh/key")
+
+        for fakeTool in [
+            ProcessInfoRecord(pid: 77_001, executablePath: "/tmp/ls", processName: "ls", arguments: ["/tmp/ls", "\(home)/.ssh/key"]),
+            ProcessInfoRecord(pid: 77_002, executablePath: "/var/tmp/stat", processName: "stat", arguments: ["stat", "\(home)/.ssh/key"]),
+            ProcessInfoRecord(pid: 77_003, executablePath: "\(home)/gls", processName: "gls", arguments: ["gls", "\(home)/.ssh/key"])
+        ] {
+            let matches = CommandPayloadAnalyzer.extractTargetedVaultPaths(
+                actor: fakeTool,
+                cwd: home,
+                watchedPrefixes: ["\(home)/.ssh"],
+                homeDirectory: home
+            )
+            XCTAssertEqual(
+                matches.map(\.matchedPath),
+                ["\(home)/.ssh/key"],
+                "Masquerading metadata binary \(fakeTool.executablePath) must trigger payload extraction (CWE-290)"
+            )
+        }
     }
 
     func testLiveSubMillisecondTerminalCatOnSSHKeyIsCaughtEndToEnd() async throws {
@@ -341,16 +371,6 @@ final class ShellAndScriptAttackTests: XCTestCase {
         try fm.createDirectory(at: sshDir, withIntermediateDirectories: true)
         let sshKey = sshDir.appendingPathComponent("key")
         try "-----BEGIN OPENSSH PRIVATE KEY-----\ntest\n".write(to: sshKey, atomically: true, encoding: .utf8)
-
-        let storageDir = tempHome.appendingPathComponent("live-shell-storage", isDirectory: true)
-        let coordinator = ProtectionCoordinator(
-            homeDirectory: tempHome.path,
-            storageDirectory: storageDir,
-            autoStartMonitoring: true
-        )
-        defer {
-            coordinator.stopMonitoring()
-        }
 
         // Simulate a real interactive Terminal zsh session receiving commands over stdin (no paths in zsh's own argv!)
         let stdinPipe = Pipe()
@@ -368,19 +388,30 @@ final class ShellAndScriptAttackTests: XCTestCase {
             }
         }
 
-        // Wait 1.4s so ProcessLifecycleMonitor attaches EVFILT_PROC to this running zsh session,
-        // then send a sub-millisecond `/bin/cat ~/.ssh/key` command over stdin just like typing in Terminal.app!
-        try await Task.sleep(nanoseconds: 1_400_000_000)
+        // Start with the shell already present so the initial watcher registration covers it.
+        let storageDir = tempHome.appendingPathComponent("live-shell-storage", isDirectory: true)
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: tempHome.path,
+            storageDirectory: storageDir,
+            autoStartMonitoring: true
+        )
+        defer {
+            coordinator.stopMonitoring()
+        }
+
+        try await waitForTestCondition("first scan after shell watcher registration") {
+            coordinator.monitorSnapshot().lastScan != nil
+        }
         let cmd = "/bin/cat '\(sshKey.path)' >/dev/null\n"
         stdinPipe.fileHandleForWriting.write(Data(cmd.utf8))
 
         var detectedEvent: AccessEvent?
-        for _ in 0..<30 {
-            if let hit = coordinator.accessLog.first(where: { $0.vaultID == "shell.ssh" && $0.verdict != .allowed }) {
-                detectedEvent = hit
-                break
+        try await waitForTestCondition("cat enforcement event") {
+            detectedEvent = coordinator.accessLog.first {
+                $0.vaultID == "shell.ssh" && $0.actor.executablePath == "/bin/cat" && $0.actor.ppid == shell.processIdentifier
+                    && !$0.readerUnconfirmed
             }
-            try await Task.sleep(nanoseconds: 100_000_000)
+            return detectedEvent != nil
         }
 
         let caught = try XCTUnwrap(detectedEvent, "Sub-millisecond `/bin/cat .ssh/key` typed into interactive zsh must be intercepted and logged.")
@@ -392,10 +423,12 @@ final class ShellAndScriptAttackTests: XCTestCase {
         }
     }
 
-    private static func readNonBlockingPipeData(_ handle: FileHandle) -> Data {
+    private static func readNonBlockingPipeData(_ handle: FileHandle) throws -> Data {
         let fd = handle.fileDescriptor
         let oldFlags = fcntl(fd, F_GETFL)
-        _ = fcntl(fd, F_SETFL, oldFlags | O_NONBLOCK)
+        guard oldFlags >= 0, fcntl(fd, F_SETFL, oldFlags | O_NONBLOCK) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
         defer { _ = fcntl(fd, F_SETFL, oldFlags) }
 
         var collected = Data()
@@ -404,6 +437,10 @@ final class ShellAndScriptAttackTests: XCTestCase {
             let n = Darwin.read(fd, &buf, buf.count)
             if n > 0 {
                 collected.append(buf, count: n)
+            } else if n < 0 && errno == EINTR {
+                continue
+            } else if n < 0 && errno != EAGAIN && errno != EWOULDBLOCK {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
             } else {
                 break
             }
@@ -424,17 +461,6 @@ final class ShellAndScriptAttackTests: XCTestCase {
         let coldProcessInspector = ProcessInspector(signatureInspector: coldSignatureInspector)
         let coldMonitor = FileAccessMonitor(processInspector: coldProcessInspector)
 
-        let storageDir = tempHome.appendingPathComponent("cold-race-storage", isDirectory: true)
-        let coordinator = ProtectionCoordinator(
-            homeDirectory: tempHome.path,
-            storageDirectory: storageDir,
-            monitor: coldMonitor,
-            autoStartMonitoring: true
-        )
-        defer {
-            coordinator.stopMonitoring()
-        }
-
         // Launch an interactive zsh shell with captured stdout pipe (no redirection to /dev/null!)
         let stdinPipe = Pipe()
         let stdoutPipe = Pipe()
@@ -453,27 +479,50 @@ final class ShellAndScriptAttackTests: XCTestCase {
             }
         }
 
-        // Wait 1.3s so EVFILT_PROC attaches to the interactive zsh process (resync ticks at 250ms, 650ms, 1050ms + leeway)
-        try await Task.sleep(nanoseconds: 1_300_000_000)
-
-        // Execute relative `cat .ssh/id_ed25519` on a completely cold signature cache
-        stdinPipe.fileHandleForWriting.write(Data("/bin/cat .ssh/id_ed25519\n".utf8))
-
-        var firstHeld: AccessEvent?
-        for _ in 0..<30 {
-            if let hit = coordinator.pendingHeldEvents.first(where: { $0.vaultID == "shell.ssh" && $0.actor.processName == "cat" }) {
-                firstHeld = hit
-                break
-            }
-            try await Task.sleep(nanoseconds: 50_000_000)
+        // Start with the shell already present so the initial watcher registration covers it.
+        let storageDir = tempHome.appendingPathComponent("cold-race-storage", isDirectory: true)
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: tempHome.path,
+            storageDirectory: storageDir,
+            monitor: coldMonitor,
+            autoStartMonitoring: true
+        )
+        defer {
+            coordinator.stopMonitoring()
         }
 
+        try await waitForTestCondition("first scan after shell watcher registration") {
+            coordinator.monitorSnapshot().lastScan != nil
+        }
+        // A shell builtin marks completion only after the foreground child has exited.
+        let command = "/bin/cat .ssh/id_ed25519; printf 'done\\n'\n"
+        let marker = Data("done\n".utf8)
+        func readCompletedCommand() async throws -> Data {
+            var output = Data()
+            try await waitForTestCondition("shell completion marker") {
+                output.append(try Self.readNonBlockingPipeData(stdoutPipe.fileHandleForReading))
+                return output.suffix(marker.count) == marker
+            }
+            return output
+        }
+        func heldCat(excluding previous: Int32? = nil) -> AccessEvent? {
+            coordinator.pendingHeldEvents.first {
+                $0.vaultID == "shell.ssh" && $0.actor.executablePath == "/bin/cat"
+                    && $0.actor.ppid == shell.processIdentifier && $0.actor.pid != previous
+            }
+        }
+
+        try stdinPipe.fileHandleForWriting.write(contentsOf: Data(command.utf8))
+        try await waitForTestCondition("first cat hold") { heldCat() != nil }
+        let firstHeld = heldCat()
         let caughtFirst = try XCTUnwrap(firstHeld, "First cold-cache `cat .ssh/id_ed25519` must be frozen via SIGSTOP before exiting.")
         XCTAssertTrue(caughtFirst.isProcessCurrentlyHeld)
-        XCTAssertTrue(ProcessInterceptor.shared.isProcessSuspended(pid: caughtFirst.actor.pid))
+        try await waitForTestCondition("first cat suspension") {
+            ProcessInterceptor.shared.isProcessSuspended(pid: caughtFirst.actor.pid)
+        }
 
         // Verify ZERO bytes of the SSH private key were written to stdout while cat is held!
-        let leakedWhileHeld = Self.readNonBlockingPipeData(stdoutPipe.fileHandleForReading)
+        let leakedWhileHeld = try Self.readNonBlockingPipeData(stdoutPipe.fileHandleForReading)
         XCTAssertEqual(
             leakedWhileHeld.count,
             0,
@@ -482,31 +531,22 @@ final class ShellAndScriptAttackTests: XCTestCase {
 
         // Now test "Allow Once": resume ONLY this frozen cat PID, then verify a SECOND `cat .ssh/id_ed25519` is STILL blocked!
         coordinator.allowEvent(caughtFirst, duration: .once, applyToAllVaults: false)
-        try await Task.sleep(nanoseconds: 150_000_000)
-        let allowedOutput = String(data: Self.readNonBlockingPipeData(stdoutPipe.fileHandleForReading), encoding: .utf8) ?? ""
-        XCTAssertTrue(allowedOutput.contains("SUPER_SECRET_ED25519_KEY_MATERIAL_DO_NOT_LEAK"))
-
-        // Run a second `cat .ssh/id_ed25519` -> must NOT be auto-allowed by the previous PID's "Allow Once"!
-        stdinPipe.fileHandleForWriting.write(Data("/bin/cat .ssh/id_ed25519\n".utf8))
-
-        var secondHeld: AccessEvent?
-        for _ in 0..<30 {
-            if let hit = coordinator.pendingHeldEvents.first(where: {
-                $0.vaultID == "shell.ssh"
-                    && $0.actor.processName == "cat"
-                    && $0.actor.pid != caughtFirst.actor.pid
-            }) {
-                secondHeld = hit
-                break
-            }
-            try await Task.sleep(nanoseconds: 50_000_000)
+        let allowedOutput = try await readCompletedCommand()
+        guard allowedOutput == Data(secretPayload.utf8) + marker else {
+            return XCTFail("Expected exactly one complete payload after Allow Once")
         }
 
+        try stdinPipe.fileHandleForWriting.write(contentsOf: Data(command.utf8))
+        try await waitForTestCondition("second, distinct cat hold") { heldCat(excluding: caughtFirst.actor.pid) != nil }
+        let secondHeld = heldCat(excluding: caughtFirst.actor.pid)
         let caughtSecond = try XCTUnwrap(secondHeld, "Second `cat .ssh/id_ed25519` after Allow Once must be held again, not auto-allowed.")
-        XCTAssertEqual(Self.readNonBlockingPipeData(stdoutPipe.fileHandleForReading).count, 0)
+        try await waitForTestCondition("second cat suspension") {
+            ProcessInterceptor.shared.isProcessSuspended(pid: caughtSecond.actor.pid)
+        }
+        XCTAssertEqual(try Self.readNonBlockingPipeData(stdoutPipe.fileHandleForReading).count, 0)
         coordinator.denyAndKillEvent(caughtSecond, createPermanentBlockRule: false)
-        try await Task.sleep(nanoseconds: 100_000_000)
-        XCTAssertEqual(Self.readNonBlockingPipeData(stdoutPipe.fileHandleForReading).count, 0, "Denied cat must never output private key content.")
+        let deniedOutput = try await readCompletedCommand()
+        XCTAssertEqual(deniedOutput, marker, "Denied cat must never output private key content.")
     }
 
     func testLessAndPythonReadingJsonAccessLogDoNotFalsePositiveWhileDisguisedJsonScriptIsCaught() throws {
@@ -751,6 +791,273 @@ final class ShellAndScriptAttackTests: XCTestCase {
                 homeDirectory: home
             )?.verdict,
             .allowed
+        )
+    }
+
+    @MainActor
+    func testReturningToPreviousVaultTargetRefreshesPolicyAndRetiresOldWatcher() async throws {
+        let fm = FileManager.default
+        let a = tempHome.appendingPathComponent("profile-a")
+        let b = tempHome.appendingPathComponent("profile-b")
+        let current = tempHome.appendingPathComponent("current")
+        for url in [a, b] { try fm.createDirectory(at: url, withIntermediateDirectories: false) }
+        try fm.createSymbolicLink(at: current, withDestinationURL: a)
+        var vault = try XCTUnwrap(VaultCatalog.defaultVaults().first { $0.id == "mail.apple" })
+        vault.monitoredPaths = [current.path]
+        let monitor = FileAccessMonitor()
+        defer { monitor.stop() }
+        let refreshed = DispatchSemaphore(value: 0)
+        func receivedRefresh() -> Bool { refreshed.wait(timeout: .now()) == .success }
+        monitor.start(vaults: [vault], homeDirectory: tempHome.path,
+                      onWatchedTopologyChanged: { refreshed.signal() }) { _, _, _, _, _, _, _, _ in true }
+        for _ in 0..<100 where monitor.snapshot().watcherCount < 2 {
+            try await Task.sleep(nanoseconds: 30_000_000)
+        }
+        XCTAssertEqual(monitor.snapshot().watcherCount, 2)
+        for target in [b, a] {
+            let next = tempHome.appendingPathComponent("next")
+            try fm.createSymbolicLink(at: next, withDestinationURL: target)
+            XCTAssertEqual(rename(next.path, current.path), 0)
+            var updated = false
+            for _ in 0..<100 {
+                try await Task.sleep(nanoseconds: 30_000_000)
+                if receivedRefresh() { updated = true; break }
+            }
+            XCTAssertTrue(updated, target.lastPathComponent)
+            XCTAssertEqual(monitor.snapshot().watcherCount, 2)
+        }
+    }
+
+    func testLiveVaultMovedAndReplacedWithSymlinkRecomputesCanonicalPrefixesCWE59() async throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("tb-cwe59-live-\(UUID().uuidString)", isDirectory: true)
+        let fakeHome = tempRoot.appendingPathComponent("home", isDirectory: true)
+        let origChrome = fakeHome.appendingPathComponent("Library/Application Support/Google/Chrome", isDirectory: true)
+        let origDefault = origChrome.appendingPathComponent("Default", isDirectory: true)
+        try fm.createDirectory(at: origDefault, withIntermediateDirectories: true)
+        let loginData = origDefault.appendingPathComponent("Login Data")
+        try "SQLite format 3\0chrome-secret".write(to: loginData, atomically: true, encoding: .utf8)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        let normHome = PolicyEngine.normalizePath(fakeHome.path, homeDirectory: fakeHome.path)
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: normHome,
+            storageDirectory: tempRoot.appendingPathComponent("storage", isDirectory: true),
+            autoStartMonitoring: true
+        )
+        defer { coordinator.stopMonitoring() }
+
+        try await waitForTestCondition("profile watcher registration and initial scan") {
+            let snapshot = coordinator.monitorSnapshot()
+            return snapshot.watcherCount > 0 && snapshot.lastScan != nil
+        }
+
+        // Attack (CWE-59): move `Chrome` to an unmonitored directory AND replace the original path with a symlink
+        // while monitoring is already running (without restarting or modifying vault configuration!)
+        let relocatedChrome = tempRoot.appendingPathComponent("RelocatedProfileStore/ChromeMoved", isDirectory: true)
+        try fm.createDirectory(at: relocatedChrome.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.moveItem(at: origChrome, to: relocatedChrome)
+        try fm.createSymbolicLink(at: origChrome, withDestinationURL: relocatedChrome)
+
+        let relocatedLoginData = PolicyEngine.normalizePath(
+            relocatedChrome.appendingPathComponent("Default/Login Data").path,
+            homeDirectory: normHome
+        )
+
+        // Wait briefly for the VNode `.rename` handler to recompute canonical prefixes & refresh `PolicySnapshot`
+        let preFreeze = coordinator.makePreExecFreezeCallback()
+        var snapshotUpdated = false
+        for _ in 0..<25 {
+            if preFreeze(95_501, "/bin/cat", "cat", ["cat", relocatedLoginData], [relocatedLoginData]) {
+                snapshotUpdated = true
+                break
+            }
+            try await Task.sleep(nanoseconds: 60_000_000)
+        }
+        XCTAssertTrue(snapshotUpdated, "PolicySnapshot must refresh canonical prefixes after live move+symlink replacement (CWE-59)")
+
+        // Spawn a real live reader holding an open FD to the relocated canonical `Login Data` path (never referencing `~/Library/...`)
+        let cSource = tempRoot.appendingPathComponent("hold_fd.c")
+        let readerBin = tempRoot.appendingPathComponent("hold_fd_reader")
+        try """
+        #include <fcntl.h>
+        #include <unistd.h>
+        int main(int argc, char **argv) {
+            if (argc < 2) return 1;
+            int fd = open(argv[1], O_RDONLY);
+            if (fd < 0) return 2;
+            sleep(5);
+            close(fd);
+            return 0;
+        }
+        """.write(to: cSource, atomically: true, encoding: .utf8)
+        let clang = Process()
+        clang.executableURL = URL(fileURLWithPath: "/usr/bin/clang")
+        clang.arguments = [cSource.path, "-o", readerBin.path]
+        try clang.run()
+        clang.waitUntilExit()
+        XCTAssertEqual(clang.terminationStatus, 0)
+
+        let proc = Process()
+        proc.executableURL = readerBin
+        proc.arguments = [relocatedLoginData]
+        try proc.run()
+        let readerPID = proc.processIdentifier
+        defer {
+            _ = ProcessInterceptor.shared.terminateHeldProcess(pid: readerPID)
+            kill(readerPID, SIGKILL)
+            proc.waitUntilExit()
+        }
+
+        var detectedRelocated = false
+        for _ in 0..<30 {
+            if coordinator.accessLog.contains(where: { $0.actor.pid == readerPID && $0.vaultID == "browser.chrome" }) {
+                detectedRelocated = true
+                break
+            }
+            try await Task.sleep(nanoseconds: 80_000_000)
+        }
+        XCTAssertTrue(
+            detectedRelocated,
+            "Live access through newly relocated canonical path \(relocatedLoginData) must be caught without restarting monitoring (CWE-59)"
+        )
+    }
+
+    @MainActor
+    func testInheritedOpenVaultDescriptorAcrossExecIntoUnapprovedBinaryIsReEvaluatedAndHeldCWE863() async throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("tb-cwe863-execfd-\(UUID().uuidString)", isDirectory: true)
+        let fakeHome = tempRoot.appendingPathComponent("home", isDirectory: true)
+        let sshDir = fakeHome.appendingPathComponent(".ssh", isDirectory: true)
+        try fm.createDirectory(at: sshDir, withIntermediateDirectories: true)
+        let secretKey = sshDir.appendingPathComponent("id_ed25519")
+        try "-----BEGIN OPENSSH PRIVATE KEY-----\ninherited-fd-test\n".write(to: secretKey, atomically: true, encoding: .utf8)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        // 1. Compile `approved_opener` (opens secret WITHOUT O_CLOEXEC, waits for signal/pipe byte, then `execv`s `unapproved_dumper`
+        //    with ZERO protected paths in `argv`!) and `unapproved_dumper` (holds inherited FD open).
+        let openerCanonicalDir = tempRoot.resolvingSymlinksInPath()
+        let openerSrc = openerCanonicalDir.appendingPathComponent("opener.c")
+        let openerBin = openerCanonicalDir.appendingPathComponent("approved_opener")
+        let dumperSrc = openerCanonicalDir.appendingPathComponent("dumper.c")
+        let dumperBin = openerCanonicalDir.appendingPathComponent("unapproved_dumper")
+        let canonicalSecretPath = secretKey.resolvingSymlinksInPath().path
+
+        // Embed the secret path as a C string constant so NEITHER `approved_opener` NOR `unapproved_dumper`
+        // ever mentions a protected vault path in `argv` — isolating `VNode/libproc` open-FD tracking across `execv`.
+        let escapedSecretCString = canonicalSecretPath
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        try """
+        #include <fcntl.h>
+        #include <unistd.h>
+        int main(int argc, char **argv) {
+            if (argc < 2) return 1;
+            int fd = open("\(escapedSecretCString)", O_RDONLY);
+            if (fd < 0) return 2;
+            char trigger;
+            (void)read(0, &trigger, 1);
+            char *nextArgv[] = { argv[1], NULL };
+            execv(argv[1], nextArgv);
+            return 3;
+        }
+        """.write(to: openerSrc, atomically: true, encoding: .utf8)
+
+        try """
+        #include <unistd.h>
+        int main(int argc, char **argv) {
+            sleep(6);
+            return 0;
+        }
+        """.write(to: dumperSrc, atomically: true, encoding: .utf8)
+
+        for (src, dst) in [(openerSrc, openerBin), (dumperSrc, dumperBin)] {
+            let clang = Process()
+            clang.executableURL = URL(fileURLWithPath: "/usr/bin/clang")
+            clang.arguments = [src.path, "-o", dst.path]
+            try clang.run()
+            clang.waitUntilExit()
+            XCTAssertEqual(clang.terminationStatus, 0)
+        }
+
+        var realOpenerBuf = [CChar](repeating: 0, count: Int(PATH_MAX))
+        let openerProcPath = Darwin.realpath(openerBin.path, &realOpenerBuf) != nil
+            ? String(cString: realOpenerBuf)
+            : openerBin.path
+        let openerSig = CodeSignatureInspector.shared.inspect(executableOrBundlePath: openerProcPath)
+        let normHome = PolicyEngine.normalizePath(fakeHome.path, homeDirectory: fakeHome.path)
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: normHome,
+            storageDirectory: openerCanonicalDir.appendingPathComponent("storage", isDirectory: true),
+            autoStartMonitoring: false
+        )
+        defer { coordinator.stopMonitoring() }
+
+        // Pre-approve ONLY `approved_opener` (pinned to its exact `proc_pidpath` executablePath & cdHash) for `shell.ssh`
+        coordinator.trustRules = [
+            TrustRule(
+                executablePath: openerProcPath,
+                processName: "approved_opener",
+                vaultID: "shell.ssh",
+                action: .allow,
+                expiresAt: Date().addingTimeInterval(300),
+                executableCDHash: openerSig.cdHash
+            )
+        ]
+        coordinator.startMonitoring()
+        try await waitForTestCondition("initial descriptor scan") {
+            coordinator.monitorSnapshot().lastScan != nil
+        }
+
+        let stdinPipe = Pipe()
+        let proc = Process()
+        proc.executableURL = openerBin
+        proc.arguments = [dumperBin.path]
+        proc.environment = ["PATH": "/usr/bin:/bin"]
+        proc.standardInput = stdinPipe
+        try proc.run()
+        let childPID = proc.processIdentifier
+        defer {
+            _ = ProcessInterceptor.shared.terminateHeldProcess(pid: childPID)
+            kill(childPID, SIGKILL)
+            proc.waitUntilExit()
+        }
+
+        // Wait for `FileAccessMonitor` to observe `approved_opener`'s open FD and record `.allowed`
+        var sawAllowedOpener = false
+        for _ in 0..<25 {
+            if coordinator.accessLog.contains(where: {
+                $0.actor.pid == childPID && $0.actor.processName == "approved_opener" && $0.verdict == .allowed && $0.detectionLayer == "VNode/libproc"
+            }) {
+                sawAllowedOpener = true
+                break
+            }
+            try await Task.sleep(nanoseconds: 80_000_000)
+        }
+        let childEventsBefore = coordinator.accessLog
+            .filter { $0.actor.pid == childPID }
+            .map { "\($0.actor.processName):\($0.verdict.rawValue):\($0.detectionLayer):flags=\($0.actor.suspiciousFlags):\($0.reason)" }
+        XCTAssertTrue(
+            sawAllowedOpener,
+            "Expected VNode/libproc scan to observe and allow approved_opener before execv; got \(childEventsBefore)"
+        )
+
+        // Now trigger `execv` into `unapproved_dumper` (same PID, same birth time, retained open FD, no vault path in argv!)
+        stdinPipe.fileHandleForWriting.write(Data("go".utf8))
+
+        var caughtInheritedFD = false
+        for _ in 0..<30 {
+            if coordinator.accessLog.contains(where: {
+                $0.actor.pid == childPID && $0.actor.processName == "unapproved_dumper" && $0.verdict == .held
+            }) {
+                caughtInheritedFD = true
+                break
+            }
+            try await Task.sleep(nanoseconds: 80_000_000)
+        }
+        XCTAssertTrue(
+            caughtInheritedFD,
+            "Retained open vault FD across execv into unapproved_dumper must be re-evaluated and HELD (CWE-863)"
         )
     }
 }

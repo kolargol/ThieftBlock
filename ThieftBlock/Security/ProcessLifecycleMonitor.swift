@@ -395,7 +395,10 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         onExecOrPayload: @escaping ExecPayloadCallback
     ) {
         guard pid > 1, pid != getpid() else { return }
-        if ProcessInterceptor.shared.currentlyHeldPIDs().contains(pid) {
+        guard let fastBirthUs = ProcessInspector.birthTimestampMicroseconds(for: pid) else {
+            return
+        }
+        if ProcessInterceptor.shared.isHeldGeneration(pid: pid, expectedStartTimeMicroseconds: fastBirthUs) {
             return
         }
 
@@ -470,18 +473,29 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
             guard let freezeCheck = shouldPreemptivelyFreeze,
                   freezeCheck(pid, fastExecPath, fastProcName, fastArgs, paths) else { return false }
             return ProcessInterceptor.shared.holdProcess(
-                pid: pid, processName: fastProcName, executablePath: fastExecPath
+                pid: pid,
+                processName: fastProcName,
+                executablePath: fastExecPath,
+                expectedStartTimeMicroseconds: fastBirthUs
             ) == .held
         }
         var didPreFreeze = false
-        if shouldPreemptivelyFreeze != nil, Self.explicitOperandFileUtilities.contains(fastProcName),
+        if shouldPreemptivelyFreeze != nil,
+           (Self.explicitOperandFileUtilities.contains(fastProcName)
+            && !CommandPayloadAnalyzer.isTrustedMetadataListingTool(executablePath: fastExecPath, processName: fastProcName)),
            let target = CommandPayloadAnalyzer.directVaultOperand(
-               processName: fastProcName, arguments: fastArgs, cwd: cwd, watchedPrefixes: prefixes, homeDirectory: home
+               processName: fastProcName,
+               executablePath: fastExecPath,
+               arguments: fastArgs,
+               cwd: cwd,
+               watchedPrefixes: prefixes,
+               homeDirectory: home
            ) {
             didPreFreeze = tryFreeze([target])
         }
         let matches = CommandPayloadAnalyzer.extractTargetedVaultPaths(
             processName: fastProcName,
+            executablePath: fastExecPath,
             arguments: fastArgs,
             cwd: cwd,
             watchedPrefixes: prefixes,

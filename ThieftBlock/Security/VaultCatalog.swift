@@ -163,6 +163,225 @@ public enum VaultCatalog {
                 teamID: "4XF3XNRN6Y", storageLabel: "Vivaldi Safe Storage"
             ),
 
+            // MARK: - Mail Clients
+            ProtectedVault(
+                id: "mail.apple",
+                name: "Apple Mail",
+                vendor: "Apple Inc.",
+                category: .mailClient,
+                iconSymbol: "envelope.fill",
+                accentHex: "#0A84FF",
+                monitoredPaths: [
+                    "~/Library/Mail",
+                    "~/Library/Containers/com.apple.mail/Data/Library/Mail Downloads"
+                ],
+                appBundlePaths: [
+                    "/System/Applications/Mail.app"
+                ],
+                ownerMatcher: OwnerMatcher(
+                    allowedBundleIDPrefixes: [
+                        "com.apple.mail",
+                        "com.apple.Mail",
+                        "com.apple.email.maild",
+                        "com.apple.EmailDaemon",
+                        "com.apple.MailServiceAgent",
+                        "com.apple.MailCacheDelete",
+                        "com.apple.icloudmailagent",
+                        "com.apple.recentsd",
+                        "com.apple.suggestd",
+                        "com.apple.accountsd",
+                        "com.apple.cloudd",
+                        "com.apple.spotlight"
+                    ],
+                    allowedAppleProcessNames: [
+                        "Mail",
+                        "maild",
+                        "EmailDaemon",
+                        "MailServiceAgent",
+                        "com.apple.MailServiceAgent",
+                        "MailCacheDelete",
+                        "MailQuickLookExtension",
+                        "MailShareExtension",
+                        "MailStorageManagement",
+                        "MailNotificationContentExtension",
+                        "icloudmailagent",
+                        "recentsd",
+                        "suggestd",
+                        "accountsd",
+                        "cloudd",
+                        "CategoriesService",
+                        "spotlightknowledged",
+                        "corespotlightd"
+                    ],
+                    requireValidCodeSignatureForApps: true
+                ),
+                mode: .armedHold,
+                keychainServiceLabels: ["Mail", "com.apple.mail"]
+            ),
+            ProtectedVault(
+                id: "mail.protonmail",
+                name: "Proton Mail",
+                vendor: "Proton AG",
+                category: .mailClient,
+                iconSymbol: "envelope.badge.shield.half.filled",
+                accentHex: "#6D4AFF",
+                monitoredPaths: [
+                    "~/Library/Application Support/Proton Mail",
+                    "~/Library/Application Support/protonmail"
+                ],
+                appBundlePaths: [
+                    "/Applications/Proton Mail.app",
+                    "~/Applications/Proton Mail.app",
+                    "/Applications/Proton Mail Bridge.app",
+                    "~/Applications/Proton Mail Bridge.app"
+                ],
+                ownerMatcher: OwnerMatcher(
+                    allowedBundleIDPrefixes: [
+                        "ch.protonmail.desktop",
+                        "com.protonmail.bridge",
+                        "ch.protonmail.mail"
+                    ],
+                    allowedTeamIDs: ["2SB5Z68H26", "6UN54H93QT"],
+                    requireValidCodeSignatureForApps: true
+                ),
+                mode: .armedHold,
+                keychainServiceLabels: ["Proton Mail Safe Storage", "Proton Mail", "Proton Mail Bridge"]
+            ),
+            ProtectedVault(
+                id: "mail.thunderbird",
+                name: "Thunderbird",
+                vendor: "Mozilla Corporation",
+                category: .mailClient,
+                iconSymbol: "paperplane.circle.fill",
+                accentHex: "#1E88E5",
+                monitoredPaths: [
+                    "~/Library/Thunderbird/Profiles",
+                    "~/Library/Thunderbird/profiles.ini"
+                ],
+                appBundlePaths: [
+                    "/Applications/Thunderbird.app",
+                    "~/Applications/Thunderbird.app"
+                ],
+                ownerMatcher: OwnerMatcher(
+                    allowedBundleIDPrefixes: [
+                        "org.mozilla.thunderbird",
+                        "org.mozilla.plugincontainer",
+                        "org.mozilla.crashreporter",
+                        "org.mozilla.updater"
+                    ],
+                    allowedTeamIDs: ["43AQ936H96"],
+                    requireValidCodeSignatureForApps: true
+                ),
+                mode: .armedHold,
+                keychainServiceLabels: ["Thunderbird"]
+            ),
+            ProtectedVault(
+                id: "mail.outlook",
+                name: "Microsoft Outlook",
+                vendor: "Microsoft Corporation",
+                category: .mailClient,
+                iconSymbol: "tray.full.fill",
+                accentHex: "#0078D4",
+                monitoredPaths: [
+                    "~/Library/Group Containers/UBF8T346G9.Office/Outlook",
+                    "~/Library/Containers/com.microsoft.Outlook/Data/Library/Application Support/Microsoft"
+                ],
+                appBundlePaths: [
+                    "/Applications/Microsoft Outlook.app",
+                    "~/Applications/Microsoft Outlook.app"
+                ],
+                ownerMatcher: OwnerMatcher(
+                    allowedBundleIDPrefixes: [
+                        "com.microsoft.Outlook",
+                        "com.microsoft.outlook",
+                        "com.microsoft.Office365ServiceV2",
+                        "com.microsoft.autoupdate"
+                    ],
+                    allowedTeamIDs: ["UBF8T346G9"],
+                    requireValidCodeSignatureForApps: true
+                ),
+                mode: .armedHold,
+                keychainServiceLabels: ["Microsoft Outlook", "Exchange"]
+            ),
+            ProtectedVault(
+                id: "mail.spark",
+                name: "Spark Mail",
+                vendor: "Readdle Technologies",
+                category: .mailClient,
+                iconSymbol: "envelope.open.fill",
+                accentHex: "#0066FF",
+                monitoredPaths: [
+                    "~/Library/Application Support/Spark Desktop",
+                    "~/Library/Group Containers/3L68KQB4HG.group.com.readdle.smartemail",
+                    "~/Library/Containers/com.readdle.smartemail-Mac/Data/Library/Application Support/Spark"
+                ],
+                appBundlePaths: [
+                    "/Applications/Spark Desktop.app",
+                    "~/Applications/Spark Desktop.app",
+                    "/Applications/Spark.app",
+                    "~/Applications/Spark.app"
+                ],
+                ownerMatcher: OwnerMatcher(
+                    allowedBundleIDPrefixes: [
+                        "com.readdle.SparkDesktop",
+                        "com.readdle.smartemail"
+                    ],
+                    allowedTeamIDs: ["3L68KQB4HG"],
+                    requireValidCodeSignatureForApps: true
+                ),
+                mode: .armedHold,
+                keychainServiceLabels: ["Spark Desktop Safe Storage", "Spark Desktop", "Spark"]
+            ),
+            ProtectedVault(
+                id: "mail.superhuman",
+                name: "Superhuman",
+                vendor: "Superhuman Labs",
+                category: .mailClient,
+                iconSymbol: "envelope.fill",
+                accentHex: "#7C5CFF",
+                monitoredPaths: [
+                    "~/Library/Application Support/Superhuman"
+                ],
+                appBundlePaths: [
+                    "/Applications/Superhuman.app",
+                    "~/Applications/Superhuman.app"
+                ],
+                ownerMatcher: OwnerMatcher(
+                    allowedBundleIDPrefixes: [
+                        "com.superhuman.electron",
+                        "com.superhuman.mail"
+                    ],
+                    allowedTeamIDs: ["6XHFYUTQGX"],
+                    requireValidCodeSignatureForApps: true
+                ),
+                mode: .armedHold,
+                keychainServiceLabels: ["Superhuman Safe Storage", "Superhuman"]
+            ),
+            ProtectedVault(
+                id: "mail.mailmate",
+                name: "MailMate",
+                vendor: "Freron Software",
+                category: .mailClient,
+                iconSymbol: "envelope.fill",
+                accentHex: "#FF9500",
+                monitoredPaths: [
+                    "~/Library/Application Support/MailMate"
+                ],
+                appBundlePaths: [
+                    "/Applications/MailMate.app",
+                    "~/Applications/MailMate.app"
+                ],
+                ownerMatcher: OwnerMatcher(
+                    allowedBundleIDPrefixes: [
+                        "com.freron.MailMate"
+                    ],
+                    allowedTeamIDs: ["VP8UL4YCJC"],
+                    requireValidCodeSignatureForApps: true
+                ),
+                mode: .armedHold,
+                keychainServiceLabels: ["MailMate"]
+            ),
+
             // MARK: - Password Managers & macOS Keychain
             ProtectedVault(
                 id: "pm.1password",

@@ -143,6 +143,23 @@ enum IncidentRecoveryAdvisor {
             )
         }
 
+        let mailVaults = exposedVaults.filter { $0.vaultCategory == .mailClient }
+        if !mailVaults.isEmpty {
+            let enMail = mailVaults.map { $0.localizedName(lang: .english) }.joined(separator: ", ")
+            let plMail = mailVaults.map { $0.localizedName(lang: .polish) }.joined(separator: ", ")
+            steps.append(
+                IncidentInvestigation.RecoveryStep(
+                    kind: .reviewMailAccounts,
+                    symbolName: "envelope.badge.shield.half.filled",
+                    englishTitle: "Review mail sessions, forwarding rules, and recent reset/2FA emails",
+                    polishTitle: "Sprawdź sesje poczty, reguły przekazywania oraz ostatnie wiadomości 2FA",
+                    englishDetail: "Check active sessions, auto-forwarding/filter rules, and recent password-reset or verification messages in \(enMail); revoke IMAP/OAuth tokens if exposure is likely.",
+                    polishDetail: "Sprawdź aktywne sesje, reguły przekazywania/filtrów oraz ostatnie wiadomości weryfikacyjne i resetowania haseł w: \(plMail); unieważnij tokeny IMAP/OAuth w razie podejrzenia wycieku.",
+                    destinationTab: nil
+                )
+            )
+        }
+
         let messagingIDs: Set<String> = ["pm.telegram", "pm.discord", "system.messages"]
         let messagingVaults = exposedVaults.filter { messagingIDs.contains($0.vaultID) }
         if !messagingVaults.isEmpty {
@@ -163,6 +180,7 @@ enum IncidentRecoveryAdvisor {
 
         let otherVaults = exposedVaults.filter {
             $0.vaultCategory != .browser
+                && $0.vaultCategory != .mailClient
                 && $0.vaultCategory != .agentWorkspace
                 && !cloudTokenIDs.contains($0.vaultID)
                 && $0.vaultID != "shell.ssh"

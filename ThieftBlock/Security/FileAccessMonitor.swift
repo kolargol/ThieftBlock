@@ -50,6 +50,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
         var startSec: UInt64
         var startUsec: UInt64
         var unixSyscalls: Int32
+        var imageToken: String
         var openVaultKeys: Set<String>
         var writableDestinations: Set<String>
         var cliChecked: Bool
@@ -60,10 +61,15 @@ public final class FileAccessMonitor: @unchecked Sendable {
         "QuotaManager", "History", "Favicons", "Shortcuts"
     ]
 
+    private static let maxVNodeWatchers = 96
+
     private var vnodeSources: [String: DispatchSourceFileSystemObject] = [:]
     private var unavailablePaths: Set<String> = []
     private var workspaceRoots: Set<String> = []
+    private var canonicalTargets: [String: String] = [:]
+    private var activeVaults: [ProtectedVault] = []
     private var notYetInstalledPaths: Set<String> = []
+    private var onWatchedTopologyChanged: (@Sendable () -> Void)?
     private var scanTimer: DispatchSourceTimer?
     private var watchedPrefixes: [String] = []
     private var watchedCPrefixes: [[UInt8]] = []
@@ -76,11 +82,11 @@ public final class FileAccessMonitor: @unchecked Sendable {
     private var vnodeScanScheduled = false
     private var lastScanUptimeNS: UInt64 = 0
 
-    /// Tracks active `(pid|canonicalPath)` file descriptors currently open so an unclosed FD
-    /// (including FDs held open by long-running browsers or SIGSTOP-frozen processes) triggers ONLY on rising edge.
+    /// Tracks active `(pid|imageToken|canonicalPath)` file descriptors currently open so an unclosed FD
+    /// triggers on rising edge while still re-evaluating immediately if `pid` retains an open FD across `execve()` (CWE-863).
     private var activeOpenProcessFiles: Set<String> = []
     static let transferOnlyLayer = "Destination FD/libproc"
-    private var seenCLIEvents: Set<Int32> = []
+    private var seenCLIEvents: Set<String> = []
     private var isRunning = false
     private let healthLock = NSLock()
     private var health = MonitorSnapshot()
@@ -125,6 +131,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
         transferDestinationCPrefixes: [[UInt8]] = [],
         shouldPreemptivelyFreeze: ProcessLifecycleMonitor.PreExecFreezeCheck? = nil,
         allowUnidentifiedProtectedOpen: (@Sendable (String) -> Bool)? = nil,
+        onWatchedTopologyChanged: (@Sendable () -> Void)? = nil,
         onDetection: @escaping DetectionCallback
     ) {
         // Pre-warm Security.framework signature cache for common CLI binaries off the main thread
@@ -136,6 +143,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
             guard let self else { return }
             self.stopLocked()
             self.isRunning = true
+            self.onWatchedTopologyChanged = onWatchedTopologyChanged
             self.transferDestCPrefixes = transferDestinationCPrefixes
             self.healthLock.withLock { self.health.enabled = true }
             self.hasFullDiskAccess = Self.probeFullDiskAccess(homeDirectory: homeDirectory)
@@ -173,7 +181,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
                                 []
                             )
                         } else {
-                            self?.markCLIEvaluated(actor.pid)
+                            self?.markCLIEvaluated(pid: actor.pid, executablePath: actor.executablePath)
                             return onDetection(actor, actor.executablePath, "executes", "CLI Guard", false, nil, false, [])
                         }
                     },
@@ -189,9 +197,13 @@ public final class FileAccessMonitor: @unchecked Sendable {
             timer.schedule(deadline: .now() + .milliseconds(200), repeating: .milliseconds(900), leeway: .milliseconds(180))
             timer.setEventHandler { [weak self] in
                 guard let self, self.isRunning else { return }
-                if !self.unavailablePaths.isEmpty && self.vnodeSources.count < 64 {
-                    for path in self.unavailablePaths.prefix(64 - self.vnodeSources.count) {
+                if !self.unavailablePaths.isEmpty && self.vnodeSources.count < Self.maxVNodeWatchers {
+                    let beforeUnavailable = self.unavailablePaths
+                    for path in beforeUnavailable.prefix(Self.maxVNodeWatchers - self.vnodeSources.count) {
                         self.attachVNodeWatcherLocked(path: path, onDetection: onDetection)
+                    }
+                    if self.unavailablePaths != beforeUnavailable {
+                        self.refreshCanonicalVaultTargetsLocked(onDetection: onDetection)
                     }
                     self.publishWatcherCounts()
                 }
@@ -225,10 +237,11 @@ public final class FileAccessMonitor: @unchecked Sendable {
         lifecycleMonitor.recordHandledPathAccess(path)
     }
 
-    private func markCLIEvaluated(_ pid: Int32) {
+    private func markCLIEvaluated(pid: Int32, executablePath: String) {
         guard pid > 1 else { return }
+        let key = "\(pid)|\(executablePath)"
         monitorQueue.async { [weak self] in
-            self?.seenCLIEvents.insert(pid)
+            self?.seenCLIEvents.insert(key)
         }
     }
 
@@ -254,6 +267,9 @@ public final class FileAccessMonitor: @unchecked Sendable {
         unavailablePaths.removeAll()
         notYetInstalledPaths.removeAll()
         workspaceRoots.removeAll()
+        canonicalTargets.removeAll()
+        activeVaults.removeAll()
+        onWatchedTopologyChanged = nil
 
         esBridge.stop()
         lifecycleMonitor.stop()
@@ -282,17 +298,29 @@ public final class FileAccessMonitor: @unchecked Sendable {
         unavailablePaths.removeAll()
         notYetInstalledPaths.removeAll()
         workspaceRoots.removeAll()
+        canonicalTargets.removeAll()
+        activeVaults = vaults
 
         activeHomeDirectory = homeDirectory
         sshVaultEnabled = vaults.contains { $0.id == "shell.ssh" && $0.mode != .disabled }
 
+        reconcileWatchSetLocked(force: true, onDetection: onDetection)
+        publishWatcherCounts()
+    }
+
+    /// Compare the mapping, not just the set of paths. Two vaults can share or exchange targets.
+    @discardableResult
+    private func reconcileWatchSetLocked(force: Bool, onDetection: @escaping DetectionCallback) -> Bool {
+        let homeDirectory = activeHomeDirectory
+        var targets: [String: String] = [:]
         var prefixes: [String] = []
+        var watcherPaths: [String] = []
         let fm = FileManager.default
         let realUserHome = PolicyEngine.normalizePath(fm.homeDirectoryForCurrentUser.path, homeDirectory: "/")
         let normalizedActiveHome = PolicyEngine.normalizePath(homeDirectory, homeDirectory: "/")
         let isHermeticSandboxHome = (normalizedActiveHome != realUserHome)
 
-        for vault in vaults where vault.mode != .disabled {
+        for vault in activeVaults where vault.mode != .disabled {
             for resolved in vault.resolvedPaths(homeDirectory: homeDirectory) {
                 let norm = PolicyEngine.normalizePath(resolved, homeDirectory: homeDirectory)
                 // When monitoring an isolated sandbox homeDirectory (e.g. XCTest tempHome), never attach O_EVTONLY watchers
@@ -303,26 +331,41 @@ public final class FileAccessMonitor: @unchecked Sendable {
                     && !PolicyEngine.pathMatchesVaultPrefix(norm, vaultPrefix: normalizedActiveHome) {
                     continue
                 }
-                if vault.isAgentWorkspace { workspaceRoots.insert(norm) }
-                let watchTargets = PolicyEngine.watchTargets(for: vault, normalizedPath: norm, homeDirectory: homeDirectory)
-                for target in watchTargets {
+                let paths = PolicyEngine.watchTargets(for: vault, normalizedPath: norm, homeDirectory: homeDirectory)
+                if vault.isAgentWorkspace {
+                    workspaceRoots.insert(norm)
+                } else if let canonical = paths.last, canonical != norm {
+                    targets[norm] = canonical
+                }
+                for target in paths {
                     if !prefixes.contains(target) {
                         prefixes.append(target)
-                    }
-                    if fm.fileExists(atPath: target) {
-                        attachVNodeWatcherLocked(path: target, onDetection: onDetection)
-                    } else {
-                        notYetInstalledPaths.insert(target)
+                        watcherPaths.append(target)
                     }
                     if !vault.isAgentWorkspace && (resolved.hasSuffix("/.gnupg") || target.hasSuffix("/.gnupg")) {
-                        let keys = (target as NSString).appendingPathComponent("private-keys-v1.d")
-                        if fm.fileExists(atPath: keys) {
-                            attachVNodeWatcherLocked(path: keys, onDetection: onDetection)
-                        } else {
-                            notYetInstalledPaths.insert(keys)
-                        }
+                        watcherPaths.append((target as NSString).appendingPathComponent("private-keys-v1.d"))
                     }
                 }
+            }
+        }
+
+        guard force || targets != canonicalTargets else { return false }
+        canonicalTargets = targets
+        // Retire only paths no longer needed by any vault, before allocating new descriptors.
+        let desired = Set(watcherPaths)
+        for path in Set(vnodeSources.keys).subtracting(desired) {
+            vnodeSources.removeValue(forKey: path)?.cancel()
+        }
+        unavailablePaths.formIntersection(desired)
+        notYetInstalledPaths.formIntersection(desired)
+        for path in watcherPaths {
+            if fm.fileExists(atPath: path) {
+                notYetInstalledPaths.remove(path)
+                attachVNodeWatcherLocked(path: path, onDetection: onDetection)
+            } else if !unavailablePaths.contains(path) {
+                // A symlink vnode can survive deletion of its destination. Keep polling
+                // until that destination exists again, even if the link itself is watched.
+                notYetInstalledPaths.insert(path)
             }
         }
 
@@ -336,36 +379,32 @@ public final class FileAccessMonitor: @unchecked Sendable {
         }
 
         watchedPrefixes = prefixes
-        publishWatcherCounts()
         watchedCPrefixes = ProcessInspector.buildWatchedCPrefixes(from: prefixes)
         // Force a fresh FD & policy pass across all user PIDs whenever watched vaults or modes change
         pidStateCache.removeAll()
         activeOpenProcessFiles.removeAll()
+        return true
     }
 
     private func attachNewVaultPathsLocked(onDetection: @escaping DetectionCallback) {
-        var addedCanonical = false
-        for path in notYetInstalledPaths where FileManager.default.fileExists(atPath: path) {
+        var topologyChanged = false
+        var existsBuf = stat()
+        for path in notYetInstalledPaths {
+            guard (vnodeSources[path] == nil && lstat(path, &existsBuf) == 0)
+                    || FileManager.default.fileExists(atPath: path) else { continue }
             notYetInstalledPaths.remove(path)
             attachVNodeWatcherLocked(path: path, onDetection: onDetection)
-            guard !workspaceRoots.contains(path) else { continue }
-            if let canon = PolicyEngine.canonicalVaultTargetPath(
-                forNormalizedPath: path,
-                homeDirectory: activeHomeDirectory
-            ) {
-                if !watchedPrefixes.contains(canon) {
-                    watchedPrefixes.append(canon)
-                    addedCanonical = true
-                }
-                if FileManager.default.fileExists(atPath: canon) {
-                    attachVNodeWatcherLocked(path: canon, onDetection: onDetection)
-                }
-            }
+            topologyChanged = true
         }
-        if addedCanonical {
-            watchedCPrefixes = ProcessInspector.buildWatchedCPrefixes(from: watchedPrefixes)
-            lifecycleMonitor.addWatchedSocketPaths(watchedPrefixes)
+        if topologyChanged {
+            refreshCanonicalVaultTargetsLocked(force: true, onDetection: onDetection)
         }
+    }
+
+    private func refreshCanonicalVaultTargetsLocked(force: Bool = false, onDetection: @escaping DetectionCallback) {
+        guard reconcileWatchSetLocked(force: force, onDetection: onDetection) else { return }
+        lifecycleMonitor.updateVaults(activeVaults, homeDirectory: activeHomeDirectory)
+        onWatchedTopologyChanged?()
     }
 
     private func publishWatcherCounts() {
@@ -378,15 +417,17 @@ public final class FileAccessMonitor: @unchecked Sendable {
     private func attachVNodeWatcherLocked(path: String, onDetection: @escaping DetectionCallback) {
         guard vnodeSources[path] == nil else { return }
         // Guard against opening too many FDs
-        guard vnodeSources.count < 64 else {
+        guard vnodeSources.count < Self.maxVNodeWatchers else {
             unavailablePaths.insert(path)
             return
         }
         // Also cover reattachment after a rename/delete. Undo policy normalization of macOS aliases
         // before asking the kernel to reject symlinks in every component of a registered workspace.
+        // For non-workspace vaults, `O_SYMLINK` watches a symlink leaf itself while canonical target dirs get their own watcher.
         let workspace = workspaceRoots.contains(path)
         let usePrivate = workspace && (path.hasPrefix("/var/") || path.hasPrefix("/tmp/"))
-        let fd = open(usePrivate ? "/private" + path : path, workspace ? O_EVTONLY | O_NOFOLLOW_ANY : O_EVTONLY)
+        let openFlags = workspace ? (O_EVTONLY | O_NOFOLLOW_ANY) : (O_EVTONLY | O_SYMLINK)
+        let fd = open(usePrivate ? "/private" + path : path, openFlags)
         guard fd >= 0 else {
             unavailablePaths.insert(path)
             return
@@ -399,7 +440,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
             if !current.data.isDisjoint(with: [.rename, .delete, .revoke]) {
                 current.cancel()
                 self.vnodeSources.removeValue(forKey: path)
-                self.attachVNodeWatcherLocked(path: path, onDetection: onDetection)
+                self.reconcileRenamedOrDeletedVaultPathLocked(path: path, onDetection: onDetection)
                 self.publishWatcherCounts()
             }
             // Coalesce rapid bursts of SQLite/LevelDB writes so active browsers don't trigger 30 scans/sec
@@ -411,6 +452,26 @@ public final class FileAccessMonitor: @unchecked Sendable {
         unavailablePaths.remove(path)
         vnodeSources[path] = source
         source.resume()
+    }
+
+    /// Handles runtime vault move/delete + symlink-replacement races (`mv profile /tmp/p && ln -s /tmp/p profile` — CWE-59):
+    /// reattaches watchers, recomputes canonical symlink prefixes immediately (and retries briefly if `ln -s` lands right after `mv`),
+    /// and synchronizes `watchedCPrefixes`, `ProcessLifecycleMonitor`, and `PolicySnapshot`.
+    private func reconcileRenamedOrDeletedVaultPathLocked(path: String, onDetection: @escaping DetectionCallback) {
+        self.attachVNodeWatcherLocked(path: path, onDetection: onDetection)
+        refreshCanonicalVaultTargetsLocked(onDetection: onDetection)
+        if self.unavailablePaths.contains(path) {
+            // Cover two-step `mv dir moved && ln -s moved dir` where `.rename` fires microseconds before `symlink()`
+            self.monitorQueue.asyncAfter(deadline: .now() + .milliseconds(60)) { [weak self] in
+                guard let self, self.isRunning, self.unavailablePaths.contains(path) else { return }
+                self.attachVNodeWatcherLocked(path: path, onDetection: onDetection)
+                if !self.unavailablePaths.contains(path) {
+                    self.refreshCanonicalVaultTargetsLocked(onDetection: onDetection)
+                }
+                self.publishWatcherCounts()
+                self.scheduleCoalescedVNodeScanLocked(onDetection: onDetection)
+            }
+        }
     }
 
     private func scheduleCoalescedVNodeScanLocked(onDetection: @escaping DetectionCallback) {
@@ -467,7 +528,11 @@ public final class FileAccessMonitor: @unchecked Sendable {
             }
         }
         if !seenCLIEvents.isEmpty {
-            seenCLIEvents.formIntersection(allPIDSet)
+            seenCLIEvents = seenCLIEvents.filter { entry in
+                guard let bar = entry.firstIndex(of: "|"),
+                      let entryPID = Int32(entry[..<bar]) else { return false }
+                return allPIDSet.contains(entryPID)
+            }
         }
 
         var descriptorBuffer = ProcessInspector.DescriptorBuffer()
@@ -485,7 +550,6 @@ public final class FileAccessMonitor: @unchecked Sendable {
             // If this PID is already frozen via SIGSTOP awaiting user input, keep its open entries latched
             // with zero syscalls and never re-emit duplicate notifications while suspended.
             if !kernelBlocking && currentlyHeldPIDs.contains(pid) {
-                seenCLIEvents.insert(pid)
                 if let cached = pidStateCache[pid] {
                     if !cached.openVaultKeys.isEmpty {
                         currentScanOpenFiles.formUnion(cached.openVaultKeys)
@@ -526,6 +590,16 @@ public final class FileAccessMonitor: @unchecked Sendable {
             var pidOpenVaultKeys: Set<String> = []
             var writableDestinations: Set<String> = []
             var inspectedActor: ProcessInfoRecord?
+            var currentImageToken = previous?.imageToken ?? ""
+            var didResolveImageToken = false
+
+            func ensureLiveImageToken() -> String {
+                if !didResolveImageToken {
+                    currentImageToken = Self.liveExecutableImageToken(for: pid)
+                    didResolveImageToken = true
+                }
+                return currentImageToken
+            }
 
             // A. Fast C-filtered single-pass open-FD vnode scan (collects protected vault FDs and writable transfer destination FDs)
             if !kernelBlocking {
@@ -536,32 +610,34 @@ public final class FileAccessMonitor: @unchecked Sendable {
                     vaultCPrefixes: cPrefixes,
                     transferDestCPrefixes: destCPrefixes
                 )
+                let activeImageToken = !candidates.vaultPaths.isEmpty ? ensureLiveImageToken() : ""
+                let sameExecutableImage = sameProcessInstance
+                    && (previous == nil || previous!.imageToken.isEmpty || previous!.imageToken == activeImageToken)
+
                 // Track each destination once per process, not once per source/destination pair.
                 if !candidates.readableVaultPaths.isEmpty {
                     writableDestinations = Set(candidates.writableTransferPaths)
                 }
                 let allDestinations = Array(writableDestinations)
-                let newDestinations = sameProcessInstance && !writableDestinations.isEmpty
+                let newDestinations = sameExecutableImage && !writableDestinations.isEmpty
                     ? allDestinations.filter { previous?.writableDestinations.contains($0) != true }
                     : allDestinations
                 let readableSources = writableDestinations.isEmpty ? [] : Set(candidates.readableVaultPaths.map {
-                    Self.canonicalizeSQLiteSidecar(PolicyEngine.normalizePath($0, homeDirectory: ""))
+                    resolveWatchedVaultPath($0)
                 })
 
                 for rawPath in candidates.vaultPaths {
-                    let normPath = Self.canonicalizeSQLiteSidecar(
-                        PolicyEngine.normalizePath(rawPath, homeDirectory: "")
-                    )
+                    let normPath = resolveWatchedVaultPath(rawPath)
                     guard matchesWatchedPrefix(normPath) else { continue }
 
-                    let openKey = "\(pid)|\(normPath)"
+                    let openKey = "\(pid)|\(activeImageToken)|\(normPath)"
                     pidOpenVaultKeys.insert(openKey)
                     let isAlreadyOpenInThisScan = !currentScanOpenFiles.insert(openKey).inserted
                     if isAlreadyOpenInThisScan {
                         continue
                     }
 
-                    let wasAlreadyOpenBefore = sameProcessInstance && activeOpenProcessFiles.contains(openKey)
+                    let wasAlreadyOpenBefore = sameExecutableImage && activeOpenProcessFiles.contains(openKey)
                     let effectiveWritableDests = readableSources.contains(normPath)
                         ? (wasAlreadyOpenBefore ? newDestinations : allDestinations) : []
                     if wasAlreadyOpenBefore && effectiveWritableDests.isEmpty { continue }
@@ -589,21 +665,23 @@ public final class FileAccessMonitor: @unchecked Sendable {
             // B. Zero-overhead command-line infostealer check (`security`, `osascript`, `gpg`, `op`, `lldb`, `gcore`, `mdfind`)
             //    Uses `stamp.isSuspiciousCLIComm` from `pbi_comm` so non-matching processes incur 0 `proc_pidpath` syscalls!
             if stamp.isSuspiciousCLIComm,
-               !seenCLIEvents.contains(pid),
                !currentlyHeldPIDs.contains(pid),
                let execPath = ProcessInspector.executablePath(for: pid) {
-                let last = ProcessInspector.fastLastPathComponent(execPath)
-                let cliGuardBinaries: Set<String> = [
-                    "security", "osascript", "gpg", "gpg2", "op", "lldb", "gcore", "mdfind",
-                    "ssh", "ssh-add", "scp", "sftp"
-                ]
-                if cliGuardBinaries.contains(last) {
-                    seenCLIEvents.insert(pid)
-                    if inspectedActor == nil {
-                        inspectedActor = processInspector.inspectProcess(pid: pid)
-                    }
-                    if let actor = inspectedActor {
-                        _ = onDetection(actor, execPath, "executes", "CLI Guard", false, nil, false, [])
+                let cliKey = "\(pid)|\(execPath)"
+                if !seenCLIEvents.contains(cliKey) {
+                    let last = ProcessInspector.fastLastPathComponent(execPath)
+                    let cliGuardBinaries: Set<String> = [
+                        "security", "osascript", "gpg", "gpg2", "op", "lldb", "gcore", "mdfind",
+                        "ssh", "ssh-add", "scp", "sftp"
+                    ]
+                    if cliGuardBinaries.contains(last) {
+                        seenCLIEvents.insert(cliKey)
+                        if inspectedActor == nil {
+                            inspectedActor = processInspector.inspectProcess(pid: pid)
+                        }
+                        if let actor = inspectedActor {
+                            _ = onDetection(actor, execPath, "executes", "CLI Guard", false, nil, false, [])
+                        }
                     }
                 }
             }
@@ -612,6 +690,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
                 startSec: stamp.startSec,
                 startUsec: stamp.startUsec,
                 unixSyscalls: stamp.unixSyscalls,
+                imageToken: didResolveImageToken ? currentImageToken : (pidOpenVaultKeys.isEmpty ? "" : (previous?.imageToken ?? "")),
                 openVaultKeys: pidOpenVaultKeys,
                 writableDestinations: writableDestinations,
                 cliChecked: true
@@ -628,19 +707,18 @@ public final class FileAccessMonitor: @unchecked Sendable {
         }
     }
 
-    /// Collapses SQLite `-wal`, `-shm`, `-journal`, and `-lock` companion descriptors onto the primary database path
-    /// so a single SQLite connection produces one clean log entry instead of four redundant sidecar entries.
+    /// Collapses SQLite `-journal`, `-wal`, `-shm`, and `-lock` companion descriptors onto the primary database path
+    /// ONLY when the base filename is a recognized database, so standalone secret files whose names end in `-journal`
+    /// (e.g. `api-token-journal`) are never rewritten away from their protected vault target (CWE-863).
     public static func canonicalizeSQLiteSidecar(_ path: String, forDisplay: Bool = false) -> String {
-        if path.hasSuffix("-journal") {
-            return String(path.dropLast("-journal".count))
-        }
-        let suffixes = ["-wal", "-shm", "-lock"]
+        let suffixes = ["-journal", "-wal", "-shm", "-lock"]
         for suffix in suffixes where path.hasSuffix(suffix) {
             let base = String(path.dropLast(suffix.count))
             let baseName = ProcessInspector.fastLastPathComponent(base)
             if base.hasSuffix(".db")
                 || base.hasSuffix(".sqlite")
                 || base.hasSuffix(".sqlite3")
+                || base.hasSuffix(".dat")
                 || (forDisplay && base.hasSuffix(".storedata"))
                 || base.contains(".keychain")
                 || Self.extensionlessChromiumDBs.contains(baseName) {
@@ -648,6 +726,21 @@ public final class FileAccessMonitor: @unchecked Sendable {
             }
         }
         return path
+    }
+
+    /// Normalizes a candidate open-FD path while preserving any path that directly matches an explicit single-file vault
+    /// (such as a custom vault protecting `secret-journal` or `backup.sqlite-wal`), preventing sidecar stripping from
+    /// dropping monitored descriptors outside directory vaults (CWE-863).
+    private func resolveWatchedVaultPath(_ rawPath: String) -> String {
+        let rawNorm = PolicyEngine.normalizePath(rawPath, homeDirectory: "")
+        if watchedPrefixes.contains(rawNorm) {
+            return rawNorm
+        }
+        let canonical = Self.canonicalizeSQLiteSidecar(rawNorm)
+        if canonical != rawNorm && !matchesWatchedPrefix(canonical) && matchesWatchedPrefix(rawNorm) {
+            return rawNorm
+        }
+        return canonical
     }
 
     /// Normalizes high-churn rotating filenames (LevelDB `.ldb`/`.log` compaction segments and Keychain `.flXXXXXXXX` lockfiles)
@@ -666,6 +759,23 @@ public final class FileAccessMonitor: @unchecked Sendable {
             return "\(dir)/.fl*"
         }
         return normPath
+    }
+
+    /// Lightweight live executable-image token (`<execPath>#<kernelCDHash>` or `<execPath>#<dev:ino:mtime>`)
+    /// queried only for processes holding open vault FDs so retaining an open descriptor across `execve()` into a new
+    /// or modified executable immediately invalidates FD deduplication and triggers full policy re-evaluation (CWE-863).
+    private static func liveExecutableImageToken(for pid: Int32) -> String {
+        let execPath = ProcessInspector.executablePath(for: pid) ?? ""
+        if let kernelID = CodeSignatureInspector.queryLiveKernelCodeIdentity(pid: pid) {
+            return "\(execPath)#\(kernelID.cdHashHex)"
+        }
+        var reg = proc_regionwithpathinfo()
+        let regionSize = Int32(MemoryLayout<proc_regionwithpathinfo>.size)
+        if proc_pidinfo(pid, PROC_PIDREGIONPATHINFO, 0, &reg, regionSize) == regionSize {
+            let vstat = reg.prp_vip.vip_vi.vi_stat
+            return "\(execPath)#\(vstat.vst_dev):\(vstat.vst_ino):\(vstat.vst_mtime):\(vstat.vst_mtimensec)"
+        }
+        return execPath
     }
 
     private func matchesWatchedPrefix(_ path: String) -> Bool {

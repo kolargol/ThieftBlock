@@ -104,12 +104,13 @@ public struct VaultsView: View {
     private var vaultSummarySubtitle: String {
         let lang = l10n.activeLanguage
         let browsers = coordinator.vaults.filter { $0.category == .browser && $0.mode != .disabled }.count
+        let mails = coordinator.vaults.filter { $0.category == .mailClient && $0.mode != .disabled }.count
         let pms = coordinator.vaults.filter { $0.category == .passwordManager && $0.mode != .disabled }.count
         let shells = coordinator.vaults.filter { $0.category == .shellCredential && $0.mode != .disabled }.count
         if lang == .polish {
-            return "Przeglądarki: \(browsers) · Menedżery haseł i Pęk kluczy: \(pms) · Magazyny powłoki: \(shells)"
+            return "Przeglądarki: \(browsers) · Poczta: \(mails) · Sejfy i Pęk: \(pms) · Powłoka: \(shells)"
         }
-        return "Browsers: \(browsers) · Password vaults & Keychain: \(pms) · Shell credential stores: \(shells)"
+        return "Browsers: \(browsers) · Mail: \(mails) · Vaults & Keychain: \(pms) · Shell: \(shells)"
     }
 
     private func groupHeader(title: String, symbol: String, count: Int) -> some View {

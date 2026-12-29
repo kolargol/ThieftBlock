@@ -2356,4 +2356,215 @@ final class PolicyEngineTests: XCTestCase {
             )
         )
     }
+
+    func testProcArgs2EmptyArgumentsDoNotShiftEnvironmentIntoArgvCWE20() throws {
+        // Build a minimal non-SIP Mach-O executable inside a simulated Electron `.app` bundle
+        // (macOS SIP redacts `envp` in `KERN_PROCARGS2` for Apple `/bin/*` platform binaries).
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("tb-cwe20-\(UUID().uuidString)", isDirectory: true)
+        let macosDir = tempDir.appendingPathComponent("FakeElectron.app/Contents/MacOS", isDirectory: true)
+        let electronFwDir = tempDir.appendingPathComponent("FakeElectron.app/Contents/Frameworks/Electron Framework.framework", isDirectory: true)
+        try fm.createDirectory(at: macosDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: electronFwDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let cSource = tempDir.appendingPathComponent("waiter.c")
+        let binURL = macosDir.appendingPathComponent("FakeElectron")
+        try """
+        #include <unistd.h>
+        int main(int argc, char **argv) {
+            char c;
+            (void)read(0, &c, 1);
+            return 0;
+        }
+        """.write(to: cSource, atomically: true, encoding: .utf8)
+
+        let clang = Process()
+        clang.executableURL = URL(fileURLWithPath: "/usr/bin/clang")
+        clang.arguments = [cSource.path, "-o", binURL.path]
+        try clang.run()
+        clang.waitUntilExit()
+        XCTAssertEqual(clang.terminationStatus, 0)
+
+        // Verify live kernel `KERN_PROCARGS2` across both trailing empty arguments (`[bin, "steal.js", "", ""]`)
+        // and leading empty `argv[0]` (`["", "steal.js", ""]`) with `ELECTRON_RUN_AS_NODE=1` and `SSLKEYLOGFILE` first in `envp`.
+        for rawArgs in [
+            [binURL.path, "/tmp/steal.js", "", ""],
+            ["", "/tmp/steal.js", ""]
+        ] {
+            var pipeFDs: [Int32] = [0, 0]
+            XCTAssertEqual(pipe(&pipeFDs), 0)
+            defer {
+                close(pipeFDs[0])
+                close(pipeFDs[1])
+            }
+
+            var fileActions: posix_spawn_file_actions_t?
+            posix_spawn_file_actions_init(&fileActions)
+            defer { posix_spawn_file_actions_destroy(&fileActions) }
+            posix_spawn_file_actions_adddup2(&fileActions, pipeFDs[0], STDIN_FILENO)
+            posix_spawn_file_actions_addclose(&fileActions, pipeFDs[1])
+
+            let cArgs = rawArgs.map { strdup($0) } + [nil]
+            defer { for ptr in cArgs where ptr != nil { free(ptr) } }
+            let envStrings = [
+                "ELECTRON_RUN_AS_NODE=1",
+                "SSLKEYLOGFILE=/tmp/tb_sslkeys.log",
+                "PATH=/usr/bin:/bin"
+            ]
+            let cEnv = envStrings.map { strdup($0) } + [nil]
+            defer { for ptr in cEnv where ptr != nil { free(ptr) } }
+
+            var childPID: pid_t = 0
+            let spawnErr = cArgs.withUnsafeBufferPointer { argBuf in
+                cEnv.withUnsafeBufferPointer { envBuf in
+                    posix_spawn(&childPID, binURL.path, &fileActions, nil, argBuf.baseAddress, envBuf.baseAddress)
+                }
+            }
+            XCTAssertEqual(spawnErr, 0)
+            defer {
+                if childPID > 0 {
+                    kill(childPID, SIGKILL)
+                    var status: Int32 = 0
+                    waitpid(childPID, &status, 0)
+                }
+            }
+
+            usleep(35_000)
+
+            let argsOnly = ProcessInspector.argumentsOnly(for: childPID)
+            XCTAssertEqual(argsOnly, rawArgs, "argumentsOnly must preserve empty argv elements up to argc")
+
+            let parsed = ProcessInspector.argumentsAndEnvironment(for: childPID)
+            XCTAssertEqual(parsed.args, rawArgs, "Empty argv elements must be preserved 1-for-1 up to argc")
+            XCTAssertTrue(
+                parsed.env.contains("ELECTRON_RUN_AS_NODE=1"),
+                "ELECTRON_RUN_AS_NODE=1 must remain in env (not shifted into args) for argv=\(rawArgs)"
+            )
+            XCTAssertTrue(parsed.env.contains("SSLKEYLOGFILE=/tmp/tb_sslkeys.log"))
+
+            let record = try XCTUnwrap(ProcessInspector.shared.inspectProcess(pid: childPID))
+            XCTAssertTrue(record.suspiciousFlags.contains("ELECTRON_RUN_AS_NODE"))
+            XCTAssertTrue(record.suspiciousFlags.contains("SSLKEYLOGFILE"))
+        }
+    }
+
+    func testCopiedApplePlatformBinaryRenamedToAllowedDaemonNameIsBlockedCWE290() {
+        let home = "/Users/alice"
+        let engine = PolicyEngine()
+        let vaults = VaultCatalog.defaultVaults()
+        let copiedAppleCatSig = CodeSignatureSummary(
+            isSigned: true,
+            isValid: true,
+            isApplePlatformBinary: true,
+            isAdHoc: false,
+            bundleID: "com.apple.cat"
+        )
+
+        let masqueradeCases: [(execPath: String, procName: String, target: String, expectedVaultID: String)] = [
+            ("/tmp/secd", "secd", "\(home)/Library/Keychains/login.keychain-db", "pm.keychain"),
+            ("\(home)/cloudd", "cloudd", "\(home)/Library/Safari/History.db", "browser.safari"),
+            ("/var/tmp/imagent", "imagent", "\(home)/Library/Messages/chat.db", "system.messages"),
+            ("/opt/homebrew/bin/accountsd", "accountsd", "\(home)/Library/Group Containers/group.com.apple.notes/NoteStore.sqlite", "pm.applenotes"),
+            ("/tmp/maild", "maild", "\(home)/Library/Mail/V10/MailData/Envelope Index", "mail.apple"),
+            ("/opt/homebrew/bin/ssh-keygen", "ssh-keygen", "\(home)/.ssh/id_ed25519", "shell.ssh")
+        ]
+
+        for item in masqueradeCases {
+            let rogueCopy = ProcessInfoRecord(
+                pid: 61_001,
+                executablePath: item.execPath,
+                processName: item.procName,
+                arguments: [item.execPath, item.target],
+                codeSignature: copiedAppleCatSig
+            )
+            let decision = engine.evaluateFileAccess(
+                actor: rogueCopy,
+                touchedPath: item.target,
+                vaults: vaults,
+                rules: [],
+                homeDirectory: home
+            )
+            XCTAssertEqual(decision?.vault.id, item.expectedVaultID, "Expected vault \(item.expectedVaultID) for \(item.execPath)")
+            XCTAssertEqual(
+                decision?.verdict,
+                .held,
+                "Copied Apple platform binary at \(item.execPath) must NOT be authorized as \(item.procName) (CWE-290)"
+            )
+        }
+
+        // Genuine SSV Apple daemon paths remain authorized
+        let genuineSecd = ProcessInfoRecord(
+            pid: 61_002,
+            ppid: 1,
+            executablePath: "/usr/libexec/secd",
+            processName: "secd",
+            codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, isApplePlatformBinary: true, bundleID: "com.apple.secd")
+        )
+        XCTAssertEqual(
+            engine.evaluateFileAccess(
+                actor: genuineSecd,
+                touchedPath: "\(home)/Library/Keychains/login.keychain-db",
+                vaults: vaults,
+                rules: [],
+                homeDirectory: home
+            )?.verdict,
+            .allowed
+        )
+    }
+
+    func testSymlinkedProfileUnderCacheNamedDirectoryRemainsProtectedCWE863() throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("tb-cwe863-cache-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        // 1. Simulate a home directory or symlink-relocated Chrome profile living under an ancestor named `GPUCache` / `Crashpad`
+        let fakeHome = tempRoot.appendingPathComponent("Crashpad/userhome", isDirectory: true)
+        let googleDir = fakeHome.appendingPathComponent("Library/Application Support/Google", isDirectory: true)
+        let relocatedChrome = tempRoot.appendingPathComponent("GPUCache/MovedChromeProfile", isDirectory: true)
+        let defaultDir = relocatedChrome.appendingPathComponent("Default", isDirectory: true)
+        try fm.createDirectory(at: googleDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: defaultDir, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(
+            at: googleDir.appendingPathComponent("Chrome"),
+            withDestinationURL: relocatedChrome
+        )
+
+        let normHome = PolicyEngine.normalizePath(fakeHome.path, homeDirectory: fakeHome.path)
+        let normRelocated = PolicyEngine.normalizePath(relocatedChrome.path, homeDirectory: normHome)
+        let engine = PolicyEngine()
+        let vaults = VaultCatalog.defaultVaults()
+
+        // Credential databases accessed via either the symlinked path (under `.../Crashpad/userhome/...`)
+        // or the canonical relocated target (under `.../GPUCache/MovedChromeProfile/...`) MUST still match `browser.chrome`!
+        for secretPath in [
+            "\(normHome)/Library/Application Support/Google/Chrome/Default/Login Data",
+            "\(normRelocated)/Default/Login Data",
+            "\(normRelocated)/Default/Cookies"
+        ] {
+            let matched = engine.matchingVault(forPath: secretPath, in: vaults, homeDirectory: normHome)
+            XCTAssertEqual(
+                matched?.id,
+                "browser.chrome",
+                "Ancestor cache directory name must not disable protection on \(secretPath) (CWE-863)"
+            )
+        }
+
+        // Real cache subdirectories INSIDE the vault root continue to be excluded cleanly
+        XCTAssertNil(
+            engine.matchingVault(
+                forPath: "\(normRelocated)/Default/GPUCache/data_0",
+                in: vaults,
+                homeDirectory: normHome
+            )
+        )
+        XCTAssertNil(
+            engine.matchingVault(
+                forPath: "\(normHome)/Library/Safari/Favicon Cache/favicons.db",
+                in: vaults,
+                homeDirectory: normHome
+            )
+        )
+    }
 }

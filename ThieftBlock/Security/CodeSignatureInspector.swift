@@ -267,7 +267,7 @@ public final class CodeSignatureInspector: @unchecked Sendable {
         return CodeSignatureSummary()
     }
 
-    private static func queryLiveKernelCodeIdentity(pid: Int32) -> (flags: UInt32, cdHashHex: String)? {
+    static func queryLiveKernelCodeIdentity(pid: Int32) -> (flags: UInt32, cdHashHex: String)? {
         var flags: UInt32 = 0
         guard tb_csops(pid, csOpsStatus, &flags, MemoryLayout<UInt32>.size) == 0 else {
             return nil
