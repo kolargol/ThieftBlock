@@ -142,6 +142,33 @@ final class VaultCatalogTests: XCTestCase {
         XCTAssertFalse(buildVersion.isEmpty || buildVersion.contains("$("), "CFBundleVersion must expand $(CURRENT_PROJECT_VERSION).")
     }
 
+    func testMailIdentifiersNeedStorageContextInInlineCommands() {
+        let home = "/Users/fixture"
+        let prefixes = VaultCatalog.defaultVaults().filter { $0.category == .mailClient }
+            .flatMap { $0.resolvedPaths(homeDirectory: home) }
+        func matches(_ command: String) -> [String] {
+            CommandPayloadAnalyzer.extractTargetedVaultPaths(
+                processName: "zsh", executablePath: "/bin/zsh", arguments: ["zsh", "-c", command],
+                cwd: home, watchedPrefixes: prefixes, homeDirectory: home
+            ).map(\.matchedPath)
+        }
+        for id in ["com.apple.mail", "com.microsoft.Outlook", "com.readdle.smartemail"] {
+            XCTAssertTrue(matches("defaults read \(id)").isEmpty)
+            XCTAssertTrue(matches("rg '\(id)' Sources").isEmpty)
+        }
+        for path in [
+            "Library/Mail/V10/MailData/Accounts.plist",
+            "Library/Containers/com.apple.mail/Data/Library/Mail Downloads/item",
+            "Library/Containers/com.microsoft.Outlook/Data/Library/Application Support/Microsoft/item",
+            "Library/Group Containers/3L68KQB4HG.group.com.readdle.smartemail/item",
+            "Library/Containers/com.readdle.smartemail-Mac/Data/Library/Application Support/Spark/item"
+        ] {
+            let expected = "\(home)/\(path)"
+            XCTAssertTrue(matches("cat \"$HOME/\(path)\"").contains(expected), path)
+            XCTAssertTrue(matches("cat '\(path)'").contains(expected), path)
+        }
+    }
+
     func testMailClientDetectionOwnerVerificationScriptInterceptionAndRecoveryGuidance() throws {
         let fm = FileManager.default
         let tempHome = fm.temporaryDirectory.appendingPathComponent("tb-mail-tests-\(UUID().uuidString)", isDirectory: true)

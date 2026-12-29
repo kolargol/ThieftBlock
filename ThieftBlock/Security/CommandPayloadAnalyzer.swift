@@ -97,15 +97,18 @@ public enum CommandPayloadAnalyzer {
         ("Library/Messages", "Library/Messages"),
         ("Messages/chat.db", "Library/Messages"),
         ("Library/Mail", "Library/Mail"),
-        ("com.apple.mail", "Library/Containers/com.apple.mail/Data/Library/Mail Downloads"),
+        // A bundle identifier alone is also a preferences domain or source-code search term.
+        // Match container paths so an identifier cannot manufacture a mail storage access.
+        ("com.apple.mail/Data/Library/Mail Downloads", "Library/Containers/com.apple.mail/Data/Library/Mail Downloads"),
         ("Application Support/Proton Mail", "Library/Application Support/Proton Mail"),
         ("Application Support/protonmail", "Library/Application Support/protonmail"),
         ("Library/Thunderbird", "Library/Thunderbird/Profiles"),
         ("Thunderbird/Profiles", "Library/Thunderbird/Profiles"),
         ("UBF8T346G9.Office/Outlook", "Library/Group Containers/UBF8T346G9.Office/Outlook"),
-        ("com.microsoft.Outlook", "Library/Containers/com.microsoft.Outlook/Data/Library/Application Support/Microsoft"),
+        ("com.microsoft.Outlook/Data/Library/Application Support/Microsoft", "Library/Containers/com.microsoft.Outlook/Data/Library/Application Support/Microsoft"),
         ("Application Support/Spark Desktop", "Library/Application Support/Spark Desktop"),
-        ("com.readdle.smartemail", "Library/Group Containers/3L68KQB4HG.group.com.readdle.smartemail"),
+        ("Group Containers/3L68KQB4HG.group.com.readdle.smartemail", "Library/Group Containers/3L68KQB4HG.group.com.readdle.smartemail"),
+        ("com.readdle.smartemail-Mac/Data/Library/Application Support/Spark", "Library/Containers/com.readdle.smartemail-Mac/Data/Library/Application Support/Spark"),
         ("Application Support/Superhuman", "Library/Application Support/Superhuman"),
         ("Application Support/MailMate", "Library/Application Support/MailMate")
     ]
