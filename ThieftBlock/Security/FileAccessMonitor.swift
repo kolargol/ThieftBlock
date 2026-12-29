@@ -377,10 +377,8 @@ public final class FileAccessMonitor: @unchecked Sendable {
             attachVNodeWatcherLocked(path: path, onDetection: onDetection)
             topologyChanged = true
         }
-        if refreshCanonicalVaultTargetsLocked(onDetection: onDetection) {
-            topologyChanged = true
-        }
         if topologyChanged {
+            _ = refreshCanonicalVaultTargetsLocked(onDetection: onDetection)
             watchedCPrefixes = ProcessInspector.buildWatchedCPrefixes(from: watchedPrefixes)
             lifecycleMonitor.updateVaults(activeVaults, homeDirectory: activeHomeDirectory)
             lifecycleMonitor.addWatchedSocketPaths(watchedPrefixes)
@@ -521,7 +519,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
         guard isRunning, !watchedPrefixes.isEmpty else { return }
         lastScanUptimeNS = DispatchTime.now().uptimeNanoseconds
         scanTickCounter &+= 1
-        if !notYetInstalledPaths.isEmpty {
+        if !notYetInstalledPaths.isEmpty && (scanTickCounter & 15) == 0 {
             attachNewVaultPathsLocked(onDetection: onDetection)
             publishWatcherCounts()
         }
