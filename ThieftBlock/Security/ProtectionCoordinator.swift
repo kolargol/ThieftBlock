@@ -1659,11 +1659,10 @@ public final class ProtectionCoordinator: ObservableObject {
         }
 
         denyHeldProcess(event)
-        if !event.isProcessCurrentlyHeld, createPermanentBlockRule {
-            for idx in accessLog.indices where accessLog[idx].id == event.id {
-                accessLog[idx].verdict = .stopped
-                accessLog[idx].resolutionNote = "Permanently blocked — rule added"
-            }
+        if !event.isProcessCurrentlyHeld, createdDenyRule != nil,
+           let index = accessLog.firstIndex(where: { $0.id == event.id }) {
+            // The new rule applies to future attempts. No intervention occurred on this event.
+            accessLog[index].resolutionNote = "Block rule added for future access"
         }
         if let denyRule = createdDenyRule {
             let now = Date()

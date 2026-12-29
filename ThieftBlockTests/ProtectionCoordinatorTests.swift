@@ -2340,9 +2340,35 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertTrue(alertController.isPanelVisible)
         coordinator.denyAndKillEvent(unsignedExitedSSH, createPermanentBlockRule: true)
         XCTAssertEqual(coordinator.trustRules.first?.action, .deny)
-        XCTAssertEqual(coordinator.accessLog.first?.verdict, .stopped)
+        XCTAssertEqual(coordinator.accessLog.first?.verdict, unsignedExitedSSH.verdict)
+        XCTAssertEqual(coordinator.accessLog.first?.intervention, .exited)
         XCTAssertNotNil(coordinator.accessLog.first?.resolutionNote)
         XCTAssertFalse(alertController.isPanelVisible)
+    }
+
+    func testBlockingFutureAccessPreservesAlertOnlyHistory() throws {
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: tempRoot.path, storageDirectory: tempRoot.appendingPathComponent("settings"),
+            autoStartMonitoring: false
+        )
+        let event = AccessEvent(
+            actor: ProcessInfoRecord(pid: 10_001, executablePath: "/bin/zsh"),
+            vaultID: "mail.apple", vaultName: "Apple Mail", vaultCategory: .mailClient,
+            touchedPath: tempRoot.appendingPathComponent("index.db").path, verdict: .alertOnly,
+            threatKind: .unauthorizedVaultAccess, reason: "Test", detectionLayer: "CLI Guard",
+            intervention: .alertOnly
+        )
+        coordinator.ingestDetectedEvent(event)
+        coordinator.denyAndKillEvent(event, createPermanentBlockRule: true)
+        let rule = try XCTUnwrap(coordinator.trustRules.first)
+        XCTAssertEqual(rule.action, .deny)
+        XCTAssertEqual(rule.vaultID, event.vaultID)
+        XCTAssertEqual(rule.executablePath, event.actor.executablePath)
+        let recorded = try XCTUnwrap(coordinator.accessLog.first)
+        XCTAssertEqual(recorded.initialVerdict, .alertOnly)
+        XCTAssertEqual(recorded.verdict, .alertOnly)
+        XCTAssertEqual(recorded.intervention, .alertOnly)
+        XCTAssertEqual(recorded.resolutionNote, "Block rule added for future access")
     }
 
     func testMutedNotificationsRetainDistinctReadersAndIncidentEvidence() throws {
