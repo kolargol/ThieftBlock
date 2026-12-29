@@ -95,7 +95,19 @@ public enum CommandPayloadAnalyzer {
         ("group.com.apple.notes", "Library/Group Containers/group.com.apple.notes"),
         ("NoteStore.sqlite", "Library/Group Containers/group.com.apple.notes"),
         ("Library/Messages", "Library/Messages"),
-        ("Messages/chat.db", "Library/Messages")
+        ("Messages/chat.db", "Library/Messages"),
+        ("Library/Mail", "Library/Mail"),
+        ("com.apple.mail", "Library/Containers/com.apple.mail/Data/Library/Mail Downloads"),
+        ("Application Support/Proton Mail", "Library/Application Support/Proton Mail"),
+        ("Application Support/protonmail", "Library/Application Support/protonmail"),
+        ("Library/Thunderbird", "Library/Thunderbird/Profiles"),
+        ("Thunderbird/Profiles", "Library/Thunderbird/Profiles"),
+        ("UBF8T346G9.Office/Outlook", "Library/Group Containers/UBF8T346G9.Office/Outlook"),
+        ("com.microsoft.Outlook", "Library/Containers/com.microsoft.Outlook/Data/Library/Application Support/Microsoft"),
+        ("Application Support/Spark Desktop", "Library/Application Support/Spark Desktop"),
+        ("com.readdle.smartemail", "Library/Group Containers/3L68KQB4HG.group.com.readdle.smartemail"),
+        ("Application Support/Superhuman", "Library/Application Support/Superhuman"),
+        ("Application Support/MailMate", "Library/Application Support/MailMate")
     ]
 
     /// Cheap positive hint only. Full analysis still resolves symlinks, flags and script contents.

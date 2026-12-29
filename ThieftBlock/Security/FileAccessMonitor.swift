@@ -60,6 +60,8 @@ public final class FileAccessMonitor: @unchecked Sendable {
         "QuotaManager", "History", "Favicons", "Shortcuts"
     ]
 
+    private static let maxVNodeWatchers = 96
+
     private var vnodeSources: [String: DispatchSourceFileSystemObject] = [:]
     private var unavailablePaths: Set<String> = []
     private var workspaceRoots: Set<String> = []
@@ -189,8 +191,8 @@ public final class FileAccessMonitor: @unchecked Sendable {
             timer.schedule(deadline: .now() + .milliseconds(200), repeating: .milliseconds(900), leeway: .milliseconds(180))
             timer.setEventHandler { [weak self] in
                 guard let self, self.isRunning else { return }
-                if !self.unavailablePaths.isEmpty && self.vnodeSources.count < 64 {
-                    for path in self.unavailablePaths.prefix(64 - self.vnodeSources.count) {
+                if !self.unavailablePaths.isEmpty && self.vnodeSources.count < Self.maxVNodeWatchers {
+                    for path in self.unavailablePaths.prefix(Self.maxVNodeWatchers - self.vnodeSources.count) {
                         self.attachVNodeWatcherLocked(path: path, onDetection: onDetection)
                     }
                     self.publishWatcherCounts()
@@ -378,7 +380,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
     private func attachVNodeWatcherLocked(path: String, onDetection: @escaping DetectionCallback) {
         guard vnodeSources[path] == nil else { return }
         // Guard against opening too many FDs
-        guard vnodeSources.count < 64 else {
+        guard vnodeSources.count < Self.maxVNodeWatchers else {
             unavailablePaths.insert(path)
             return
         }

@@ -12,6 +12,7 @@ public enum LogFilterKind: String, CaseIterable, Identifiable, Sendable {
     case threats = "Alerts"
     case allowed = "Allowed"
     case browsers = "Browsers"
+    case mailClients = "Mail Clients"
     case passwordManagers = "Vaults & Keychain"
     case shellSecrets = "Shell Secrets"
     case agentWorkspaces = "Agent Workspaces"
@@ -37,6 +38,7 @@ public enum LogFilterKind: String, CaseIterable, Identifiable, Sendable {
         case .threats: return "Alerty"
         case .allowed: return "Dozwolone"
         case .browsers: return "Przeglądarki"
+        case .mailClients: return "Poczta"
         case .passwordManagers: return "Sejfy i Pęk"
         case .shellSecrets: return "Klucze powłoki"
         case .agentWorkspaces: return "Obszary agentów"
@@ -184,6 +186,8 @@ struct ActivityQuery: Equatable, Sendable {
                 matchesFilter = (entry.verdict == .allowed)
             case .browsers:
                 matchesFilter = (entry.vaultCategory == .browser)
+            case .mailClients:
+                matchesFilter = (entry.vaultCategory == .mailClient)
             case .passwordManagers:
                 matchesFilter = (entry.vaultCategory == .passwordManager)
             case .shellSecrets:

@@ -880,10 +880,14 @@ public enum AccessLogGrouping {
         if event.isRoutineInitialObservation {
             return "initial:\(event.actor.executablePath)|\(event.vaultID)"
         }
-        // For verified owner accesses (e.g. Safari + SafariBookmarksSyncAgent, or Proton Pass + Proton Pass Helper),
+        // For verified owner accesses (e.g. Safari + SafariBookmarksSyncAgent, Mail + maild, or Proton Pass + Proton Pass Helper),
         // group under the application vault so an app + its own signed helpers collapse into one clean folder row.
         // For user trust-rule allowed CLI tools, group by (processName + vaultID).
-        if event.threatKind == .ownerAccess && (event.vaultCategory == .browser || event.vaultCategory == .passwordManager) {
+        if event.threatKind == .ownerAccess && (
+            event.vaultCategory == .browser
+                || event.vaultCategory == .mailClient
+                || event.vaultCategory == .passwordManager
+        ) {
             return "owner:\(event.vaultID)"
         }
         return "proc:\(event.actor.processName)|\(event.vaultID)"

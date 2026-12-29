@@ -283,6 +283,7 @@ public struct IncidentInvestigation: Equatable, Sendable {
             case rotateSSHAndAgent = "rotate_ssh_and_agent"
             case rotateCloudAndTokens = "rotate_cloud_and_tokens"
             case revokeBrowserSessions = "revoke_browser_sessions"
+            case reviewMailAccounts = "review_mail_accounts"
             case reviewMessagingSessions = "review_messaging_sessions"
             case rotateVaultOrWalletSecrets = "rotate_vault_or_wallet_secrets"
             case verifySignaturesAndPackages = "verify_signatures_and_packages"

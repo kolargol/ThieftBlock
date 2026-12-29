@@ -62,10 +62,10 @@ public final class PolicyEngine: @unchecked Sendable {
 
         for (index, vault) in vaults.enumerated() where vault.mode != .disabled {
             // Runtime WebGL/shader/bytecode cache exclusions apply only to built-in app profile vaults
-            // (`.browser` / `.passwordManager`), never to `.agentWorkspace`, `.custom`, `.canaryTrap`,
+            // (`.browser` / `.mailClient` / `.passwordManager`), never to `.agentWorkspace`, `.custom`, `.canaryTrap`,
             // `.shellCredential`, or ThieftBlock's own signed configuration store (CWE-863).
             if isRuntimeCache
-                && (vault.category == .browser || vault.category == .passwordManager)
+                && (vault.category == .browser || vault.category == .mailClient || vault.category == .passwordManager)
                 && vault.id != "pm.thieftblock" {
                 continue
             }
@@ -1450,11 +1450,15 @@ public final class PolicyEngine: @unchecked Sendable {
             }
         }
 
-        // 2. Check if binary name impersonates a protected browser/password manager without matching bundle/signature!
-        if vault.category == .browser || vault.category == .passwordManager {
+        // 2. Check if binary name impersonates a protected browser/mail client/password manager without matching bundle/signature!
+        if vault.category == .browser || vault.category == .mailClient || vault.category == .passwordManager {
             let cleanVaultName = vault.name.lowercased()
             let cleanProcName = actor.processName.lowercased()
-            if cleanVaultName != "macos keychain" && (cleanProcName == cleanVaultName || cleanProcName.contains(cleanVaultName)) {
+            let matchesAppleMailImpersonation = vault.id == "mail.apple"
+                && cleanProcName == "mail"
+                && actor.executablePath != "/usr/bin/mail"
+            if matchesAppleMailImpersonation
+                || (cleanVaultName != "macos keychain" && (cleanProcName == cleanVaultName || cleanProcName.contains(cleanVaultName))) {
                 return .hijackedImpersonator(
                     "Unverified binary '\(actor.processName)' at \(actor.executablePath) is impersonating \(vault.name)."
                 )
@@ -2478,7 +2482,8 @@ public final class PolicyEngine: @unchecked Sendable {
         "pm.keychain",
         "pm.applenotes",
         "system.messages",
-        "browser.safari"
+        "browser.safari",
+        "mail.apple"
     ]
 
     /// Verifies launchd-spawned (`ppid == 1`) Apple Signed System Volume background indexers/scanners

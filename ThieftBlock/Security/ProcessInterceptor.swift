@@ -37,6 +37,7 @@ public final class ProcessInterceptor: @unchecked Sendable {
         "networkserviceproxy", "identityservicesd", "apsd", "rapportd", "sharingd",
         "bird", "passd", "CommCenter", "airportd", "symptomsd",
         "imagent", "IMDPersistenceAgent", "IMTransferAgent", "suggestd", "sociallayerd", "Notes",
+        "Mail", "maild", "EmailDaemon", "MailServiceAgent", "icloudmailagent", "recentsd",
         "messagesescrowd", "AppleIDSettings", "cfprefsd", "ssh-agent",
         "mdworker_shared", "mdworker", "mds", "mds_stores", "corespotlightd",
         "backupd", "backupd-helper", "syspolicyd"

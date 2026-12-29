@@ -2,6 +2,7 @@ import Foundation
 
 public enum VaultCategory: String, Codable, CaseIterable, Identifiable, Sendable {
     case browser = "Browsers"
+    case mailClient = "Mail Clients"
     case passwordManager = "Password Managers & Keychain"
     case shellCredential = "Shell & Cloud Secrets"
     case canaryTrap = "Canary Tripwires"
@@ -13,6 +14,7 @@ public enum VaultCategory: String, Codable, CaseIterable, Identifiable, Sendable
     public var symbolName: String {
         switch self {
         case .browser: return "globe"
+        case .mailClient: return "envelope.badge.shield.half.filled"
         case .passwordManager: return "key.viewfinder"
         case .shellCredential: return "terminal.fill"
         case .canaryTrap: return "sensor.tag.radiowaves.forward.fill"
@@ -25,6 +27,7 @@ public enum VaultCategory: String, Codable, CaseIterable, Identifiable, Sendable
         guard lang == .polish else { return rawValue }
         switch self {
         case .browser: return "Przeglądarki"
+        case .mailClient: return "Programy pocztowe"
         case .passwordManager: return "Menedżery haseł i Pęk kluczy"
         case .shellCredential: return "Sekrety powłoki i chmury"
         case .canaryTrap: return "Pułapki Canary"
