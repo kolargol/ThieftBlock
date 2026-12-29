@@ -785,6 +785,39 @@ final class ShellAndScriptAttackTests: XCTestCase {
     }
 
     @MainActor
+    func testReturningToPreviousVaultTargetRefreshesPolicyAndRetiresOldWatcher() async throws {
+        let fm = FileManager.default
+        let a = tempHome.appendingPathComponent("profile-a")
+        let b = tempHome.appendingPathComponent("profile-b")
+        let current = tempHome.appendingPathComponent("current")
+        for url in [a, b] { try fm.createDirectory(at: url, withIntermediateDirectories: false) }
+        try fm.createSymbolicLink(at: current, withDestinationURL: a)
+        var vault = try XCTUnwrap(VaultCatalog.defaultVaults().first { $0.id == "mail.apple" })
+        vault.monitoredPaths = [current.path]
+        let monitor = FileAccessMonitor()
+        defer { monitor.stop() }
+        let refreshed = DispatchSemaphore(value: 0)
+        func receivedRefresh() -> Bool { refreshed.wait(timeout: .now()) == .success }
+        monitor.start(vaults: [vault], homeDirectory: tempHome.path,
+                      onWatchedTopologyChanged: { refreshed.signal() }) { _, _, _, _, _, _, _, _ in true }
+        for _ in 0..<100 where monitor.snapshot().watcherCount < 2 {
+            try await Task.sleep(nanoseconds: 30_000_000)
+        }
+        XCTAssertEqual(monitor.snapshot().watcherCount, 2)
+        for target in [b, a] {
+            let next = tempHome.appendingPathComponent("next")
+            try fm.createSymbolicLink(at: next, withDestinationURL: target)
+            XCTAssertEqual(rename(next.path, current.path), 0)
+            var updated = false
+            for _ in 0..<100 {
+                try await Task.sleep(nanoseconds: 30_000_000)
+                if receivedRefresh() { updated = true; break }
+            }
+            XCTAssertTrue(updated, target.lastPathComponent)
+            XCTAssertEqual(monitor.snapshot().watcherCount, 2)
+        }
+    }
+
     func testLiveVaultMovedAndReplacedWithSymlinkRecomputesCanonicalPrefixesCWE59() async throws {
         let fm = FileManager.default
         let tempRoot = fm.temporaryDirectory.appendingPathComponent("tb-cwe59-live-\(UUID().uuidString)", isDirectory: true)

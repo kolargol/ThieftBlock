@@ -66,7 +66,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
     private var vnodeSources: [String: DispatchSourceFileSystemObject] = [:]
     private var unavailablePaths: Set<String> = []
     private var workspaceRoots: Set<String> = []
-    private var configuredVaultPaths: Set<String> = []
+    private var canonicalTargets: [String: String] = [:]
     private var activeVaults: [ProtectedVault] = []
     private var notYetInstalledPaths: Set<String> = []
     private var onWatchedTopologyChanged: (@Sendable () -> Void)?
@@ -202,12 +202,8 @@ public final class FileAccessMonitor: @unchecked Sendable {
                     for path in beforeUnavailable.prefix(Self.maxVNodeWatchers - self.vnodeSources.count) {
                         self.attachVNodeWatcherLocked(path: path, onDetection: onDetection)
                     }
-                    if self.unavailablePaths != beforeUnavailable
-                        && self.refreshCanonicalVaultTargetsLocked(onDetection: onDetection) {
-                        self.watchedCPrefixes = ProcessInspector.buildWatchedCPrefixes(from: self.watchedPrefixes)
-                        self.lifecycleMonitor.updateVaults(self.activeVaults, homeDirectory: self.activeHomeDirectory)
-                        self.lifecycleMonitor.addWatchedSocketPaths(self.watchedPrefixes)
-                        self.onWatchedTopologyChanged?()
+                    if self.unavailablePaths != beforeUnavailable {
+                        self.refreshCanonicalVaultTargetsLocked(onDetection: onDetection)
                     }
                     self.publishWatcherCounts()
                 }
@@ -271,7 +267,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
         unavailablePaths.removeAll()
         notYetInstalledPaths.removeAll()
         workspaceRoots.removeAll()
-        configuredVaultPaths.removeAll()
+        canonicalTargets.removeAll()
         activeVaults.removeAll()
         onWatchedTopologyChanged = nil
 
@@ -302,19 +298,29 @@ public final class FileAccessMonitor: @unchecked Sendable {
         unavailablePaths.removeAll()
         notYetInstalledPaths.removeAll()
         workspaceRoots.removeAll()
-        configuredVaultPaths.removeAll()
+        canonicalTargets.removeAll()
         activeVaults = vaults
 
         activeHomeDirectory = homeDirectory
         sshVaultEnabled = vaults.contains { $0.id == "shell.ssh" && $0.mode != .disabled }
 
+        reconcileWatchSetLocked(force: true, onDetection: onDetection)
+        publishWatcherCounts()
+    }
+
+    /// Compare the mapping, not just the set of paths. Two vaults can share or exchange targets.
+    @discardableResult
+    private func reconcileWatchSetLocked(force: Bool, onDetection: @escaping DetectionCallback) -> Bool {
+        let homeDirectory = activeHomeDirectory
+        var targets: [String: String] = [:]
         var prefixes: [String] = []
+        var watcherPaths: [String] = []
         let fm = FileManager.default
         let realUserHome = PolicyEngine.normalizePath(fm.homeDirectoryForCurrentUser.path, homeDirectory: "/")
         let normalizedActiveHome = PolicyEngine.normalizePath(homeDirectory, homeDirectory: "/")
         let isHermeticSandboxHome = (normalizedActiveHome != realUserHome)
 
-        for vault in vaults where vault.mode != .disabled {
+        for vault in activeVaults where vault.mode != .disabled {
             for resolved in vault.resolvedPaths(homeDirectory: homeDirectory) {
                 let norm = PolicyEngine.normalizePath(resolved, homeDirectory: homeDirectory)
                 // When monitoring an isolated sandbox homeDirectory (e.g. XCTest tempHome), never attach O_EVTONLY watchers
@@ -325,30 +331,41 @@ public final class FileAccessMonitor: @unchecked Sendable {
                     && !PolicyEngine.pathMatchesVaultPrefix(norm, vaultPrefix: normalizedActiveHome) {
                     continue
                 }
+                let paths = PolicyEngine.watchTargets(for: vault, normalizedPath: norm, homeDirectory: homeDirectory)
                 if vault.isAgentWorkspace {
                     workspaceRoots.insert(norm)
-                } else {
-                    configuredVaultPaths.insert(norm)
+                } else if let canonical = paths.last, canonical != norm {
+                    targets[norm] = canonical
                 }
-                let watchTargets = PolicyEngine.watchTargets(for: vault, normalizedPath: norm, homeDirectory: homeDirectory)
-                for target in watchTargets {
+                for target in paths {
                     if !prefixes.contains(target) {
                         prefixes.append(target)
-                    }
-                    if fm.fileExists(atPath: target) {
-                        attachVNodeWatcherLocked(path: target, onDetection: onDetection)
-                    } else {
-                        notYetInstalledPaths.insert(target)
+                        watcherPaths.append(target)
                     }
                     if !vault.isAgentWorkspace && (resolved.hasSuffix("/.gnupg") || target.hasSuffix("/.gnupg")) {
-                        let keys = (target as NSString).appendingPathComponent("private-keys-v1.d")
-                        if fm.fileExists(atPath: keys) {
-                            attachVNodeWatcherLocked(path: keys, onDetection: onDetection)
-                        } else {
-                            notYetInstalledPaths.insert(keys)
-                        }
+                        watcherPaths.append((target as NSString).appendingPathComponent("private-keys-v1.d"))
                     }
                 }
+            }
+        }
+
+        guard force || targets != canonicalTargets else { return false }
+        canonicalTargets = targets
+        // Retire only paths no longer needed by any vault, before allocating new descriptors.
+        let desired = Set(watcherPaths)
+        for path in Set(vnodeSources.keys).subtracting(desired) {
+            vnodeSources.removeValue(forKey: path)?.cancel()
+        }
+        unavailablePaths.formIntersection(desired)
+        notYetInstalledPaths.formIntersection(desired)
+        for path in watcherPaths {
+            if fm.fileExists(atPath: path) {
+                notYetInstalledPaths.remove(path)
+                attachVNodeWatcherLocked(path: path, onDetection: onDetection)
+            } else if !unavailablePaths.contains(path) {
+                // A symlink vnode can survive deletion of its destination. Keep polling
+                // until that destination exists again, even if the link itself is watched.
+                notYetInstalledPaths.insert(path)
             }
         }
 
@@ -362,63 +379,32 @@ public final class FileAccessMonitor: @unchecked Sendable {
         }
 
         watchedPrefixes = prefixes
-        publishWatcherCounts()
         watchedCPrefixes = ProcessInspector.buildWatchedCPrefixes(from: prefixes)
         // Force a fresh FD & policy pass across all user PIDs whenever watched vaults or modes change
         pidStateCache.removeAll()
         activeOpenProcessFiles.removeAll()
+        return true
     }
 
     private func attachNewVaultPathsLocked(onDetection: @escaping DetectionCallback) {
         var topologyChanged = false
         var existsBuf = stat()
-        for path in notYetInstalledPaths where lstat(path, &existsBuf) == 0 || FileManager.default.fileExists(atPath: path) {
+        for path in notYetInstalledPaths {
+            guard (vnodeSources[path] == nil && lstat(path, &existsBuf) == 0)
+                    || FileManager.default.fileExists(atPath: path) else { continue }
             notYetInstalledPaths.remove(path)
             attachVNodeWatcherLocked(path: path, onDetection: onDetection)
             topologyChanged = true
         }
         if topologyChanged {
-            _ = refreshCanonicalVaultTargetsLocked(onDetection: onDetection)
-            watchedCPrefixes = ProcessInspector.buildWatchedCPrefixes(from: watchedPrefixes)
-            lifecycleMonitor.updateVaults(activeVaults, homeDirectory: activeHomeDirectory)
-            lifecycleMonitor.addWatchedSocketPaths(watchedPrefixes)
-            onWatchedTopologyChanged?()
+            refreshCanonicalVaultTargetsLocked(force: true, onDetection: onDetection)
         }
     }
 
-    @discardableResult
-    private func refreshCanonicalVaultTargetsLocked(onDetection: @escaping DetectionCallback) -> Bool {
-        var addedAny = false
-        let fm = FileManager.default
-        for basePath in configuredVaultPaths {
-            var st = stat()
-            if vnodeSources[basePath] == nil, (lstat(basePath, &st) == 0 || fm.fileExists(atPath: basePath)) {
-                notYetInstalledPaths.remove(basePath)
-                attachVNodeWatcherLocked(path: basePath, onDetection: onDetection)
-                addedAny = true
-            }
-            guard let canon = PolicyEngine.canonicalVaultTargetPath(
-                forNormalizedPath: basePath,
-                homeDirectory: activeHomeDirectory
-            ) else {
-                continue
-            }
-            if !watchedPrefixes.contains(canon) {
-                watchedPrefixes.append(canon)
-                addedAny = true
-            }
-            if vnodeSources[canon] == nil && fm.fileExists(atPath: canon) {
-                attachVNodeWatcherLocked(path: canon, onDetection: onDetection)
-                addedAny = true
-            }
-            if basePath.hasSuffix("/.gnupg") || canon.hasSuffix("/.gnupg") {
-                let keys = (canon as NSString).appendingPathComponent("private-keys-v1.d")
-                if vnodeSources[keys] == nil && fm.fileExists(atPath: keys) {
-                    attachVNodeWatcherLocked(path: keys, onDetection: onDetection)
-                }
-            }
-        }
-        return addedAny
+    private func refreshCanonicalVaultTargetsLocked(force: Bool = false, onDetection: @escaping DetectionCallback) {
+        guard reconcileWatchSetLocked(force: force, onDetection: onDetection) else { return }
+        lifecycleMonitor.updateVaults(activeVaults, homeDirectory: activeHomeDirectory)
+        onWatchedTopologyChanged?()
     }
 
     private func publishWatcherCounts() {
@@ -473,24 +459,14 @@ public final class FileAccessMonitor: @unchecked Sendable {
     /// and synchronizes `watchedCPrefixes`, `ProcessLifecycleMonitor`, and `PolicySnapshot`.
     private func reconcileRenamedOrDeletedVaultPathLocked(path: String, onDetection: @escaping DetectionCallback) {
         self.attachVNodeWatcherLocked(path: path, onDetection: onDetection)
-        let changed = self.refreshCanonicalVaultTargetsLocked(onDetection: onDetection)
-        if changed {
-            self.watchedCPrefixes = ProcessInspector.buildWatchedCPrefixes(from: self.watchedPrefixes)
-            self.lifecycleMonitor.updateVaults(self.activeVaults, homeDirectory: self.activeHomeDirectory)
-            self.lifecycleMonitor.addWatchedSocketPaths(self.watchedPrefixes)
-            self.onWatchedTopologyChanged?()
-        }
+        refreshCanonicalVaultTargetsLocked(onDetection: onDetection)
         if self.unavailablePaths.contains(path) {
             // Cover two-step `mv dir moved && ln -s moved dir` where `.rename` fires microseconds before `symlink()`
             self.monitorQueue.asyncAfter(deadline: .now() + .milliseconds(60)) { [weak self] in
                 guard let self, self.isRunning, self.unavailablePaths.contains(path) else { return }
                 self.attachVNodeWatcherLocked(path: path, onDetection: onDetection)
-                if !self.unavailablePaths.contains(path)
-                    && self.refreshCanonicalVaultTargetsLocked(onDetection: onDetection) {
-                    self.watchedCPrefixes = ProcessInspector.buildWatchedCPrefixes(from: self.watchedPrefixes)
-                    self.lifecycleMonitor.updateVaults(self.activeVaults, homeDirectory: self.activeHomeDirectory)
-                    self.lifecycleMonitor.addWatchedSocketPaths(self.watchedPrefixes)
-                    self.onWatchedTopologyChanged?()
+                if !self.unavailablePaths.contains(path) {
+                    self.refreshCanonicalVaultTargetsLocked(onDetection: onDetection)
                 }
                 self.publishWatcherCounts()
                 self.scheduleCoalescedVNodeScanLocked(onDetection: onDetection)
