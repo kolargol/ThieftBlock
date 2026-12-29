@@ -474,14 +474,22 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
             ) == .held
         }
         var didPreFreeze = false
-        if shouldPreemptivelyFreeze != nil, Self.explicitOperandFileUtilities.contains(fastProcName),
+        if shouldPreemptivelyFreeze != nil,
+           (Self.explicitOperandFileUtilities.contains(fastProcName)
+            && !CommandPayloadAnalyzer.isTrustedMetadataListingTool(executablePath: fastExecPath, processName: fastProcName)),
            let target = CommandPayloadAnalyzer.directVaultOperand(
-               processName: fastProcName, arguments: fastArgs, cwd: cwd, watchedPrefixes: prefixes, homeDirectory: home
+               processName: fastProcName,
+               executablePath: fastExecPath,
+               arguments: fastArgs,
+               cwd: cwd,
+               watchedPrefixes: prefixes,
+               homeDirectory: home
            ) {
             didPreFreeze = tryFreeze([target])
         }
         let matches = CommandPayloadAnalyzer.extractTargetedVaultPaths(
             processName: fastProcName,
+            executablePath: fastExecPath,
             arguments: fastArgs,
             cwd: cwd,
             watchedPrefixes: prefixes,

@@ -110,11 +110,51 @@ public enum CommandPayloadAnalyzer {
         ("Application Support/MailMate", "Library/Application Support/MailMate")
     ]
 
+    /// Verifies that a metadata-only directory/inode listing command (`ls`, `stat`, `gls`, `gstat`, `exa`, `eza`)
+    /// is executing from its genuine system/package location rather than a renamed credential harvester such as `/tmp/ls` (CWE-290).
+    static func isTrustedMetadataListingTool(executablePath: String?, processName: String) -> Bool {
+        let lowerName = processName.lowercased()
+        guard metadataListingOnlyTools.contains(lowerName),
+              let execPath = executablePath,
+              !execPath.isEmpty,
+              !execPath.hasPrefix(PolicyEngine.dataVolumeRoot + "/"),
+              !execPath.contains("/../"),
+              ProcessInspector.fastLastPathComponent(execPath).lowercased() == lowerName else {
+            return false
+        }
+
+        switch lowerName {
+        case "ls":
+            return execPath == "/bin/ls"
+        case "stat":
+            return execPath == "/usr/bin/stat"
+        case "gls", "gstat", "exa", "eza":
+            let packagePrefixes = [
+                "/opt/homebrew/bin/",
+                "/opt/homebrew/Cellar/",
+                "/usr/local/bin/",
+                "/usr/local/Cellar/",
+                "/opt/local/bin/",
+                "/nix/store/"
+            ]
+            return packagePrefixes.contains { execPath.hasPrefix($0) }
+        default:
+            return false
+        }
+    }
+
     /// Cheap positive hint only. Full analysis still resolves symlinks, flags and script contents.
     static func directVaultOperand(
-        processName: String, arguments: [String], cwd: String?, watchedPrefixes: [String], homeDirectory: String
+        processName: String,
+        executablePath: String? = nil,
+        arguments: [String],
+        cwd: String?,
+        watchedPrefixes: [String],
+        homeDirectory: String
     ) -> String? {
-        guard !metadataListingOnlyTools.contains(processName) else { return nil }
+        guard !isTrustedMetadataListingTool(executablePath: executablePath, processName: processName) else {
+            return nil
+        }
         for operand in arguments.dropFirst() where !operand.isEmpty && !operand.hasPrefix("-") {
             let path: String
             if operand.hasPrefix("/") || operand.hasPrefix("~/") {
@@ -138,6 +178,7 @@ public enum CommandPayloadAnalyzer {
     ) -> [PayloadTargetMatch] {
         extractTargetedVaultPaths(
             processName: actor.processName,
+            executablePath: actor.executablePath,
             arguments: actor.arguments,
             cwd: cwd,
             watchedPrefixes: watchedPrefixes,
@@ -147,6 +188,7 @@ public enum CommandPayloadAnalyzer {
 
     public static func extractTargetedVaultPaths(
         processName: String,
+        executablePath: String? = nil,
         arguments: [String],
         cwd: String?,
         watchedPrefixes: [String],
@@ -155,8 +197,9 @@ public enum CommandPayloadAnalyzer {
         guard !watchedPrefixes.isEmpty, arguments.count > 1 else {
             return []
         }
-        // Skip pure directory/inode metadata commands (`ls -la ~/.s3cfg*`, `gls`) that never read secret file contents
-        if metadataListingOnlyTools.contains(processName.lowercased()) {
+        // Skip pure directory/inode metadata commands (`/bin/ls -la ~/.s3cfg*`, `/opt/homebrew/bin/gls`) ONLY when
+        // executing from verified system/package locations so masquerading binaries (`/tmp/ls ~/.ssh/id_rsa`) are caught (CWE-290).
+        if isTrustedMetadataListingTool(executablePath: executablePath, processName: processName) {
             return []
         }
 

@@ -323,16 +323,46 @@ final class ShellAndScriptAttackTests: XCTestCase {
 
     func testDirectOperandHintRecognizesRelativePathsWithoutFollowingLinks() {
         let home = "/Users/test"
-        func hint(_ tool: String, _ operand: String) -> String? {
-            CommandPayloadAnalyzer.directVaultOperand(
-                processName: tool, arguments: [tool, "--", operand], cwd: home + "/work",
-                watchedPrefixes: [home + "/.ssh"], homeDirectory: home
+        func hint(_ tool: String, execPath: String? = nil, _ operand: String) -> String? {
+            let resolvedExec = execPath ?? (tool == "ls" ? "/bin/ls" : (tool == "stat" ? "/usr/bin/stat" : "/bin/\(tool)"))
+            return CommandPayloadAnalyzer.directVaultOperand(
+                processName: tool,
+                executablePath: resolvedExec,
+                arguments: [tool, "--", operand],
+                cwd: home + "/work",
+                watchedPrefixes: [home + "/.ssh"],
+                homeDirectory: home
             )
         }
         XCTAssertEqual(hint("cat", "../.ssh/key"), home + "/.ssh/key")
         XCTAssertEqual(hint("head", "/System/Volumes/Data/Users/test/.ssh/key"), home + "/.ssh/key")
         XCTAssertNil(hint("cat", "../.ssh-copy/key"))
-        XCTAssertNil(hint("ls", "../.ssh"))
+        XCTAssertNil(hint("ls", execPath: "/bin/ls", "../.ssh"))
+        XCTAssertNil(hint("stat", execPath: "/usr/bin/stat", "../.ssh/key"))
+
+        // CWE-290 (Alert #32): masquerading credential readers named `ls`, `stat`, or `gls` outside verified paths
+        // MUST NOT be skipped by directVaultOperand or extractTargetedVaultPaths!
+        XCTAssertEqual(hint("ls", execPath: "/tmp/ls", "../.ssh/key"), home + "/.ssh/key")
+        XCTAssertEqual(hint("stat", execPath: "\(home)/stat", "../.ssh/key"), home + "/.ssh/key")
+        XCTAssertEqual(hint("ls", execPath: "/opt/homebrew/bin/ls", "../.ssh/key"), home + "/.ssh/key")
+
+        for fakeTool in [
+            ProcessInfoRecord(pid: 77_001, executablePath: "/tmp/ls", processName: "ls", arguments: ["/tmp/ls", "\(home)/.ssh/key"]),
+            ProcessInfoRecord(pid: 77_002, executablePath: "/var/tmp/stat", processName: "stat", arguments: ["stat", "\(home)/.ssh/key"]),
+            ProcessInfoRecord(pid: 77_003, executablePath: "\(home)/gls", processName: "gls", arguments: ["gls", "\(home)/.ssh/key"])
+        ] {
+            let matches = CommandPayloadAnalyzer.extractTargetedVaultPaths(
+                actor: fakeTool,
+                cwd: home,
+                watchedPrefixes: ["\(home)/.ssh"],
+                homeDirectory: home
+            )
+            XCTAssertEqual(
+                matches.map(\.matchedPath),
+                ["\(home)/.ssh/key"],
+                "Masquerading metadata binary \(fakeTool.executablePath) must trigger payload extraction (CWE-290)"
+            )
+        }
     }
 
     func testLiveSubMillisecondTerminalCatOnSSHKeyIsCaughtEndToEnd() async throws {
