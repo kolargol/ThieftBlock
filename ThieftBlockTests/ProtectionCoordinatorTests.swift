@@ -2345,6 +2345,50 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertFalse(alertController.isPanelVisible)
     }
 
+    func testMutedNotificationsRetainDistinctReadersAndIncidentEvidence() throws {
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: tempRoot.path, storageDirectory: tempRoot.appendingPathComponent("settings"),
+            autoStartMonitoring: false
+        )
+        var popups = 0
+        coordinator.onCriticalAlert = { _ in popups += 1 }
+        let first = AccessEvent(
+            actor: ProcessInfoRecord(
+                pid: 10_001, executablePath: "/bin/zsh",
+                codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, isApplePlatformBinary: true,
+                                                    bundleID: "com.apple.zsh", cdHash: "fixture"),
+                startTimeMicroseconds: 12_345
+            ),
+            vaultID: "mail.apple", vaultName: "Apple Mail", vaultCategory: .mailClient,
+            touchedPath: tempRoot.appendingPathComponent("index.db").path, verdict: .alertOnly,
+            threatKind: .unauthorizedVaultAccess, reason: "Test", detectionLayer: "CLI Guard",
+            intervention: .alertOnly
+        )
+        var otherVault = first
+        otherVault.id = UUID()
+        otherVault.vaultID = "mail.protonmail"
+        otherVault.vaultName = "Proton Mail"
+        otherVault.touchedPath = tempRoot.appendingPathComponent("other.db").path
+        coordinator.ingestDetectedEvent(first)
+        coordinator.ingestDetectedEvent(otherVault)
+        XCTAssertEqual(IncidentCorrelator.correlate(events: coordinator.accessLog).count, 1)
+        let mute = try XCTUnwrap(coordinator.muteAlert(for: first, scope: .targetPath))
+        XCTAssertEqual(IncidentCorrelator.correlate(events: coordinator.accessLog).count, 1)
+        var second = first
+        second.id = UUID()
+        second.actor.pid = 10_002
+        coordinator.ingestDetectedEvent(second)
+        XCTAssertEqual(popups, 2)
+        XCTAssertEqual(coordinator.alertsTodayCount, 1)
+        let muted = coordinator.accessLog.filter { $0.isMuted == true }
+        XCTAssertEqual(Set(muted.map(\.actor.pid)), [10_001, 10_002])
+        XCTAssertTrue(muted.allSatisfy(IncidentCorrelator.isEligibleForCorrelation))
+        coordinator.removeMutedAlert(id: mute.id)
+        second.id = UUID()
+        coordinator.ingestDetectedEvent(second)
+        XCTAssertEqual(popups, 3)
+    }
+
     func testMutedAlertOnlyRulesPersistAcrossRestartsAndNeverSilenceRealProcessHolds() throws {
         let storageDir = tempRoot.appendingPathComponent("muted-settings")
         let customDir = tempRoot.appendingPathComponent("PsychoPacjent")

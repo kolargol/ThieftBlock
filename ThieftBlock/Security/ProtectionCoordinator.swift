@@ -1114,19 +1114,10 @@ public final class ProtectionCoordinator: ObservableObject {
         }
 
         var event = event
-        let isMutedAlertOnly = event.isAlertOnlyEvent && isEventMuted(event)
+        let isMutedAlertOnly = isEventMuted(event)
         if isMutedAlertOnly {
-            let normTarget = MutedAlertRule.normalizedTargetPath(event.touchedPath, homeDirectory: homeDirectory)
-            let isDuplicateMuted = accessLog.prefix(64).contains { existing in
-                !restoredEventIDs.contains(existing.id)
-                    && existing.isMuted == true
-                    && existing.vaultID == event.vaultID
-                    && MutedAlertRule.normalizedTargetPath(existing.touchedPath, homeDirectory: homeDirectory) == normTarget
-                    && abs(event.timestamp.timeIntervalSince(existing.timestamp)) < 900.0
-            }
-            if isDuplicateMuted {
-                return
-            }
+            // Mute affects notification delivery. Activity groups repeated observations
+            // for display without discarding distinct readers or incident evidence.
             event.isMuted = true
             if event.resolutionNote == nil {
                 event.resolutionNote = "Muted by alert rule"
