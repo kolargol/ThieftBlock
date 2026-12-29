@@ -2356,4 +2356,96 @@ final class PolicyEngineTests: XCTestCase {
             )
         )
     }
+
+    func testProcArgs2EmptyArgumentsDoNotShiftEnvironmentIntoArgvCWE20() throws {
+        // Build a minimal non-SIP Mach-O executable inside a simulated Electron `.app` bundle
+        // (macOS SIP redacts `envp` in `KERN_PROCARGS2` for Apple `/bin/*` platform binaries).
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("tb-cwe20-\(UUID().uuidString)", isDirectory: true)
+        let macosDir = tempDir.appendingPathComponent("FakeElectron.app/Contents/MacOS", isDirectory: true)
+        let electronFwDir = tempDir.appendingPathComponent("FakeElectron.app/Contents/Frameworks/Electron Framework.framework", isDirectory: true)
+        try fm.createDirectory(at: macosDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: electronFwDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let cSource = tempDir.appendingPathComponent("waiter.c")
+        let binURL = macosDir.appendingPathComponent("FakeElectron")
+        try """
+        #include <unistd.h>
+        int main(int argc, char **argv) {
+            char c;
+            (void)read(0, &c, 1);
+            return 0;
+        }
+        """.write(to: cSource, atomically: true, encoding: .utf8)
+
+        let clang = Process()
+        clang.executableURL = URL(fileURLWithPath: "/usr/bin/clang")
+        clang.arguments = [cSource.path, "-o", binURL.path]
+        try clang.run()
+        clang.waitUntilExit()
+        XCTAssertEqual(clang.terminationStatus, 0)
+
+        // Verify live kernel `KERN_PROCARGS2` across both trailing empty arguments (`[bin, "steal.js", "", ""]`)
+        // and leading empty `argv[0]` (`["", "steal.js", ""]`) with `ELECTRON_RUN_AS_NODE=1` and `SSLKEYLOGFILE` first in `envp`.
+        for rawArgs in [
+            [binURL.path, "/tmp/steal.js", "", ""],
+            ["", "/tmp/steal.js", ""]
+        ] {
+            var pipeFDs: [Int32] = [0, 0]
+            XCTAssertEqual(pipe(&pipeFDs), 0)
+            defer {
+                close(pipeFDs[0])
+                close(pipeFDs[1])
+            }
+
+            var fileActions: posix_spawn_file_actions_t?
+            posix_spawn_file_actions_init(&fileActions)
+            defer { posix_spawn_file_actions_destroy(&fileActions) }
+            posix_spawn_file_actions_adddup2(&fileActions, pipeFDs[0], STDIN_FILENO)
+            posix_spawn_file_actions_addclose(&fileActions, pipeFDs[1])
+
+            let cArgs = rawArgs.map { strdup($0) } + [nil]
+            defer { for ptr in cArgs where ptr != nil { free(ptr) } }
+            let envStrings = [
+                "ELECTRON_RUN_AS_NODE=1",
+                "SSLKEYLOGFILE=/tmp/tb_sslkeys.log",
+                "PATH=/usr/bin:/bin"
+            ]
+            let cEnv = envStrings.map { strdup($0) } + [nil]
+            defer { for ptr in cEnv where ptr != nil { free(ptr) } }
+
+            var childPID: pid_t = 0
+            let spawnErr = cArgs.withUnsafeBufferPointer { argBuf in
+                cEnv.withUnsafeBufferPointer { envBuf in
+                    posix_spawn(&childPID, binURL.path, &fileActions, nil, argBuf.baseAddress, envBuf.baseAddress)
+                }
+            }
+            XCTAssertEqual(spawnErr, 0)
+            defer {
+                if childPID > 0 {
+                    kill(childPID, SIGKILL)
+                    var status: Int32 = 0
+                    waitpid(childPID, &status, 0)
+                }
+            }
+
+            usleep(35_000)
+
+            let argsOnly = ProcessInspector.argumentsOnly(for: childPID)
+            XCTAssertEqual(argsOnly, rawArgs, "argumentsOnly must preserve empty argv elements up to argc")
+
+            let parsed = ProcessInspector.argumentsAndEnvironment(for: childPID)
+            XCTAssertEqual(parsed.args, rawArgs, "Empty argv elements must be preserved 1-for-1 up to argc")
+            XCTAssertTrue(
+                parsed.env.contains("ELECTRON_RUN_AS_NODE=1"),
+                "ELECTRON_RUN_AS_NODE=1 must remain in env (not shifted into args) for argv=\(rawArgs)"
+            )
+            XCTAssertTrue(parsed.env.contains("SSLKEYLOGFILE=/tmp/tb_sslkeys.log"))
+
+            let record = try XCTUnwrap(ProcessInspector.shared.inspectProcess(pid: childPID))
+            XCTAssertTrue(record.suspiciousFlags.contains("ELECTRON_RUN_AS_NODE"))
+            XCTAssertTrue(record.suspiciousFlags.contains("SSLKEYLOGFILE"))
+        }
+    }
 }

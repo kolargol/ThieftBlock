@@ -954,12 +954,25 @@ public final class ProcessInspector: @unchecked Sendable {
     /// Ultra-fast `<3 µs` argv-only reader for the `EVFILT_PROC` pre-exec `SIGSTOP` hot path:
     /// stops immediately after `argc` arguments without parsing or heap-allocating 200+ environment strings.
     public static func argumentsOnly(for pid: Int32) -> [String] {
+        guard let buffer = readProcArgs2Buffer(for: pid) else { return [] }
+        return parseProcArgs2Buffer(buffer, includeEnvironment: false).args
+    }
+
+    /// Reads argv and environment variables of a same-UID process via `sysctl` `KERN_PROCARGS2`.
+    /// Preserves empty `""` argument slots (`argc` exact count, CWE-20) and scans the entire environment vector up to
+    /// `kern.argmax` so empty `argv` padding or large environments cannot hide `DYLD_*`, `ELECTRON_RUN_AS_NODE`, or hook variables.
+    public static func argumentsAndEnvironment(for pid: Int32) -> (args: [String], env: [String]) {
+        guard let buffer = readProcArgs2Buffer(for: pid) else { return ([], []) }
+        return parseProcArgs2Buffer(buffer, includeEnvironment: true)
+    }
+
+    private static func readProcArgs2Buffer(for pid: Int32) -> [UInt8]? {
         var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
         var queriedSize: Int = 0
         guard sysctl(&mib, 3, nil, &queriedSize, nil, 0) == 0,
               queriedSize > MemoryLayout<Int32>.size,
               queriedSize <= maxProcArgsBytes else {
-            return []
+            return nil
         }
         var size = min(queriedSize + 512, maxProcArgsBytes)
         let buffer = [UInt8](unsafeUninitializedCapacity: size) { buf, initializedCount in
@@ -969,19 +982,38 @@ public final class ProcessInspector: @unchecked Sendable {
                 initializedCount = 0
             }
         }
-        guard buffer.count > MemoryLayout<Int32>.size else {
-            return []
-        }
-        size = buffer.count
+        return buffer.count > MemoryLayout<Int32>.size ? buffer : nil
+    }
+
+    static func parseProcArgs2Buffer(_ buffer: [UInt8], includeEnvironment: Bool) -> (args: [String], env: [String]) {
+        let size = buffer.count
+        guard size > MemoryLayout<Int32>.size else { return ([], []) }
 
         let argc: Int32 = buffer.withUnsafeBytes { raw in
             raw.load(as: Int32.self)
         }
-        guard argc > 0, argc <= 65_536 else { return [] }
+        guard argc >= 0, argc <= 65_536 else { return ([], []) }
 
-        var cursor = MemoryLayout<Int32>.size
-        while cursor < size && buffer[cursor] != 0 { cursor += 1 }
-        while cursor < size && buffer[cursor] == 0 { cursor += 1 }
+        let headerSize = MemoryLayout<Int32>.size
+        var pathEnd = headerSize
+        while pathEnd < size && buffer[pathEnd] != 0 {
+            pathEnd += 1
+        }
+        guard pathEnd < size else { return ([], []) }
+
+        // XNU `exec_save_path` (`bsd/kern/kern_exec.c`) pads `exec_path\0` with NUL bytes to pointer alignment (`PTRALIGN`).
+        // Advance only across `exec_path\0`'s pointer-aligned padding (never coalescing adjacent NULs beyond `argv[0]`),
+        // so empty `argv` elements (`""`, including `argv[0] == ""`) each consume exactly one NUL and cannot shift `envp` into `args`.
+        let pathBytesWithNul = (pathEnd - headerSize) + 1
+        let ptrMask = MemoryLayout<Int>.size - 1
+        let alignedArgvStart = headerSize + ((pathBytesWithNul + ptrMask) & ~ptrMask)
+
+        var firstNonZero = pathEnd + 1
+        while firstNonZero < size && buffer[firstNonZero] == 0 {
+            firstNonZero += 1
+        }
+        // Support unpadded synthetic unit-test buffers if a non-NUL byte appears before pointer alignment
+        var cursor = min(alignedArgvStart, firstNonZero)
 
         var args: [String] = []
         args.reserveCapacity(min(Int(argc), 32))
@@ -991,70 +1023,39 @@ public final class ProcessInspector: @unchecked Sendable {
             while cursor < size && buffer[cursor] != 0 {
                 cursor += 1
             }
-            if cursor > start, let text = String(bytes: buffer[start..<cursor], encoding: .utf8) {
-                args.append(text)
+            if cursor == start {
+                args.append("")
+            } else {
+                let argText = String(bytes: buffer[start..<cursor], encoding: .utf8)
+                    ?? String(decoding: buffer[start..<cursor], as: UTF8.self)
+                args.append(argText)
             }
-            while cursor < size && buffer[cursor] == 0 {
+            // Each `argv[i]` string is terminated by strictly one NUL byte
+            if cursor < size {
                 cursor += 1
             }
         }
-        return args
-    }
 
-    /// Reads argv and environment variables of a same-UID process via `sysctl` `KERN_PROCARGS2`.
-    /// Scans the entire `KERN_PROCARGS2` buffer up to `kern.argmax` without stopping at 256 environment entries
-    /// so padded environment vectors cannot hide `DYLD_*`, `ELECTRON_RUN_AS_NODE`, `NODE_OPTIONS`, or hook variables (CWE-20).
-    public static func argumentsAndEnvironment(for pid: Int32) -> (args: [String], env: [String]) {
-        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
-        var queriedSize: Int = 0
-        guard sysctl(&mib, 3, nil, &queriedSize, nil, 0) == 0,
-              queriedSize > MemoryLayout<Int32>.size,
-              queriedSize <= maxProcArgsBytes else {
-            return ([], [])
+        guard includeEnvironment else {
+            return (args, [])
         }
-        var size = min(queriedSize + 512, maxProcArgsBytes)
-        let buffer = [UInt8](unsafeUninitializedCapacity: size) { buf, initializedCount in
-            if sysctl(&mib, 3, buf.baseAddress, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size {
-                initializedCount = size
-            } else {
-                initializedCount = 0
-            }
-        }
-        guard buffer.count > MemoryLayout<Int32>.size else {
-            return ([], [])
-        }
-        size = buffer.count
 
-        let argc: Int32 = buffer.withUnsafeBytes { raw in
-            raw.load(as: Int32.self)
-        }
-        guard argc >= 0, argc <= 65_536 else { return ([], []) }
-
-        var cursor = MemoryLayout<Int32>.size
-        // Skip saved exec_path string
-        while cursor < size && buffer[cursor] != 0 { cursor += 1 }
-        while cursor < size && buffer[cursor] == 0 { cursor += 1 }
-
-        var args: [String] = []
         var env: [String] = []
-
         while cursor < size {
+            if buffer[cursor] == 0 {
+                cursor += 1
+                continue
+            }
             let start = cursor
             while cursor < size && buffer[cursor] != 0 {
                 cursor += 1
             }
-            if cursor > start {
-                if args.count < Int(argc) {
-                    let argText = String(bytes: buffer[start..<cursor], encoding: .utf8)
-                        ?? String(decoding: buffer[start..<cursor], as: UTF8.self)
-                    args.append(argText)
-                } else if env.count < 256 || sliceMatchesSecurityRelevantEnv(buffer, start: start, end: cursor) {
-                    let envText = String(bytes: buffer[start..<cursor], encoding: .utf8)
-                        ?? String(decoding: buffer[start..<cursor], as: UTF8.self)
-                    env.append(envText)
-                }
+            if env.count < 256 || sliceMatchesSecurityRelevantEnv(buffer, start: start, end: cursor) {
+                let envText = String(bytes: buffer[start..<cursor], encoding: .utf8)
+                    ?? String(decoding: buffer[start..<cursor], as: UTF8.self)
+                env.append(envText)
             }
-            while cursor < size && buffer[cursor] == 0 {
+            if cursor < size {
                 cursor += 1
             }
         }
