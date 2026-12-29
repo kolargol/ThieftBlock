@@ -348,7 +348,7 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
     public func localizedTargetSummary(lang: ResolvedLanguage = L10n.current) -> String {
         guard lang == .polish else { return targetSummary }
         let localizedVault = localizedVaultDisplayName(lang: lang)
-        let last = ProcessInspector.fastLastPathComponent(touchedPath)
+        let last = Self.shortTargetLabel(for: touchedPath)
         if last.isEmpty || last == vaultName || last == localizedVault {
             return localizedVault
         }
@@ -518,8 +518,36 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
         return String(data: data, encoding: .utf8)
     }
 
+    public static func shortTargetLabel(for rawPath: String) -> String {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+
+        // Structured SSH agent labels such as `SSH_AUTH_SOCK (/private/tmp/.../Listeners)` or `... [ForwardAgent -A]`
+        if trimmed.hasPrefix("SSH_AUTH_SOCK (") {
+            let forwarded = trimmed.contains("[ForwardAgent -A]")
+            let afterPrefix = trimmed.dropFirst("SSH_AUTH_SOCK (".count)
+            if let closeParen = afterPrefix.firstIndex(of: ")") {
+                let innerPath = String(afterPrefix[..<closeParen])
+                let innerBase = ProcessInspector.fastLastPathComponent(innerPath)
+                if !innerBase.isEmpty && innerBase != "Listeners" {
+                    return forwarded ? "SSH_AUTH_SOCK · \(innerBase) (-A)" : "SSH_AUTH_SOCK · \(innerBase)"
+                }
+            }
+            return forwarded ? "SSH_AUTH_SOCK (-A)" : "SSH_AUTH_SOCK"
+        }
+
+        // Preserve non-path descriptive targets (`Keychain query (...)`, `Git credential helper (https://...)`, `$SSH_AUTH_SOCK (ssh-add)`)
+        // without splitting on `/` inside parentheses.
+        if !trimmed.hasPrefix("/") && !trimmed.hasPrefix("~") {
+            return trimmed
+        }
+
+        let canonical = FileAccessMonitor.canonicalizeSQLiteSidecar(trimmed, forDisplay: true)
+        return ProcessInspector.fastLastPathComponent(canonical)
+    }
+
     public static func summarizeTarget(vaultName: String, path: String) -> String {
-        let last = ProcessInspector.fastLastPathComponent(path)
+        let last = shortTargetLabel(for: path)
         if last.isEmpty || last == vaultName {
             return vaultName
         }
@@ -585,8 +613,7 @@ public struct AllowedAccessGroup: Identifiable, Equatable, Sendable {
         var seen = Set<String>()
         var names: [String] = []
         for ev in events {
-            let path = FileAccessMonitor.canonicalizeSQLiteSidecar(ev.touchedPath, forDisplay: true)
-            let name = ProcessInspector.fastLastPathComponent(path)
+            let name = AccessEvent.shortTargetLabel(for: ev.touchedPath)
             let label = name.isEmpty ? ev.vaultName : name
             if seen.insert(label).inserted {
                 names.append(label)

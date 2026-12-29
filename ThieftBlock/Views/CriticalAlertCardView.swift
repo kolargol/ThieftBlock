@@ -1,5 +1,144 @@
 import SwiftUI
 
+struct AlertActionState: Equatable {
+    let canResumeHeldPID: Bool
+    let canAllowRepeat: Bool
+    let canAllowAlways: Bool
+    let canAllowKeychainSession: Bool
+    let inlineNotice: String?
+    let allowMenuTooltip: String?
+
+    var hasAnyAllowAction: Bool {
+        canResumeHeldPID || canAllowRepeat
+    }
+
+    var isAllowOnceOnly: Bool {
+        canResumeHeldPID && !canAllowRepeat
+    }
+
+    init(event: AccessEvent, lang: ResolvedLanguage = L10n.current) {
+        let attribution = event.agentAttribution
+        let isWorkspace = (event.vaultCategory == .agentWorkspace)
+        let canTimedWorkspaceGrant = event.supportsWorkspaceTask(attribution)
+        let lookup = event.actor.isKeychainPasswordLookup
+        let localizedVault = event.localizedVaultDisplayName(lang: lang)
+
+        if event.readerUnconfirmed {
+            self.canResumeHeldPID = false
+            self.canAllowRepeat = false
+            self.canAllowAlways = false
+            self.canAllowKeychainSession = false
+            self.inlineNotice = L10n.tr(
+                "Process exited before identification — only access timestamp change was observed.",
+                "Proces zakończył się przed identyfikacją — wykryto tylko zmianę czasu dostępu.",
+                lang: lang
+            )
+            self.allowMenuTooltip = nil
+            return
+        }
+
+        let canResume = event.isProcessCurrentlyHeld
+        let repeatOK = isWorkspace
+            ? canTimedWorkspaceGrant
+            : (event.hasRepeatApprovalIdentity && (!lookup || event.actor.keychainCaller != nil))
+
+        self.canResumeHeldPID = canResume
+        self.canAllowRepeat = repeatOK
+        self.canAllowAlways = repeatOK && !isWorkspace && !lookup && !event.actor.isScriptRunner
+        self.canAllowKeychainSession = repeatOK && !isWorkspace && event.actor.keychainCaller != nil && event.detectionLayer == "CLI Guard"
+
+        if !repeatOK {
+            if !canResume {
+                if !event.hasRepeatApprovalIdentity {
+                    self.inlineNotice = L10n.tr(
+                        "Process already exited and has no verified code identity — cannot resume or create an allow rule.",
+                        "Proces już się zakończył i nie ma zweryfikowanej tożsamości kodu — nie można go wznowić ani utworzyć reguły.",
+                        lang: lang
+                    )
+                } else if isWorkspace {
+                    if event.threatKind == .symlinkOrAliasBypass {
+                        self.inlineNotice = L10n.tr(
+                            "Process exited and link escapes workspace boundary — task grant unavailable.",
+                            "Proces zakończył się, a dowiązanie wychodzi poza obszar — zgoda niedostępna.",
+                            lang: lang
+                        )
+                    } else if attribution.hasAmbiguousAncestry {
+                        self.inlineNotice = L10n.tr(
+                            "Process exited with ambiguous ancestry — timed workspace grant unavailable.",
+                            "Proces zakończył się przy niejednoznacznym pochodzeniu — zgoda czasowa niedostępna.",
+                            lang: lang
+                        )
+                    } else {
+                        self.inlineNotice = L10n.tr(
+                            "Process exited without verifiable script identity — timed workspace grant unavailable.",
+                            "Proces zakończył się bez weryfikowalnej tożsamości skryptu — zgoda czasowa niedostępna.",
+                            lang: lang
+                        )
+                    }
+                } else {
+                    self.inlineNotice = L10n.tr(
+                        "Process exited and requesting caller is unknown — repeat approval unavailable.",
+                        "Proces zakończył się, a wywołujący program jest nieznany — ponowna zgoda niedostępna.",
+                        lang: lang
+                    )
+                }
+            } else {
+                if !event.hasRepeatApprovalIdentity {
+                    self.inlineNotice = L10n.tr(
+                        "Code identity unavailable — only one-time resume is permitted.",
+                        "Brak zweryfikowanej tożsamości kodu — dostępne tylko jednorazowe wznowienie.",
+                        lang: lang
+                    )
+                } else if isWorkspace {
+                    if event.threatKind == .symlinkOrAliasBypass {
+                        self.inlineNotice = L10n.tr(
+                            "Link escapes workspace boundary — only one-time resume is permitted.",
+                            "Dowiązanie wychodzi poza obszar — dostępne tylko jednorazowe wznowienie.",
+                            lang: lang
+                        )
+                    } else {
+                        self.inlineNotice = L10n.tr(
+                            "Ambiguous ancestry — only one-time resume is permitted.",
+                            "Niejednoznaczne pochodzenie — dostępne tylko jednorazowe wznowienie.",
+                            lang: lang
+                        )
+                    }
+                } else {
+                    self.inlineNotice = L10n.tr(
+                        "Requesting caller exited — only one-time resume is permitted.",
+                        "Proces wywołujący zakończył się — dostępne tylko jednorazowe wznowienie.",
+                        lang: lang
+                    )
+                }
+            }
+            self.allowMenuTooltip = nil
+        } else {
+            self.inlineNotice = nil
+            if isWorkspace {
+                self.allowMenuTooltip = L10n.tr(
+                    "Workspace grants are temporary and scoped to \(localizedVault).",
+                    "Zgody obszaru są tymczasowe i ograniczone do \(localizedVault).",
+                    lang: lang
+                )
+            } else if lookup {
+                self.allowMenuTooltip = L10n.tr(
+                    "Scoped to this caller and lookup; a restarted caller requires new approval.",
+                    "Zgoda obejmuje ten proces i zapytanie; po restarcie procesu wymagana jest nowa zgoda.",
+                    lang: lang
+                )
+            } else if event.actor.isScriptRunner {
+                self.allowMenuTooltip = L10n.tr(
+                    "Timed rules only — permanent trust is disabled so it cannot cover every script.",
+                    "Tylko zgody czasowe — stałe zaufanie jest wyłączone, aby nie objęło wszystkich skryptów.",
+                    lang: lang
+                )
+            } else {
+                self.allowMenuTooltip = nil
+            }
+        }
+    }
+}
+
 public struct CriticalAlertCardView: View {
     public let event: AccessEvent
     private let recentLookupCount: Int
@@ -143,7 +282,7 @@ public struct CriticalAlertCardView: View {
                     factRow(
                         label: L10n.tr("TARGET", "ZASÓB", lang: lang),
                         icon: event.vaultCategory.symbolName,
-                        value: "\(localizedVault) · \(ProcessInspector.fastLastPathComponent(event.touchedPath))"
+                        value: "\(localizedVault) · \(AccessEvent.shortTargetLabel(for: event.touchedPath))"
                     )
                     if let transfer = event.transferObservation {
                         Divider().overlay(TBTheme.hairline)
@@ -190,28 +329,87 @@ public struct CriticalAlertCardView: View {
 
             // Action Buttons Row (matches antitheft.pro macOS Held Controls: ALLOW ▾ / DENY ▾ / DETAILS)
             let localizedVault = event.localizedVaultDisplayName(lang: lang)
-            let attribution = event.agentAttribution
             let isWorkspace = (event.vaultCategory == .agentWorkspace)
-            let canTimedWorkspaceGrant = event.supportsWorkspaceTask(attribution)
             let lookup = event.actor.isKeychainPasswordLookup
-            let repeatAllowed = isWorkspace ? canTimedWorkspaceGrant : (event.hasRepeatApprovalIdentity && (!lookup || event.actor.keychainCaller != nil))
+            let actionState = AlertActionState(event: event, lang: lang)
             let scope = lookup ? L10n.tr("same caller & lookup", "ten sam proces i zapytanie", lang: lang) : localizedVault
+
+            if let notice = actionState.inlineNotice {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: actionState.hasAnyAllowAction ? "info.circle.fill" : "exclamationmark.circle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(actionState.hasAnyAllowAction ? TBTheme.textSecondary : TBTheme.warning)
+                        .padding(.top, 1)
+                    Text(notice)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(TBTheme.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(TBTheme.hairline, lineWidth: 1)
+                )
+                .padding(.horizontal, 16)
+                .padding(.bottom, 10)
+            }
+
             HStack(spacing: 8) {
-                Menu {
-                    if event.isProcessCurrentlyHeld {
-                        Button(L10n.tr("Allow Once (Resume PID \(event.actor.pid))", "Zezwól raz (wznów PID \(event.actor.pid))", lang: lang)) {
-                            onAllow(.once, false)
+                if !actionState.hasAnyAllowAction {
+                    Button(action: {}) {
+                        HStack(spacing: 5) {
+                            Image(systemName: "slash.circle")
+                                .font(.system(size: 10))
+                            Text(L10n.tr("ALLOW", "ZEZWÓL", lang: lang))
+                                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                .lineLimit(1)
                         }
-                    } else if repeatAllowed {
-                        Button(L10n.tr("Allow Next Run Once (30s)", "Zezwól na kolejne uruchomienie (30 s)", lang: lang)) {
-                            onAllow(.once, false)
-                        }
+                        .foregroundStyle(TBTheme.textMuted.opacity(0.65))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .background(Color.secondary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8)
+                                .strokeBorder(TBTheme.hairline.opacity(0.5), lineWidth: 1)
+                        )
                     }
-                    if !event.hasRepeatApprovalIdentity {
-                        Text(L10n.tr("Code identity unavailable. Repeat approval requires a verified identity.",
-                                     "Brak tożsamości kodu. Ponowna zgoda wymaga potwierdzenia tożsamości.", lang: lang))
-                    } else if isWorkspace {
-                        if canTimedWorkspaceGrant {
+                    .buttonStyle(.plain)
+                    .disabled(true)
+                    .help(actionState.inlineNotice ?? "")
+                } else if actionState.isAllowOnceOnly {
+                    Button {
+                        onAllow(.once, false)
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "play.fill")
+                                .font(.system(size: 10))
+                            Text(L10n.tr("ALLOW ONCE", "ZEZWÓL RAZ", lang: lang))
+                                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .background(TBTheme.accent, in: RoundedRectangle(cornerRadius: 8))
+                    }
+                    .buttonStyle(.plain)
+                    .help(L10n.tr("Resume PID \(event.actor.pid) once", "Wznów jednorazowo PID \(event.actor.pid)", lang: lang))
+                } else {
+                    Menu {
+                        if actionState.canResumeHeldPID {
+                            Button(L10n.tr("Allow Once (Resume PID \(event.actor.pid))", "Zezwól raz (wznów PID \(event.actor.pid))", lang: lang)) {
+                                onAllow(.once, false)
+                            }
+                        } else {
+                            Button(L10n.tr("Allow Next Run Once (30s)", "Zezwól na kolejne uruchomienie (30 s)", lang: lang)) {
+                                onAllow(.once, false)
+                            }
+                        }
+
+                        if isWorkspace {
                             Button(L10n.tr("Allow Task for This Session (\(localizedVault))",
                                            "Zezwól na zadanie w tej sesji (\(localizedVault))", lang: lang)) {
                                 onAllow(.session, false)
@@ -228,89 +426,95 @@ public struct CriticalAlertCardView: View {
                                            "Zezwól na zadanie na 1 godzinę (\(localizedVault))", lang: lang)) {
                                 onAllow(.oneHour, false)
                             }
-                        }
-                        Divider()
-                        if event.threatKind == .symlinkOrAliasBypass {
-                            Text(L10n.tr("Workspace link escapes boundary: task grant unavailable",
-                                         "Dowiązanie wychodzi poza obszar: zgoda niedostępna", lang: lang))
-                        } else if attribution.hasAmbiguousAncestry {
-                            Text(L10n.tr("Ambiguous ancestry: repeat task grant unavailable",
-                                         "Niejednoznaczne pochodzenie: brak zgody czasowej", lang: lang))
                         } else {
-                            Text(L10n.tr("Workspace grants are temporary and scoped to \(localizedVault)",
-                                         "Zgody obszaru są tymczasowe i ograniczone do \(localizedVault)", lang: lang))
-                        }
-                    } else {
-                        if let caller = event.actor.keychainCaller, event.detectionLayer == "CLI Guard" {
-                            let session = KeychainLookupScope.gitHubSessionCandidate(event.actor) ?? caller
-                            Button(L10n.tr("Allow for This Session (until \(session.name) exits)",
-                                           "Zezwól na tę sesję (do zakończenia procesu \(session.name))", lang: lang)) {
-                                onAllow(.session, false)
+                            if actionState.canAllowKeychainSession, let caller = event.actor.keychainCaller {
+                                let session = KeychainLookupScope.gitHubSessionCandidate(event.actor) ?? caller
+                                Button(L10n.tr("Allow for This Session (until \(session.name) exits)",
+                                               "Zezwól na tę sesję (do zakończenia procesu \(session.name))", lang: lang)) {
+                                    onAllow(.session, false)
+                                }
                             }
-                        }
-                        if repeatAllowed {
                             Button(L10n.tr("Allow for 5 Minutes (\(scope))", "Zezwól na 5 minut (\(scope))", lang: lang)) {
                                 onAllow(.fiveMinutes, false)
                             }
                             Button(L10n.tr("Allow for 1 Hour (\(scope))", "Zezwól na 1 godzinę (\(scope))", lang: lang)) {
                                 onAllow(.oneHour, false)
                             }
-                        }
-                        Divider()
-                        if lookup {
-                            Text(repeatAllowed
-                                 ? L10n.tr("A restarted caller needs new approval", "Po restarcie procesu wymagana jest nowa zgoda", lang: lang)
-                                 : L10n.tr("Caller unknown: repeat approval unavailable", "Nieznany proces: brak zgody na kolejne próby", lang: lang))
-                        } else if event.actor.isScriptRunner {
-                            Text(L10n.tr("Always Trust unavailable: it would cover every script",
-                                         "Stałe zaufanie niedostępne: objęłoby wszystkie skrypty", lang: lang))
-                        } else {
-                            Button(L10n.tr("Always Trust \(event.actor.processName) for \(localizedVault)", "Zawsze ufaj \(event.actor.processName) dla \(localizedVault)", lang: lang)) {
-                                onAllow(.forever, false)
-                            }
-                            Button(L10n.tr("Always Trust \(event.actor.processName) for All Vaults", "Zawsze ufaj \(event.actor.processName) dla wszystkich sejfów", lang: lang)) {
-                                onAllow(.forever, true)
+                            if actionState.canAllowAlways {
+                                Divider()
+                                Button(L10n.tr("Always Trust \(event.actor.processName) for \(localizedVault)", "Zawsze ufaj \(event.actor.processName) dla \(localizedVault)", lang: lang)) {
+                                    onAllow(.forever, false)
+                                }
+                                Button(L10n.tr("Always Trust \(event.actor.processName) for All Vaults", "Zawsze ufaj \(event.actor.processName) dla wszystkich sejfów", lang: lang)) {
+                                    onAllow(.forever, true)
+                                }
                             }
                         }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "play.fill")
+                                .font(.system(size: 10))
+                            Text(L10n.tr("ALLOW", "ZEZWÓL", lang: lang))
+                                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                .lineLimit(1)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
                     }
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "play.fill")
-                            .font(.system(size: 10))
-                        Text(L10n.tr("ALLOW", "ZEZWÓL", lang: lang))
-                            .font(.system(size: 11, weight: .bold, design: .monospaced))
-                            .lineLimit(1)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 8)
+                    .menuStyle(.borderedButton)
+                    .tint(TBTheme.accent)
+                    .help(actionState.allowMenuTooltip ?? "")
                 }
-                .menuStyle(.borderedButton)
-                .tint(TBTheme.accent)
-                .disabled(event.readerUnconfirmed)
 
-                Menu {
-                    if event.isProcessCurrentlyHeld {
-                        Button(L10n.tr("Deny & Kill Process (SIGKILL)", "Odrzuć i zakończ proces (SIGKILL)", lang: lang)) {
-                            onDenyKill(false)
+                if event.readerUnconfirmed {
+                    Button(action: onDismiss) {
+                        HStack(spacing: 5) {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 10, weight: .bold))
+                            Text(L10n.tr("DISMISS", "ZAMKNIJ", lang: lang))
+                                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                .lineLimit(1)
                         }
+                        .foregroundStyle(TBTheme.textPrimary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8)
+                                .strokeBorder(TBTheme.glassBorder, lineWidth: 1)
+                        )
                     }
-                    Button(L10n.tr("Permanently Block \(event.actor.processName)", "Trwale zablokuj \(event.actor.processName)", lang: lang)) {
-                        onDenyKill(true)
+                    .buttonStyle(.plain)
+                } else {
+                    Menu {
+                        if event.isProcessCurrentlyHeld {
+                            Button(L10n.tr("Deny & Kill Process (SIGKILL)", "Odrzuć i zakończ proces (SIGKILL)", lang: lang)) {
+                                onDenyKill(false)
+                            }
+                        }
+                        Button(L10n.tr("Permanently Block \(event.actor.processName)", "Trwale zablokuj \(event.actor.processName)", lang: lang)) {
+                            onDenyKill(true)
+                        }
+                        if !event.isProcessCurrentlyHeld {
+                            Divider()
+                            Button(L10n.tr("Dismiss (Process Already Exited)", "Zamknij alert (proces zakończony)", lang: lang)) {
+                                onDismiss()
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "hand.raised.fill")
+                                .font(.system(size: 10))
+                            Text(L10n.tr("DENY", "ODRZUĆ", lang: lang))
+                                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                .lineLimit(1)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
                     }
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "hand.raised.fill")
-                            .font(.system(size: 10))
-                        Text(L10n.tr("DENY", "ODRZUĆ", lang: lang))
-                            .font(.system(size: 11, weight: .bold, design: .monospaced))
-                            .lineLimit(1)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 8)
+                    .menuStyle(.borderedButton)
+                    .tint(TBTheme.critical)
                 }
-                .menuStyle(.borderedButton)
-                .tint(TBTheme.critical)
-                .disabled(event.readerUnconfirmed)
 
                 Button(action: onViewDetails) {
                     HStack(spacing: 4) {

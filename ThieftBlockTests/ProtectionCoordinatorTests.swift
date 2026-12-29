@@ -2159,4 +2159,97 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertFalse(alertController.isPanelVisible, "Floating alert popup must disappear when the held event is resolved from the tray popover.")
         XCTAssertNil(alertController.currentDisplayedEvent)
     }
+
+    func testProcessGoneUnsignedAlertDisablesAllowMenuAndFormatsSSHAgentTargetCleanly() throws {
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: tempRoot.path,
+            storageDirectory: tempRoot.appendingPathComponent("settings"),
+            autoStartMonitoring: false
+        )
+        defer { coordinator.stopMonitoring() }
+
+        let alertController = FloatingAlertPanelController(
+            coordinator: coordinator,
+            onOpenDetails: { _ in }
+        )
+        defer { alertController.dismissPanel() }
+        coordinator.onCriticalAlert = { event in
+            alertController.presentAlert(for: event, playSound: false)
+        }
+
+        // Exact scenario from screenshot: unsigned `/private/var/folders/.../ssh` that already exited (`PROCESS GONE`),
+        // targeting `SSH_AUTH_SOCK (/private/tmp/com.apple.launchd.abc/Listeners)`
+        let unsignedExitedSSH = AccessEvent(
+            actor: ProcessInfoRecord(
+                pid: 47_878,
+                executablePath: "/private/var/folders/qv/8r-test/ssh",
+                processName: "ssh"
+            ),
+            vaultID: "shell.ssh",
+            vaultName: "SSH Keys (.ssh)",
+            vaultCategory: .shellCredential,
+            touchedPath: "SSH_AUTH_SOCK (/private/tmp/com.apple.launchd.abc/Listeners)",
+            operation: "authenticates",
+            verdict: .held,
+            threatKind: .sshAgentAbuse,
+            reason: "Unauthorized ssh binary",
+            detectionLayer: "CLI Guard",
+            isProcessCurrentlyHeld: false,
+            intervention: .exited
+        )
+
+        // 1. Target & headline formatting must never emit dangling `Listeners)` or double `(Listeners))`
+        XCTAssertEqual(AccessEvent.shortTargetLabel(for: unsignedExitedSSH.touchedPath), "SSH_AUTH_SOCK")
+        XCTAssertEqual(unsignedExitedSSH.targetSummary, "SSH Keys (.ssh) (SSH_AUTH_SOCK)")
+        XCTAssertFalse(unsignedExitedSSH.alertHeadline.contains("Listeners)"))
+        XCTAssertEqual(
+            AccessEvent.shortTargetLabel(for: "SSH_AUTH_SOCK (/Users/alice/.gnupg/S.gpg-agent.ssh) [ForwardAgent -A]"),
+            "SSH_AUTH_SOCK · S.gpg-agent.ssh (-A)"
+        )
+        XCTAssertEqual(
+            AccessEvent.shortTargetLabel(for: "Git credential helper (https://github.com/kolargol/ThieftBlock)"),
+            "Git credential helper (https://github.com/kolargol/ThieftBlock)"
+        )
+
+        // 2. Exited unsigned process has zero allow actions -> Allow is disabled (no grayed-out single-item menu) with inline notice
+        let exitedUnsignedState = AlertActionState(event: unsignedExitedSSH, lang: .english)
+        XCTAssertFalse(exitedUnsignedState.hasAnyAllowAction)
+        XCTAssertFalse(exitedUnsignedState.isAllowOnceOnly)
+        XCTAssertFalse(exitedUnsignedState.canAllowRepeat)
+        XCTAssertNotNil(exitedUnsignedState.inlineNotice)
+
+        // 3. Held unsigned process exposes direct 1-click `ALLOW ONCE` (`isAllowOnceOnly`) with inline explanation
+        var heldUnsignedSSH = unsignedExitedSSH
+        heldUnsignedSSH.isProcessCurrentlyHeld = true
+        heldUnsignedSSH.intervention = .suspended
+        let heldUnsignedState = AlertActionState(event: heldUnsignedSSH, lang: .english)
+        XCTAssertTrue(heldUnsignedState.hasAnyAllowAction)
+        XCTAssertTrue(heldUnsignedState.isAllowOnceOnly)
+        XCTAssertFalse(heldUnsignedState.canAllowRepeat)
+        XCTAssertNotNil(heldUnsignedState.inlineNotice)
+
+        // 4. Held signed process exposes full repeat menu with no inline warning banner clutter
+        var heldSignedTool = heldUnsignedSSH
+        heldSignedTool.actor.codeSignature = CodeSignatureSummary(
+            isSigned: true,
+            isValid: true,
+            isAdHoc: false,
+            bundleID: "com.example.tool",
+            teamID: "ABCDE12345",
+            cdHash: "deadbeef0123456789abcdef"
+        )
+        let heldSignedState = AlertActionState(event: heldSignedTool, lang: .english)
+        XCTAssertTrue(heldSignedState.canAllowRepeat)
+        XCTAssertTrue(heldSignedState.canAllowAlways)
+        XCTAssertNil(heldSignedState.inlineNotice)
+
+        // 5. Permanently blocking an exited (`PROCESS GONE`) event creates the deny rule, records resolutionNote, and closes the panel
+        coordinator.ingestDetectedEvent(unsignedExitedSSH)
+        XCTAssertTrue(alertController.isPanelVisible)
+        coordinator.denyAndKillEvent(unsignedExitedSSH, createPermanentBlockRule: true)
+        XCTAssertEqual(coordinator.trustRules.first?.action, .deny)
+        XCTAssertEqual(coordinator.accessLog.first?.verdict, .stopped)
+        XCTAssertNotNil(coordinator.accessLog.first?.resolutionNote)
+        XCTAssertFalse(alertController.isPanelVisible)
+    }
 }

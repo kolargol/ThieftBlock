@@ -1619,6 +1619,13 @@ public final class ProtectionCoordinator: ObservableObject {
         }
 
         denyHeldProcess(event)
+        if !event.isProcessCurrentlyHeld, createPermanentBlockRule {
+            let blockNote = L10n.tr("Permanently blocked — rule added", "Zablokowano na stałe — dodano regułę")
+            for idx in accessLog.indices where accessLog[idx].id == event.id {
+                accessLog[idx].verdict = .stopped
+                accessLog[idx].resolutionNote = blockNote
+            }
+        }
         if let denyRule = createdDenyRule {
             let now = Date()
             let matchingQueued = pendingHeldEvents.filter { pending in
