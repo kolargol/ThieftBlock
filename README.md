@@ -1,6 +1,6 @@
 # ThieftBlock
 
-ThieftBlock is a Swift and SwiftUI menu bar app for macOS 14+ (Apple silicon and Intel). It monitors access to SSH keys, browser profiles, password manager data, cloud credentials and custom paths. A *vault* is a monitored path, not an encrypted container.
+ThieftBlock is a Swift and SwiftUI menu bar app for macOS 14+ (Apple silicon and Intel). It monitors access to SSH keys, browser profiles, local mail data, password manager files, cloud credentials and custom paths. A *vault* is a set of monitored files or folders. Adding a vault leaves the files and their permissions unchanged.
 
 [Latest release](https://github.com/kolargol/ThieftBlock/releases/latest) · [Security model and limitations](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [MIT license](LICENSE)
 
@@ -11,6 +11,24 @@ This README describes the current source. The app runs as the logged-in user. Fu
 ![Activity with dated events, grouped files and a Keychain request in the inspector](docs/assets/activity.png)
 
 Here a language server requested a Keychain lookup. The event identifies the caller, not whether Keychain returned a password.
+
+## Mail clients
+
+Version 1.7.0 adds seven built-in **Mail Clients** vaults. ThieftBlock detects supported apps and their standard local data folders automatically. Each new vault defaults to **Armed (Hold & Ask)**, subject to your global protection mode.
+
+| Mail client | Local data covered by default |
+| --- | --- |
+| Apple Mail | Mail store, message indexes and Mail Downloads |
+| Proton Mail | The `Proton Mail` and `protonmail` folders in Application Support |
+| Thunderbird | Profiles and `profiles.ini` |
+| Microsoft Outlook | Outlook profiles in the Office group container and app data in the Outlook container |
+| Spark Mail | Spark Desktop data, the shared group container and Spark’s Application Support folder |
+| Superhuman | Local application data |
+| MailMate | Local application data |
+
+In **Vaults**, search for a client to see its [monitored paths](ThieftBlock/Security/VaultCatalog.swift) or change its mode. If you keep a profile outside those paths, add it as a custom vault. Full Disk Access may be needed for macOS to expose protected folders.
+
+Use **Activity → Mail Clients** to see which processes accessed mail files. ThieftBlock checks the identities of supported clients and their helpers. If an incident involves mail data, the recovery checklist suggests reviewing account sessions, forwarding rules and recent verification messages.
 
 ## How detection works
 
@@ -37,6 +55,8 @@ Transfer detection never signals a process. Drive approvals use filesystem UUIDs
 Here `cp` named `secrets.txt` and an unapproved drive. The timeline distinguishes a confirmed pause from a request to resume.
 
 ## Incidents and local history
+
+Expand a folder in **Activity** to inspect repeated accesses, including alert-only events and access-time changes with an unknown reader. You can mute alert-only popups for a target or an entire vault and remove the mute in **Rules**. Muted observations remain in Activity and eligible events still contribute to incidents. Holds and blocks still trigger alerts.
 
 Related events are grouped by process identity, birth time and ancestry, with a maximum gap of 45 seconds and a total span of 180 seconds. A single medium- or high-confidence transfer to an unapproved destination can form an incident if the process is identified. Resolution records a review without changing policy or releasing a hold.
 

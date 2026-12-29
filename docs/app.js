@@ -7,7 +7,7 @@
     "nav.opensource": "Instalacja",
     "hero.badge": "macOS 14+ · Apple silicon i Intel",
     "hero.title": "Które aplikacje otwierają Twoje pliki?",
-    "hero.subtitle": "ThieftBlock działa na pasku menu i monitoruje wybrane pliki, od kluczy SSH po profile przeglądarek. W trybie uzbrojonym próbuje wstrzymać proces, aby dać Ci czas na sprawdzenie, co go uruchomiło.",
+    "hero.subtitle": "ThieftBlock działa na pasku menu i monitoruje klucze SSH, profile przeglądarek i lokalne pliki poczty. W trybie uzbrojonym próbuje wstrzymać proces, aby dać Ci czas na sprawdzenie, co go uruchomiło.",
     "hero.downloadCta": "Pobierz na macOS",
     "hero.example": "Zobacz przykłady",
     "hero.limit": "Krótki odczyt może pozostać niezauważony. Proces może odczytać plik między skanami lub zanim uda się go wstrzymać.",
@@ -28,7 +28,12 @@
     "incidents.report": "Raporty tekstowe i JSON pomijają ścieżki i argumenty poleceń, ale obejmują całą grupę. Sprawdź treść przed wysłaniem. Pełny eksport Aktywności zawiera więcej szczegółów.",
     "checks.label": "Centrum sterowania",
     "vaults.title": "Co możesz monitorować",
-    "vaults.desc": "Sejf to plik lub folder obserwowany przez ThieftBlock. Dodanie sejfu nie szyfruje danych ani nie zmienia uprawnień.",
+    "vaults.desc": "Sejf grupuje pliki i foldery obserwowane przez ThieftBlock. Dodanie sejfu nie szyfruje danych ani nie zmienia uprawnień.",
+    "mail.title": "Programy pocztowe",
+    "mail.body": "ThieftBlock automatycznie wykrywa lokalne dane siedmiu programów pocztowych. Są to Apple Mail, Proton Mail, Thunderbird, Microsoft Outlook, Spark Mail, Superhuman i MailMate. Każdy sejf poczty domyślnie działa w trybie uzbrojonym. Obowiązuje też globalny tryb ochrony.",
+    "mail.review": "W Aktywności wybierz filtr „Poczta”, aby sprawdzić, które procesy otwierały pliki poczty. Po incydencie lista zaleceń przypomni Ci o sprawdzeniu sesji konta, reguł przekazywania poczty i ostatnich wiadomości weryfikacyjnych.",
+    "mute.title": "Powtarzające się alerty",
+    "mute.body": "Rozwiń grupę w Aktywności, aby zobaczyć poszczególne zdarzenia, także te z nieznanym czytelnikiem. Możesz wyciszyć powiadomienia „tylko alert” dla pliku lub sejfu bez utraty historii. Wstrzymania i blokady nadal wywołują alerty. Wyciszeniami zarządzasz w Regułach.",
     "files.title": "Pliki, dane logowania i reguły",
     "files.body": "Monitoruj klucze SSH, dane logowania AWS, pliki cookie, dostęp do Pęku kluczy i lokalne pliki menedżerów haseł. Możesz też dodać plik .env projektu jako osobny sejf. W Regułach sprawdzisz tymczasowe zgody i usuniesz wyjątki.",
     "agents.title": "Obszary robocze AI",
@@ -101,7 +106,7 @@
     polish = lang === "pl";
     document.documentElement.lang = lang;
     document.title = polish ? "ThieftBlock — Monitor dostępu do plików w macOS" : englishTitle;
-    description.content = polish ? "Sprawdź, które procesy otwierają klucze SSH, profile przeglądarek i inne pliki na Macu. Przejrzyj alerty i możliwe kopie." : englishDescription;
+    description.content = polish ? "Monitoruj dostęp do kluczy SSH, profili przeglądarek i lokalnych danych siedmiu programów pocztowych na Macu. Przeglądaj alerty i możliwe kopie na pasku menu." : englishDescription;
     for (const [el, english] of strings) el.textContent = polish ? pl[el.dataset.i18n] : english;
     for (const [img, english] of images) img.alt = polish ? alt[img.dataset.alt] : english;
     languages.forEach(btn => btn.setAttribute("aria-pressed", btn.dataset.lang === lang));
@@ -114,6 +119,10 @@
   }
 
   const scenarios = [
+    {
+      process: "python3", pid: 3652, command: "python3 index_mail.py", file: "~/Library/Mail/V10/MailData/Envelope Index",
+      en: "Python opened the Apple Mail message index", pl: "Python otworzył indeks wiadomości Apple Mail"
+    },
     {
       process: "python3", pid: 4821, command: "python3 backup.py", file: "~/.ssh/id_ed25519",
       en: "Python opened an SSH key file", pl: "Python otworzył plik klucza SSH"
