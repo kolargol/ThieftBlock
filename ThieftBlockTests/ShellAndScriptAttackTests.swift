@@ -372,16 +372,6 @@ final class ShellAndScriptAttackTests: XCTestCase {
         let sshKey = sshDir.appendingPathComponent("key")
         try "-----BEGIN OPENSSH PRIVATE KEY-----\ntest\n".write(to: sshKey, atomically: true, encoding: .utf8)
 
-        let storageDir = tempHome.appendingPathComponent("live-shell-storage", isDirectory: true)
-        let coordinator = ProtectionCoordinator(
-            homeDirectory: tempHome.path,
-            storageDirectory: storageDir,
-            autoStartMonitoring: true
-        )
-        defer {
-            coordinator.stopMonitoring()
-        }
-
         // Simulate a real interactive Terminal zsh session receiving commands over stdin (no paths in zsh's own argv!)
         let stdinPipe = Pipe()
         let shell = Process()
@@ -398,19 +388,30 @@ final class ShellAndScriptAttackTests: XCTestCase {
             }
         }
 
-        // Wait 1.4s so ProcessLifecycleMonitor attaches EVFILT_PROC to this running zsh session,
-        // then send a sub-millisecond `/bin/cat ~/.ssh/key` command over stdin just like typing in Terminal.app!
-        try await Task.sleep(nanoseconds: 1_400_000_000)
+        // Start with the shell already present so the initial watcher registration covers it.
+        let storageDir = tempHome.appendingPathComponent("live-shell-storage", isDirectory: true)
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: tempHome.path,
+            storageDirectory: storageDir,
+            autoStartMonitoring: true
+        )
+        defer {
+            coordinator.stopMonitoring()
+        }
+
+        try await waitForTestCondition("first scan after shell watcher registration") {
+            coordinator.monitorSnapshot().lastScan != nil
+        }
         let cmd = "/bin/cat '\(sshKey.path)' >/dev/null\n"
         stdinPipe.fileHandleForWriting.write(Data(cmd.utf8))
 
         var detectedEvent: AccessEvent?
-        for _ in 0..<30 {
-            if let hit = coordinator.accessLog.first(where: { $0.vaultID == "shell.ssh" && $0.verdict != .allowed }) {
-                detectedEvent = hit
-                break
+        try await waitForTestCondition("cat enforcement event") {
+            detectedEvent = coordinator.accessLog.first {
+                $0.vaultID == "shell.ssh" && $0.actor.executablePath == "/bin/cat" && $0.actor.ppid == shell.processIdentifier
+                    && !$0.readerUnconfirmed
             }
-            try await Task.sleep(nanoseconds: 100_000_000)
+            return detectedEvent != nil
         }
 
         let caught = try XCTUnwrap(detectedEvent, "Sub-millisecond `/bin/cat .ssh/key` typed into interactive zsh must be intercepted and logged.")
@@ -422,10 +423,12 @@ final class ShellAndScriptAttackTests: XCTestCase {
         }
     }
 
-    private static func readNonBlockingPipeData(_ handle: FileHandle) -> Data {
+    private static func readNonBlockingPipeData(_ handle: FileHandle) throws -> Data {
         let fd = handle.fileDescriptor
         let oldFlags = fcntl(fd, F_GETFL)
-        _ = fcntl(fd, F_SETFL, oldFlags | O_NONBLOCK)
+        guard oldFlags >= 0, fcntl(fd, F_SETFL, oldFlags | O_NONBLOCK) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
         defer { _ = fcntl(fd, F_SETFL, oldFlags) }
 
         var collected = Data()
@@ -434,6 +437,10 @@ final class ShellAndScriptAttackTests: XCTestCase {
             let n = Darwin.read(fd, &buf, buf.count)
             if n > 0 {
                 collected.append(buf, count: n)
+            } else if n < 0 && errno == EINTR {
+                continue
+            } else if n < 0 && errno != EAGAIN && errno != EWOULDBLOCK {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
             } else {
                 break
             }
@@ -454,17 +461,6 @@ final class ShellAndScriptAttackTests: XCTestCase {
         let coldProcessInspector = ProcessInspector(signatureInspector: coldSignatureInspector)
         let coldMonitor = FileAccessMonitor(processInspector: coldProcessInspector)
 
-        let storageDir = tempHome.appendingPathComponent("cold-race-storage", isDirectory: true)
-        let coordinator = ProtectionCoordinator(
-            homeDirectory: tempHome.path,
-            storageDirectory: storageDir,
-            monitor: coldMonitor,
-            autoStartMonitoring: true
-        )
-        defer {
-            coordinator.stopMonitoring()
-        }
-
         // Launch an interactive zsh shell with captured stdout pipe (no redirection to /dev/null!)
         let stdinPipe = Pipe()
         let stdoutPipe = Pipe()
@@ -483,27 +479,50 @@ final class ShellAndScriptAttackTests: XCTestCase {
             }
         }
 
-        // Wait 1.3s so EVFILT_PROC attaches to the interactive zsh process (resync ticks at 250ms, 650ms, 1050ms + leeway)
-        try await Task.sleep(nanoseconds: 1_300_000_000)
-
-        // Execute relative `cat .ssh/id_ed25519` on a completely cold signature cache
-        stdinPipe.fileHandleForWriting.write(Data("/bin/cat .ssh/id_ed25519\n".utf8))
-
-        var firstHeld: AccessEvent?
-        for _ in 0..<30 {
-            if let hit = coordinator.pendingHeldEvents.first(where: { $0.vaultID == "shell.ssh" && $0.actor.processName == "cat" }) {
-                firstHeld = hit
-                break
-            }
-            try await Task.sleep(nanoseconds: 50_000_000)
+        // Start with the shell already present so the initial watcher registration covers it.
+        let storageDir = tempHome.appendingPathComponent("cold-race-storage", isDirectory: true)
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: tempHome.path,
+            storageDirectory: storageDir,
+            monitor: coldMonitor,
+            autoStartMonitoring: true
+        )
+        defer {
+            coordinator.stopMonitoring()
         }
 
+        try await waitForTestCondition("first scan after shell watcher registration") {
+            coordinator.monitorSnapshot().lastScan != nil
+        }
+        // A shell builtin marks completion only after the foreground child has exited.
+        let command = "/bin/cat .ssh/id_ed25519; printf 'done\\n'\n"
+        let marker = Data("done\n".utf8)
+        func readCompletedCommand() async throws -> Data {
+            var output = Data()
+            try await waitForTestCondition("shell completion marker") {
+                output.append(try Self.readNonBlockingPipeData(stdoutPipe.fileHandleForReading))
+                return output.suffix(marker.count) == marker
+            }
+            return output
+        }
+        func heldCat(excluding previous: Int32? = nil) -> AccessEvent? {
+            coordinator.pendingHeldEvents.first {
+                $0.vaultID == "shell.ssh" && $0.actor.executablePath == "/bin/cat"
+                    && $0.actor.ppid == shell.processIdentifier && $0.actor.pid != previous
+            }
+        }
+
+        try stdinPipe.fileHandleForWriting.write(contentsOf: Data(command.utf8))
+        try await waitForTestCondition("first cat hold") { heldCat() != nil }
+        let firstHeld = heldCat()
         let caughtFirst = try XCTUnwrap(firstHeld, "First cold-cache `cat .ssh/id_ed25519` must be frozen via SIGSTOP before exiting.")
         XCTAssertTrue(caughtFirst.isProcessCurrentlyHeld)
-        XCTAssertTrue(ProcessInterceptor.shared.isProcessSuspended(pid: caughtFirst.actor.pid))
+        try await waitForTestCondition("first cat suspension") {
+            ProcessInterceptor.shared.isProcessSuspended(pid: caughtFirst.actor.pid)
+        }
 
         // Verify ZERO bytes of the SSH private key were written to stdout while cat is held!
-        let leakedWhileHeld = Self.readNonBlockingPipeData(stdoutPipe.fileHandleForReading)
+        let leakedWhileHeld = try Self.readNonBlockingPipeData(stdoutPipe.fileHandleForReading)
         XCTAssertEqual(
             leakedWhileHeld.count,
             0,
@@ -512,31 +531,22 @@ final class ShellAndScriptAttackTests: XCTestCase {
 
         // Now test "Allow Once": resume ONLY this frozen cat PID, then verify a SECOND `cat .ssh/id_ed25519` is STILL blocked!
         coordinator.allowEvent(caughtFirst, duration: .once, applyToAllVaults: false)
-        try await Task.sleep(nanoseconds: 150_000_000)
-        let allowedOutput = String(data: Self.readNonBlockingPipeData(stdoutPipe.fileHandleForReading), encoding: .utf8) ?? ""
-        XCTAssertTrue(allowedOutput.contains("SUPER_SECRET_ED25519_KEY_MATERIAL_DO_NOT_LEAK"))
-
-        // Run a second `cat .ssh/id_ed25519` -> must NOT be auto-allowed by the previous PID's "Allow Once"!
-        stdinPipe.fileHandleForWriting.write(Data("/bin/cat .ssh/id_ed25519\n".utf8))
-
-        var secondHeld: AccessEvent?
-        for _ in 0..<30 {
-            if let hit = coordinator.pendingHeldEvents.first(where: {
-                $0.vaultID == "shell.ssh"
-                    && $0.actor.processName == "cat"
-                    && $0.actor.pid != caughtFirst.actor.pid
-            }) {
-                secondHeld = hit
-                break
-            }
-            try await Task.sleep(nanoseconds: 50_000_000)
+        let allowedOutput = try await readCompletedCommand()
+        guard allowedOutput == Data(secretPayload.utf8) + marker else {
+            return XCTFail("Expected exactly one complete payload after Allow Once")
         }
 
+        try stdinPipe.fileHandleForWriting.write(contentsOf: Data(command.utf8))
+        try await waitForTestCondition("second, distinct cat hold") { heldCat(excluding: caughtFirst.actor.pid) != nil }
+        let secondHeld = heldCat(excluding: caughtFirst.actor.pid)
         let caughtSecond = try XCTUnwrap(secondHeld, "Second `cat .ssh/id_ed25519` after Allow Once must be held again, not auto-allowed.")
-        XCTAssertEqual(Self.readNonBlockingPipeData(stdoutPipe.fileHandleForReading).count, 0)
+        try await waitForTestCondition("second cat suspension") {
+            ProcessInterceptor.shared.isProcessSuspended(pid: caughtSecond.actor.pid)
+        }
+        XCTAssertEqual(try Self.readNonBlockingPipeData(stdoutPipe.fileHandleForReading).count, 0)
         coordinator.denyAndKillEvent(caughtSecond, createPermanentBlockRule: false)
-        try await Task.sleep(nanoseconds: 100_000_000)
-        XCTAssertEqual(Self.readNonBlockingPipeData(stdoutPipe.fileHandleForReading).count, 0, "Denied cat must never output private key content.")
+        let deniedOutput = try await readCompletedCommand()
+        XCTAssertEqual(deniedOutput, marker, "Denied cat must never output private key content.")
     }
 
     func testLessAndPythonReadingJsonAccessLogDoNotFalsePositiveWhileDisguisedJsonScriptIsCaught() throws {
@@ -837,8 +847,10 @@ final class ShellAndScriptAttackTests: XCTestCase {
         )
         defer { coordinator.stopMonitoring() }
 
-        // Allow FileAccessMonitor to attach initial VNode watchers on the real `Chrome` directory
-        try await Task.sleep(nanoseconds: 350_000_000)
+        try await waitForTestCondition("profile watcher registration and initial scan") {
+            let snapshot = coordinator.monitorSnapshot()
+            return snapshot.watcherCount > 0 && snapshot.lastScan != nil
+        }
 
         // Attack (CWE-59): move `Chrome` to an unmonitored directory AND replace the original path with a symlink
         // while monitoring is already running (without restarting or modifying vault configuration!)
@@ -993,7 +1005,9 @@ final class ShellAndScriptAttackTests: XCTestCase {
             )
         ]
         coordinator.startMonitoring()
-        try await Task.sleep(nanoseconds: 300_000_000)
+        try await waitForTestCondition("initial descriptor scan") {
+            coordinator.monitorSnapshot().lastScan != nil
+        }
 
         let stdinPipe = Pipe()
         let proc = Process()

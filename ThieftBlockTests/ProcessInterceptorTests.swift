@@ -3,6 +3,25 @@ import Foundation
 import XCTest
 @testable import ThieftBlock
 
+private struct TestConditionTimeout: Error, CustomStringConvertible {
+    let description: String
+}
+
+/// Yield to monitor callbacks and process state changes, with a monotonic deadline for slow runners.
+@MainActor
+func waitForTestCondition(
+    _ description: String, timeout: Duration = .seconds(5),
+    file: StaticString = #filePath, line: UInt = #line, until condition: () throws -> Bool
+) async throws {
+    let deadline = ContinuousClock.now.advanced(by: timeout)
+    while try !condition() {
+        guard ContinuousClock.now < deadline else {
+            throw TestConditionTimeout(description: "\(file):\(line) timed out waiting for \(description)")
+        }
+        try await Task.sleep(for: .milliseconds(20))
+    }
+}
+
 final class ProcessInterceptorTests: XCTestCase {
     func testElectronNodeModeUsesAnyNonemptyValueOnlyForElectron() {
         for value in ["1", "true", "0", "false", " ", "other"] {
@@ -77,7 +96,8 @@ final class ProcessInterceptorTests: XCTestCase {
         XCTAssertFalse(ProcessInterceptor.hasInteractiveShellArguments(["/bin/bash", "/tmp/steal.sh"]))
     }
 
-    func testRealProcessHoldResumeAndTerminateLifecycle() throws {
+    @MainActor
+    func testRealProcessHoldResumeAndTerminateLifecycle() async throws {
         let interceptor = ProcessInterceptor()
         let child = Process()
         child.executableURL = URL(fileURLWithPath: "/bin/sleep")
@@ -95,16 +115,13 @@ final class ProcessInterceptorTests: XCTestCase {
         XCTAssertEqual(holdOutcome, .held)
         XCTAssertTrue(interceptor.currentlyHeldPIDs().contains(pid))
 
-        // Wait briefly for kernel process state transition to SSTOP
-        usleep(40_000)
-        XCTAssertTrue(interceptor.isProcessSuspended(pid: pid), "Child process must be in BSD SSTOP suspended state after SIGSTOP.")
+        try await waitForTestCondition("BSD SSTOP after SIGSTOP") { interceptor.isProcessSuspended(pid: pid) }
 
         // 2. Resume child via SIGCONT
         let resumeOutcome = interceptor.resumeProcess(pid: pid)
         XCTAssertEqual(resumeOutcome, .resumed)
         XCTAssertFalse(interceptor.currentlyHeldPIDs().contains(pid))
-        usleep(40_000)
-        XCTAssertFalse(interceptor.isProcessSuspended(pid: pid), "Child process must leave SSTOP state after SIGCONT.")
+        try await waitForTestCondition("child to leave SSTOP after SIGCONT") { !interceptor.isProcessSuspended(pid: pid) }
 
         // 3. Mismatched expected executable path (simulating recycled PID) must refuse SIGKILL
         XCTAssertEqual(

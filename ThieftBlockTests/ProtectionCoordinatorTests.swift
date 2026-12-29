@@ -731,13 +731,15 @@ final class ProtectionCoordinatorTests: XCTestCase {
         coordinator.ingestDetectedEvent(event)
         var alert: AccessEvent?
         coordinator.onCriticalAlert = { alert = $0 }
-        try await Task.sleep(nanoseconds: 350_000_000)
+        try await waitForTestCondition("watchdog to confirm suspension") {
+            coordinator.accessLog.first?.intervention == .suspended
+        }
         XCTAssertTrue(interceptor.isProcessSuspended(pid: pid))
         XCTAssertEqual(coordinator.accessLog.first?.intervention, .suspended)
         XCTAssertNil(alert)
         XCTAssertEqual(kill(pid, SIGCONT), 0)
-        for _ in 0..<30 where child.isRunning || alert == nil {
-            try await Task.sleep(nanoseconds: 50_000_000)
+        try await waitForTestCondition("watchdog termination and alert") {
+            !child.isRunning && alert != nil
         }
         guard !child.isRunning else { return XCTFail("Watchdog did not terminate resumed child") }
         XCTAssertEqual(child.terminationStatus, SIGKILL)
@@ -858,7 +860,9 @@ final class ProtectionCoordinatorTests: XCTestCase {
 
         // Enable canary trap and trigger live benign attack probe (`tail -f` on decoy credentials)
         coordinator.setCanaryTrapEnabled(true)
-        try await Task.sleep(nanoseconds: 350_000_000)
+        try await waitForTestCondition("initial canary scan") {
+            coordinator.monitorSnapshot().lastScan != nil
+        }
 
         coordinator.runLiveProtectionSelfTest()
 
@@ -876,7 +880,9 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertEqual(intercepted.verdict, .held)
         XCTAssertEqual(intercepted.threatKind, .canaryTripwire)
         XCTAssertTrue(intercepted.isProcessCurrentlyHeld)
-        XCTAssertTrue(ProcessInterceptor.shared.isProcessSuspended(pid: intercepted.actor.pid))
+        try await waitForTestCondition("canary probe suspension") {
+            ProcessInterceptor.shared.isProcessSuspended(pid: intercepted.actor.pid)
+        }
 
         // Terminate the frozen probe via Deny & Kill
         coordinator.denyAndKillEvent(intercepted, createPermanentBlockRule: false)
@@ -987,7 +993,9 @@ final class ProtectionCoordinatorTests: XCTestCase {
         coordinator.addCustomVault(name: "StandaloneWal", path: walVaultFile.path, allowedExecutables: [])
         coordinator.startMonitoring()
         defer { coordinator.stopMonitoring() }
-        try await Task.sleep(nanoseconds: 250_000_000)
+        try await waitForTestCondition("initial single-file vault scan") {
+            coordinator.monitorSnapshot().lastScan != nil
+        }
 
         let cSrc = tempRoot.appendingPathComponent("journal_reader.c")
         let readerBin = tempRoot.appendingPathComponent("journal_reader")
@@ -1503,15 +1511,15 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertEqual(c.trustRules.first?.executableCDHash, "fresh")
     }
 
-    func testApprovingWorkspaceHoldDoesNotReleaseConcurrentCredentialHoldOnSamePID() throws {
-        try checkMultiVaultHold(firstApproval: .fifteenMinutes)
+    func testApprovingWorkspaceHoldDoesNotReleaseConcurrentCredentialHoldOnSamePID() async throws {
+        try await checkMultiVaultHold(firstApproval: .fifteenMinutes)
     }
 
-    func testAllowOnceBeginsWhenFinalHoldResumesProcess() throws {
-        try checkMultiVaultHold(firstApproval: .once)
+    func testAllowOnceBeginsWhenFinalHoldResumesProcess() async throws {
+        try await checkMultiVaultHold(firstApproval: .once)
     }
 
-    private func checkMultiVaultHold(firstApproval: RuleDuration) throws {
+    private func checkMultiVaultHold(firstApproval: RuleDuration) async throws {
         let fm = FileManager.default
         let wsDir = tempRoot.appendingPathComponent("Projects/agent-repo", isDirectory: true)
         try fm.createDirectory(at: wsDir, withIntermediateDirectories: true)
@@ -1547,8 +1555,7 @@ final class ProtectionCoordinatorTests: XCTestCase {
         }
 
         XCTAssertEqual(interceptor.holdProcess(pid: pid, processName: "sleep", executablePath: "/bin/sleep"), .held)
-        usleep(35_000)
-        XCTAssertTrue(interceptor.isProcessSuspended(pid: pid))
+        try await waitForTestCondition("multi-vault suspension") { interceptor.isProcessSuspended(pid: pid) }
 
         let actor = ProcessInfoRecord(
             pid: pid,
@@ -1626,8 +1633,7 @@ final class ProtectionCoordinatorTests: XCTestCase {
         }
         XCTAssertTrue(coordinator.pendingHeldEvents.isEmpty)
         XCTAssertFalse(interceptor.currentlyHeldPIDs().contains(pid))
-        usleep(35_000)
-        XCTAssertFalse(interceptor.isProcessSuspended(pid: pid))
+        try await waitForTestCondition("resume after final approval") { !interceptor.isProcessSuspended(pid: pid) }
     }
 
     func testConcurrentDetectionsCannotShareSingleRemainingUseAllowNextRunOnceGrant() async throws {
