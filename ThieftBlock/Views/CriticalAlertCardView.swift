@@ -144,6 +144,7 @@ public struct CriticalAlertCardView: View {
     private let recentLookupCount: Int
     public let onAllow: (RuleDuration, Bool) -> Void
     public let onDenyKill: (Bool) -> Void
+    public let onMute: (MutedAlertScope) -> Void
     public let onViewDetails: () -> Void
     public let onDismiss: () -> Void
     @ObservedObject private var l10n = LocalizationManager.shared
@@ -153,6 +154,7 @@ public struct CriticalAlertCardView: View {
         recentLookupCount: Int = 0,
         onAllow: @escaping (RuleDuration, Bool) -> Void,
         onDenyKill: @escaping (Bool) -> Void,
+        onMute: @escaping (MutedAlertScope) -> Void = { _ in },
         onViewDetails: @escaping () -> Void,
         onDismiss: @escaping () -> Void
     ) {
@@ -160,6 +162,7 @@ public struct CriticalAlertCardView: View {
         self.recentLookupCount = recentLookupCount
         self.onAllow = onAllow
         self.onDenyKill = onDenyKill
+        self.onMute = onMute
         self.onViewDetails = onViewDetails
         self.onDismiss = onDismiss
     }
@@ -217,7 +220,7 @@ public struct CriticalAlertCardView: View {
 
             // Main Body
             VStack(alignment: .leading, spacing: 14) {
-                Text(event.resolutionNote ?? event.localizedAlertHeadline(lang: lang))
+                Text(event.resolutionNote.map { L10n.localizedResolutionNote($0, lang: lang) } ?? event.localizedAlertHeadline(lang: lang))
                     .font(.system(size: 16.5, weight: .bold))
                     .foregroundStyle(TBTheme.textPrimary)
                     .lineLimit(3)
@@ -327,88 +330,28 @@ public struct CriticalAlertCardView: View {
             .padding(.top, 12)
             .padding(.bottom, 14)
 
-            // Action Buttons Row (matches antitheft.pro macOS Held Controls: ALLOW ▾ / DENY ▾ / DETAILS)
+            // Action Buttons Row (uniform native .borderedButton style across every alert in ThieftBlock)
             let localizedVault = event.localizedVaultDisplayName(lang: lang)
             let isWorkspace = (event.vaultCategory == .agentWorkspace)
             let lookup = event.actor.isKeychainPasswordLookup
             let actionState = AlertActionState(event: event, lang: lang)
             let scope = lookup ? L10n.tr("same caller & lookup", "ten sam proces i zapytanie", lang: lang) : localizedVault
-
-            if let notice = actionState.inlineNotice {
-                HStack(alignment: .top, spacing: 8) {
-                    Image(systemName: actionState.hasAnyAllowAction ? "info.circle.fill" : "exclamationmark.circle.fill")
-                        .font(.system(size: 12))
-                        .foregroundStyle(actionState.hasAnyAllowAction ? TBTheme.textSecondary : TBTheme.warning)
-                        .padding(.top, 1)
-                    Text(notice)
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(TBTheme.textSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-                .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(TBTheme.hairline, lineWidth: 1)
-                )
-                .padding(.horizontal, 16)
-                .padding(.bottom, 10)
-            }
+            let shortTarget = AccessEvent.shortTargetLabel(for: event.touchedPath)
+            let hasDistinctTarget = !shortTarget.isEmpty && shortTarget != event.vaultName && shortTarget != localizedVault
 
             HStack(spacing: 8) {
-                if !actionState.hasAnyAllowAction {
-                    Button(action: {}) {
-                        HStack(spacing: 5) {
-                            Image(systemName: "slash.circle")
-                                .font(.system(size: 10))
-                            Text(L10n.tr("ALLOW", "ZEZWÓL", lang: lang))
-                                .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                .lineLimit(1)
+                Menu {
+                    if actionState.canResumeHeldPID {
+                        Button(L10n.tr("Allow Once (Resume PID \(event.actor.pid))", "Zezwól raz (wznów PID \(event.actor.pid))", lang: lang)) {
+                            onAllow(.once, false)
                         }
-                        .foregroundStyle(TBTheme.textMuted.opacity(0.65))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 9)
-                        .background(Color.secondary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 8)
-                                .strokeBorder(TBTheme.hairline.opacity(0.5), lineWidth: 1)
-                        )
+                    } else if actionState.canAllowRepeat {
+                        Button(L10n.tr("Allow Next Run Once (30s)", "Zezwól na kolejne uruchomienie (30 s)", lang: lang)) {
+                            onAllow(.once, false)
+                        }
                     }
-                    .buttonStyle(.plain)
-                    .disabled(true)
-                    .help(actionState.inlineNotice ?? "")
-                } else if actionState.isAllowOnceOnly {
-                    Button {
-                        onAllow(.once, false)
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "play.fill")
-                                .font(.system(size: 10))
-                            Text(L10n.tr("ALLOW ONCE", "ZEZWÓL RAZ", lang: lang))
-                                .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                .lineLimit(1)
-                        }
-                        .foregroundStyle(.white)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 9)
-                        .background(TBTheme.accent, in: RoundedRectangle(cornerRadius: 8))
-                    }
-                    .buttonStyle(.plain)
-                    .help(L10n.tr("Resume PID \(event.actor.pid) once", "Wznów jednorazowo PID \(event.actor.pid)", lang: lang))
-                } else {
-                    Menu {
-                        if actionState.canResumeHeldPID {
-                            Button(L10n.tr("Allow Once (Resume PID \(event.actor.pid))", "Zezwól raz (wznów PID \(event.actor.pid))", lang: lang)) {
-                                onAllow(.once, false)
-                            }
-                        } else {
-                            Button(L10n.tr("Allow Next Run Once (30s)", "Zezwól na kolejne uruchomienie (30 s)", lang: lang)) {
-                                onAllow(.once, false)
-                            }
-                        }
 
+                    if actionState.canAllowRepeat {
                         if isWorkspace {
                             Button(L10n.tr("Allow Task for This Session (\(localizedVault))",
                                            "Zezwól na zadanie w tej sesji (\(localizedVault))", lang: lang)) {
@@ -450,11 +393,42 @@ public struct CriticalAlertCardView: View {
                                 }
                             }
                         }
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 10))
+                        Text(L10n.tr("ALLOW", "ZEZWÓL", lang: lang))
+                            .font(.system(size: 11, weight: .bold, design: .monospaced))
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                }
+                .menuStyle(.borderedButton)
+                .tint(TBTheme.accent)
+                .disabled(!actionState.hasAnyAllowAction)
+                .help(actionState.inlineNotice ?? actionState.allowMenuTooltip ?? "")
+
+                if event.readerUnconfirmed {
+                    Menu {
+                        if hasDistinctTarget {
+                            Button(L10n.tr("Mute Alert for \(shortTarget)", "Wycisz alert dla \(shortTarget)", lang: lang)) {
+                                onMute(.targetPath)
+                            }
+                        }
+                        Button(L10n.tr("Mute All Alert-Only for \(localizedVault)", "Wycisz 'tylko alert' dla \(localizedVault)", lang: lang)) {
+                            onMute(.vault)
+                        }
+                        Divider()
+                        Button(L10n.tr("Dismiss", "Zamknij", lang: lang)) {
+                            onDismiss()
+                        }
                     } label: {
                         HStack(spacing: 5) {
-                            Image(systemName: "play.fill")
+                            Image(systemName: "bell.slash.fill")
                                 .font(.system(size: 10))
-                            Text(L10n.tr("ALLOW", "ZEZWÓL", lang: lang))
+                            Text(L10n.tr("MUTE", "WYCISZ", lang: lang))
                                 .font(.system(size: 11, weight: .bold, design: .monospaced))
                                 .lineLimit(1)
                         }
@@ -462,29 +436,7 @@ public struct CriticalAlertCardView: View {
                         .padding(.vertical, 8)
                     }
                     .menuStyle(.borderedButton)
-                    .tint(TBTheme.accent)
-                    .help(actionState.allowMenuTooltip ?? "")
-                }
-
-                if event.readerUnconfirmed {
-                    Button(action: onDismiss) {
-                        HStack(spacing: 5) {
-                            Image(systemName: "checkmark")
-                                .font(.system(size: 10, weight: .bold))
-                            Text(L10n.tr("DISMISS", "ZAMKNIJ", lang: lang))
-                                .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                .lineLimit(1)
-                        }
-                        .foregroundStyle(TBTheme.textPrimary)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 9)
-                        .background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 8)
-                                .strokeBorder(TBTheme.glassBorder, lineWidth: 1)
-                        )
-                    }
-                    .buttonStyle(.plain)
+                    .tint(TBTheme.warning)
                 } else {
                     Menu {
                         if event.isProcessCurrentlyHeld {
@@ -495,9 +447,20 @@ public struct CriticalAlertCardView: View {
                         Button(L10n.tr("Permanently Block \(event.actor.processName)", "Trwale zablokuj \(event.actor.processName)", lang: lang)) {
                             onDenyKill(true)
                         }
+                        if event.isAlertOnlyEvent {
+                            Divider()
+                            if hasDistinctTarget {
+                                Button(L10n.tr("Mute Alert-Only for \(shortTarget)", "Wycisz 'tylko alert' dla \(shortTarget)", lang: lang)) {
+                                    onMute(.targetPath)
+                                }
+                            }
+                            Button(L10n.tr("Mute All Alert-Only for \(localizedVault)", "Wycisz 'tylko alert' dla \(localizedVault)", lang: lang)) {
+                                onMute(.vault)
+                            }
+                        }
                         if !event.isProcessCurrentlyHeld {
                             Divider()
-                            Button(L10n.tr("Dismiss (Process Already Exited)", "Zamknij alert (proces zakończony)", lang: lang)) {
+                            Button(L10n.tr("Dismiss", "Zamknij", lang: lang)) {
                                 onDismiss()
                             }
                         }

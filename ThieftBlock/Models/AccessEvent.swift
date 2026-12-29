@@ -189,6 +189,7 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
     public var observedOnInitialScan: Bool?
     public var isFirstWorkspaceAccess: Bool?
     public var transferObservation: TransferObservation?
+    public var isMuted: Bool?
 
     mutating func recordHoldObservation(_ evidence: HoldEvidence, outcome: InterceptOutcome) {
         holdEvidence = evidence
@@ -220,7 +221,8 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
         intervention: InterventionOutcome? = nil,
         observedOnInitialScan: Bool? = nil,
         isFirstWorkspaceAccess: Bool? = nil,
-        transferObservation: TransferObservation? = nil
+        transferObservation: TransferObservation? = nil,
+        isMuted: Bool? = nil
     ) {
         self.id = id
         self.timestamp = timestamp
@@ -234,6 +236,7 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
         self.observedOnInitialScan = observedOnInitialScan
         self.isFirstWorkspaceAccess = isFirstWorkspaceAccess
         self.transferObservation = transferObservation
+        self.isMuted = isMuted
         let recordedVerdict: AccessVerdict = intervention == .alertOnly ? .alertOnly : verdict
         self.verdict = recordedVerdict
         self.initialVerdict = recordedVerdict
@@ -245,8 +248,11 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
         self.intervention = intervention
     }
 
-    var wasAlerted: Bool { (initialVerdict ?? verdict).isThreat }
+    var wasAlerted: Bool { isMuted != true && (initialVerdict ?? verdict).isThreat }
     var readerUnconfirmed: Bool { detectionLayer == "APFS Atime Sentinel" }
+    public var isAlertOnlyEvent: Bool {
+        !isProcessCurrentlyHeld && (verdict == .alertOnly || intervention == .alertOnly || readerUnconfirmed)
+    }
 
     public var agentAttribution: AgentAttribution {
         AgentAttribution.analyze(actor, readerUnconfirmed: readerUnconfirmed)

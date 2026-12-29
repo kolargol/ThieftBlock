@@ -1427,6 +1427,41 @@ public struct LiveAccessLogView: View {
                         .buttonStyle(.borderedProminent)
                         .tint(TBTheme.critical)
                     }
+                } else if event.isAlertOnlyEvent {
+                    let localizedVault = event.localizedVaultDisplayName(lang: lang)
+                    let shortTarget = AccessEvent.shortTargetLabel(for: event.touchedPath)
+                    let hasDistinctTarget = !shortTarget.isEmpty && shortTarget != event.vaultName && shortTarget != localizedVault
+
+                    if coordinator.isEventMuted(event) {
+                        Button {
+                            coordinator.selectedTab = .rules
+                        } label: {
+                            Label(L10n.tr("Alert Muted — Manage in Rules", "Alert wyciszony — zarządzaj w Regułach", lang: lang),
+                                  systemImage: "bell.slash.fill")
+                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                    } else {
+                        Menu {
+                            if hasDistinctTarget {
+                                Button(L10n.tr("Mute Alert for \(shortTarget)", "Wycisz alert dla \(shortTarget)", lang: lang)) {
+                                    coordinator.muteAlert(for: event, scope: .targetPath)
+                                }
+                            }
+                            Button(L10n.tr("Mute All Alert-Only for \(localizedVault)", "Wycisz 'tylko alert' dla \(localizedVault)", lang: lang)) {
+                                coordinator.muteAlert(for: event, scope: .vault)
+                            }
+                        } label: {
+                            Label(L10n.tr("Mute Alert-Only Notification", "Wycisz powiadomienie 'tylko alert'", lang: lang),
+                                  systemImage: "bell.slash.fill")
+                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                    }
                 }
 
                 if let incident {

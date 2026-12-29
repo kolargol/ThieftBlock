@@ -226,6 +226,11 @@ public final class ProtectionCoordinator: ObservableObject {
             persistConfiguration()
         }
     }
+    @Published public var mutedAlerts: [MutedAlertRule] = [] {
+        didSet {
+            persistConfiguration()
+        }
+    }
     @Published public var confirmBeforeQuit: Bool {
         didSet {
             persistConfiguration()
@@ -378,6 +383,7 @@ public final class ProtectionCoordinator: ObservableObject {
         var globalMode: VaultProtectionMode
         var vaults: [ProtectedVault]
         var trustRules: [TrustRule]
+        var mutedAlerts: [MutedAlertRule]?
         var persistenceBaselineHashes: [String: String]
         var baselineInitialized: Bool?
         var confirmBeforeQuit: Bool?
@@ -1084,12 +1090,32 @@ public final class ProtectionCoordinator: ObservableObject {
             }
         }
 
+        var event = event
+        let isMutedAlertOnly = event.isAlertOnlyEvent && isEventMuted(event)
+        if isMutedAlertOnly {
+            let normTarget = MutedAlertRule.normalizedTargetPath(event.touchedPath, homeDirectory: homeDirectory)
+            let isDuplicateMuted = accessLog.prefix(24).contains { existing in
+                !restoredEventIDs.contains(existing.id)
+                    && existing.isMuted == true
+                    && existing.vaultID == event.vaultID
+                    && MutedAlertRule.normalizedTargetPath(existing.touchedPath, homeDirectory: homeDirectory) == normTarget
+                    && abs(event.timestamp.timeIntervalSince(existing.timestamp)) < 60.0
+            }
+            if isDuplicateMuted {
+                return
+            }
+            event.isMuted = true
+            if event.resolutionNote == nil {
+                event.resolutionNote = "Muted by alert rule"
+            }
+        }
+
         // Detection callbacks can reach the main actor out of timestamp order.
         let insertionIndex = accessLog.firstIndex { $0.timestamp <= event.timestamp } ?? accessLog.endIndex
         accessLog.insert(event, at: insertionIndex)
         pruneAccessLog()
 
-        if event.verdict.isThreat {
+        if event.verdict.isThreat && !isMutedAlertOnly {
             if event.isProcessCurrentlyHeld {
                 pendingHeldEvents.removeAll { $0.actor.pid == event.actor.pid && $0.vaultID == event.vaultID }
                 pendingHeldEvents.insert(event, at: 0)
@@ -1620,10 +1646,9 @@ public final class ProtectionCoordinator: ObservableObject {
 
         denyHeldProcess(event)
         if !event.isProcessCurrentlyHeld, createPermanentBlockRule {
-            let blockNote = L10n.tr("Permanently blocked — rule added", "Zablokowano na stałe — dodano regułę")
             for idx in accessLog.indices where accessLog[idx].id == event.id {
                 accessLog[idx].verdict = .stopped
-                accessLog[idx].resolutionNote = blockNote
+                accessLog[idx].resolutionNote = "Permanently blocked — rule added"
             }
         }
         if let denyRule = createdDenyRule {
@@ -1757,6 +1782,7 @@ public final class ProtectionCoordinator: ObservableObject {
 
     public func removeCustomVault(id: String) {
         vaults.removeAll { $0.id == id && ($0.category == .custom || $0.category == .canaryTrap) }
+        mutedAlerts.removeAll { $0.vaultID == id }
         refreshCredentialAudit()
         monitor.updateVaults(vaults, homeDirectory: homeDirectory, onDetection: makeTransferAwareDetectionCallback())
     }
@@ -1826,6 +1852,7 @@ public final class ProtectionCoordinator: ObservableObject {
         workspaceActionError = nil
         vaults.removeAll { $0.id == id && $0.category == .agentWorkspace }
         trustRules.removeAll { $0.vaultID == id }
+        mutedAlerts.removeAll { $0.vaultID == id }
         monitor.updateVaults(vaults, homeDirectory: homeDirectory, onDetection: makeTransferAwareDetectionCallback())
     }
 
@@ -1944,6 +1971,61 @@ public final class ProtectionCoordinator: ObservableObject {
 
     public func removeTrustRule(id: UUID) {
         trustRules.removeAll { $0.id == id }
+    }
+
+    public func isEventMuted(_ event: AccessEvent) -> Bool {
+        guard event.isAlertOnlyEvent else { return false }
+        return mutedAlerts.contains { $0.matchesAlertOnlyEvent(event, homeDirectory: homeDirectory) }
+    }
+
+    @discardableResult
+    public func muteAlert(for event: AccessEvent, scope: MutedAlertScope) -> MutedAlertRule? {
+        guard event.isAlertOnlyEvent else { return nil }
+        let normalizedPath = scope == .targetPath
+            ? MutedAlertRule.normalizedTargetPath(event.touchedPath, homeDirectory: homeDirectory)
+            : nil
+        let effectiveScope: MutedAlertScope = (scope == .targetPath && (normalizedPath?.isEmpty ?? true)) ? .vault : scope
+
+        mutedAlerts.removeAll { existing in
+            guard existing.vaultID == event.vaultID else { return false }
+            if effectiveScope == .vault {
+                // Vault-wide mute supersedes narrower per-file mutes in the same vault
+                return true
+            }
+            return existing.scope == .targetPath && existing.targetPath == normalizedPath
+        }
+
+        if effectiveScope == .targetPath,
+           let existingVaultWide = mutedAlerts.first(where: { $0.vaultID == event.vaultID && $0.scope == .vault }) {
+            for idx in accessLog.indices where existingVaultWide.matchesAlertOnlyEvent(accessLog[idx], homeDirectory: homeDirectory) {
+                accessLog[idx].isMuted = true
+                if accessLog[idx].resolutionNote == nil {
+                    accessLog[idx].resolutionNote = "Muted by alert rule"
+                }
+            }
+            return existingVaultWide
+        }
+
+        let rule = MutedAlertRule(
+            vaultID: event.vaultID,
+            vaultName: event.vaultName,
+            scope: effectiveScope,
+            targetPath: effectiveScope == .targetPath ? normalizedPath : nil,
+            note: event.evidenceLabel(.english)
+        )
+        mutedAlerts.insert(rule, at: 0)
+
+        for idx in accessLog.indices where rule.matchesAlertOnlyEvent(accessLog[idx], homeDirectory: homeDirectory) {
+            accessLog[idx].isMuted = true
+            if accessLog[idx].resolutionNote == nil {
+                accessLog[idx].resolutionNote = "Muted by alert rule"
+            }
+        }
+        return rule
+    }
+
+    public func removeMutedAlert(id: UUID) {
+        mutedAlerts.removeAll { $0.id == id }
     }
 
     public func purgeExpiredRules() {
@@ -2931,6 +3013,7 @@ public final class ProtectionCoordinator: ObservableObject {
                     && $0.keychainLookup == nil
                     && $0.workspaceScope?.isSessionBound != true
             },
+            mutedAlerts: mutedAlerts.isEmpty ? nil : mutedAlerts,
             persistenceBaselineHashes: persistenceBaselineHashes,
             baselineInitialized: baselineInitialized,
             confirmBeforeQuit: confirmBeforeQuit,
@@ -3004,6 +3087,7 @@ public final class ProtectionCoordinator: ObservableObject {
         }
         self.vaults = merged
         self.trustRules = decoded.trustRules.filter { !$0.isExpired() }
+        self.mutedAlerts = decoded.mutedAlerts ?? []
         self.persistenceBaselineHashes = decoded.persistenceBaselineHashes
         self.baselineInitialized = decoded.baselineInitialized ?? !decoded.persistenceBaselineHashes.isEmpty
         self.confirmBeforeQuit = decoded.confirmBeforeQuit ?? true

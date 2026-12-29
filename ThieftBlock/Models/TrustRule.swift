@@ -14,6 +14,62 @@ public enum RuleAction: String, Codable, CaseIterable, Sendable {
     }
 }
 
+public enum MutedAlertScope: String, Codable, CaseIterable, Sendable {
+    /// Silences `alertOnly` popups for a specific file/target (and its SQLite `-wal`/`-shm` sidecars) within `vaultID`.
+    case targetPath = "targetPath"
+    /// Silences all `alertOnly` popups for an entire vault (`vaultID`), while keeping active `HELD` / `STOPPED` enforcement unmuted.
+    case vault = "vault"
+}
+
+public struct MutedAlertRule: Codable, Identifiable, Equatable, Sendable {
+    public var id: UUID
+    public var vaultID: String
+    public var vaultName: String
+    public var scope: MutedAlertScope
+    public var targetPath: String?
+    public var createdAt: Date
+    public var note: String?
+
+    public init(
+        id: UUID = UUID(),
+        vaultID: String,
+        vaultName: String,
+        scope: MutedAlertScope,
+        targetPath: String? = nil,
+        createdAt: Date = Date(),
+        note: String? = nil
+    ) {
+        self.id = id
+        self.vaultID = vaultID
+        self.vaultName = vaultName
+        self.scope = scope
+        self.targetPath = scope == .targetPath ? targetPath : nil
+        self.createdAt = createdAt
+        self.note = note
+    }
+
+    public static func normalizedTargetPath(_ rawPath: String, homeDirectory: String) -> String {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        if trimmed.hasPrefix("/") || trimmed.hasPrefix("~") {
+            let norm = PolicyEngine.normalizePath(trimmed, homeDirectory: homeDirectory)
+            return FileAccessMonitor.canonicalizeSQLiteSidecar(norm, forDisplay: true)
+        }
+        return trimmed
+    }
+
+    public func matchesAlertOnlyEvent(_ event: AccessEvent, homeDirectory: String) -> Bool {
+        guard event.isAlertOnlyEvent, event.vaultID == vaultID else { return false }
+        switch scope {
+        case .vault:
+            return true
+        case .targetPath:
+            guard let targetPath, !targetPath.isEmpty else { return false }
+            return Self.normalizedTargetPath(event.touchedPath, homeDirectory: homeDirectory) == targetPath
+        }
+    }
+}
+
 public enum RuleDuration: String, Codable, CaseIterable, Identifiable, Sendable {
     case once = "Allow Once"
     case session = "This Session"

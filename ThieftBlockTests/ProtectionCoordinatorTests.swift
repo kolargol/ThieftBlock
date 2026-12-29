@@ -2252,4 +2252,112 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertNotNil(coordinator.accessLog.first?.resolutionNote)
         XCTAssertFalse(alertController.isPanelVisible)
     }
+
+    func testMutedAlertOnlyRulesPersistAcrossRestartsAndNeverSilenceRealProcessHolds() throws {
+        let storageDir = tempRoot.appendingPathComponent("muted-settings")
+        let customDir = tempRoot.appendingPathComponent("PsychoPacjent")
+        try FileManager.default.createDirectory(at: customDir, withIntermediateDirectories: true)
+        let sqlitePath = customDir.appendingPathComponent("vault.sqlite").path
+        let walPath = customDir.appendingPathComponent("vault.sqlite-wal").path
+        let otherFilePath = customDir.appendingPathComponent("backup.key").path
+
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: tempRoot.path,
+            storageDirectory: storageDir,
+            autoStartMonitoring: false
+        )
+        defer { coordinator.stopMonitoring() }
+        XCTAssertTrue(coordinator.addCustomVault(name: "PsychoPacjent", path: customDir.path, allowedExecutables: []))
+        let customVaultID = try XCTUnwrap(coordinator.vaults.last?.id)
+
+        var popupFireCount = 0
+        let alertController = FloatingAlertPanelController(coordinator: coordinator, onOpenDetails: { _ in })
+        defer { alertController.dismissPanel() }
+        coordinator.onCriticalAlert = { event in
+            popupFireCount += 1
+            alertController.presentAlert(for: event, playSound: false)
+        }
+
+        let unknownReaderAtime = AccessEvent(
+            actor: ProcessInfoRecord(pid: 0, executablePath: "", processName: "Unknown reader"),
+            vaultID: customVaultID,
+            vaultName: "PsychoPacjent",
+            vaultCategory: .custom,
+            touchedPath: sqlitePath,
+            verdict: .alertOnly,
+            threatKind: .unauthorizedVaultAccess,
+            reason: "Access time changed. Reader unknown.",
+            detectionLayer: "APFS Atime Sentinel",
+            isProcessCurrentlyHeld: false,
+            intervention: .alertOnly
+        )
+
+        // 1. First unmuted APFS Atime Sentinel event displays popup
+        coordinator.ingestDetectedEvent(unknownReaderAtime)
+        XCTAssertEqual(popupFireCount, 1)
+        XCTAssertTrue(alertController.isPanelVisible)
+        XCTAssertEqual(coordinator.alertsTodayCount, 1)
+
+        // 2. Mute target file (`vault.sqlite`): dismisses active popup, silences subsequent `vault.sqlite` & `vault.sqlite-wal`
+        //    alertOnly popups, and leaves `otherFilePath` unmuted
+        let targetMute = try XCTUnwrap(coordinator.muteAlert(for: unknownReaderAtime, scope: .targetPath))
+        XCTAssertEqual(targetMute.scope, .targetPath)
+        XCTAssertFalse(alertController.isPanelVisible)
+        XCTAssertEqual(coordinator.alertsTodayCount, 0, "Muted alertOnly events must not inflate unread alert counts")
+
+        var walAtime = unknownReaderAtime
+        walAtime.id = UUID()
+        walAtime.touchedPath = walPath
+        coordinator.ingestDetectedEvent(walAtime)
+        XCTAssertEqual(popupFireCount, 1, "SQLite -wal sidecar atime event must match vault.sqlite mute rule")
+        XCTAssertFalse(alertController.isPanelVisible)
+
+        var otherFileAtime = unknownReaderAtime
+        otherFileAtime.id = UUID()
+        otherFileAtime.touchedPath = otherFilePath
+        coordinator.ingestDetectedEvent(otherFileAtime)
+        XCTAssertEqual(popupFireCount, 2, "Per-target mute on vault.sqlite must still alert on backup.key")
+
+        // 3. Upgrade to vault-wide alertOnly mute -> supersedes per-file rule and persists across restart
+        let vaultMute = try XCTUnwrap(coordinator.muteAlert(for: otherFileAtime, scope: .vault))
+        XCTAssertEqual(coordinator.mutedAlerts.count, 1)
+        XCTAssertEqual(coordinator.mutedAlerts.first?.id, vaultMute.id)
+        XCTAssertEqual(coordinator.mutedAlerts.first?.scope, .vault)
+
+        // 4. Security invariant: active HELD / real process threats on the same vault CANNOT be muted and MUST still alert!
+        let realHeldReader = AccessEvent(
+            actor: ProcessInfoRecord(pid: 88_123, executablePath: "/usr/bin/sqlite3", processName: "sqlite3"),
+            vaultID: customVaultID,
+            vaultName: "PsychoPacjent",
+            vaultCategory: .custom,
+            touchedPath: sqlitePath,
+            verdict: .held,
+            threatKind: .unauthorizedVaultAccess,
+            reason: "sqlite3 opened vault.sqlite",
+            detectionLayer: "VNode/libproc",
+            isProcessCurrentlyHeld: true,
+            intervention: .suspended
+        )
+        XCTAssertNil(coordinator.muteAlert(for: realHeldReader, scope: .vault), "Active held events must never be mutable")
+        coordinator.ingestDetectedEvent(realHeldReader)
+        XCTAssertEqual(popupFireCount, 3, "Real process hold on a vault with muted alertOnly notifications must still pop up!")
+        XCTAssertEqual(coordinator.pendingHeldEvents.count, 1)
+        alertController.dismissPanel()
+
+        // 5. Restart persistence (HMAC-signed config) & Rules unmute (`removeMutedAlert`)
+        let reloaded = ProtectionCoordinator(
+            homeDirectory: tempRoot.path,
+            storageDirectory: storageDir,
+            autoStartMonitoring: false
+        )
+        defer { reloaded.stopMonitoring() }
+        XCTAssertEqual(reloaded.mutedAlerts.count, 1)
+        XCTAssertEqual(reloaded.mutedAlerts.first?.vaultID, customVaultID)
+        XCTAssertEqual(reloaded.mutedAlerts.first?.scope, .vault)
+        XCTAssertTrue(reloaded.isEventMuted(unknownReaderAtime))
+
+        reloaded.removeMutedAlert(id: vaultMute.id)
+        XCTAssertTrue(reloaded.mutedAlerts.isEmpty)
+        XCTAssertFalse(reloaded.isEventMuted(unknownReaderAtime))
+    }
 }

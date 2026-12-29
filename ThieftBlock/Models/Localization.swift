@@ -276,6 +276,10 @@ public enum L10n {
             return "Odrzucono i trwale zablokowano (SIGKILL)"
         case "Process exited before SIGSTOP landed":
             return "Proces zakończył się przed zatrzymaniem SIGSTOP"
+        case "Muted by alert rule":
+            return "Wyciszono regułą alertów"
+        case "Permanently blocked — rule added":
+            return "Zablokowano na stałe — dodano regułę"
         default:
             return note
         }
