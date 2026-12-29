@@ -2512,4 +2512,59 @@ final class PolicyEngineTests: XCTestCase {
             .allowed
         )
     }
+
+    func testSymlinkedProfileUnderCacheNamedDirectoryRemainsProtectedCWE863() throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("tb-cwe863-cache-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        // 1. Simulate a home directory or symlink-relocated Chrome profile living under an ancestor named `GPUCache` / `Crashpad`
+        let fakeHome = tempRoot.appendingPathComponent("Crashpad/userhome", isDirectory: true)
+        let googleDir = fakeHome.appendingPathComponent("Library/Application Support/Google", isDirectory: true)
+        let relocatedChrome = tempRoot.appendingPathComponent("GPUCache/MovedChromeProfile", isDirectory: true)
+        let defaultDir = relocatedChrome.appendingPathComponent("Default", isDirectory: true)
+        try fm.createDirectory(at: googleDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: defaultDir, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(
+            at: googleDir.appendingPathComponent("Chrome"),
+            withDestinationURL: relocatedChrome
+        )
+
+        let normHome = PolicyEngine.normalizePath(fakeHome.path, homeDirectory: fakeHome.path)
+        let normRelocated = PolicyEngine.normalizePath(relocatedChrome.path, homeDirectory: normHome)
+        let engine = PolicyEngine()
+        let vaults = VaultCatalog.defaultVaults()
+
+        // Credential databases accessed via either the symlinked path (under `.../Crashpad/userhome/...`)
+        // or the canonical relocated target (under `.../GPUCache/MovedChromeProfile/...`) MUST still match `browser.chrome`!
+        for secretPath in [
+            "\(normHome)/Library/Application Support/Google/Chrome/Default/Login Data",
+            "\(normRelocated)/Default/Login Data",
+            "\(normRelocated)/Default/Cookies"
+        ] {
+            let matched = engine.matchingVault(forPath: secretPath, in: vaults, homeDirectory: normHome)
+            XCTAssertEqual(
+                matched?.id,
+                "browser.chrome",
+                "Ancestor cache directory name must not disable protection on \(secretPath) (CWE-863)"
+            )
+        }
+
+        // Real cache subdirectories INSIDE the vault root continue to be excluded cleanly
+        XCTAssertNil(
+            engine.matchingVault(
+                forPath: "\(normRelocated)/Default/GPUCache/data_0",
+                in: vaults,
+                homeDirectory: normHome
+            )
+        )
+        XCTAssertNil(
+            engine.matchingVault(
+                forPath: "\(normHome)/Library/Safari/Favicon Cache/favicons.db",
+                in: vaults,
+                homeDirectory: normHome
+            )
+        )
+    }
 }

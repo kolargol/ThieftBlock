@@ -49,7 +49,6 @@ public final class PolicyEngine: @unchecked Sendable {
     ) -> ProtectedVault? {
         let normalized = Self.normalizePath(rawPath, homeDirectory: homeDirectory)
         guard !normalized.isEmpty else { return nil }
-        let isRuntimeCache = Self.isNonSecretRuntimeCachePath(normalized)
 
         // Map active `SSH_AUTH_SOCK` UNIX domain sockets (`launchd` ssh-agent, `/tmp/ssh-*/agent.*`,
         // `gpg-agent --enable-ssh` `S.gpg-agent.ssh`, 1Password `agent.sock`, Secretive `socket.ssh`) directly to `shell.ssh`
@@ -61,20 +60,15 @@ public final class PolicyEngine: @unchecked Sendable {
         var bestMatch: (vault: ProtectedVault, score: (Int, Int))?
 
         for (index, vault) in vaults.enumerated() where vault.mode != .disabled {
-            // Runtime WebGL/shader/bytecode cache exclusions apply only to built-in app profile vaults
-            // (`.browser` / `.mailClient` / `.passwordManager`), never to `.agentWorkspace`, `.custom`, `.canaryTrap`,
-            // `.shellCredential`, or ThieftBlock's own signed configuration store (CWE-863).
-            if isRuntimeCache
-                && (vault.category == .browser || vault.category == .mailClient || vault.category == .passwordManager)
-                && vault.id != "pm.thieftblock" {
-                continue
-            }
             if isAgentSocket && vault.id == "shell.ssh" {
                 if bestMatch == nil || bestMatch!.score.0 < 1 {
                     bestMatch = (vault, (1, 0))
                 }
                 continue
             }
+            let allowsRuntimeCacheSkip = (vault.category == .browser || vault.category == .mailClient || vault.category == .passwordManager)
+                && vault.id != "pm.thieftblock"
+                && !vault.isOwnerlessCustomVault
             let prefixes = normalizedPrefixes?[index] ?? Self.effectiveVaultPrefixes(
                 for: vault,
                 homeDirectory: homeDirectory
@@ -83,6 +77,14 @@ public final class PolicyEngine: @unchecked Sendable {
                 if vault.isAgentWorkspace
                     ? AgentWorkspacePathPolicy.contains(normalized, root: normCandidate)
                     : Self.pathMatchesVaultPrefix(normalized, vaultPrefix: normCandidate) {
+                    // Evaluate runtime cache exclusions strictly on the subpath relative to `normCandidate` (never on ancestor
+                    // components of `homeDirectory` or a symlink-relocated profile root such as `/tmp/Crashpad/Chrome` — CWE-863).
+                    if allowsRuntimeCacheSkip {
+                        let relativeSubpath = String(normalized.dropFirst(normCandidate.count))
+                        if Self.isNonSecretRuntimeCacheSubpath(relativeSubpath, vaultID: vault.id) {
+                            continue
+                        }
+                    }
                     let priority: Int
                     switch vault.category {
                     case .canaryTrap:
@@ -2513,35 +2515,64 @@ public final class PolicyEngine: @unchecked Sendable {
         return true
     }
 
-    /// Excludes non-secret WebGL/Metal shader, bytecode, web-worker asset cache, crashpad, iMessage avatar cache,
-    /// and Safari icon/link-preview cache directories so actual credential stores (`Cookies`, `Login Data`, `History.db`, `chat.db`)
-    /// stand out without non-secret image/shader churn.
-    public static func isNonSecretRuntimeCachePath(_ normalizedPath: String) -> Bool {
-        let cacheSegments = [
-            "/GPUCache/",
-            "/GraphiteDawnCache/",
-            "/DawnGraphiteCache/",
-            "/DawnWebGPUCache/",
-            "/DawnCache/",
-            "/ShaderCache/",
-            "/GrShaderCache/",
-            "/Code Cache/",
-            "/Service Worker/CacheStorage/",
-            "/Cache/Cache_Data/",
-            "/Crashpad/",
-            "/Library/Messages/NickNameCache/",
-            "/Library/Messages/CollaborationNoticeCache/",
-            "/Library/Safari/Favicon Cache/",
-            "/Library/Safari/Touch Icons Cache/",
-            "/Library/Safari/Metadata Cache/",
-            "/Library/Safari/ReadingListArchives/"
-        ]
-        if cacheSegments.contains(where: { normalizedPath.contains($0) }) {
+    private static let genericRuntimeCacheSegments: [String] = [
+        "/GPUCache/",
+        "/GraphiteDawnCache/",
+        "/DawnGraphiteCache/",
+        "/DawnWebGPUCache/",
+        "/DawnCache/",
+        "/ShaderCache/",
+        "/GrShaderCache/",
+        "/Code Cache/",
+        "/Service Worker/CacheStorage/",
+        "/Cache/Cache_Data/",
+        "/Crashpad/"
+    ]
+
+    private static let messagesCacheSegments: [String] = [
+        "/NickNameCache/",
+        "/CollaborationNoticeCache/"
+    ]
+
+    private static let safariCacheSegments: [String] = [
+        "/Favicon Cache/",
+        "/Touch Icons Cache/",
+        "/Metadata Cache/",
+        "/ReadingListArchives/"
+    ]
+
+    /// Evaluates whether a vault-relative subpath (beginning with `"/"`, e.g. `"/Default/GPUCache/data_0"` or `"/Crashpad"`)
+    /// resides inside a non-secret WebGL/Metal shader, bytecode, web-worker asset cache, crashpad, iMessage avatar cache,
+    /// or Safari icon/link-preview cache directory.
+    static func isNonSecretRuntimeCacheSubpath(_ relativeSubpath: String, vaultID: String?) -> Bool {
+        guard relativeSubpath.hasPrefix("/"), relativeSubpath.count > 1 else {
+            return false
+        }
+        if matchesCacheSegments(relativeSubpath, segments: genericRuntimeCacheSegments) {
             return true
         }
-        return cacheSegments.contains { seg in
-            normalizedPath.hasSuffix(String(seg.dropLast()))
+        if (vaultID == nil || vaultID == "system.messages"),
+           matchesCacheSegments(relativeSubpath, segments: messagesCacheSegments) {
+            return true
         }
+        if (vaultID == nil || vaultID == "browser.safari"),
+           matchesCacheSegments(relativeSubpath, segments: safariCacheSegments) {
+            return true
+        }
+        return false
+    }
+
+    private static func matchesCacheSegments(_ subpath: String, segments: [String]) -> Bool {
+        for seg in segments {
+            if subpath.contains(seg) || subpath.hasSuffix(String(seg.dropLast())) {
+                return true
+            }
+        }
+        return false
+    }
+
+    public static func isNonSecretRuntimeCachePath(_ normalizedPath: String) -> Bool {
+        isNonSecretRuntimeCacheSubpath(normalizedPath, vaultID: nil)
     }
 
     private static let appleSystemVaultIDs: Set<String> = [
