@@ -395,7 +395,10 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         onExecOrPayload: @escaping ExecPayloadCallback
     ) {
         guard pid > 1, pid != getpid() else { return }
-        if ProcessInterceptor.shared.currentlyHeldPIDs().contains(pid) {
+        guard let fastBirthUs = ProcessInspector.birthTimestampMicroseconds(for: pid) else {
+            return
+        }
+        if ProcessInterceptor.shared.isHeldGeneration(pid: pid, expectedStartTimeMicroseconds: fastBirthUs) {
             return
         }
 
@@ -470,7 +473,10 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
             guard let freezeCheck = shouldPreemptivelyFreeze,
                   freezeCheck(pid, fastExecPath, fastProcName, fastArgs, paths) else { return false }
             return ProcessInterceptor.shared.holdProcess(
-                pid: pid, processName: fastProcName, executablePath: fastExecPath
+                pid: pid,
+                processName: fastProcName,
+                executablePath: fastExecPath,
+                expectedStartTimeMicroseconds: fastBirthUs
             ) == .held
         }
         var didPreFreeze = false

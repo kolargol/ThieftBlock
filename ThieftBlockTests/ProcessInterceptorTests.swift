@@ -370,4 +370,92 @@ final class ProcessInterceptorTests: XCTestCase {
             )
         )
     }
+
+    func testHoldAndTerminateRejectMismatchedBirthTimestampAndProtectedSystemDaemonCWE367() throws {
+        let interceptor = ProcessInterceptor()
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        child.arguments = ["30"]
+        try child.run()
+        let pid = child.processIdentifier
+        defer {
+            if child.isRunning {
+                _ = kill(pid, SIGKILL)
+            }
+            child.waitUntilExit()
+        }
+
+        let actualBirthUs = try XCTUnwrap(ProcessInspector.birthTimestampMicroseconds(for: pid))
+        let staleBirthUs = actualBirthUs &- 10_000
+
+        // 1. Same executablePath ("/bin/sleep") with a stale birth timestamp (PID recycled into another `/bin/sleep`)
+        //    must return `.targetProcessRecycled` WITHOUT suspending or latching the new process (CWE-367).
+        XCTAssertEqual(
+            interceptor.holdProcess(
+                pid: pid,
+                processName: "sleep",
+                executablePath: "/bin/sleep",
+                expectedStartTimeMicroseconds: staleBirthUs
+            ),
+            .targetProcessRecycled
+        )
+        XCTAssertFalse(interceptor.currentlyHeldPIDs().contains(pid))
+        XCTAssertFalse(interceptor.isProcessSuspended(pid: pid))
+
+        // 2. `terminateProcess` with stale birth timestamp must refuse `SIGKILL` even when `executablePath` matches!
+        XCTAssertEqual(
+            interceptor.terminateProcess(
+                pid: pid,
+                processName: "sleep",
+                executablePath: "/bin/sleep",
+                expectedStartTimeMicroseconds: staleBirthUs
+            ),
+            .targetProcessRecycled
+        )
+        XCTAssertTrue(child.isRunning)
+
+        // 3. Stale caller `executablePath` ("/tmp/evil") targeting a PID that recycled into a live user-UID protected
+        //    system daemon (e.g. `cfprefsd`, `Finder`, `secd`, `ssh-agent`) must be rejected via live `proc_pidpath`.
+        if let protectedDaemonPID = ProcessInspector.listUserPIDs().first(where: { candidate in
+            guard let livePath = ProcessInspector.executablePath(for: candidate) else { return false }
+            return ProcessInterceptor.isProtectedSystemExecutable(livePath)
+        }) {
+            let daemonBirth = ProcessInspector.birthTimestampMicroseconds(for: protectedDaemonPID)
+            XCTAssertEqual(
+                interceptor.holdProcess(
+                    pid: protectedDaemonPID,
+                    processName: "evil",
+                    executablePath: "/tmp/evil",
+                    expectedStartTimeMicroseconds: daemonBirth
+                ),
+                .permissionDenied(EPERM)
+            )
+            XCTAssertFalse(interceptor.isProcessSuspended(pid: protectedDaemonPID))
+        }
+
+        // 4. Matching birth timestamp freezes cleanly, `isHeldGeneration` validates/purges stale generations, and `terminateProcess` stops it.
+        XCTAssertEqual(
+            interceptor.holdProcess(
+                pid: pid,
+                processName: "sleep",
+                executablePath: "/bin/sleep",
+                expectedStartTimeMicroseconds: actualBirthUs
+            ),
+            .held
+        )
+        XCTAssertTrue(interceptor.isHeldGeneration(pid: pid, expectedStartTimeMicroseconds: actualBirthUs))
+        XCTAssertEqual(interceptor.resumeProcess(pid: pid), .resumed)
+
+        XCTAssertEqual(
+            interceptor.terminateProcess(
+                pid: pid,
+                processName: "sleep",
+                executablePath: "/bin/sleep",
+                expectedStartTimeMicroseconds: actualBirthUs
+            ),
+            .stopped
+        )
+        child.waitUntilExit()
+        XCTAssertFalse(child.isRunning)
+    }
 }

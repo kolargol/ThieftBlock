@@ -1005,13 +1005,17 @@ public final class ProtectionCoordinator: ObservableObject {
             if !isKernelPreOpen && !isTrustedShell && !isHeuristicAtimeOnly && !destinationOnly {
                 switch resolvedDecision.verdict {
                 case .held:
-                    if procInterceptor.currentlyHeldPIDs().contains(actor.pid) {
+                    if procInterceptor.isHeldGeneration(
+                        pid: actor.pid,
+                        expectedStartTimeMicroseconds: actor.startTimeMicroseconds
+                    ) {
                         intervention = .stopSent
                     } else {
                         let outcome = procInterceptor.holdProcess(
                             pid: actor.pid,
                             processName: actor.processName,
-                            executablePath: actor.executablePath
+                            executablePath: actor.executablePath,
+                            expectedStartTimeMicroseconds: actor.startTimeMicroseconds
                         )
                         intervention = InterventionOutcome(outcome)
                     }
@@ -1023,7 +1027,8 @@ public final class ProtectionCoordinator: ObservableObject {
                     let outcome = procInterceptor.terminateProcess(
                         pid: actor.pid,
                         processName: actor.processName,
-                        executablePath: actor.executablePath
+                        executablePath: actor.executablePath,
+                        expectedStartTimeMicroseconds: actor.startTimeMicroseconds
                     )
                     intervention = InterventionOutcome(outcome)
                 case .allowed, .watched, .alertOnly:

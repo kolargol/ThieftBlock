@@ -481,6 +481,17 @@ public final class ProcessInspector: @unchecked Sendable {
         return String(cString: buffer)
     }
 
+    /// Sub-microsecond kernel birth-timestamp lookup (`pbi_start_tvsec * 1_000_000 + pbi_start_tvusec`)
+    /// used to pin signal delivery (`SIGSTOP` / `SIGKILL`) to a single PID generation (CWE-367).
+    public static func birthTimestampMicroseconds(for pid: Int32) -> UInt64? {
+        guard pid > 1 else { return nil }
+        var bsd = proc_bsdinfo()
+        let sz = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, Int32(MemoryLayout<proc_bsdinfo>.size))
+        guard sz == Int32(MemoryLayout<proc_bsdinfo>.size) else { return nil }
+        let us = bsd.pbi_start_tvsec &* 1_000_000 &+ bsd.pbi_start_tvusec
+        return us > 0 ? us : nil
+    }
+
     /// Resolves the vnode path of a specific file descriptor (`fd`, e.g. `STDOUT_FILENO == 1`) on `pid`,
     /// returning `nil` if `fd` is closed or is a non-vnode descriptor (pipe, socket, kqueue).
     public static func fileDescriptorPath(pid: Int32, fd: Int32) -> String? {

@@ -21,6 +21,10 @@ public final class ProcessInterceptor: @unchecked Sendable {
         let executablePath: String
         var evidence: HoldEvidence?
         let recordedAt = DispatchTime.now()
+
+        var startTimeMicroseconds: UInt64 {
+            startSec &* 1_000_000 &+ startUsec
+        }
     }
 
     private let lock = NSLock()
@@ -327,26 +331,83 @@ public final class ProcessInterceptor: @unchecked Sendable {
         return false
     }
 
-    /// Freezes the target process using `SIGSTOP` so it cannot continue exfiltrating data while awaiting user verdict.
+    /// Freezes the target process using `SIGSTOP` so it cannot continue exfiltrating data while awaiting user verdict,
+    /// verifying both live protected-system status and process birth timestamp before and after signaling (CWE-367).
     @discardableResult
     public func holdProcess(
         pid: Int32,
         processName: String = "",
-        executablePath: String? = nil
+        executablePath: String? = nil,
+        expectedStartTimeMicroseconds: UInt64? = nil
     ) -> InterceptOutcome {
-        guard isSafeToSignal(pid: pid, processName: processName, executablePath: executablePath) else {
+        guard pid > 1, pid != getpid() else {
             return .permissionDenied(EPERM)
         }
-        // Keep identity lookup after SIGSTOP: even one extra proc call can lose the exec race.
+        if let explicitPath = executablePath, !explicitPath.isEmpty, Self.isProtectedSystemExecutable(explicitPath) {
+            return .permissionDenied(EPERM)
+        }
+
+        // Pre-signal birth-timestamp and live executable check (CWE-367):
+        // Avoids sending even a transient SIGSTOP (which triggers parent shell SIGCHLD/WIFSTOPPED or EINTR)
+        // when `pid` has exited and been recycled into an unrelated process or protected system daemon.
+        guard let preLive = Self.queryBirthIdentity(for: pid, fallbackPath: "") else {
+            if kill(pid, 0) == -1 && errno == ESRCH {
+                return .processAlreadyExited
+            }
+            return .permissionDenied(EPERM)
+        }
+        guard preLive.startSec > 0 else {
+            return .permissionDenied(EPERM)
+        }
+        if !preLive.executablePath.isEmpty {
+            if Self.isProtectedSystemExecutable(preLive.executablePath) {
+                return .permissionDenied(EPERM)
+            }
+        } else if Self.protectedSystemNames.contains(processName) {
+            return .permissionDenied(EPERM)
+        }
+
+        if let expectedUs = expectedStartTimeMicroseconds, expectedUs > 0 {
+            guard preLive.startTimeMicroseconds == expectedUs else {
+                return .targetProcessRecycled
+            }
+        } else if let expectedPath = executablePath, !expectedPath.isEmpty, !preLive.executablePath.isEmpty {
+            let normLive = PolicyEngine.normalizePath(preLive.executablePath, homeDirectory: "")
+            let normExpected = PolicyEngine.normalizePath(expectedPath, homeDirectory: "")
+            guard normLive == normExpected else {
+                return .targetProcessRecycled
+            }
+        }
+
         if kill(pid, SIGSTOP) == 0 {
             let sentAt = HoldEvidence.nowMs
-            guard let stamp = Self.queryBirthIdentity(for: pid, fallbackPath: executablePath ?? "", stopSentAtMs: sentAt),
+            guard let stamp = Self.queryBirthIdentity(for: pid, fallbackPath: "", stopSentAtMs: sentAt),
                   stamp.startSec > 0 else {
                 if kill(pid, SIGCONT) == -1 && errno == ESRCH { return .processAlreadyExited }
                 return .permissionDenied(EPERM)
             }
+            let targetBirthUs = (expectedStartTimeMicroseconds ?? 0) > 0
+                ? expectedStartTimeMicroseconds!
+                : preLive.startTimeMicroseconds
+            if (!stamp.executablePath.isEmpty && Self.isProtectedSystemExecutable(stamp.executablePath))
+                || (stamp.executablePath.isEmpty && Self.protectedSystemNames.contains(processName)) {
+                _ = kill(pid, SIGCONT)
+                return .permissionDenied(EPERM)
+            }
+            guard stamp.startTimeMicroseconds == targetBirthUs else {
+                _ = kill(pid, SIGCONT)
+                return .targetProcessRecycled
+            }
+            let resolvedStamp = stamp.executablePath.isEmpty
+                ? HeldProcessIdentity(
+                    startSec: stamp.startSec,
+                    startUsec: stamp.startUsec,
+                    executablePath: executablePath ?? "",
+                    evidence: stamp.evidence
+                )
+                : stamp
             lock.lock()
-            heldProcesses[pid] = stamp
+            heldProcesses[pid] = resolvedStamp
             lock.unlock()
             return .held
         }
@@ -387,23 +448,34 @@ public final class ProcessInterceptor: @unchecked Sendable {
     }
 
     /// Terminates a malicious or denied process immediately with `SIGKILL`, verifying live birth identity / executable path
-    /// so neither protected system daemons nor recycled PIDs can be killed.
+    /// so neither protected system daemons nor recycled PIDs can be killed (CWE-367).
     @discardableResult
     public func terminateProcess(
         pid: Int32,
         processName: String = "",
-        executablePath: String? = nil
+        executablePath: String? = nil,
+        expectedStartTimeMicroseconds: UInt64? = nil
     ) -> InterceptOutcome {
         lock.lock()
         defer { lock.unlock() }
-        return terminateLocked(pid: pid, processName: processName, executablePath: executablePath)
+        return terminateLocked(
+            pid: pid,
+            processName: processName,
+            executablePath: executablePath,
+            expectedStartTimeMicroseconds: expectedStartTimeMicroseconds
+        )
     }
 
     func terminateHeldProcess(pid: Int32) -> InterceptOutcome {
         lock.lock()
         defer { lock.unlock() }
         guard let expected = heldProcesses[pid] else { return .processAlreadyExited }
-        return terminateLocked(pid: pid, processName: "", executablePath: expected.executablePath)
+        return terminateLocked(
+            pid: pid,
+            processName: "",
+            executablePath: expected.executablePath,
+            expectedStartTimeMicroseconds: expected.startTimeMicroseconds
+        )
     }
 
     func holdEvidence(pid: Int32) -> HoldEvidence? {
@@ -437,12 +509,22 @@ public final class ProcessInterceptor: @unchecked Sendable {
             return (.processAlreadyExited, evidence)
         }
         guard info.pbi_status == 2 || info.pbi_status == 3 else { return (.held, evidence) } // SRUN or SSLEEP
-        let outcome = terminateLocked(pid: pid, processName: "", executablePath: expected.executablePath)
+        let outcome = terminateLocked(
+            pid: pid,
+            processName: "",
+            executablePath: expected.executablePath,
+            expectedStartTimeMicroseconds: expected.startTimeMicroseconds
+        )
         if outcome == .stopped { evidence.killSentAtMs = HoldEvidence.nowMs }
         return (outcome, evidence)
     }
 
-    private func terminateLocked(pid: Int32, processName: String, executablePath: String?) -> InterceptOutcome {
+    private func terminateLocked(
+        pid: Int32,
+        processName: String,
+        executablePath: String?,
+        expectedStartTimeMicroseconds: UInt64?
+    ) -> InterceptOutcome {
         let recorded = heldProcesses[pid]
 
         guard pid > 1, pid != getpid() else {
@@ -459,13 +541,22 @@ public final class ProcessInterceptor: @unchecked Sendable {
             return .permissionDenied(EPERM)
         }
 
-        if let expected = recorded, expected.startSec > 0 {
+        if let expectedUs = expectedStartTimeMicroseconds, expectedUs > 0 {
+            guard live.startTimeMicroseconds == expectedUs else {
+                if let rec = recorded, rec.startTimeMicroseconds != live.startTimeMicroseconds {
+                    heldProcesses.removeValue(forKey: pid)
+                }
+                return .targetProcessRecycled
+            }
+        } else if let expected = recorded, expected.startSec > 0 {
             guard live.startSec == expected.startSec && live.startUsec == expected.startUsec else {
                 heldProcesses.removeValue(forKey: pid)
                 return .targetProcessRecycled
             }
         } else if let expectedPath = executablePath, !expectedPath.isEmpty, !live.executablePath.isEmpty {
-            guard live.executablePath == expectedPath else {
+            let normLive = PolicyEngine.normalizePath(live.executablePath, homeDirectory: "")
+            let normExpected = PolicyEngine.normalizePath(expectedPath, homeDirectory: "")
+            guard normLive == normExpected else {
                 return .targetProcessRecycled
             }
         } else if live.executablePath.isEmpty && Self.protectedSystemNames.contains(processName) {
@@ -482,6 +573,19 @@ public final class ProcessInterceptor: @unchecked Sendable {
             return .processAlreadyExited
         }
         return .permissionDenied(err)
+    }
+
+    /// Returns `true` only when `pid` is currently held AND (if `expectedStartTimeMicroseconds` is provided)
+    /// belongs to that exact birth generation, purging any stale entry from an exited generation whose PID wrapped.
+    public func isHeldGeneration(pid: Int32, expectedStartTimeMicroseconds: UInt64?) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let held = heldProcesses[pid] else { return false }
+        if let expectedUs = expectedStartTimeMicroseconds, expectedUs > 0, held.startTimeMicroseconds != expectedUs {
+            heldProcesses.removeValue(forKey: pid)
+            return false
+        }
+        return true
     }
 
     /// O(1), zero-syscall snapshot of currently held PIDs (safe for the `<20 µs` `EVFILT_PROC` hot path).
