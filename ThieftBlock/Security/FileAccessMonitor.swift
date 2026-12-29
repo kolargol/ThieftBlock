@@ -65,7 +65,10 @@ public final class FileAccessMonitor: @unchecked Sendable {
     private var vnodeSources: [String: DispatchSourceFileSystemObject] = [:]
     private var unavailablePaths: Set<String> = []
     private var workspaceRoots: Set<String> = []
+    private var configuredVaultPaths: Set<String> = []
+    private var activeVaults: [ProtectedVault] = []
     private var notYetInstalledPaths: Set<String> = []
+    private var onWatchedTopologyChanged: (@Sendable () -> Void)?
     private var scanTimer: DispatchSourceTimer?
     private var watchedPrefixes: [String] = []
     private var watchedCPrefixes: [[UInt8]] = []
@@ -127,6 +130,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
         transferDestinationCPrefixes: [[UInt8]] = [],
         shouldPreemptivelyFreeze: ProcessLifecycleMonitor.PreExecFreezeCheck? = nil,
         allowUnidentifiedProtectedOpen: (@Sendable (String) -> Bool)? = nil,
+        onWatchedTopologyChanged: (@Sendable () -> Void)? = nil,
         onDetection: @escaping DetectionCallback
     ) {
         // Pre-warm Security.framework signature cache for common CLI binaries off the main thread
@@ -138,6 +142,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
             guard let self else { return }
             self.stopLocked()
             self.isRunning = true
+            self.onWatchedTopologyChanged = onWatchedTopologyChanged
             self.transferDestCPrefixes = transferDestinationCPrefixes
             self.healthLock.withLock { self.health.enabled = true }
             self.hasFullDiskAccess = Self.probeFullDiskAccess(homeDirectory: homeDirectory)
@@ -256,6 +261,9 @@ public final class FileAccessMonitor: @unchecked Sendable {
         unavailablePaths.removeAll()
         notYetInstalledPaths.removeAll()
         workspaceRoots.removeAll()
+        configuredVaultPaths.removeAll()
+        activeVaults.removeAll()
+        onWatchedTopologyChanged = nil
 
         esBridge.stop()
         lifecycleMonitor.stop()
@@ -284,6 +292,8 @@ public final class FileAccessMonitor: @unchecked Sendable {
         unavailablePaths.removeAll()
         notYetInstalledPaths.removeAll()
         workspaceRoots.removeAll()
+        configuredVaultPaths.removeAll()
+        activeVaults = vaults
 
         activeHomeDirectory = homeDirectory
         sshVaultEnabled = vaults.contains { $0.id == "shell.ssh" && $0.mode != .disabled }
@@ -305,7 +315,11 @@ public final class FileAccessMonitor: @unchecked Sendable {
                     && !PolicyEngine.pathMatchesVaultPrefix(norm, vaultPrefix: normalizedActiveHome) {
                     continue
                 }
-                if vault.isAgentWorkspace { workspaceRoots.insert(norm) }
+                if vault.isAgentWorkspace {
+                    workspaceRoots.insert(norm)
+                } else {
+                    configuredVaultPaths.insert(norm)
+                }
                 let watchTargets = PolicyEngine.watchTargets(for: vault, normalizedPath: norm, homeDirectory: homeDirectory)
                 for target in watchTargets {
                     if !prefixes.contains(target) {
@@ -346,28 +360,57 @@ public final class FileAccessMonitor: @unchecked Sendable {
     }
 
     private func attachNewVaultPathsLocked(onDetection: @escaping DetectionCallback) {
-        var addedCanonical = false
-        for path in notYetInstalledPaths where FileManager.default.fileExists(atPath: path) {
+        var topologyChanged = false
+        var existsBuf = stat()
+        for path in notYetInstalledPaths where lstat(path, &existsBuf) == 0 || FileManager.default.fileExists(atPath: path) {
             notYetInstalledPaths.remove(path)
             attachVNodeWatcherLocked(path: path, onDetection: onDetection)
-            guard !workspaceRoots.contains(path) else { continue }
-            if let canon = PolicyEngine.canonicalVaultTargetPath(
-                forNormalizedPath: path,
+            topologyChanged = true
+        }
+        if refreshCanonicalVaultTargetsLocked(onDetection: onDetection) {
+            topologyChanged = true
+        }
+        if topologyChanged {
+            watchedCPrefixes = ProcessInspector.buildWatchedCPrefixes(from: watchedPrefixes)
+            lifecycleMonitor.updateVaults(activeVaults, homeDirectory: activeHomeDirectory)
+            lifecycleMonitor.addWatchedSocketPaths(watchedPrefixes)
+            onWatchedTopologyChanged?()
+        }
+    }
+
+    @discardableResult
+    private func refreshCanonicalVaultTargetsLocked(onDetection: @escaping DetectionCallback) -> Bool {
+        var addedAny = false
+        let fm = FileManager.default
+        for basePath in configuredVaultPaths {
+            var st = stat()
+            if vnodeSources[basePath] == nil, (lstat(basePath, &st) == 0 || fm.fileExists(atPath: basePath)) {
+                notYetInstalledPaths.remove(basePath)
+                attachVNodeWatcherLocked(path: basePath, onDetection: onDetection)
+                addedAny = true
+            }
+            guard let canon = PolicyEngine.canonicalVaultTargetPath(
+                forNormalizedPath: basePath,
                 homeDirectory: activeHomeDirectory
-            ) {
-                if !watchedPrefixes.contains(canon) {
-                    watchedPrefixes.append(canon)
-                    addedCanonical = true
-                }
-                if FileManager.default.fileExists(atPath: canon) {
-                    attachVNodeWatcherLocked(path: canon, onDetection: onDetection)
+            ) else {
+                continue
+            }
+            if !watchedPrefixes.contains(canon) {
+                watchedPrefixes.append(canon)
+                addedAny = true
+            }
+            if vnodeSources[canon] == nil && fm.fileExists(atPath: canon) {
+                attachVNodeWatcherLocked(path: canon, onDetection: onDetection)
+                addedAny = true
+            }
+            if basePath.hasSuffix("/.gnupg") || canon.hasSuffix("/.gnupg") {
+                let keys = (canon as NSString).appendingPathComponent("private-keys-v1.d")
+                if vnodeSources[keys] == nil && fm.fileExists(atPath: keys) {
+                    attachVNodeWatcherLocked(path: keys, onDetection: onDetection)
                 }
             }
         }
-        if addedCanonical {
-            watchedCPrefixes = ProcessInspector.buildWatchedCPrefixes(from: watchedPrefixes)
-            lifecycleMonitor.addWatchedSocketPaths(watchedPrefixes)
-        }
+        return addedAny
     }
 
     private func publishWatcherCounts() {
@@ -386,11 +429,17 @@ public final class FileAccessMonitor: @unchecked Sendable {
         }
         // Also cover reattachment after a rename/delete. Undo policy normalization of macOS aliases
         // before asking the kernel to reject symlinks in every component of a registered workspace.
+        // For non-workspace vaults, `O_SYMLINK` watches a symlink leaf itself while canonical target dirs get their own watcher.
         let workspace = workspaceRoots.contains(path)
         let usePrivate = workspace && (path.hasPrefix("/var/") || path.hasPrefix("/tmp/"))
-        let fd = open(usePrivate ? "/private" + path : path, workspace ? O_EVTONLY | O_NOFOLLOW_ANY : O_EVTONLY)
+        let openFlags = workspace ? (O_EVTONLY | O_NOFOLLOW_ANY) : (O_EVTONLY | O_SYMLINK)
+        let fd = open(usePrivate ? "/private" + path : path, openFlags)
         guard fd >= 0 else {
-            unavailablePaths.insert(path)
+            if errno == ENOENT {
+                notYetInstalledPaths.insert(path)
+            } else {
+                unavailablePaths.insert(path)
+            }
             return
         }
 
@@ -401,7 +450,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
             if !current.data.isDisjoint(with: [.rename, .delete, .revoke]) {
                 current.cancel()
                 self.vnodeSources.removeValue(forKey: path)
-                self.attachVNodeWatcherLocked(path: path, onDetection: onDetection)
+                self.reconcileRenamedOrDeletedVaultPathLocked(path: path, onDetection: onDetection)
                 self.publishWatcherCounts()
             }
             // Coalesce rapid bursts of SQLite/LevelDB writes so active browsers don't trigger 30 scans/sec
@@ -413,6 +462,29 @@ public final class FileAccessMonitor: @unchecked Sendable {
         unavailablePaths.remove(path)
         vnodeSources[path] = source
         source.resume()
+    }
+
+    /// Handles runtime vault move/delete + symlink-replacement races (`mv profile /tmp/p && ln -s /tmp/p profile` — CWE-59):
+    /// reattaches watchers, recomputes canonical symlink prefixes immediately (and retries briefly if `ln -s` lands right after `mv`),
+    /// and synchronizes `watchedCPrefixes`, `ProcessLifecycleMonitor`, and `PolicySnapshot`.
+    private func reconcileRenamedOrDeletedVaultPathLocked(path: String, onDetection: @escaping DetectionCallback) {
+        self.attachVNodeWatcherLocked(path: path, onDetection: onDetection)
+        let changed = self.refreshCanonicalVaultTargetsLocked(onDetection: onDetection)
+        if changed {
+            self.watchedCPrefixes = ProcessInspector.buildWatchedCPrefixes(from: self.watchedPrefixes)
+            self.lifecycleMonitor.updateVaults(self.activeVaults, homeDirectory: self.activeHomeDirectory)
+            self.lifecycleMonitor.addWatchedSocketPaths(self.watchedPrefixes)
+            self.onWatchedTopologyChanged?()
+        }
+        if self.notYetInstalledPaths.contains(path) {
+            // Cover two-step `mv dir moved && ln -s moved dir` where `.rename` fires microseconds before `symlink()`
+            self.monitorQueue.asyncAfter(deadline: .now() + .milliseconds(60)) { [weak self] in
+                guard let self, self.isRunning else { return }
+                self.attachNewVaultPathsLocked(onDetection: onDetection)
+                self.publishWatcherCounts()
+                self.scheduleCoalescedVNodeScanLocked(onDetection: onDetection)
+            }
+        }
     }
 
     private func scheduleCoalescedVNodeScanLocked(onDetection: @escaping DetectionCallback) {
@@ -436,7 +508,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
         guard isRunning, !watchedPrefixes.isEmpty else { return }
         lastScanUptimeNS = DispatchTime.now().uptimeNanoseconds
         scanTickCounter &+= 1
-        if !notYetInstalledPaths.isEmpty && (scanTickCounter & 15) == 0 {
+        if !notYetInstalledPaths.isEmpty {
             attachNewVaultPathsLocked(onDetection: onDetection)
             publishWatcherCounts()
         }

@@ -753,4 +753,98 @@ final class ShellAndScriptAttackTests: XCTestCase {
             .allowed
         )
     }
+
+    @MainActor
+    func testLiveVaultMovedAndReplacedWithSymlinkRecomputesCanonicalPrefixesCWE59() async throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("tb-cwe59-live-\(UUID().uuidString)", isDirectory: true)
+        let fakeHome = tempRoot.appendingPathComponent("home", isDirectory: true)
+        let origChrome = fakeHome.appendingPathComponent("Library/Application Support/Google/Chrome", isDirectory: true)
+        let origDefault = origChrome.appendingPathComponent("Default", isDirectory: true)
+        try fm.createDirectory(at: origDefault, withIntermediateDirectories: true)
+        let loginData = origDefault.appendingPathComponent("Login Data")
+        try "SQLite format 3\0chrome-secret".write(to: loginData, atomically: true, encoding: .utf8)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        let normHome = PolicyEngine.normalizePath(fakeHome.path, homeDirectory: fakeHome.path)
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: normHome,
+            storageDirectory: tempRoot.appendingPathComponent("storage", isDirectory: true),
+            autoStartMonitoring: true
+        )
+        defer { coordinator.stopMonitoring() }
+
+        // Allow FileAccessMonitor to attach initial VNode watchers on the real `Chrome` directory
+        try await Task.sleep(nanoseconds: 350_000_000)
+
+        // Attack (CWE-59): move `Chrome` to an unmonitored directory AND replace the original path with a symlink
+        // while monitoring is already running (without restarting or modifying vault configuration!)
+        let relocatedChrome = tempRoot.appendingPathComponent("RelocatedProfileStore/ChromeMoved", isDirectory: true)
+        try fm.createDirectory(at: relocatedChrome.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.moveItem(at: origChrome, to: relocatedChrome)
+        try fm.createSymbolicLink(at: origChrome, withDestinationURL: relocatedChrome)
+
+        let relocatedLoginData = PolicyEngine.normalizePath(
+            relocatedChrome.appendingPathComponent("Default/Login Data").path,
+            homeDirectory: normHome
+        )
+
+        // Wait briefly for the VNode `.rename` handler to recompute canonical prefixes & refresh `PolicySnapshot`
+        let preFreeze = coordinator.makePreExecFreezeCallback()
+        var snapshotUpdated = false
+        for _ in 0..<25 {
+            if preFreeze(95_501, "/bin/cat", "cat", ["cat", relocatedLoginData], [relocatedLoginData]) {
+                snapshotUpdated = true
+                break
+            }
+            try await Task.sleep(nanoseconds: 60_000_000)
+        }
+        XCTAssertTrue(snapshotUpdated, "PolicySnapshot must refresh canonical prefixes after live move+symlink replacement (CWE-59)")
+
+        // Spawn a real live reader holding an open FD to the relocated canonical `Login Data` path (never referencing `~/Library/...`)
+        let cSource = tempRoot.appendingPathComponent("hold_fd.c")
+        let readerBin = tempRoot.appendingPathComponent("hold_fd_reader")
+        try """
+        #include <fcntl.h>
+        #include <unistd.h>
+        int main(int argc, char **argv) {
+            if (argc < 2) return 1;
+            int fd = open(argv[1], O_RDONLY);
+            if (fd < 0) return 2;
+            sleep(5);
+            close(fd);
+            return 0;
+        }
+        """.write(to: cSource, atomically: true, encoding: .utf8)
+        let clang = Process()
+        clang.executableURL = URL(fileURLWithPath: "/usr/bin/clang")
+        clang.arguments = [cSource.path, "-o", readerBin.path]
+        try clang.run()
+        clang.waitUntilExit()
+        XCTAssertEqual(clang.terminationStatus, 0)
+
+        let proc = Process()
+        proc.executableURL = readerBin
+        proc.arguments = [relocatedLoginData]
+        try proc.run()
+        let readerPID = proc.processIdentifier
+        defer {
+            _ = ProcessInterceptor.shared.terminateHeldProcess(pid: readerPID)
+            kill(readerPID, SIGKILL)
+            proc.waitUntilExit()
+        }
+
+        var detectedRelocated = false
+        for _ in 0..<30 {
+            if coordinator.accessLog.contains(where: { $0.actor.pid == readerPID && $0.vaultID == "browser.chrome" }) {
+                detectedRelocated = true
+                break
+            }
+            try await Task.sleep(nanoseconds: 80_000_000)
+        }
+        XCTAssertTrue(
+            detectedRelocated,
+            "Live access through newly relocated canonical path \(relocatedLoginData) must be caught without restarting monitoring (CWE-59)"
+        )
+    }
 }

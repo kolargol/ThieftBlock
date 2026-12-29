@@ -9,7 +9,7 @@ private struct PolicySnapshot: Sendable {
     var rules: [TrustRule]
     let globalMode: VaultProtectionMode
     let homeDirectory: String
-    let normalizedPrefixes: [[String]]
+    var normalizedPrefixes: [[String]]
     let transferDestinations: TransferDestinationSnapshot
 
     init(
@@ -26,6 +26,12 @@ private struct PolicySnapshot: Sendable {
         self.homeDirectory = homeDirectory
         self.transferDestinations = transferDestinations
         // Avoid normalizing the entire catalog between exec notification and SIGSTOP.
+        normalizedPrefixes = vaults.map { vault in
+            PolicyEngine.effectiveVaultPrefixes(for: vault, homeDirectory: homeDirectory)
+        }
+    }
+
+    mutating func refreshNormalizedPrefixes() {
         normalizedPrefixes = vaults.map { vault in
             PolicyEngine.effectiveVaultPrefixes(for: vault, homeDirectory: homeDirectory)
         }
@@ -98,6 +104,12 @@ private final class SynchronizedSnapshotBox: @unchecked Sendable {
         verifiedOwnerLogCooldown.removeAll()
         clearWorkspaceSessions()
         clearTransferCooldown()
+        lock.unlock()
+    }
+
+    func refreshNormalizedPrefixes() {
+        lock.lock()
+        snapshot.refreshNormalizedPrefixes()
         lock.unlock()
     }
 
@@ -536,6 +548,9 @@ public final class ProtectionCoordinator: ObservableObject {
                     globalMode: snap.globalMode,
                     homeDirectory: snap.homeDirectory
                 )
+            },
+            onWatchedTopologyChanged: {
+                box.refreshNormalizedPrefixes()
             },
             onDetection: handler
         )
