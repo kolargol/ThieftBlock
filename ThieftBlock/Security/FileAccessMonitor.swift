@@ -198,8 +198,16 @@ public final class FileAccessMonitor: @unchecked Sendable {
             timer.setEventHandler { [weak self] in
                 guard let self, self.isRunning else { return }
                 if !self.unavailablePaths.isEmpty && self.vnodeSources.count < Self.maxVNodeWatchers {
-                    for path in self.unavailablePaths.prefix(Self.maxVNodeWatchers - self.vnodeSources.count) {
+                    let beforeUnavailable = self.unavailablePaths
+                    for path in beforeUnavailable.prefix(Self.maxVNodeWatchers - self.vnodeSources.count) {
                         self.attachVNodeWatcherLocked(path: path, onDetection: onDetection)
+                    }
+                    if self.unavailablePaths != beforeUnavailable
+                        && self.refreshCanonicalVaultTargetsLocked(onDetection: onDetection) {
+                        self.watchedCPrefixes = ProcessInspector.buildWatchedCPrefixes(from: self.watchedPrefixes)
+                        self.lifecycleMonitor.updateVaults(self.activeVaults, homeDirectory: self.activeHomeDirectory)
+                        self.lifecycleMonitor.addWatchedSocketPaths(self.watchedPrefixes)
+                        self.onWatchedTopologyChanged?()
                     }
                     self.publishWatcherCounts()
                 }
@@ -437,11 +445,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
         let openFlags = workspace ? (O_EVTONLY | O_NOFOLLOW_ANY) : (O_EVTONLY | O_SYMLINK)
         let fd = open(usePrivate ? "/private" + path : path, openFlags)
         guard fd >= 0 else {
-            if errno == ENOENT {
-                notYetInstalledPaths.insert(path)
-            } else {
-                unavailablePaths.insert(path)
-            }
+            unavailablePaths.insert(path)
             return
         }
 
@@ -478,11 +482,18 @@ public final class FileAccessMonitor: @unchecked Sendable {
             self.lifecycleMonitor.addWatchedSocketPaths(self.watchedPrefixes)
             self.onWatchedTopologyChanged?()
         }
-        if self.notYetInstalledPaths.contains(path) {
+        if self.unavailablePaths.contains(path) {
             // Cover two-step `mv dir moved && ln -s moved dir` where `.rename` fires microseconds before `symlink()`
             self.monitorQueue.asyncAfter(deadline: .now() + .milliseconds(60)) { [weak self] in
-                guard let self, self.isRunning else { return }
-                self.attachNewVaultPathsLocked(onDetection: onDetection)
+                guard let self, self.isRunning, self.unavailablePaths.contains(path) else { return }
+                self.attachVNodeWatcherLocked(path: path, onDetection: onDetection)
+                if !self.unavailablePaths.contains(path)
+                    && self.refreshCanonicalVaultTargetsLocked(onDetection: onDetection) {
+                    self.watchedCPrefixes = ProcessInspector.buildWatchedCPrefixes(from: self.watchedPrefixes)
+                    self.lifecycleMonitor.updateVaults(self.activeVaults, homeDirectory: self.activeHomeDirectory)
+                    self.lifecycleMonitor.addWatchedSocketPaths(self.watchedPrefixes)
+                    self.onWatchedTopologyChanged?()
+                }
                 self.publishWatcherCounts()
                 self.scheduleCoalescedVNodeScanLocked(onDetection: onDetection)
             }
@@ -638,13 +649,11 @@ public final class FileAccessMonitor: @unchecked Sendable {
                     ? allDestinations.filter { previous?.writableDestinations.contains($0) != true }
                     : allDestinations
                 let readableSources = writableDestinations.isEmpty ? [] : Set(candidates.readableVaultPaths.map {
-                    Self.canonicalizeSQLiteSidecar(PolicyEngine.normalizePath($0, homeDirectory: ""))
+                    resolveWatchedVaultPath($0)
                 })
 
                 for rawPath in candidates.vaultPaths {
-                    let normPath = Self.canonicalizeSQLiteSidecar(
-                        PolicyEngine.normalizePath(rawPath, homeDirectory: "")
-                    )
+                    let normPath = resolveWatchedVaultPath(rawPath)
                     guard matchesWatchedPrefix(normPath) else { continue }
 
                     let openKey = "\(pid)|\(activeImageToken)|\(normPath)"
@@ -724,19 +733,18 @@ public final class FileAccessMonitor: @unchecked Sendable {
         }
     }
 
-    /// Collapses SQLite `-wal`, `-shm`, `-journal`, and `-lock` companion descriptors onto the primary database path
-    /// so a single SQLite connection produces one clean log entry instead of four redundant sidecar entries.
+    /// Collapses SQLite `-journal`, `-wal`, `-shm`, and `-lock` companion descriptors onto the primary database path
+    /// ONLY when the base filename is a recognized database, so standalone secret files whose names end in `-journal`
+    /// (e.g. `api-token-journal`) are never rewritten away from their protected vault target (CWE-863).
     public static func canonicalizeSQLiteSidecar(_ path: String, forDisplay: Bool = false) -> String {
-        if path.hasSuffix("-journal") {
-            return String(path.dropLast("-journal".count))
-        }
-        let suffixes = ["-wal", "-shm", "-lock"]
+        let suffixes = ["-journal", "-wal", "-shm", "-lock"]
         for suffix in suffixes where path.hasSuffix(suffix) {
             let base = String(path.dropLast(suffix.count))
             let baseName = ProcessInspector.fastLastPathComponent(base)
             if base.hasSuffix(".db")
                 || base.hasSuffix(".sqlite")
                 || base.hasSuffix(".sqlite3")
+                || base.hasSuffix(".dat")
                 || (forDisplay && base.hasSuffix(".storedata"))
                 || base.contains(".keychain")
                 || Self.extensionlessChromiumDBs.contains(baseName) {
@@ -744,6 +752,21 @@ public final class FileAccessMonitor: @unchecked Sendable {
             }
         }
         return path
+    }
+
+    /// Normalizes a candidate open-FD path while preserving any path that directly matches an explicit single-file vault
+    /// (such as a custom vault protecting `secret-journal` or `backup.sqlite-wal`), preventing sidecar stripping from
+    /// dropping monitored descriptors outside directory vaults (CWE-863).
+    private func resolveWatchedVaultPath(_ rawPath: String) -> String {
+        let rawNorm = PolicyEngine.normalizePath(rawPath, homeDirectory: "")
+        if watchedPrefixes.contains(rawNorm) {
+            return rawNorm
+        }
+        let canonical = Self.canonicalizeSQLiteSidecar(rawNorm)
+        if canonical != rawNorm && !matchesWatchedPrefix(canonical) && matchesWatchedPrefix(rawNorm) {
+            return rawNorm
+        }
+        return canonical
     }
 
     /// Normalizes high-churn rotating filenames (LevelDB `.ldb`/`.log` compaction segments and Keychain `.flXXXXXXXX` lockfiles)

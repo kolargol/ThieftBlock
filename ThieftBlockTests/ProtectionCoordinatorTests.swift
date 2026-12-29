@@ -950,6 +950,98 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertEqual(coordinator.pendingHeldEvents.count, 1)
     }
 
+    func testCustomJournalAndSidecarSingleFileVaultTargetsAreNotStrippedAwayCWE863() async throws {
+        // 1. Unit check: non-database filenames ending in `-journal` must NEVER be rewritten by `canonicalizeSQLiteSidecar`
+        XCTAssertEqual(
+            FileAccessMonitor.canonicalizeSQLiteSidecar("/Users/zbyszek/Secrets/api-token-journal"),
+            "/Users/zbyszek/Secrets/api-token-journal"
+        )
+        XCTAssertEqual(
+            FileAccessMonitor.canonicalizeSQLiteSidecar("/Users/zbyszek/Secrets/notes.txt-journal"),
+            "/Users/zbyszek/Secrets/notes.txt-journal"
+        )
+        // Whereas real SQLite `-journal` sidecars continue to collapse cleanly onto their primary DB
+        XCTAssertEqual(
+            FileAccessMonitor.canonicalizeSQLiteSidecar("/Users/zbyszek/Library/Safari/History.db-journal"),
+            "/Users/zbyszek/Library/Safari/History.db"
+        )
+        XCTAssertEqual(
+            FileAccessMonitor.canonicalizeSQLiteSidecar("/Volumes/T7/PsychoPacjent/vault.sqlite-journal"),
+            "/Volumes/T7/PsychoPacjent/vault.sqlite"
+        )
+
+        // 2. Live VNode/libproc open-FD check: custom single-file vaults targeting `secret-journal` AND `standalone.sqlite-wal`
+        //    must both be intercepted when opened via C `open()` with no protected path in `argv` (CWE-863).
+        let fm = FileManager.default
+        let journalFile = tempRoot.appendingPathComponent("secret-journal")
+        let walVaultFile = tempRoot.appendingPathComponent("standalone.sqlite-wal")
+        try "TOP-SECRET-JOURNAL-TOKEN".write(to: journalFile, atomically: true, encoding: .utf8)
+        try "STANDALONE-WAL-PAYLOAD".write(to: walVaultFile, atomically: true, encoding: .utf8)
+
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: tempRoot.path,
+            storageDirectory: tempRoot.appendingPathComponent("cwe863-journal-settings", isDirectory: true),
+            autoStartMonitoring: false
+        )
+        coordinator.addCustomVault(name: "TokenJournal", path: journalFile.path, allowedExecutables: [])
+        coordinator.addCustomVault(name: "StandaloneWal", path: walVaultFile.path, allowedExecutables: [])
+        coordinator.startMonitoring()
+        defer { coordinator.stopMonitoring() }
+        try await Task.sleep(nanoseconds: 250_000_000)
+
+        let cSrc = tempRoot.appendingPathComponent("journal_reader.c")
+        let readerBin = tempRoot.appendingPathComponent("journal_reader")
+        let escJournal = journalFile.resolvingSymlinksInPath().path
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        let escWal = walVaultFile.resolvingSymlinksInPath().path
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        try """
+        #include <fcntl.h>
+        #include <unistd.h>
+        int main(void) {
+            int fd1 = open("\(escJournal)", O_RDONLY);
+            int fd2 = open("\(escWal)", O_RDONLY);
+            if (fd1 < 0 || fd2 < 0) return 2;
+            sleep(5);
+            return 0;
+        }
+        """.write(to: cSrc, atomically: true, encoding: .utf8)
+
+        let clang = Process()
+        clang.executableURL = URL(fileURLWithPath: "/usr/bin/clang")
+        clang.arguments = [cSrc.path, "-o", readerBin.path]
+        try clang.run()
+        clang.waitUntilExit()
+        XCTAssertEqual(clang.terminationStatus, 0)
+
+        let proc = Process()
+        proc.executableURL = readerBin
+        proc.environment = ["PATH": "/usr/bin:/bin"]
+        try proc.run()
+        let readerPID = proc.processIdentifier
+        defer {
+            _ = ProcessInterceptor.shared.terminateHeldProcess(pid: readerPID)
+            kill(readerPID, SIGKILL)
+            proc.waitUntilExit()
+        }
+
+        var caughtJournal = false
+        var caughtStandaloneWal = false
+        for _ in 0..<30 {
+            let pidEvents = coordinator.accessLog.filter { $0.actor.pid == readerPID }
+            caughtJournal = pidEvents.contains { $0.vaultName == "TokenJournal" && $0.verdict.isThreat }
+            caughtStandaloneWal = pidEvents.contains { $0.vaultName == "StandaloneWal" && $0.verdict.isThreat }
+            if caughtJournal && caughtStandaloneWal {
+                break
+            }
+            try await Task.sleep(nanoseconds: 80_000_000)
+        }
+        XCTAssertTrue(caughtJournal, "Open FD to custom single-file vault `secret-journal` must be intercepted (CWE-863)")
+        XCTAssertTrue(caughtStandaloneWal, "Open FD to custom single-file vault `standalone.sqlite-wal` must be intercepted (CWE-863)")
+    }
+
     func testInitialNotesDescriptorsStayInActivityWithoutHidingLaterOpens() async throws {
         let coordinator = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: tempRoot.appendingPathComponent("settings"),
                                                 autoStartMonitoring: false)
