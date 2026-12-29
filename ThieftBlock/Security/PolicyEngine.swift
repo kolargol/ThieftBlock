@@ -1502,15 +1502,16 @@ public final class PolicyEngine: @unchecked Sendable {
             }
         }
 
-        // 3. Check Apple Platform system process allowlist (shells on `shell.history` must be interactive TTY sessions!)
+        // 3. Check Apple Platform system process allowlist (strictly pinned to sealed Apple system install paths for ALL vaults — CWE-290;
+        //    shells on `shell.history` must also be interactive TTY sessions!)
         if matcher.allowedAppleProcessNames.contains(actor.processName),
-           vault.category != .shellCredential || Self.isTrustedCLIInstallLocation(actor.executablePath, processName: actor.processName) {
+           Self.isApplePlatformInstallLocation(actor.executablePath, processName: actor.processName) {
             if vault.id == "shell.history",
                Self.shellHistoryInteractiveShellNames.contains(actor.processName),
                !Self.isInteractiveHistoryShellOwner(actor) {
                 return .notOwner
             }
-            if actor.codeSignature.isValid && actor.codeSignature.isApplePlatformBinary {
+            if actor.codeSignature.isSigned && actor.codeSignature.isValid && !actor.codeSignature.isAdHoc && actor.codeSignature.isApplePlatformBinary {
                 if let pkg = actor.supplyChainManager, vault.category == .shellCredential {
                     return .supplyChainAbuse(pkg)
                 }
@@ -2068,6 +2069,34 @@ public final class PolicyEngine: @unchecked Sendable {
             if current.isEmpty { return false }
             isLeaf = false
         }
+    }
+
+    /// Verifies that an Apple Platform process (`allowedAppleProcessNames`) executes strictly from a sealed/SIP-protected
+    /// macOS system path matching `processName` (preventing copies of `/bin/cat` or `/usr/bin/sqlite3` renamed to `secd`,
+    /// `cloudd`, `imagent`, `maild`, or `ssh-keygen` in `/tmp`, `~`, or `/opt/homebrew` from masquerading as Apple owners — CWE-290).
+    public static func isApplePlatformInstallLocation(_ execPath: String, processName: String) -> Bool {
+        guard !processName.isEmpty,
+              !execPath.hasPrefix(dataVolumeRoot + "/"),
+              !processName.contains("/"),
+              !execPath.contains("/../"),
+              ProcessInspector.fastLastPathComponent(execPath) == processName else {
+            return false
+        }
+        let appleSystemPrefixes = [
+            "/System/Library/",
+            "/System/Applications/",
+            "/System/Volumes/Preboot/Cryptexes/",
+            "/System/Cryptexes/",
+            "/System/iOSSupport/",
+            "/Applications/Safari.app/",
+            "/usr/libexec/",
+            "/usr/sbin/",
+            "/usr/bin/",
+            "/bin/",
+            "/sbin/",
+            "/Library/Apple/"
+        ]
+        return appleSystemPrefixes.contains { execPath.hasPrefix($0) }
     }
 
     public static func isTrustedCLIInstallLocation(_ execPath: String, processName: String) -> Bool {

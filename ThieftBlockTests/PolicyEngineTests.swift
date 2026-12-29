@@ -2448,4 +2448,68 @@ final class PolicyEngineTests: XCTestCase {
             XCTAssertTrue(record.suspiciousFlags.contains("SSLKEYLOGFILE"))
         }
     }
+
+    func testCopiedApplePlatformBinaryRenamedToAllowedDaemonNameIsBlockedCWE290() {
+        let home = "/Users/alice"
+        let engine = PolicyEngine()
+        let vaults = VaultCatalog.defaultVaults()
+        let copiedAppleCatSig = CodeSignatureSummary(
+            isSigned: true,
+            isValid: true,
+            isApplePlatformBinary: true,
+            isAdHoc: false,
+            bundleID: "com.apple.cat"
+        )
+
+        let masqueradeCases: [(execPath: String, procName: String, target: String, expectedVaultID: String)] = [
+            ("/tmp/secd", "secd", "\(home)/Library/Keychains/login.keychain-db", "pm.keychain"),
+            ("\(home)/cloudd", "cloudd", "\(home)/Library/Safari/History.db", "browser.safari"),
+            ("/var/tmp/imagent", "imagent", "\(home)/Library/Messages/chat.db", "system.messages"),
+            ("/opt/homebrew/bin/accountsd", "accountsd", "\(home)/Library/Group Containers/group.com.apple.notes/NoteStore.sqlite", "pm.applenotes"),
+            ("/tmp/maild", "maild", "\(home)/Library/Mail/V10/MailData/Envelope Index", "mail.apple"),
+            ("/opt/homebrew/bin/ssh-keygen", "ssh-keygen", "\(home)/.ssh/id_ed25519", "shell.ssh")
+        ]
+
+        for item in masqueradeCases {
+            let rogueCopy = ProcessInfoRecord(
+                pid: 61_001,
+                executablePath: item.execPath,
+                processName: item.procName,
+                arguments: [item.execPath, item.target],
+                codeSignature: copiedAppleCatSig
+            )
+            let decision = engine.evaluateFileAccess(
+                actor: rogueCopy,
+                touchedPath: item.target,
+                vaults: vaults,
+                rules: [],
+                homeDirectory: home
+            )
+            XCTAssertEqual(decision?.vault.id, item.expectedVaultID, "Expected vault \(item.expectedVaultID) for \(item.execPath)")
+            XCTAssertEqual(
+                decision?.verdict,
+                .held,
+                "Copied Apple platform binary at \(item.execPath) must NOT be authorized as \(item.procName) (CWE-290)"
+            )
+        }
+
+        // Genuine SSV Apple daemon paths remain authorized
+        let genuineSecd = ProcessInfoRecord(
+            pid: 61_002,
+            ppid: 1,
+            executablePath: "/usr/libexec/secd",
+            processName: "secd",
+            codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, isApplePlatformBinary: true, bundleID: "com.apple.secd")
+        )
+        XCTAssertEqual(
+            engine.evaluateFileAccess(
+                actor: genuineSecd,
+                touchedPath: "\(home)/Library/Keychains/login.keychain-db",
+                vaults: vaults,
+                rules: [],
+                homeDirectory: home
+            )?.verdict,
+            .allowed
+        )
+    }
 }
