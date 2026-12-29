@@ -1094,12 +1094,12 @@ public final class ProtectionCoordinator: ObservableObject {
         let isMutedAlertOnly = event.isAlertOnlyEvent && isEventMuted(event)
         if isMutedAlertOnly {
             let normTarget = MutedAlertRule.normalizedTargetPath(event.touchedPath, homeDirectory: homeDirectory)
-            let isDuplicateMuted = accessLog.prefix(24).contains { existing in
+            let isDuplicateMuted = accessLog.prefix(64).contains { existing in
                 !restoredEventIDs.contains(existing.id)
                     && existing.isMuted == true
                     && existing.vaultID == event.vaultID
                     && MutedAlertRule.normalizedTargetPath(existing.touchedPath, homeDirectory: homeDirectory) == normTarget
-                    && abs(event.timestamp.timeIntervalSince(existing.timestamp)) < 60.0
+                    && abs(event.timestamp.timeIntervalSince(existing.timestamp)) < 900.0
             }
             if isDuplicateMuted {
                 return
@@ -2122,10 +2122,17 @@ public final class ProtectionCoordinator: ObservableObject {
                 if let history = try store.load() {
                     launchKind = .restarted
                     accessLog = history.events.map { event in
-                        guard event.isProcessCurrentlyHeld else { return event }
                         var historical = event
-                        historical.isProcessCurrentlyHeld = false
-                        historical.intervention = .previousSession
+                        if historical.isProcessCurrentlyHeld {
+                            historical.isProcessCurrentlyHeld = false
+                            historical.intervention = .previousSession
+                        }
+                        if historical.isAlertOnlyEvent,
+                           (historical.resolutionNote == "Muted by alert rule"
+                            || historical.resolutionNote == "Wyciszono regułą alertów"
+                            || isEventMuted(historical)) {
+                            historical.isMuted = true
+                        }
                         return historical
                     }
                     activityMarkers = history.markers

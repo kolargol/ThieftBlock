@@ -590,6 +590,14 @@ public struct AllowedAccessGroup: Identifiable, Equatable, Sendable {
         events[0]
     }
 
+    public var isAlertOnlyGroup: Bool {
+        latestEvent.isAlertOnlyEvent
+    }
+
+    public var isAllMuted: Bool {
+        isAlertOnlyGroup && events.allSatisfy { $0.isMuted == true }
+    }
+
     public var actorTitle: String {
         if distinctProcessNames.count <= 1 {
             return primaryProcessName
@@ -599,6 +607,9 @@ public struct AllowedAccessGroup: Identifiable, Equatable, Sendable {
     }
 
     public func localizedActorTitle(lang: ResolvedLanguage = L10n.current) -> String {
+        if latestEvent.readerUnconfirmed && primaryProcessName == "Unknown reader" && distinctProcessNames.count <= 1 {
+            return L10n.tr("Unknown reader", "Nieznany czytelnik", lang: lang)
+        }
         if distinctProcessNames.count == 1, let service = latestEvent.backgroundServiceName(lang) {
             return service
         }
@@ -611,6 +622,12 @@ public struct AllowedAccessGroup: Identifiable, Equatable, Sendable {
     }
 
     public func localizedActorSubtitle(lang: ResolvedLanguage = L10n.current) -> String {
+        if isAlertOnlyGroup {
+            if isAllMuted {
+                return L10n.tr("Muted by alert rule", "Wyciszono regułą alertów", lang: lang)
+            }
+            return latestEvent.evidenceLabel(lang)
+        }
         if latestEvent.isRoutineInitialObservation { return latestEvent.evidenceLabel(lang) }
         return latestEvent.actor.codeSignature.localizedStatusBadge(lang: lang)
     }
@@ -793,7 +810,7 @@ public enum AccessLogGrouping {
             if let incident = index.incident(for: event.id) {
                 flushAllowed()
                 if shown.insert(incident.id).inserted { output.append(.incident(incident)) }
-            } else if groupByApp && isGroupableRoutineAllowedEvent(event) {
+            } else if groupByApp && isGroupableFolderEvent(event) {
                 currentAllowedSpan.append(event)
             } else {
                 flushAllowed()
@@ -820,8 +837,8 @@ public enum AccessLogGrouping {
 
         var seen = Set<Key>()
         var recent: [AccessEvent] = []
-        for event in events where !event.isProcessCurrentlyHeld && !event.isRoutineInitialObservation {
-            let actor = isGroupableRoutineAllowedEvent(event) ? folderKey(for: event) : event.actor.executablePath
+        for event in events where !event.isProcessCurrentlyHeld && !event.isRoutineInitialObservation && event.isMuted != true {
+            let actor = isGroupableFolderEvent(event) ? folderKey(for: event) : event.actor.executablePath
             let key = Key(actor: actor, vault: event.vaultID, operation: event.operation,
                           threat: event.threatKind, verdict: event.verdict, intervention: event.intervention,
                           service: event.actor.keychainService, caller: event.actor.keychainCaller?.executablePath)
@@ -886,7 +903,7 @@ public enum AccessLogGrouping {
         }
 
         for event in events {
-            if isGroupableRoutineAllowedEvent(event) {
+            if isGroupableFolderEvent(event) {
                 currentAllowedSpan.append(event)
             } else {
                 flushAllowedSpan()
@@ -896,6 +913,14 @@ public enum AccessLogGrouping {
         flushAllowedSpan()
 
         return output
+    }
+
+    public static func isGroupableFolderEvent(_ event: AccessEvent) -> Bool {
+        isGroupableRoutineAllowedEvent(event) || isGroupableAlertOnlyEvent(event)
+    }
+
+    public static func isGroupableAlertOnlyEvent(_ event: AccessEvent) -> Bool {
+        event.isAlertOnlyEvent && !event.isProcessCurrentlyHeld
     }
 
     public static func isGroupableRoutineAllowedEvent(_ event: AccessEvent) -> Bool {
@@ -910,6 +935,9 @@ public enum AccessLogGrouping {
     }
 
     private static func folderKey(for event: AccessEvent) -> String {
+        if isGroupableAlertOnlyEvent(event) {
+            return "alertOnly:\(event.detectionLayer)|\(event.vaultID)|\(event.actor.processName)"
+        }
         if event.isRoutineInitialObservation {
             return "initial:\(event.actor.executablePath)|\(event.vaultID)"
         }

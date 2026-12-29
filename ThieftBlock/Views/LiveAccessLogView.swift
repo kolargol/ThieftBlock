@@ -528,7 +528,7 @@ public struct LiveAccessLogView: View {
 
                 HStack(spacing: 6) {
                     Menu {
-                        Toggle(L10n.tr("Group allowed events by app", "Grupuj dozwolone według aplikacji", lang: lang),
+                        Toggle(L10n.tr("Group routine & alert-only events", "Grupuj rutynowe i 'tylko alert'", lang: lang),
                                isOn: $groupAllowedFolders)
                         Toggle(L10n.tr("Group related events", "Grupuj powiązane zdarzenia", lang: lang),
                                isOn: Binding(get: { query.groupsIncidents }, set: { correlateIncidents = $0 }))
@@ -727,7 +727,7 @@ public struct LiveAccessLogView: View {
             incidentGroupView(incident, isExpanded: isExpanded, selectedID: selectedID)
         case .event(let event):
             eventRow(event, isSelected: selectedID == event.id,
-                     background: event.verdict.isThreat ? TBTheme.critical.opacity(0.05) : .clear) {
+                     background: event.wasAlerted ? TBTheme.critical.opacity(0.05) : .clear) {
                 logRow(event)
             }
         case .child(let event, let isLast):
@@ -1060,7 +1060,7 @@ public struct LiveAccessLogView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            VerdictChip(verdict: event.verdict, intervention: event.intervention, wraps: true)
+            VerdictChip(verdict: event.verdict, intervention: event.intervention, isMuted: event.isMuted == true, wraps: true)
                 .frame(width: widths.status, alignment: .trailing)
         }
         .padding(.horizontal, 16)
@@ -1085,7 +1085,7 @@ public struct LiveAccessLogView: View {
                         .frame(width: 12)
 
                     Image(systemName: isExpanded ? "folder.fill" : "folder")
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(group.isAlertOnlyGroup && !group.isAllMuted ? TBTheme.warning : .secondary)
 
                     VStack(alignment: .leading, spacing: 1) {
                         Text(group.localizedActorTitle(lang: l10n.activeLanguage))
@@ -1094,7 +1094,11 @@ public struct LiveAccessLogView: View {
                             .lineLimit(1)
                         Text(group.localizedActorSubtitle(lang: l10n.activeLanguage))
                             .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(group.latestEvent.isRoutineInitialObservation ? TBTheme.accent : TBTheme.textMuted)
+                            .foregroundStyle(
+                                (group.isAlertOnlyGroup && !group.isAllMuted)
+                                    ? TBTheme.warning
+                                    : (group.latestEvent.isRoutineInitialObservation ? TBTheme.accent : TBTheme.textMuted)
+                            )
                             .lineLimit(1)
                     }
                 }
@@ -1117,7 +1121,15 @@ public struct LiveAccessLogView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
 
                 VStack(alignment: .trailing, spacing: 2) {
-                    VerdictChip(verdict: .allowed)
+                    if group.isAlertOnlyGroup {
+                        VerdictChip(
+                            verdict: group.latestEvent.verdict,
+                            intervention: group.latestEvent.intervention,
+                            isMuted: group.isAllMuted
+                        )
+                    } else {
+                        VerdictChip(verdict: .allowed)
+                    }
                     Label(L10n.tr("\(group.events.count) items", "\(group.events.count) poz.", lang: l10n.activeLanguage),
                           systemImage: "doc.on.doc.fill")
                         .font(.caption)
@@ -1129,7 +1141,9 @@ public struct LiveAccessLogView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
             .background(
-                isGroupSelected ? TBTheme.accent.opacity(0.10) : Color.clear
+                isGroupSelected
+                    ? TBTheme.accent.opacity(0.10)
+                    : ((group.isAlertOnlyGroup && !group.isAllMuted) ? TBTheme.warning.opacity(0.04) : Color.clear)
             )
             .contentShape(Rectangle())
             .onTapGesture {
@@ -1139,7 +1153,11 @@ public struct LiveAccessLogView: View {
                     expandedFolderIDs.insert(group.id)
                 }
                 selectedEventID = group.latestEvent.id
+                if group.latestEvent.wasAlerted { coordinator.markVaultAlertViewed(group.latestEvent.id) }
                 coordinator.focusedEventID = nil
+            }
+            .contextMenu {
+                eventContextMenu(for: group.latestEvent)
             }
         }
     }
@@ -1159,15 +1177,20 @@ public struct LiveAccessLogView: View {
                     .font(.system(size: 10.5, design: .monospaced))
                     .foregroundStyle(TBTheme.textMuted)
 
-                Text(event.backgroundServiceName(l10n.activeLanguage) ?? event.actor.processName)
+                let childActorTitle = (event.readerUnconfirmed && event.actor.processName == "Unknown reader")
+                    ? L10n.tr("Unknown reader", "Nieznany czytelnik", lang: l10n.activeLanguage)
+                    : (event.backgroundServiceName(l10n.activeLanguage) ?? event.actor.processName)
+                Text(childActorTitle)
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(TBTheme.textSecondary)
                     .lineLimit(1)
 
-                Text("pid \(event.actor.pid)")
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(TBTheme.textMuted)
-                    .lineLimit(1)
+                if !(event.readerUnconfirmed && event.actor.pid == 0) {
+                    Text("pid \(event.actor.pid)")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(TBTheme.textMuted)
+                        .lineLimit(1)
+                }
             }
             .frame(width: widths.process, alignment: .leading)
 
@@ -1204,11 +1227,19 @@ public struct LiveAccessLogView: View {
                     .frame(width: 20)
 
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(event.backgroundServiceName(l10n.activeLanguage) ?? event.actor.displayChain)
+                    let rowActorTitle = (event.readerUnconfirmed && event.actor.processName == "Unknown reader")
+                        ? L10n.tr("Unknown reader", "Nieznany czytelnik", lang: l10n.activeLanguage)
+                        : (event.backgroundServiceName(l10n.activeLanguage) ?? event.actor.displayChain)
+                    Text(rowActorTitle)
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(TBTheme.textPrimary)
                         .lineLimit(1)
-                    Text("pid \(event.actor.pid) · \(event.actor.codeSignature.localizedStatusBadge(lang: l10n.activeLanguage))")
+                    let rowActorSubtitle = (event.readerUnconfirmed && event.actor.pid == 0)
+                        ? (event.isMuted == true
+                            ? L10n.tr("Muted by alert rule", "Wyciszono regułą alertów", lang: l10n.activeLanguage)
+                            : L10n.tr("Reader exited before identification", "Proces zakończony przed identyfikacją", lang: l10n.activeLanguage))
+                        : "pid \(event.actor.pid) · \(event.actor.codeSignature.localizedStatusBadge(lang: l10n.activeLanguage))"
+                    Text(rowActorSubtitle)
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundStyle(TBTheme.textMuted)
                         .lineLimit(1)
@@ -1252,7 +1283,7 @@ public struct LiveAccessLogView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            VerdictChip(verdict: event.verdict, intervention: event.intervention, wraps: true)
+            VerdictChip(verdict: event.verdict, intervention: event.intervention, isMuted: event.isMuted == true, wraps: true)
                 .frame(width: widths.status, alignment: .trailing)
         }
         .padding(.horizontal, 16)

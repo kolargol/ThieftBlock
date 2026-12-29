@@ -2360,4 +2360,77 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertTrue(reloaded.mutedAlerts.isEmpty)
         XCTAssertFalse(reloaded.isEventMuted(unknownReaderAtime))
     }
+
+    func testRepeatedUnknownReaderAtimeEventsCollapseIntoSingleActivityFolder() throws {
+        let now = Date()
+        let e1 = AccessEvent(
+            timestamp: now,
+            actor: ProcessInfoRecord(pid: 0, executablePath: "", processName: "Unknown reader"),
+            vaultID: "custom.6F687578",
+            vaultName: "PsychoPacjent",
+            vaultCategory: .custom,
+            touchedPath: "/Volumes/T7/PsychoPacjent/vault.sqlite",
+            operation: "access time changed",
+            verdict: .alertOnly,
+            threatKind: .unauthorizedVaultAccess,
+            reason: "Access time changed. Reader unknown.",
+            detectionLayer: "APFS Atime Sentinel",
+            isProcessCurrentlyHeld: false,
+            resolutionNote: "Muted by alert rule",
+            intervention: .alertOnly,
+            isMuted: true
+        )
+        var e2 = e1
+        e2.id = UUID()
+        e2.timestamp = now.addingTimeInterval(-63)
+        var e3 = e1
+        e3.id = UUID()
+        e3.timestamp = now.addingTimeInterval(-66)
+
+        // Interleaved routine Safari allowed reads should NOT be split by unknown-reader atime events either
+        let safariActor = ProcessInfoRecord(
+            pid: 7001,
+            executablePath: "/Applications/Safari.app/Contents/MacOS/Safari",
+            processName: "Safari"
+        )
+        let s1 = AccessEvent(
+            timestamp: now.addingTimeInterval(-30),
+            actor: safariActor,
+            vaultID: "browser.safari",
+            vaultName: "Safari",
+            vaultCategory: .browser,
+            touchedPath: "/Users/test/Library/Safari/History.db",
+            verdict: .allowed,
+            threatKind: .ownerAccess,
+            reason: "Owner"
+        )
+        let s2 = AccessEvent(
+            timestamp: now.addingTimeInterval(-90),
+            actor: safariActor,
+            vaultID: "browser.safari",
+            vaultName: "Safari",
+            vaultCategory: .browser,
+            touchedPath: "/Users/test/Library/Cookies/Cookies.binarycookies",
+            verdict: .allowed,
+            threatKind: .ownerAccess,
+            reason: "Owner"
+        )
+
+        let timeline = AccessLogGrouping.timeline(events: [e1, s1, e2, e3, s2], markers: [], groupByApp: true)
+        XCTAssertEqual(timeline.count, 2, "3 PsychoPacjent unknown-reader events and 2 Safari events should collapse into 2 clean folder rows")
+
+        guard case .allowedFolder(let mutedFolder) = timeline[0],
+              case .allowedFolder(let safariFolder) = timeline[1] else {
+            return XCTFail("Expected two grouped folder items, got \(timeline)")
+        }
+        XCTAssertEqual(mutedFolder.vaultName, "PsychoPacjent")
+        XCTAssertEqual(mutedFolder.events.count, 3)
+        XCTAssertTrue(mutedFolder.isAlertOnlyGroup)
+        XCTAssertTrue(mutedFolder.isAllMuted)
+        XCTAssertEqual(mutedFolder.localizedActorTitle(lang: .english), "Unknown reader")
+        XCTAssertEqual(mutedFolder.localizedActorTitle(lang: .polish), "Nieznany czytelnik")
+        XCTAssertEqual(mutedFolder.localizedActorSubtitle(lang: .english), "Muted by alert rule")
+        XCTAssertEqual(mutedFolder.filesPreviewText, "vault.sqlite")
+        XCTAssertEqual(safariFolder.events.count, 2)
+    }
 }
