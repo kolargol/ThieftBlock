@@ -50,6 +50,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
         var startSec: UInt64
         var startUsec: UInt64
         var unixSyscalls: Int32
+        var imageToken: String
         var openVaultKeys: Set<String>
         var writableDestinations: Set<String>
         var cliChecked: Bool
@@ -81,11 +82,11 @@ public final class FileAccessMonitor: @unchecked Sendable {
     private var vnodeScanScheduled = false
     private var lastScanUptimeNS: UInt64 = 0
 
-    /// Tracks active `(pid|canonicalPath)` file descriptors currently open so an unclosed FD
-    /// (including FDs held open by long-running browsers or SIGSTOP-frozen processes) triggers ONLY on rising edge.
+    /// Tracks active `(pid|imageToken|canonicalPath)` file descriptors currently open so an unclosed FD
+    /// triggers on rising edge while still re-evaluating immediately if `pid` retains an open FD across `execve()` (CWE-863).
     private var activeOpenProcessFiles: Set<String> = []
     static let transferOnlyLayer = "Destination FD/libproc"
-    private var seenCLIEvents: Set<Int32> = []
+    private var seenCLIEvents: Set<String> = []
     private var isRunning = false
     private let healthLock = NSLock()
     private var health = MonitorSnapshot()
@@ -180,7 +181,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
                                 []
                             )
                         } else {
-                            self?.markCLIEvaluated(actor.pid)
+                            self?.markCLIEvaluated(pid: actor.pid, executablePath: actor.executablePath)
                             return onDetection(actor, actor.executablePath, "executes", "CLI Guard", false, nil, false, [])
                         }
                     },
@@ -232,10 +233,11 @@ public final class FileAccessMonitor: @unchecked Sendable {
         lifecycleMonitor.recordHandledPathAccess(path)
     }
 
-    private func markCLIEvaluated(_ pid: Int32) {
+    private func markCLIEvaluated(pid: Int32, executablePath: String) {
         guard pid > 1 else { return }
+        let key = "\(pid)|\(executablePath)"
         monitorQueue.async { [weak self] in
-            self?.seenCLIEvents.insert(pid)
+            self?.seenCLIEvents.insert(key)
         }
     }
 
@@ -541,7 +543,11 @@ public final class FileAccessMonitor: @unchecked Sendable {
             }
         }
         if !seenCLIEvents.isEmpty {
-            seenCLIEvents.formIntersection(allPIDSet)
+            seenCLIEvents = seenCLIEvents.filter { entry in
+                guard let bar = entry.firstIndex(of: "|"),
+                      let entryPID = Int32(entry[..<bar]) else { return false }
+                return allPIDSet.contains(entryPID)
+            }
         }
 
         var descriptorBuffer = ProcessInspector.DescriptorBuffer()
@@ -559,7 +565,6 @@ public final class FileAccessMonitor: @unchecked Sendable {
             // If this PID is already frozen via SIGSTOP awaiting user input, keep its open entries latched
             // with zero syscalls and never re-emit duplicate notifications while suspended.
             if !kernelBlocking && currentlyHeldPIDs.contains(pid) {
-                seenCLIEvents.insert(pid)
                 if let cached = pidStateCache[pid] {
                     if !cached.openVaultKeys.isEmpty {
                         currentScanOpenFiles.formUnion(cached.openVaultKeys)
@@ -600,6 +605,16 @@ public final class FileAccessMonitor: @unchecked Sendable {
             var pidOpenVaultKeys: Set<String> = []
             var writableDestinations: Set<String> = []
             var inspectedActor: ProcessInfoRecord?
+            var currentImageToken = previous?.imageToken ?? ""
+            var didResolveImageToken = false
+
+            func ensureLiveImageToken() -> String {
+                if !didResolveImageToken {
+                    currentImageToken = Self.liveExecutableImageToken(for: pid)
+                    didResolveImageToken = true
+                }
+                return currentImageToken
+            }
 
             // A. Fast C-filtered single-pass open-FD vnode scan (collects protected vault FDs and writable transfer destination FDs)
             if !kernelBlocking {
@@ -610,12 +625,16 @@ public final class FileAccessMonitor: @unchecked Sendable {
                     vaultCPrefixes: cPrefixes,
                     transferDestCPrefixes: destCPrefixes
                 )
+                let activeImageToken = !candidates.vaultPaths.isEmpty ? ensureLiveImageToken() : ""
+                let sameExecutableImage = sameProcessInstance
+                    && (previous == nil || previous!.imageToken.isEmpty || previous!.imageToken == activeImageToken)
+
                 // Track each destination once per process, not once per source/destination pair.
                 if !candidates.readableVaultPaths.isEmpty {
                     writableDestinations = Set(candidates.writableTransferPaths)
                 }
                 let allDestinations = Array(writableDestinations)
-                let newDestinations = sameProcessInstance && !writableDestinations.isEmpty
+                let newDestinations = sameExecutableImage && !writableDestinations.isEmpty
                     ? allDestinations.filter { previous?.writableDestinations.contains($0) != true }
                     : allDestinations
                 let readableSources = writableDestinations.isEmpty ? [] : Set(candidates.readableVaultPaths.map {
@@ -628,14 +647,14 @@ public final class FileAccessMonitor: @unchecked Sendable {
                     )
                     guard matchesWatchedPrefix(normPath) else { continue }
 
-                    let openKey = "\(pid)|\(normPath)"
+                    let openKey = "\(pid)|\(activeImageToken)|\(normPath)"
                     pidOpenVaultKeys.insert(openKey)
                     let isAlreadyOpenInThisScan = !currentScanOpenFiles.insert(openKey).inserted
                     if isAlreadyOpenInThisScan {
                         continue
                     }
 
-                    let wasAlreadyOpenBefore = sameProcessInstance && activeOpenProcessFiles.contains(openKey)
+                    let wasAlreadyOpenBefore = sameExecutableImage && activeOpenProcessFiles.contains(openKey)
                     let effectiveWritableDests = readableSources.contains(normPath)
                         ? (wasAlreadyOpenBefore ? newDestinations : allDestinations) : []
                     if wasAlreadyOpenBefore && effectiveWritableDests.isEmpty { continue }
@@ -663,21 +682,23 @@ public final class FileAccessMonitor: @unchecked Sendable {
             // B. Zero-overhead command-line infostealer check (`security`, `osascript`, `gpg`, `op`, `lldb`, `gcore`, `mdfind`)
             //    Uses `stamp.isSuspiciousCLIComm` from `pbi_comm` so non-matching processes incur 0 `proc_pidpath` syscalls!
             if stamp.isSuspiciousCLIComm,
-               !seenCLIEvents.contains(pid),
                !currentlyHeldPIDs.contains(pid),
                let execPath = ProcessInspector.executablePath(for: pid) {
-                let last = ProcessInspector.fastLastPathComponent(execPath)
-                let cliGuardBinaries: Set<String> = [
-                    "security", "osascript", "gpg", "gpg2", "op", "lldb", "gcore", "mdfind",
-                    "ssh", "ssh-add", "scp", "sftp"
-                ]
-                if cliGuardBinaries.contains(last) {
-                    seenCLIEvents.insert(pid)
-                    if inspectedActor == nil {
-                        inspectedActor = processInspector.inspectProcess(pid: pid)
-                    }
-                    if let actor = inspectedActor {
-                        _ = onDetection(actor, execPath, "executes", "CLI Guard", false, nil, false, [])
+                let cliKey = "\(pid)|\(execPath)"
+                if !seenCLIEvents.contains(cliKey) {
+                    let last = ProcessInspector.fastLastPathComponent(execPath)
+                    let cliGuardBinaries: Set<String> = [
+                        "security", "osascript", "gpg", "gpg2", "op", "lldb", "gcore", "mdfind",
+                        "ssh", "ssh-add", "scp", "sftp"
+                    ]
+                    if cliGuardBinaries.contains(last) {
+                        seenCLIEvents.insert(cliKey)
+                        if inspectedActor == nil {
+                            inspectedActor = processInspector.inspectProcess(pid: pid)
+                        }
+                        if let actor = inspectedActor {
+                            _ = onDetection(actor, execPath, "executes", "CLI Guard", false, nil, false, [])
+                        }
                     }
                 }
             }
@@ -686,6 +707,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
                 startSec: stamp.startSec,
                 startUsec: stamp.startUsec,
                 unixSyscalls: stamp.unixSyscalls,
+                imageToken: didResolveImageToken ? currentImageToken : (pidOpenVaultKeys.isEmpty ? "" : (previous?.imageToken ?? "")),
                 openVaultKeys: pidOpenVaultKeys,
                 writableDestinations: writableDestinations,
                 cliChecked: true
@@ -740,6 +762,23 @@ public final class FileAccessMonitor: @unchecked Sendable {
             return "\(dir)/.fl*"
         }
         return normPath
+    }
+
+    /// Lightweight live executable-image token (`<execPath>#<kernelCDHash>` or `<execPath>#<dev:ino:mtime>`)
+    /// queried only for processes holding open vault FDs so retaining an open descriptor across `execve()` into a new
+    /// or modified executable immediately invalidates FD deduplication and triggers full policy re-evaluation (CWE-863).
+    private static func liveExecutableImageToken(for pid: Int32) -> String {
+        let execPath = ProcessInspector.executablePath(for: pid) ?? ""
+        if let kernelID = CodeSignatureInspector.queryLiveKernelCodeIdentity(pid: pid) {
+            return "\(execPath)#\(kernelID.cdHashHex)"
+        }
+        var reg = proc_regionwithpathinfo()
+        let regionSize = Int32(MemoryLayout<proc_regionwithpathinfo>.size)
+        if proc_pidinfo(pid, PROC_PIDREGIONPATHINFO, 0, &reg, regionSize) == regionSize {
+            let vstat = reg.prp_vip.vip_vi.vi_stat
+            return "\(execPath)#\(vstat.vst_dev):\(vstat.vst_ino):\(vstat.vst_mtime):\(vstat.vst_mtimensec)"
+        }
+        return execPath
     }
 
     private func matchesWatchedPrefix(_ path: String) -> Bool {

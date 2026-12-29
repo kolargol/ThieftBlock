@@ -877,4 +877,140 @@ final class ShellAndScriptAttackTests: XCTestCase {
             "Live access through newly relocated canonical path \(relocatedLoginData) must be caught without restarting monitoring (CWE-59)"
         )
     }
+
+    @MainActor
+    func testInheritedOpenVaultDescriptorAcrossExecIntoUnapprovedBinaryIsReEvaluatedAndHeldCWE863() async throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("tb-cwe863-execfd-\(UUID().uuidString)", isDirectory: true)
+        let fakeHome = tempRoot.appendingPathComponent("home", isDirectory: true)
+        let sshDir = fakeHome.appendingPathComponent(".ssh", isDirectory: true)
+        try fm.createDirectory(at: sshDir, withIntermediateDirectories: true)
+        let secretKey = sshDir.appendingPathComponent("id_ed25519")
+        try "-----BEGIN OPENSSH PRIVATE KEY-----\ninherited-fd-test\n".write(to: secretKey, atomically: true, encoding: .utf8)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        // 1. Compile `approved_opener` (opens secret WITHOUT O_CLOEXEC, waits for signal/pipe byte, then `execv`s `unapproved_dumper`
+        //    with ZERO protected paths in `argv`!) and `unapproved_dumper` (holds inherited FD open).
+        let openerCanonicalDir = tempRoot.resolvingSymlinksInPath()
+        let openerSrc = openerCanonicalDir.appendingPathComponent("opener.c")
+        let openerBin = openerCanonicalDir.appendingPathComponent("approved_opener")
+        let dumperSrc = openerCanonicalDir.appendingPathComponent("dumper.c")
+        let dumperBin = openerCanonicalDir.appendingPathComponent("unapproved_dumper")
+        let canonicalSecretPath = secretKey.resolvingSymlinksInPath().path
+
+        // Embed the secret path as a C string constant so NEITHER `approved_opener` NOR `unapproved_dumper`
+        // ever mentions a protected vault path in `argv` — isolating `VNode/libproc` open-FD tracking across `execv`.
+        let escapedSecretCString = canonicalSecretPath
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        try """
+        #include <fcntl.h>
+        #include <unistd.h>
+        int main(int argc, char **argv) {
+            if (argc < 2) return 1;
+            int fd = open("\(escapedSecretCString)", O_RDONLY);
+            if (fd < 0) return 2;
+            char trigger;
+            (void)read(0, &trigger, 1);
+            char *nextArgv[] = { argv[1], NULL };
+            execv(argv[1], nextArgv);
+            return 3;
+        }
+        """.write(to: openerSrc, atomically: true, encoding: .utf8)
+
+        try """
+        #include <unistd.h>
+        int main(int argc, char **argv) {
+            sleep(6);
+            return 0;
+        }
+        """.write(to: dumperSrc, atomically: true, encoding: .utf8)
+
+        for (src, dst) in [(openerSrc, openerBin), (dumperSrc, dumperBin)] {
+            let clang = Process()
+            clang.executableURL = URL(fileURLWithPath: "/usr/bin/clang")
+            clang.arguments = [src.path, "-o", dst.path]
+            try clang.run()
+            clang.waitUntilExit()
+            XCTAssertEqual(clang.terminationStatus, 0)
+        }
+
+        var realOpenerBuf = [CChar](repeating: 0, count: Int(PATH_MAX))
+        let openerProcPath = Darwin.realpath(openerBin.path, &realOpenerBuf) != nil
+            ? String(cString: realOpenerBuf)
+            : openerBin.path
+        let openerSig = CodeSignatureInspector.shared.inspect(executableOrBundlePath: openerProcPath)
+        let normHome = PolicyEngine.normalizePath(fakeHome.path, homeDirectory: fakeHome.path)
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: normHome,
+            storageDirectory: openerCanonicalDir.appendingPathComponent("storage", isDirectory: true),
+            autoStartMonitoring: false
+        )
+        defer { coordinator.stopMonitoring() }
+
+        // Pre-approve ONLY `approved_opener` (pinned to its exact `proc_pidpath` executablePath & cdHash) for `shell.ssh`
+        coordinator.trustRules = [
+            TrustRule(
+                executablePath: openerProcPath,
+                processName: "approved_opener",
+                vaultID: "shell.ssh",
+                action: .allow,
+                expiresAt: Date().addingTimeInterval(300),
+                executableCDHash: openerSig.cdHash
+            )
+        ]
+        coordinator.startMonitoring()
+        try await Task.sleep(nanoseconds: 300_000_000)
+
+        let stdinPipe = Pipe()
+        let proc = Process()
+        proc.executableURL = openerBin
+        proc.arguments = [dumperBin.path]
+        proc.environment = ["PATH": "/usr/bin:/bin"]
+        proc.standardInput = stdinPipe
+        try proc.run()
+        let childPID = proc.processIdentifier
+        defer {
+            _ = ProcessInterceptor.shared.terminateHeldProcess(pid: childPID)
+            kill(childPID, SIGKILL)
+            proc.waitUntilExit()
+        }
+
+        // Wait for `FileAccessMonitor` to observe `approved_opener`'s open FD and record `.allowed`
+        var sawAllowedOpener = false
+        for _ in 0..<25 {
+            if coordinator.accessLog.contains(where: {
+                $0.actor.pid == childPID && $0.actor.processName == "approved_opener" && $0.verdict == .allowed && $0.detectionLayer == "VNode/libproc"
+            }) {
+                sawAllowedOpener = true
+                break
+            }
+            try await Task.sleep(nanoseconds: 80_000_000)
+        }
+        let childEventsBefore = coordinator.accessLog
+            .filter { $0.actor.pid == childPID }
+            .map { "\($0.actor.processName):\($0.verdict.rawValue):\($0.detectionLayer):flags=\($0.actor.suspiciousFlags):\($0.reason)" }
+        XCTAssertTrue(
+            sawAllowedOpener,
+            "Expected VNode/libproc scan to observe and allow approved_opener before execv; got \(childEventsBefore)"
+        )
+
+        // Now trigger `execv` into `unapproved_dumper` (same PID, same birth time, retained open FD, no vault path in argv!)
+        stdinPipe.fileHandleForWriting.write(Data("go".utf8))
+
+        var caughtInheritedFD = false
+        for _ in 0..<30 {
+            if coordinator.accessLog.contains(where: {
+                $0.actor.pid == childPID && $0.actor.processName == "unapproved_dumper" && $0.verdict == .held
+            }) {
+                caughtInheritedFD = true
+                break
+            }
+            try await Task.sleep(nanoseconds: 80_000_000)
+        }
+        XCTAssertTrue(
+            caughtInheritedFD,
+            "Retained open vault FD across execv into unapproved_dumper must be re-evaluated and HELD (CWE-863)"
+        )
+    }
 }
