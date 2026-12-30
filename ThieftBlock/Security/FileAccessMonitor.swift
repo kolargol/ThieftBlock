@@ -756,6 +756,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
     static func descriptorPolicyPath(raw: String, normalized: String) -> String {
         guard raw != normalized else { return normalized }
         if normalized.hasSuffix("/.docker/config.json") ||
+            normalized.hasSuffix("/Library/Keychains/login.keychain-db") ||
             PolicyEngine.keychainMaintenanceKind(ProcessInspector.fastLastPathComponent(normalized)) != nil {
             return raw
         }

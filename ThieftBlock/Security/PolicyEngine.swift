@@ -1594,6 +1594,15 @@ public final class PolicyEngine: @unchecked Sendable {
             return .authorizedOwner("Verified Apple Safari Cryptex service (\(actor.processName)) for Safari.")
         }
 
+        // Keep this helper out of the broader installed-app rule, even if copied into an app.
+        if vault.id == "pm.keychain", actor.codeSignature.bundleID == Self.safariHelperID {
+            guard directVNodeOpen, actor.uid == getuid(), actor.suspiciousFlags.isEmpty,
+                  homeDirectory.hasPrefix("/"),
+                  touchedPath == homeDirectory + "/Library/Keychains/login.keychain-db",
+                  Self.isSafariPlatformHelper(actor) else { return .notOwner }
+            return .authorizedOwner("Verified Safari Platform Support helper opened the user's login keychain.")
+        }
+
         // 3c. Verified vendor-signed browsers, password managers & installed /Applications/*.app clients reading macOS Keychain via Security.framework
         if vault.id == "pm.keychain",
            Self.isVerifiedInstalledMacAppKeychainClient(actor) {
@@ -2764,6 +2773,18 @@ public final class PolicyEngine: @unchecked Sendable {
         let parts = path.dropFirst(profiles.count).split(separator: "/", omittingEmptySubsequences: false)
         guard let profile = parts.first, !profile.isEmpty, profile != ".", profile != ".." else { return false }
         return parts.count == 1 || (parts.count == 3 && parts[1] == "weave" && parts[2] == "logs")
+    }
+
+    private static let safariHelperID = "com.apple.SafariPlatformSupport.Helper"
+
+    private static func isSafariPlatformHelper(_ actor: ProcessInfoRecord) -> Bool {
+        let id = safariHelperID
+        guard verifiedLaunchdIdentifier(actor) == id, actor.arguments.count == 1 else { return false }
+        let path = "/System/Library/PrivateFrameworks/SafariPlatformSupport.framework/Versions/A/"
+            + "XPCServices/\(id).xpc/Contents/MacOS/\(id)"
+        let cryptexPath = "/System/Volumes/Preboot/Cryptexes/OS" + path
+        return (actor.executablePath == path || actor.executablePath == cryptexPath)
+            && (actor.arguments[0] == path || actor.arguments[0] == cryptexPath)
     }
 
     static func keychainServiceIdentifier(_ actor: ProcessInfoRecord) -> String? {

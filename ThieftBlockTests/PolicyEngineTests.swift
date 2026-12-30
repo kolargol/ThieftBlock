@@ -58,9 +58,53 @@ final class PolicyEngineTests: XCTestCase {
         }
     }
 
+    func testSafariPlatformHelperOnlyOwnsDirectLoginKeychainOpens() {
+        let id = "com.apple.SafariPlatformSupport.Helper"
+        let path = "/System/Library/PrivateFrameworks/SafariPlatformSupport.framework/Versions/A/"
+            + "XPCServices/\(id).xpc/Contents/MacOS/\(id)"
+        let login = home + "/Library/Keychains/login.keychain-db"
+        let helper = ProcessInfoRecord(pid: 74855, ppid: 1,
+            executablePath: "/System/Volumes/Preboot/Cryptexes/OS" + path, processName: id,
+            arguments: [path], codeSignature: CodeSignatureSummary(
+                isSigned: true, isValid: true, isApplePlatformBinary: true, bundleID: id))
+        func decision(_ actor: ProcessInfoRecord, _ file: String, layer: String = "VNode/libproc",
+                      operation: String = "open file observed", rules: [TrustRule] = []) -> PolicyDecision? {
+            engine.evaluateFileAccess(actor: actor, touchedPath: file, operation: operation,
+                                      detectionLayer: layer, vaults: vaults, rules: rules, homeDirectory: home)
+        }
+        var system = helper
+        system.executablePath = path
+        for actor in [helper, system] {
+            XCTAssertEqual(decision(actor, login)?.verdict, .allowed)
+            XCTAssertEqual(decision(actor, login)?.threatKind, .ownerAccess)
+            let deny = TrustRule(executablePath: actor.executablePath, processName: id, vaultID: "pm.keychain", action: .deny)
+            XCTAssertEqual(decision(actor, login, rules: [deny])?.verdict, .stopped)
+        }
+        XCTAssertEqual(decision(helper, login, layer: "CLI Guard")?.verdict, .held)
+        XCTAssertEqual(decision(helper, login, operation: "reads")?.verdict, .held)
+        for file in [login + "-wal", login + " ", login + ".sb-49edacb7-HPILCH",
+                     home + "/Library/Keychains/other.keychain-db", "/Library/Keychains/System.keychain"] {
+            XCTAssertEqual(decision(helper, file)?.verdict, .held, file)
+        }
+        let changes: [(inout ProcessInfoRecord) -> Void] = [
+            { $0.ppid = 42 }, { $0.uid += 1 }, { $0.executablePath = "/tmp" + path },
+            { $0.executablePath = "/Applications/Test.app/Contents/MacOS/" + id },
+            { $0.arguments = [] }, { $0.arguments = [path, login] }, { $0.arguments = ["/tmp/" + id] },
+            { $0.codeSignature.isValid = false }, { $0.codeSignature.bundleID = "com.apple.Safari" },
+            { $0.codeSignature.isApplePlatformBinary = false }, { $0.codeSignature.isAdHoc = true },
+            { $0.suspiciousFlags = ["DYLD_INSERT_LIBRARIES"] }
+        ]
+        for change in changes {
+            var other = helper
+            change(&other)
+            XCTAssertEqual(decision(other, login)?.verdict, .held)
+        }
+    }
+
     func testDescriptorNormalizationCannotManufactureAnOwnerException() {
         let temp = home + "/Library/Keychains/login.keychain-db.sb-49edacb7-HPILCH"
         for raw in [temp + "-wal", temp + "-journal", home + "/Library/Keychains/.fl34AC2A0A ",
+                    home + "/Library/Keychains/login.keychain-db-wal", home + "/Library/Keychains/login.keychain-db ",
                     home + "/.docker/config.json "] {
             let normalized = FileAccessMonitor.canonicalizeSQLiteSidecar(PolicyEngine.normalizePath(raw, homeDirectory: home))
             XCTAssertNotEqual(normalized, raw)
