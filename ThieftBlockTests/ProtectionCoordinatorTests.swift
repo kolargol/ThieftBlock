@@ -2369,6 +2369,35 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertFalse(alertController.isPanelVisible)
     }
 
+    func testHistoricalSSHBlockDoesNotResolveMatchingPendingHolds() throws {
+        let coordinator = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: tempRoot,
+                                                autoStartMonitoring: false)
+        var past = AccessEvent(actor: ProcessInfoRecord(pid: 47001, executablePath: "/usr/bin/ssh", processName: "ssh"),
+                               vaultID: "shell.ssh", vaultName: "SSH Keys", vaultCategory: .shellCredential,
+                               touchedPath: "SSH_AUTH_SOCK", verdict: .held, threatKind: .sshAgentAbuse,
+                               reason: "Test", intervention: .exited)
+        XCTAssertTrue(past.canManageFutureAccess)
+        for lang in [ResolvedLanguage.english, .polish] {
+            let warning = past.permanentBlockWarning(lang)
+            XCTAssertTrue(warning.contains("/usr/bin/ssh"))
+            XCTAssertTrue(warning.contains(past.localizedVaultDisplayName(lang: lang)))
+            XCTAssertTrue(warning.contains("Git"))
+        }
+        coordinator.ingestDetectedEvent(past)
+        var held = past
+        held.id = UUID()
+        held.isProcessCurrentlyHeld = true
+        held.intervention = .suspended
+        coordinator.ingestDetectedEvent(held)
+        coordinator.denyAndKillEvent(past, createPermanentBlockRule: true)
+        XCTAssertEqual(coordinator.pendingHeldEvents.map(\.id), [held.id])
+        let rule = try XCTUnwrap(coordinator.trustRules.first)
+        XCTAssertTrue(rule.matches(actor: held.actor, targetVaultID: "shell.ssh"))
+        XCTAssertFalse(rule.matches(actor: held.actor, targetVaultID: "pm.keychain"))
+        past.detectionLayer = "APFS Atime Sentinel"
+        XCTAssertFalse(past.canManageFutureAccess)
+    }
+
     func testBlockingFutureAccessPreservesAlertOnlyHistory() throws {
         let coordinator = ProtectionCoordinator(
             homeDirectory: tempRoot.path, storageDirectory: tempRoot.appendingPathComponent("settings"),

@@ -331,6 +331,31 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
         }
         return reason
     }
+    var canManageFutureAccess: Bool {
+        verdict.isThreat && !isSelfGuardNotice && !readerUnconfirmed &&
+            actor.executablePath.hasPrefix("/") && !vaultID.isEmpty
+    }
+
+    func permanentBlockWarning(_ lang: ResolvedLanguage) -> String {
+        let vault = localizedVaultDisplayName(lang: lang)
+        var lines = [actor.executablePath, vault,
+                     L10n.tr("This rule applies to future matching processes across this vault, including other files and commands.",
+                             "Reguła obejmie przyszłe pasujące procesy w całym sejfie, także inne pliki i polecenia.", lang: lang)]
+        if actor.codeSignature.bundleID?.isEmpty == false && actor.codeSignature.teamID?.isEmpty == false {
+            lines.append(L10n.tr("The same signed app can also match at other locations.",
+                                 "Ta sama podpisana aplikacja może pasować również w innych lokalizacjach.", lang: lang))
+        }
+        if vaultID == "shell.ssh" || ProcessInspector.fastLastPathComponent(actor.executablePath) == "ssh" {
+            lines.append(L10n.tr("SSH connections, Git operations and automation may be interrupted.",
+                                 "Połączenia SSH, operacje Git i automatyzacja mogą przestać działać.", lang: lang))
+        }
+        if requiresLiveDecision {
+            lines.append(L10n.tr("ThieftBlock will also try to terminate this process and other matching holds.",
+                                 "ThieftBlock spróbuje też zakończyć ten proces i inne pasujące wstrzymane procesy.", lang: lang))
+        }
+        return lines.joined(separator: "\n\n")
+    }
+
     var requiresLiveDecision: Bool {
         isProcessCurrentlyHeld && !isSelfGuardNotice && !readerUnconfirmed
     }

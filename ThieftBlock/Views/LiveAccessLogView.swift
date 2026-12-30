@@ -1524,6 +1524,10 @@ public struct LiveAccessLogView: View {
                     }
                 }
 
+                if event.canManageFutureAccess {
+                    PermanentBlockButton(event: event, lang: lang, coordinator: coordinator)
+                }
+
                 if let incident {
                     Divider().overlay(TBTheme.hairline)
                     incidentInspectorSection(incident, lang: lang)
@@ -1900,5 +1904,34 @@ public struct LiveAccessLogView: View {
         .foregroundStyle(TBTheme.textSecondary)
         .frame(width: widths.timestamp, alignment: .leading)
         .accessibilityElement(children: .combine)
+    }
+}
+
+private struct PermanentBlockButton: View {
+    let event: AccessEvent
+    let lang: ResolvedLanguage
+    let coordinator: ProtectionCoordinator
+    @State private var confirming = false
+
+    var body: some View {
+        Button(role: .destructive) {
+            confirming = true
+        } label: {
+            Label(L10n.tr("Block access to this vault…", "Zablokuj dostęp do tego sejfu…", lang: lang),
+                  systemImage: "hand.raised")
+                .frame(maxWidth: .infinity)
+        }
+        .buttonStyle(.bordered)
+        .alert(L10n.tr("Permanently block \(event.actor.processName)?",
+                       "Trwale zablokować \(event.actor.processName)?", lang: lang), isPresented: $confirming) {
+            Button(L10n.tr("Cancel", "Anuluj", lang: lang), role: .cancel) {}
+            Button(L10n.tr("Create Block Rule", "Utwórz regułę blokady", lang: lang), role: .destructive) {
+                guard let current = coordinator.accessLog.first(where: { $0.id == event.id }),
+                      current.requiresLiveDecision == event.requiresLiveDecision else { return }
+                coordinator.denyAndKillEvent(current, createPermanentBlockRule: true)
+            }
+        } message: {
+            Text(event.permanentBlockWarning(lang))
+        }
     }
 }

@@ -1660,6 +1660,7 @@ public final class ProtectionCoordinator: ObservableObject {
         }
         var createdDenyRule: TrustRule?
         if createPermanentBlockRule {
+            guard event.canManageFutureAccess else { return }
             trustRules.removeAll { existing in
                 existing.action == .deny
                     && existing.executablePath == event.actor.executablePath
@@ -1678,12 +1679,14 @@ public final class ProtectionCoordinator: ObservableObject {
             createdDenyRule = rule
         }
 
-        denyHeldProcess(event)
-        if !event.isProcessCurrentlyHeld, createdDenyRule != nil,
-           let index = accessLog.firstIndex(where: { $0.id == event.id }) {
-            // The new rule applies to future attempts. No intervention occurred on this event.
-            accessLog[index].resolutionNote = "Block rule added for future access"
+        // Reviewing a past event must never signal a current process, including a reused PID.
+        guard event.requiresLiveDecision else {
+            if createdDenyRule != nil, let index = accessLog.firstIndex(where: { $0.id == event.id }) {
+                accessLog[index].resolutionNote = "Block rule added for future access"
+            }
+            return
         }
+        denyHeldProcess(event)
         if let denyRule = createdDenyRule {
             let now = Date()
             let matchingQueued = pendingHeldEvents.filter { pending in
