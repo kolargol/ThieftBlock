@@ -238,7 +238,7 @@ public struct HardeningAndIdentityView: View {
                             Menu {
                                 ForEach(VaultProtectionMode.allCases) { mode in
                                     Button {
-                                        coordinator.setVaultMode(vaultID: workspace.id, mode: mode)
+                                        coordinator.setVaultMode(vaultID: workspace.id, mode: mode, triggerEvent: NSApp.currentEvent)
                                     } label: {
                                         HStack {
                                             Text(mode.localizedTitle(lang: lang))
@@ -253,7 +253,7 @@ public struct HardeningAndIdentityView: View {
                                     L10n.tr("Remove Workspace Boundary", "Usuń granicę obszaru", lang: lang),
                                     role: .destructive
                                 ) {
-                                    coordinator.removeAgentWorkspace(id: workspace.id)
+                                    coordinator.removeAgentWorkspace(id: workspace.id, triggerEvent: NSApp.currentEvent)
                                 }
                             } label: {
                                 HStack(spacing: 5) {
@@ -594,7 +594,7 @@ public struct HardeningAndIdentityView: View {
 
             Toggle(L10n.tr("Decoy credentials", "Plik przynęty", lang: lang), isOn: Binding(
                 get: { coordinator.isCanaryDeployed },
-                set: { coordinator.setCanaryTrapEnabled($0) }
+                set: { coordinator.setCanaryTrapEnabled($0, triggerEvent: NSApp.currentEvent) }
             ))
             .toggleStyle(.switch)
             .labelsHidden()

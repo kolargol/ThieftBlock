@@ -360,8 +360,26 @@ final class SelfGuardTests: XCTestCase {
                 XCTAssertEqual(coordinator.globalMode, .armedHold)
             }
         }
+        let vault = try XCTUnwrap(coordinator.vaults.first { $0.id == "shell.ssh" })
+        coordinator.setVaultMode(vaultID: vault.id, mode: .strictStop)
+        for weaker in [VaultProtectionMode.armedHold, .watchOnly, .disabled] {
+            coordinator.setVaultMode(vaultID: vault.id, mode: weaker, triggerEvent: syntheticNSEvent)
+            XCTAssertEqual(coordinator.vaults.first { $0.id == vault.id }?.mode, .strictStop)
+        }
+        XCTAssertTrue(coordinator.addCustomVault(name: "Test", path: tempRoot.appendingPathComponent("protected").path,
+                                                  allowedExecutables: []))
+        let custom = try XCTUnwrap(coordinator.vaults.first { $0.category == .custom })
+        coordinator.removeCustomVault(id: custom.id)
+        XCTAssertTrue(coordinator.vaults.contains(custom))
+
+        coordinator.testPhysicalInputVerified = true
+        coordinator.setVaultMode(vaultID: vault.id, mode: .armedHold)
+        for _ in 0..<50 where coordinator.vaults.first(where: { $0.id == vault.id })?.mode != .armedHold {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(coordinator.vaults.first { $0.id == vault.id }?.mode, .armedHold)
         authState.allowOwnerAuth = false
-        coordinator.requestGlobalProtectionModeChange(.disabled, requirePhysicalHID: false)
+        coordinator.requestGlobalProtectionModeChange(.disabled)
         for _ in 0..<50 where coordinator.lastSelfGuardError == nil {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
@@ -394,7 +412,7 @@ final class SelfGuardTests: XCTestCase {
         XCTAssertTrue(didTerminate)
         XCTAssertTrue(coordinator.isAuthorizedQuitApproved)
 
-        coordinator.requestGlobalProtectionModeChange(.disabled, requirePhysicalHID: false)
+        coordinator.requestGlobalProtectionModeChange(.disabled)
         for _ in 0..<50 where coordinator.globalMode != .disabled {
             try await Task.sleep(nanoseconds: 10_000_000)
         }

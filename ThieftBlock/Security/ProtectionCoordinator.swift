@@ -1796,10 +1796,69 @@ public final class ProtectionCoordinator: ObservableObject {
 
     // MARK: - Vault & Rule Management
 
-    public func setVaultMode(vaultID: String, mode: VaultProtectionMode) {
-        guard let idx = vaults.firstIndex(where: { $0.id == vaultID }) else { return }
-        vaults[idx].mode = mode
-        monitor.updateVaults(vaults, homeDirectory: homeDirectory, onDetection: makeTransferAwareDetectionCallback())
+    static func reducesProtection(from old: VaultProtectionMode, to new: VaultProtectionMode) -> Bool {
+        func rank(_ mode: VaultProtectionMode) -> Int {
+            switch mode {
+            case .disabled: return 0
+            case .watchOnly: return 1
+            case .armedHold: return 2
+            case .strictStop: return 3
+            }
+        }
+        return rank(new) < rank(old)
+    }
+
+    #if DEBUG
+    var testPhysicalInputVerified = false
+    #endif
+
+    private var authorizingGuardedAction = false
+
+    private func performGuardedAction(
+        _ action: String, triggerEvent: NSEvent?, reason: String, requireOwner: Bool = true,
+        allowVerifiedMenuSession: Bool = false,
+        perform: @escaping @MainActor (ProtectionCoordinator) -> Void
+    ) {
+        guard selfGuardEnabled else { perform(self); return }
+        let input = SelfGuardManager.verifyPhysicalUserEvent(triggerEvent, allowVerifiedMenuSession: allowVerifiedMenuSession)
+        #if DEBUG
+        let verified = input.authentic || (AppRuntime.isXCTestHost && testPhysicalInputVerified)
+        #else
+        let verified = input.authentic
+        #endif
+        guard verified else {
+            recordSelfGuardTamperEvent(.syntheticUIInteraction(action: action, senderPID: input.syntheticSenderPID))
+            return
+        }
+        guard requireOwner else { perform(self); return }
+        guard !authorizingGuardedAction else { return }
+        authorizingGuardedAction = true
+        lastSelfGuardError = nil
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.authorizingGuardedAction = false }
+            switch await self.selfGuardManager.authenticateDeviceOwner(reason: reason) {
+            case .success:
+                guard self.selfGuardEnabled else { return }
+                perform(self)
+            case .failure(.userCancelled): break
+            case .failure(let err): self.lastSelfGuardError = err
+            }
+        }
+    }
+
+    public func setVaultMode(vaultID: String, mode: VaultProtectionMode, triggerEvent: NSEvent? = nil) {
+        guard let vault = vaults.first(where: { $0.id == vaultID }), vault.mode != mode else { return }
+        let apply: @MainActor (ProtectionCoordinator) -> Void = { coordinator in
+            guard let idx = coordinator.vaults.firstIndex(of: vault) else { return }
+            coordinator.vaults[idx].mode = mode
+            coordinator.monitor.updateVaults(coordinator.vaults, homeDirectory: coordinator.homeDirectory,
+                                            onDetection: coordinator.makeTransferAwareDetectionCallback())
+        }
+        guard Self.reducesProtection(from: vault.mode, to: mode) else { apply(self); return }
+        performGuardedAction("Reduce protection", triggerEvent: triggerEvent, reason: L10n.tr(
+            "Reduce protection for \(vault.name) to \(mode.localizedTitle(lang: .english)).",
+            "Ogranicz ochronę sejfu \(vault.name) do trybu \(mode.localizedTitle(lang: .polish))."), perform: apply)
     }
 
     #if DEBUG
@@ -1823,36 +1882,29 @@ public final class ProtectionCoordinator: ObservableObject {
     public func requestGlobalProtectionModeChange(
         _ mode: VaultProtectionMode,
         triggerEvent: NSEvent? = nil,
-        allowVerifiedMenuSession: Bool = false,
-        requirePhysicalHID: Bool = true
+        allowVerifiedMenuSession: Bool = false
     ) {
-        guard mode != globalMode else { return }
-        let stopsEnforcement = mode == .watchOnly && (globalMode == .armedHold || globalMode == .strictStop)
-        guard selfGuardEnabled && (mode == .disabled || stopsEnforcement) else {
+        let previous = globalMode
+        guard mode != previous else { return }
+        guard Self.reducesProtection(from: previous, to: mode) else {
             setGlobalProtectionMode(mode)
             return
         }
-        if requirePhysicalHID {
-            let hid = SelfGuardManager.verifyPhysicalUserEvent(triggerEvent, allowVerifiedMenuSession: allowVerifiedMenuSession)
-            if !hid.authentic {
-                recordSelfGuardTamperEvent(.syntheticUIInteraction(action: "Reduce protection", senderPID: hid.syntheticSenderPID))
-                return
-            }
+        performGuardedAction("Reduce protection", triggerEvent: triggerEvent, reason: L10n.tr(
+            "Reduce global protection to \(mode.localizedTitle(lang: .english)).",
+            "Ogranicz ochronę globalną do trybu \(mode.localizedTitle(lang: .polish))."),
+            allowVerifiedMenuSession: allowVerifiedMenuSession) { coordinator in
+            guard coordinator.globalMode == previous else { return }
+            coordinator.setGlobalProtectionMode(mode)
         }
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            let reason = L10n.tr(
-                "Verify your identity to reduce ThieftBlock protection while Self-Guard is active.",
-                "Potwierdź tożsamość, aby ograniczyć ochronę ThieftBlock przy aktywnym Self-Guard."
-            )
-            switch await self.selfGuardManager.authenticateDeviceOwner(reason: reason) {
-            case .success:
-                self.setGlobalProtectionMode(mode)
-            case .failure(.userCancelled):
-                break
-            case .failure(let err):
-                self.lastSelfGuardError = err
-            }
+    }
+
+    private func requestRemoval(of vault: ProtectedVault, triggerEvent: NSEvent?,
+                                perform: @escaping @MainActor (ProtectionCoordinator) -> Void) {
+        performGuardedAction("Remove vault", triggerEvent: triggerEvent, reason: L10n.tr(
+            "Remove protection for \(vault.name).", "Usuń ochronę sejfu \(vault.name).")) { coordinator in
+            guard coordinator.vaults.contains(vault) else { return }
+            perform(coordinator)
         }
     }
 
@@ -1889,7 +1941,12 @@ public final class ProtectionCoordinator: ObservableObject {
         return true
     }
 
-    public func removeCustomVault(id: String) {
+    public func removeCustomVault(id: String, triggerEvent: NSEvent? = nil) {
+        guard let vault = vaults.first(where: { $0.id == id && ($0.category == .custom || $0.category == .canaryTrap) }) else { return }
+        requestRemoval(of: vault, triggerEvent: triggerEvent) { $0.deleteCustomVault(id: id) }
+    }
+
+    private func deleteCustomVault(id: String) {
         vaults.removeAll { $0.id == id && ($0.category == .custom || $0.category == .canaryTrap) }
         mutedAlerts.removeAll { $0.vaultID == id }
         refreshCredentialAudit()
@@ -1946,7 +2003,12 @@ public final class ProtectionCoordinator: ObservableObject {
         }
     }
 
-    public func removeAgentWorkspace(id: String) {
+    public func removeAgentWorkspace(id: String, triggerEvent: NSEvent? = nil) {
+        guard let vault = vaults.first(where: { $0.id == id && $0.isAgentWorkspace }) else { return }
+        requestRemoval(of: vault, triggerEvent: triggerEvent) { $0.deleteAgentWorkspace(id: id) }
+    }
+
+    private func deleteAgentWorkspace(id: String) {
         guard vaults.contains(where: { $0.id == id && $0.isAgentWorkspace }) else {
             NSLog("Cannot remove unknown workspace %@", id)
             return
@@ -2530,7 +2592,13 @@ public final class ProtectionCoordinator: ObservableObject {
         refreshCredentialAudit()
     }
 
-    public func setCanaryTrapEnabled(_ enabled: Bool) {
+    public func setCanaryTrapEnabled(_ enabled: Bool, triggerEvent: NSEvent? = nil) {
+        guard !enabled else { applyCanaryChange(true); return }
+        performGuardedAction("Remove canary", triggerEvent: triggerEvent, reason: L10n.tr(
+            "Disable the canary trap.", "Wyłącz pułapkę.")) { $0.applyCanaryChange(false) }
+    }
+
+    private func applyCanaryChange(_ enabled: Bool) {
         canaryStatus = nil
         do {
             if enabled {
