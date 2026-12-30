@@ -45,21 +45,7 @@
       </div>
       <figure>
         <a class="landscape preview" href="assets/alert.png">
-          <svg class="hills" viewBox="0 0 660 510" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
-            <defs>
-              <linearGradient id="sky" x2="0" y2="1"><stop stop-color="#91caff"/><stop offset=".6" stop-color="#e0edff"/></linearGradient>
-              <linearGradient id="ridge" x2=".9" y2=".6"><stop stop-color="#4a88fd"/><stop offset="1" stop-color="#123998"/></linearGradient>
-            </defs>
-            <path fill="url(#sky)" d="M0 0h660v510H0z"/>
-            <circle cx="549" cy="94" r="52" fill="#fff2ce"/>
-            <path fill="#8aaff6" d="M0 216Q84 105 188 145T422 191Q568 120 660 142V510H0Z"/>
-            <path fill="#6494ea" d="M0 262Q91 155 223 232T454 237T660 173V510H0Z"/>
-            <path fill="url(#ridge)" d="M0 199C132 223 160 368 346 341S568 188 660 228V510H0Z"/>
-            <path fill="#184bc5" d="M0 363C147 260 302 436 470 365S594 267 660 277V510H0Z"/>
-            <path fill="#102f82" d="M0 407C167 321 285 520 523 381L660 314V510H0Z"/>
-            <path fill="#0c225d" d="M0 486C237 330 367 595 660 380V510H0Z"/>
-          </svg>
-          <img src="assets/alert.png" width="880" height="631" fetchpriority="high" alt="Held alert for cp, an SSH private key and the T7 drive" data-alt="alert">
+          <img src="assets/alert.png" width="960" height="694" fetchpriority="high" alt="Held alert for cp, an SSH private key and the T7 drive" data-alt="alert">
         </a>
         <figcaption data-i18n="alert.caption">A command tries to copy your private SSH key to the T7 drive. ThieftBlock pauses the process so you can check what launched it and decide whether to let it continue.</figcaption>
       </figure>
@@ -90,7 +76,7 @@
             <figcaption data-i18n="shots.menuDesc">The shield in the menu bar shows recent activity and pending decisions. Choose Details to inspect the command before you act.</figcaption>
           </figure>
           <figure id="selfguard">
-            <a class="preview" href="assets/term-block.png"><img src="assets/term-block.png" width="904" height="646" loading="lazy" alt="Self-Guard alert after blocking an external termination signal sent to ThieftBlock.app" data-alt="selfguard"></a>
+            <a class="preview" href="assets/term-block.png"><img src="assets/term-block.png" width="960" height="360" loading="lazy" alt="Self-Guard alert after blocking an external termination signal sent to ThieftBlock.app" data-alt="selfguard"></a>
             <figcaption><span data-i18n="shots.guardDesc">Self-Guard blocked an attempt to quit ThieftBlock and alerted you to it.</span> <a class="text-link" href="#self-guard" data-i18n="selfguard.link">How Self-Guard works</a></figcaption>
           </figure>
         </div>
@@ -134,22 +120,35 @@
           </dl>
         </div>
         <div id="demo" hidden>
-          <p class="demo-caption" data-i18n="demo.caption">Try an example. These buttons only change the preview.</p>
-          <div id="demoCard" data-state="held">
-            <div class="demo-top"><span id="demoSeverityLabel"></span><time id="demoTime"></time></div>
-            <h3 id="demoHeadline"></h3>
-            <div class="mono"><span id="demoChain"></span> · <span id="demoPid"></span><br><span id="demoPath"></span></div>
-            <dl>
-              <dt data-i18n="demo.factTouched">File</dt><dd id="demoTouched"></dd>
-              <dt data-i18n="demo.factSigning">Rule</dt><dd id="demoSigning"></dd>
-            </dl>
-            <div class="actions" id="demoActions">
-              <button class="button" id="btnDemoAllow" data-i18n="demo.allowBtn">Allow once</button>
-              <button class="button" id="btnDemoDeny" data-i18n="demo.denyBtn">Deny &amp; terminate</button>
-            </div>
-            <div id="demoResult" hidden>
-              <p id="demoResultText" role="status"></p>
-              <button class="button" id="btnDemoReplay" data-i18n="demo.replayBtn">Next example</button>
+          <p class="demo-caption" id="demoCaption" data-i18n="demo.caption">Choose a scenario and try a decision. This simulation runs only in your browser.</p>
+          <div class="scenarios" role="group" aria-labelledby="demoCaption">
+            <button data-i18n="demo.drive">USB drive</button>
+            <button data-i18n="demo.mail">Mail</button>
+            <button data-i18n="demo.keychain">Keychain</button>
+            <button>AWS</button>
+          </div>
+          <div class="desktop">
+            <div id="demoCard" data-state="held">
+              <div class="demo-top">
+                <svg width="15" height="17" viewBox="0 0 16 18" aria-hidden="true"><path fill="#ed8100" d="M8 0 1 3v6q0 5 7 9 7-4 7-9V3Zm0 2 5 2v5q0 4-5 7Z" fill-rule="evenodd"/></svg>
+                <strong>ThieftBlock</strong><span id="demoSeverityLabel"></span><time id="demoTime"></time>
+              </div>
+              <h3 id="demoHeadline" aria-live="polite"></h3>
+              <div class="actor">
+                <span aria-hidden="true">›_</span>
+                <div><strong id="demoChain"></strong> <span id="demoPid"></span><br><span id="demoPath"></span></div>
+              </div>
+              <dl id="demoFacts"></dl>
+              <div id="demoDetails" hidden><code id="demoCommand"></code><p id="demoHint"></p></div>
+              <div id="demoActions">
+                <button id="btnDemoAllow" data-i18n="demo.allowBtn">Allow once</button>
+                <button id="btnDemoDeny" data-i18n="demo.denyBtn">Deny &amp; terminate</button>
+                <button id="btnDemoDetails" aria-expanded="false" aria-controls="demoDetails" data-i18n="demo.details">Details</button>
+              </div>
+              <div id="demoResult" hidden>
+                <p id="demoResultText" role="status"></p>
+                <button id="btnDemoReplay" data-i18n="demo.replayBtn">Next example</button>
+              </div>
             </div>
           </div>
         </div>

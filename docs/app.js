@@ -71,9 +71,11 @@
     "why.card2Desc": "Gdy ThieftBlock wykryje nieautoryzowany dostęp, wysyła żądanie wstrzymania procesu. Sprawdź szczegóły i zdecyduj, czy go wznowić, czy zakończyć.",
     "why.card3Title": "Ścisły",
     "why.card3Desc": "ThieftBlock automatycznie wysyła do macOS żądanie zakończenia procesu. Niezapisane zmiany mogą zostać utracone.",
-    "demo.caption": "Wypróbuj przykład. Przyciski zmieniają tylko podgląd.",
-    "demo.factTouched": "Plik",
-    "demo.factSigning": "Reguła",
+    "demo.caption": "Wybierz scenariusz i podejmij decyzję. Symulacja działa tylko w przeglądarce.",
+    "demo.drive": "Dysk USB",
+    "demo.mail": "Poczta",
+    "demo.keychain": "Pęk kluczy",
+    "demo.details": "Szczegóły",
     "demo.allowBtn": "Zezwól raz",
     "demo.denyBtn": "Odmów i zakończ",
     "demo.replayBtn": "Następny przykład",
@@ -138,56 +140,130 @@
 
   const scenarios = [
     {
-      process: "python3", pid: 3652, command: "python3 index_mail.py", file: "~/Library/Mail/V10/MailData/Envelope Index",
-      en: "Python opened the Apple Mail message index", pl: "Python otworzył indeks wiadomości Apple Mail"
+      theme: "ocean", chain: "zsh › cp", pid: 20585, path: "/bin/cp",
+      command: "cp ~/.ssh/id_ed25519 /Volumes/T7/",
+      title: ["cp · SSH Keys (.ssh) (id_ed25519)", "cp · Klucze SSH (.ssh) (id_ed25519)"],
+      facts: [
+        ["Target", "Zasób", "SSH · id_ed25519"],
+        ["Destination", "Cel", "T7 · High confidence", "T7 · Wysoka pewność"],
+        ["Evidence", "Obserwacja", "Command intent", "Treść polecenia"],
+        ["Signing", "Podpis", "Apple Platform"]
+      ],
+      hint: ["Do you recognize this drive? The command would put a private key on T7.",
+             "Rozpoznajesz ten dysk? Polecenie kopiuje prywatny klucz na dysk T7."],
+      allowed: ["The copy to T7 can continue. Your next copy still needs approval.",
+                "Kopiowanie na dysk T7 może być kontynuowane. Kolejna próba wymaga osobnej zgody."],
+      denied: ["ThieftBlock asked macOS to end cp. Check T7 for a copy of the key.",
+               "ThieftBlock wysłał żądanie zakończenia cp. Sprawdź, czy na dysku T7 jest kopia klucza."]
     },
     {
-      process: "python3", pid: 4821, command: "python3 backup.py", file: "~/.ssh/id_ed25519",
-      en: "Python opened an SSH key file", pl: "Python otworzył plik klucza SSH"
+      theme: "iris", chain: "Terminal › python3", pid: 3652, path: "/opt/homebrew/bin/python3",
+      command: "python3 index_mail.py",
+      title: ["Python opened the Apple Mail index", "Python otworzył indeks Apple Mail"],
+      facts: [
+        ["Target", "Zasób", "Apple Mail · Envelope Index"],
+        ["Script", "Skrypt", "index_mail.py"],
+        ["Evidence", "Obserwacja", "Open file observed", "Wykryto otwarty plik"]
+      ],
+      hint: ["Did you start a mail search tool? Check the script before letting it read your message index.",
+             "Czy to Twój skrypt do wyszukiwania poczty? Sprawdź go, zanim pozwolisz mu czytać indeks wiadomości."],
+      allowed: ["The indexing script resumes. Other Python scripts get no new permissions.",
+                "Skrypt indeksujący wznawia pracę. Uprawnienia innych skryptów pozostają bez zmian."],
+      denied: ["ThieftBlock asked macOS to end the script. Apple Mail stays open.",
+               "ThieftBlock wysłał żądanie zakończenia skryptu. Apple Mail nadal działa."]
     },
     {
-      process: "security", pid: 7104, command: "/usr/bin/security find-generic-password -wa Chrome", file: "Keychain · Chrome Safe Storage",
-      en: "A command requested a Keychain password", pl: "Polecenie żąda hasła z Pęku kluczy"
+      theme: "jade", chain: "Terminal › zsh › security", pid: 7104, path: "/usr/bin/security",
+      command: "security find-generic-password -w -s 'Chrome Safe Storage'",
+      title: ["A shell requested a Keychain password", "Powłoka żąda hasła z Pęku kluczy"],
+      facts: [
+        ["Service", "Usługa", "Chrome Safe Storage"],
+        ["Operation", "Operacja", "Password lookup", "Odczyt hasła"],
+        ["Signing", "Podpis", "Apple Platform"]
+      ],
+      hint: ["The tool is signed by Apple. Check who ran it — the command requests the password in plain text.",
+             "Narzędzie ma podpis Apple. Sprawdź, kto je uruchomił. Polecenie żąda hasła w postaci jawnej."],
+      allowed: ["This lookup resumes. Keychain still applies its own access checks.",
+                "Zapytanie zostaje wznowione. Pęk kluczy nadal sprawdza uprawnienia."],
+      denied: ["ThieftBlock asked macOS to end the lookup. Review the command in Terminal.",
+               "ThieftBlock wysłał żądanie zakończenia zapytania. Sprawdź polecenie w Terminalu."]
     },
     {
-      process: "cat", pid: 9283, command: "/bin/cat ~/.aws/credentials", file: "~/.aws/credentials",
-      en: "A command names the AWS credentials file", pl: "Polecenie wskazuje plik poświadczeń AWS"
+      theme: "sunset", chain: "npm › sh › cat", pid: 9283, path: "/bin/cat",
+      command: "cat ~/.aws/credentials",
+      title: ["A package installer wants your AWS credentials", "Instalator pakietu sięga po dane logowania AWS"],
+      facts: [
+        ["Target", "Zasób", "~/.aws/credentials"],
+        ["Trigger", "Źródło", "npm · postinstall"],
+        ["Evidence", "Obserwacja", "Command intent", "Treść polecenia"]
+      ],
+      hint: ["Why would this package need cloud access? Review its postinstall script before continuing.",
+             "Po co temu pakietowi dostęp do chmury? Sprawdź skrypt postinstall przed wznowieniem."],
+      allowed: ["The command can print AWS credentials to the installer. Only this process resumes.",
+                "Polecenie może przekazać dane logowania AWS instalatorowi. Zgoda dotyczy tylko tego procesu."],
+      denied: ["ThieftBlock asked macOS to end cat. Inspect the package before retrying installation.",
+               "ThieftBlock wysłał żądanie zakończenia cat. Sprawdź pakiet przed ponowną instalacją."]
     }
   ];
+  const scenarioButtons = document.querySelectorAll(".scenarios button");
+  const demo = byId("demoCard");
   let example = 0;
   function renderDemo() {
     const item = scenarios[example];
-    const state = byId("demoCard").dataset.state;
+    const state = demo.dataset.state;
+    const lang = polish ? 1 : 0;
     const labels = polish
-      ? { held: "Wstrzymano", allowed: "Wznowiono", denied: "Wysłano żądanie zakończenia" }
-      : { held: "Paused", allowed: "Resumed", denied: "End request sent" };
+      ? { held: "Wstrzymano", allowed: "Wznowiono", denied: "Odmowa" }
+      : { held: "Held", allowed: "Resumed", denied: "Denied" };
+    scenarioButtons.forEach((button, index) => button.setAttribute("aria-pressed", index === example));
+    byId("demo").dataset.theme = item.theme;
     byId("demoSeverityLabel").textContent = labels[state];
-    byId("demoHeadline").textContent = polish ? item.pl : item.en;
-    byId("demoChain").textContent = `Terminal › zsh › ${item.process}`;
-    byId("demoPid").textContent = `PID ${item.pid}`;
-    byId("demoPath").textContent = item.command;
-    byId("demoTouched").textContent = item.file;
-    byId("demoSigning").textContent = polish ? "Brak wcześniejszej zgody" : "No prior approval";
+    byId("demoHeadline").textContent = item.title[lang];
+    byId("demoChain").textContent = item.chain;
+    byId("demoPid").textContent = "PID " + item.pid;
+    byId("demoPath").textContent = item.path;
+    byId("demoFacts").replaceChildren(...item.facts.flatMap(([en, pl, value, translated]) => {
+      const term = document.createElement("dt");
+      const detail = document.createElement("dd");
+      term.textContent = polish ? pl : en;
+      detail.textContent = polish && translated ? translated : value;
+      return [term, detail];
+    }));
+    byId("demoCommand").textContent = item.command;
+    byId("demoHint").textContent = item.hint[lang];
     byId("demoActions").hidden = state !== "held";
     byId("demoResult").hidden = state === "held";
-    byId("demoResultText").textContent = state === "denied"
-      ? (polish ? "ThieftBlock poprosił macOS o zakończenie procesu." : "ThieftBlock asked macOS to end the process.")
-      : (polish ? "Proces może kontynuować pracę." : "The process can continue.");
+    byId("demoResultText").textContent = state === "held" ? "" : item[state][lang];
+  }
+
+  function showDetails(visible) {
+    byId("demoDetails").hidden = !visible;
+    byId("btnDemoDetails").setAttribute("aria-expanded", visible);
+  }
+
+  function selectExample(index) {
+    example = index;
+    demo.dataset.state = "held";
+    byId("demoTime").textContent = new Date().toTimeString().slice(0, 8);
+    showDetails(false);
+    renderDemo();
   }
 
   function decide(state) {
-    byId("demoCard").dataset.state = state;
+    demo.dataset.state = state;
+    showDetails(false);
     renderDemo();
-    byId(state === "held" ? "btnDemoAllow" : "btnDemoReplay").focus();
+    byId("btnDemoReplay").focus();
   }
+  scenarioButtons.forEach((button, index) => button.onclick = () => selectExample(index));
+  byId("btnDemoDetails").onclick = () => showDetails(byId("demoDetails").hidden);
   byId("btnDemoAllow").onclick = () => decide("allowed");
   byId("btnDemoDeny").onclick = () => decide("denied");
   byId("btnDemoReplay").onclick = () => {
-    example = (example + 1) % scenarios.length;
-    byId("demoTime").textContent = new Date().toTimeString().slice(0, 8);
-    decide("held");
+    selectExample((example + 1) % scenarios.length);
+    scenarioButtons[example].focus();
   };
-  byId("demoTime").textContent = new Date().toTimeString().slice(0, 8);
+  selectExample(0);
   languages.forEach(btn => btn.onclick = () => translate(btn.dataset.lang));
   translate(initialLanguage());
   document.querySelector(".languages").hidden = false;
