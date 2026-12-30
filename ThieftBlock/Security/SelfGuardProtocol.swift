@@ -91,11 +91,16 @@ public enum SelfGuardProtocol {
             if lhs.major != rhs.major { return lhs.major < rhs.major }
             if lhs.minor != rhs.minor { return lhs.minor < rhs.minor }
             if lhs.patch != rhs.patch { return lhs.patch < rhs.patch }
-            if lhs.build > 0 && rhs.build > 0 {
-                return lhs.build < rhs.build
-            }
-            return false
+            return lhs.build < rhs.build
         }
+    }
+
+    /// Signed helper versions use the same release/build tuple as the containing app.
+    static func permitsHelper(_ candidate: GuardBundleVersion, release: GuardBundleVersion,
+                              installed: GuardBundleVersion?, bytesChanged: Bool) -> Bool {
+        guard candidate.build > 0, candidate == release else { return false }
+        guard let installed else { return true }
+        return bytesChanged ? candidate > installed : candidate == installed
     }
 
     public enum Command: String, Codable, Sendable {

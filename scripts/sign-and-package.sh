@@ -269,6 +269,11 @@ if [[ -d "${STAGE_APP}/Contents/Frameworks" ]]; then
   done < <(find "${STAGE_APP}/Contents/Frameworks" \( -name "*.dylib" -o -name "*.framework" \) -print0)
 fi
 
+# Bind the final signed helper bytes to the outer app signature.
+GUARD_SHA="$(/usr/bin/shasum -a 256 "${STAGE_APP}/Contents/MacOS/thieftblock-guardd" | /usr/bin/awk '{print $1}')"
+[[ "${#GUARD_SHA}" -eq 64 ]] || exit 1
+/usr/bin/plutil -replace ThieftBlockGuardSHA256 -string "$GUARD_SHA" "${STAGE_APP}/Contents/Info.plist"
+
 # Pin an explicit, canonical Designated Requirement on Developer ID builds so macOS `tccd`
 # preserves Full Disk Access (`SystemPolicyAllFiles`) across app updates and certificate renewals.
 APP_DESIGNATED_REQ_ARGS=()

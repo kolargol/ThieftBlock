@@ -701,6 +701,13 @@ final class SelfGuardTests: XCTestCase {
         XCTAssertEqual(v171b11, SelfGuardProtocol.GuardBundleVersion(major: 1, minor: 7, patch: 1, build: 11))
         // Higher semantic version wins even when CFBundleVersion resets to 1
         XCTAssertGreaterThan(v172b1, v171b11)
+        let missingBuild = SelfGuardProtocol.GuardBundleVersion(major: 1, minor: 7, patch: 1)
+        XCTAssertLessThan(missingBuild, v171b10)
+        XCTAssertFalse(SelfGuardProtocol.permitsHelper(missingBuild, release: missingBuild, installed: nil, bytesChanged: true))
+        XCTAssertFalse(SelfGuardProtocol.permitsHelper(v171b10, release: v172b1, installed: v170, bytesChanged: true))
+        XCTAssertFalse(SelfGuardProtocol.permitsHelper(v171b11, release: v171b11, installed: v171b11, bytesChanged: true))
+        XCTAssertFalse(SelfGuardProtocol.permitsHelper(v171b10, release: v171b10, installed: v171b11, bytesChanged: true))
+        XCTAssertTrue(SelfGuardProtocol.permitsHelper(v172b1, release: v172b1, installed: v171b11, bytesChanged: true))
 
         let plistParsed = try XCTUnwrap(
             SelfGuardProtocol.GuardBundleVersion(infoPlist: [

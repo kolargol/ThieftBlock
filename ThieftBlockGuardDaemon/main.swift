@@ -148,6 +148,14 @@ private enum GuardSecurity {
         return false
     }
 
+    static func signedHelperVersion(_ path: String) -> SelfGuardProtocol.GuardBundleVersion? {
+        var code: SecStaticCode?
+        guard verifyHelperBinaryOnDisk(atPath: path, allowTestModeUnsigned: false),
+              SecStaticCodeCreateWithPath(URL(fileURLWithPath: path) as CFURL, [], &code) == errSecSuccess,
+              let code else { return nil }
+        return extractCDHashAndVersion(from: code, fallbackBundlePath: nil).version
+    }
+
     static func hasEmbeddedSelfGuardHelper(atBundlePath bundlePath: String, allowTestModeUnsigned: Bool) -> Bool {
         let contentsDir = (bundlePath as NSString).appendingPathComponent("Contents")
         let macOSDir = (contentsDir as NSString).appendingPathComponent("MacOS")
@@ -242,7 +250,11 @@ private enum GuardSecurity {
         if let req = teamRequirement,
            SecStaticCodeCheckValidityWithErrors(code, flags, req, nil) == errSecSuccess {
             let meta = extractCDHashAndVersion(from: code, fallbackBundlePath: nil)
-            guard let hash = meta.cdHash, let ver = meta.version else {
+            let helper = path + "/Contents/MacOS/" + SelfGuardProtocol.embeddedHelperExecutableName
+            guard let hash = meta.cdHash, let ver = meta.version, ver.build > 0,
+                  signedHelperVersion(helper) == ver,
+                  let expected = meta.helperDigest,
+                  let digest = SecureFS.sha256Hex(forFileAt: helper), expected == digest else {
                 return (false, nil, nil)
             }
             if let floor = minimumVersion, ver < floor {
@@ -416,13 +428,13 @@ private enum GuardSecurity {
     private static func extractCDHashAndVersion(
         from code: SecStaticCode,
         fallbackBundlePath: String?
-    ) -> (cdHash: String?, version: SelfGuardProtocol.GuardBundleVersion?) {
+    ) -> (cdHash: String?, version: SelfGuardProtocol.GuardBundleVersion?, helperDigest: String?) {
         var infoRef: CFDictionary?
         guard SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &infoRef) == errSecSuccess,
               let dict = infoRef as? [String: Any],
               let data = dict[kSecCodeInfoUnique as String] as? Data,
               !data.isEmpty else {
-            return (nil, nil)
+            return (nil, nil, nil)
         }
         let cdHash = data.map { String(format: "%02x", $0) }.joined()
         var version: SelfGuardProtocol.GuardBundleVersion?
@@ -432,7 +444,8 @@ private enum GuardSecurity {
         if version == nil, let fb = fallbackBundlePath, let plist = readBundleInfoPlistOnDisk(atBundlePath: fb) {
             version = SelfGuardProtocol.GuardBundleVersion(infoPlist: plist)
         }
-        return (cdHash, version)
+        let plist = dict[kSecCodeInfoPList as String] as? [String: Any]
+        return (cdHash, version, plist?["ThieftBlockGuardSHA256"] as? String)
     }
 }
 
@@ -691,33 +704,35 @@ private enum SecureFS {
     /// `Backup/ThieftBlock.app`, checks whether `Backup/ThieftBlock.app/Contents/MacOS/thieftblock-guardd` differs from
     /// the installed `paths.helperBinaryPath`. If newer/different, stages a copy into `0700` `.staging`, re-verifies its
     /// `pro.thieftblock.selfguard` Team `74K56878JF` signature, and atomically `rename`s it into place.
-    static func upgradeInstalledDaemonBinaryIfChanged(paths: RuntimePaths) -> Bool {
+    static func upgradeInstalledDaemonBinaryIfChanged(
+        paths: RuntimePaths, release: SelfGuardProtocol.GuardBundleVersion?
+    ) throws -> Bool {
         guard !paths.isTestMode || paths.allowTestHelperSelfUpgrade else {
             return false
         }
         guard paths.backupAppPath.hasSuffix(".app"), !paths.helperBinaryPath.isEmpty else {
-            return false
+            throw CocoaError(.fileWriteNoPermission)
         }
 
         let candidateHelper = (paths.backupAppPath as NSString)
             .appendingPathComponent("Contents/MacOS/\(SelfGuardProtocol.embeddedHelperExecutableName)")
         guard candidateHelper != paths.helperBinaryPath else {
-            return false
+            throw CocoaError(.fileWriteNoPermission)
         }
 
         var st = stat()
         guard lstat(candidateHelper, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
-            return false
+            throw CocoaError(.fileWriteNoPermission)
         }
         if !paths.isTestMode {
             // Candidate MUST reside inside root:wheel-owned immutable Backup/ with no group/world write bits
             guard st.st_uid == 0, st.st_gid == 0, (st.st_mode & 0o022) == 0 else {
-                return false
+                throw CocoaError(.fileWriteNoPermission)
             }
         }
 
         guard let candidateSHA = sha256Hex(forFileAt: candidateHelper) else {
-            return false
+            throw CocoaError(.fileWriteNoPermission)
         }
         if let installedSHA = sha256Hex(forFileAt: paths.helperBinaryPath),
            installedSHA == candidateSHA {
@@ -725,33 +740,34 @@ private enum SecureFS {
         }
 
         let fm = FileManager.default
-        do {
-            try ensureSafeDirectory(paths.stagingDir, mode: 0o700, requireRootOwnership: !paths.isTestMode)
-            let stagedHelper = (paths.stagingDir as NSString).appendingPathComponent("guardd-up-\(UUID().uuidString.prefix(8))")
-            defer { try? fm.removeItem(atPath: stagedHelper) }
-
-            try fm.copyItem(atPath: candidateHelper, toPath: stagedHelper)
-            if !paths.isTestMode {
-                try secureItem(stagedHelper, mode: 0o755)
-            }
-
-            guard sha256Hex(forFileAt: stagedHelper) == candidateSHA,
-                  GuardSecurity.verifyHelperBinaryOnDisk(
-                      atPath: stagedHelper,
-                      allowTestModeUnsigned: paths.isTestMode
-                  ) else {
-                return false
-            }
-
-            guard Darwin.rename(stagedHelper, paths.helperBinaryPath) == 0 else {
-                return false
-            }
-            NSLog("[thieftblock-guardd] Upgraded installed daemon binary to SHA-256 %@", String(candidateSHA.prefix(12)))
-            return true
-        } catch {
-            NSLog("[thieftblock-guardd] Daemon binary self-upgrade failed: %@", error.localizedDescription)
-            return false
+        if !paths.isTestMode {
+            guard let release, let candidate = GuardSecurity.signedHelperVersion(candidateHelper),
+                  let installed = GuardSecurity.signedHelperVersion(paths.helperBinaryPath),
+                  SelfGuardProtocol.permitsHelper(candidate, release: release, installed: installed, bytesChanged: true)
+            else { throw CocoaError(.fileWriteNoPermission) }
         }
+        try ensureSafeDirectory(paths.stagingDir, mode: 0o700, requireRootOwnership: !paths.isTestMode)
+        let stagedHelper = (paths.stagingDir as NSString).appendingPathComponent("guardd-up-\(UUID().uuidString.prefix(8))")
+        defer { try? fm.removeItem(atPath: stagedHelper) }
+
+        try fm.copyItem(atPath: candidateHelper, toPath: stagedHelper)
+        if !paths.isTestMode {
+            try secureItem(stagedHelper, mode: 0o755)
+        }
+
+        guard sha256Hex(forFileAt: stagedHelper) == candidateSHA,
+              GuardSecurity.verifyHelperBinaryOnDisk(
+                  atPath: stagedHelper,
+                  allowTestModeUnsigned: paths.isTestMode
+              ) else {
+            throw CocoaError(.fileWriteNoPermission)
+        }
+
+        guard Darwin.rename(stagedHelper, paths.helperBinaryPath) == 0 else {
+            throw CocoaError(.fileWriteNoPermission)
+        }
+        NSLog("[thieftblock-guardd] Upgraded installed daemon binary to SHA-256 %@", String(candidateSHA.prefix(12)))
+        return true
     }
 
     /// Restores `targetAppPath` from the immutable `root:wheel` backup **strictly after dropping privileges to `consoleUID`**
@@ -856,6 +872,7 @@ private final class SelfGuardDaemon {
     private var state: SelfGuardProtocol.PersistedDaemonState
     private var cachedBackupCDHash: String?
     private var selfUpgradeExitScheduled = false
+    private var helperUpgradeFailed = false
     private var listenFD: Int32 = -1
     private var acceptSource: DispatchSourceRead?
     private var processSource: DispatchSourceProcess?
@@ -1257,7 +1274,15 @@ private final class SelfGuardDaemon {
         )
         guard staged.succeeded else { return }
 
-        let didUpgradeDaemonBinary = SecureFS.upgradeInstalledDaemonBinaryIfChanged(paths: paths)
+        let didUpgradeDaemonBinary: Bool
+        do {
+            didUpgradeDaemonBinary = try SecureFS.upgradeInstalledDaemonBinaryIfChanged(paths: paths, release: staged.version)
+            queue.sync { self.helperUpgradeFailed = false }
+        } catch {
+            NSLog("[thieftblock-guardd] Daemon upgrade rejected or failed: %@", error.localizedDescription)
+            queue.sync { self.helperUpgradeFailed = true }
+            didUpgradeDaemonBinary = false
+        }
 
         queue.sync {
             self.cachedBackupCDHash = staged.cdHash
@@ -1330,7 +1355,7 @@ private final class SelfGuardDaemon {
                         return liveHash != backupHash
                     }()
                     state.monitoredAppPath = verifiedBundlePath
-                    if pathChanged || backupMissing || cdHashChanged || updateLeaseDeadline > Date() {
+                    if pathChanged || backupMissing || cdHashChanged || helperUpgradeFailed || updateLeaseDeadline > Date() {
                         backupTargetToRefresh = verifiedBundlePath
                     }
                 }
@@ -1611,7 +1636,7 @@ private final class SelfGuardDaemon {
         let hasBackup = FileManager.default.fileExists(atPath: paths.backupAppPath)
         return SelfGuardProtocol.IPCResponse(
             ok: ok,
-            error: error,
+            error: error ?? (helperUpgradeFailed ? "helper_upgrade_failed" : nil),
             monitoring: monitoredPID > 1 && !state.pausedUntilNextLaunch,
             pausedUntilNextLaunch: state.pausedUntilNextLaunch,
             monitoredPID: monitoredPID,
@@ -1781,38 +1806,43 @@ private enum GuardCLI {
             try SecureFS.ensureSafeDirectory(paths.stagingDir, mode: 0o700, requireRootOwnership: true)
             try SecureFS.ensureSafeDirectory(paths.backupDir, mode: 0o755, requireRootOwnership: true)
 
-            // Install verified daemon binary to root-owned `/Library/Application Support/ThieftBlock/SelfGuard/thieftblock-guardd`
-            var selfPathBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
-            var selfPathSize = UInt32(selfPathBuf.count)
-            guard _NSGetExecutablePath(&selfPathBuf, &selfPathSize) == 0 else {
-                fputs("Could not resolve helper executable path.\n", stderr)
-                return 6
+            // Repair must never lower a floor recorded by the running service.
+            let previousFloor: SelfGuardProtocol.GuardBundleVersion?
+            if fm.fileExists(atPath: paths.stateFilePath) {
+                let data = try Data(contentsOf: URL(fileURLWithPath: paths.stateFilePath))
+                previousFloor = try JSONDecoder().decode(SelfGuardProtocol.PersistedDaemonState.self, from: data).minimumAllowedVersion
+            } else {
+                previousFloor = nil
             }
-            var realSelfBuf = [CChar](repeating: 0, count: Int(PATH_MAX))
-            let selfExecPath = Darwin.realpath(selfPathBuf, &realSelfBuf) != nil
-                ? String(cString: realSelfBuf)
-                : String(cString: selfPathBuf)
-
-            if selfExecPath != SelfGuardProtocol.installedDaemonBinaryPath {
-                let stagedBinary = (paths.stagingDir as NSString).appendingPathComponent("guardd-\(UUID().uuidString.prefix(8))")
-                defer { try? fm.removeItem(atPath: stagedBinary) }
-                try fm.copyItem(atPath: selfExecPath, toPath: stagedBinary)
-                try SecureFS.secureItem(stagedBinary, mode: 0o755)
-                guard Darwin.rename(stagedBinary, SelfGuardProtocol.installedDaemonBinaryPath) == 0 else {
-                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
-                }
-            }
+            let backupFloor = GuardSecurity.verifyBundleOnDisk(
+                atPath: paths.backupAppPath, allowTestModeUnsigned: false, pinnedDebugCDHash: nil
+            )
+            let installedVersion = GuardSecurity.signedHelperVersion(paths.helperBinaryPath)
+            let floor = [previousFloor, backupFloor.valid ? backupFloor.version : nil, installedVersion].compactMap { $0 }.max()
 
             // Stage & verify root-owned backup copy of `ThieftBlock.app` inside `0700` `.staging` BEFORE trusting it (`CWE-367`)
             let stagedBackup = SecureFS.stageAndRefreshBackup(
                 from: appBundlePath,
                 paths: paths,
                 pinnedDebugCDHash: nil,
-                minimumVersion: nil
+                minimumVersion: floor
             )
             guard stagedBackup.succeeded else {
                 fputs("ThieftBlock.app failed cryptographic signature verification during root staging.\n", stderr)
                 return 7
+            }
+
+            // Only install the helper from the verified release, never the caller's path.
+            let candidate = paths.backupAppPath + "/Contents/MacOS/" + SelfGuardProtocol.embeddedHelperExecutableName
+            let stagedBinary = (paths.stagingDir as NSString).appendingPathComponent("guardd-\(UUID().uuidString)")
+            defer { try? fm.removeItem(atPath: stagedBinary) }
+            try fm.copyItem(atPath: candidate, toPath: stagedBinary)
+            try SecureFS.secureItem(stagedBinary, mode: 0o755)
+            guard let digest = SecureFS.sha256Hex(forFileAt: candidate),
+                  SecureFS.sha256Hex(forFileAt: stagedBinary) == digest,
+                  GuardSecurity.verifyHelperBinaryOnDisk(atPath: stagedBinary, allowTestModeUnsigned: false),
+                  Darwin.rename(stagedBinary, paths.helperBinaryPath) == 0 else {
+                throw CocoaError(.fileWriteNoPermission)
             }
 
             // Extract pinned debug hash (when in `#if DEBUG`) and initial version floor strictly from the immutable root-owned backup copy!
@@ -1820,7 +1850,7 @@ private enum GuardCLI {
                 atPath: paths.backupAppPath,
                 allowTestModeUnsigned: false,
                 pinnedDebugCDHash: nil,
-                minimumVersion: nil
+                minimumVersion: floor
             )
             guard backupVerify.valid else {
                 fputs("Staged backup copy failed post-swap verification.\n", stderr)
