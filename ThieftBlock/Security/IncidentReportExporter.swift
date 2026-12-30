@@ -9,6 +9,12 @@ struct IncidentReportExporter {
 
     struct Context: Codable, Equatable {
         let systemTool: String?
+        let signingIdentifier: String?
+        let applePlatformBinary: Bool?
+        let parentPID: Int32?
+        let detectionLayer: String?
+        let keychainFileKind: String?
+        let interventionCode: String?
         let ancestorPIDs: [Int32]
         let vault: String
         let evidence: IncidentInvestigation.TimelineStep.EvidenceCategory
@@ -43,6 +49,11 @@ struct IncidentReportExporter {
         "/bin/cat", "/bin/sh", "/bin/bash", "/bin/zsh", "/bin/cp", "/usr/bin/security",
         "/usr/bin/ssh", "/usr/bin/scp", "/usr/bin/curl", "/usr/bin/rsync", "/usr/bin/tar", "/usr/bin/zip"
     ]
+    private static let layers: Set<String> = [
+        "CLI Guard", "EVFILT_PROC/Exec", "VNode/libproc", FileAccessMonitor.transferOnlyLayer,
+        "UNIX Socket/libproc", "NetworkExtension", "Self-Guard", "APFS Atime Sentinel"
+    ]
+
     let report: Report
     let lang: ResolvedLanguage
     private let status: IncidentResolutionStatus
@@ -71,10 +82,25 @@ struct IncidentReportExporter {
             let hash = signature.cdHash.flatMap { value in
                 [40, 64].contains(value.utf8.count) && value.allSatisfy(\.isHexDigit) ? value : nil
             }
-            let tool = signature.isValid && signature.isApplePlatformBinary && Self.systemTools.contains(event.actor.executablePath)
-                ? ProcessInspector.fastLastPathComponent(event.actor.executablePath) : nil
+            // Export only known system identities and fixed categories, never raw process or file names.
+            let platform = signature.isSigned && signature.isValid && signature.isApplePlatformBinary && !signature.isAdHoc
+            let path = event.actor.executablePath
+            let sharing = platform && path == "/usr/libexec/sharingd" && signature.bundleID == "com.apple.sharingd"
+            let tool = sharing || (platform && Self.systemTools.contains(path))
+                ? ProcessInspector.fastLastPathComponent(path) : nil
+            let fileKind = event.vaultID == "pm.keychain"
+                ? PolicyEngine.keychainMaintenanceKind(ProcessInspector.fastLastPathComponent(event.touchedPath)) : nil
+            let interventionCode: String?
+            switch event.intervention {
+            case .protectedSystemProcess, .failed: interventionCode = event.intervention?.rawValue
+            default: interventionCode = nil
+            }
             let context = Context(
-                systemTool: tool, ancestorPIDs: event.actor.ancestry.map(\.pid),
+                systemTool: tool, signingIdentifier: sharing ? "com.apple.sharingd" : nil,
+                applePlatformBinary: platform, parentPID: event.actor.ppid > 0 ? event.actor.ppid : nil,
+                detectionLayer: Self.layers.contains(event.detectionLayer) ? event.detectionLayer : nil,
+                keychainFileKind: fileKind, interventionCode: interventionCode,
+                ancestorPIDs: event.actor.ancestry.map(\.pid),
                 vault: aliases[event.vaultID] ?? "custom",
                 evidence: step.evidenceCategory,
                 transfer: event.transferObservation.map(IncidentInvestigation.TransferEvidence.init),
@@ -105,7 +131,7 @@ struct IncidentReportExporter {
         let note = [incident.evidenceNote(lang: lang), investigation.exposure.explanation(lang: lang)]
             .filter { !$0.isEmpty }.joined(separator: " ")
         report = Report(
-            schemaVersion: 3, generatedAt: generatedAt, severity: incident.severity.detailTitle(lang: lang),
+            schemaVersion: 4, generatedAt: generatedAt, severity: incident.severity.detailTitle(lang: lang),
             resolutionStatus: status.rawKind, resolvedAt: status.isResolved ? status.resolvedAt : nil,
             evidenceNote: note, signals: signals.isEmpty ? nil : signals,
             recommendations: recommendations.isEmpty ? nil : recommendations, timeline: timeline
@@ -143,6 +169,15 @@ struct IncidentReportExporter {
             case .otherObservation: evidence = L10n.tr("Observation", "Obserwacja", lang: lang)
             }
             var facts = [entry.vault + tool, evidence]
+            if let pid = entry.parentPID { facts.append("PPID \(pid)") }
+            if let layer = entry.detectionLayer { facts.append(layer) }
+            if entry.applePlatformBinary == true { facts.append("Apple Platform") }
+            if let identifier = entry.signingIdentifier { facts.append(identifier) }
+            if entry.keychainFileKind == "lock_candidate" {
+                facts.append(L10n.tr("Possible lock file", "Możliwy plik blokady", lang: lang))
+            } else if entry.keychainFileKind == "temporary_candidate" {
+                facts.append(L10n.tr("Possible temporary file", "Możliwy plik tymczasowy", lang: lang))
+            }
             if let confirmed = entry.suspensionConfirmed {
                 facts.append(confirmed ? L10n.tr("Suspension confirmed", "Potwierdzono wstrzymanie", lang: lang)
                                        : L10n.tr("Suspension unconfirmed", "Nie potwierdzono wstrzymania", lang: lang))
