@@ -21,6 +21,83 @@ public enum SelfGuardProtocol {
     /// Maximum newline-delimited JSON frame accepted over the UNIX domain socket.
     public static let maxFrameBytes = 4096
 
+    /// Semantic version (`CFBundleShortVersionString`) + build number (`CFBundleVersion`) floor used by `thieftblock-guardd`
+    /// to block signed-downgrade (`BYOVB`) attacks using older pre-Self-Guard or vulnerable releases (`CWE-494`).
+    public struct GuardBundleVersion: Comparable, Codable, Equatable, Sendable, CustomStringConvertible {
+        public var major: Int
+        public var minor: Int
+        public var patch: Int
+        public var build: Int
+
+        public var shortVersionString: String { "\(major).\(minor).\(patch)" }
+
+        public var description: String {
+            build > 0 ? "\(major).\(minor).\(patch) (\(build))" : "\(major).\(minor).\(patch)"
+        }
+
+        public init(major: Int, minor: Int, patch: Int, build: Int = 0) {
+            self.major = major
+            self.minor = minor
+            self.patch = patch
+            self.build = max(0, build)
+        }
+
+        public init?(shortVersion rawVersion: String?, buildString rawBuild: String? = nil) {
+            guard var cleaned = rawVersion?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !cleaned.isEmpty else {
+                return nil
+            }
+            if cleaned.hasPrefix("v") || cleaned.hasPrefix("V") {
+                cleaned.removeFirst()
+            }
+            if let dash = cleaned.firstIndex(of: "-") {
+                cleaned = String(cleaned[..<dash])
+            }
+            let parts = cleaned.split(separator: ".", omittingEmptySubsequences: false)
+            guard parts.count >= 2 && parts.count <= 3,
+                  let maj = Int(parts[0]), maj >= 0,
+                  let min = Int(parts[1]), min >= 0 else {
+                return nil
+            }
+            let pat: Int
+            if parts.count == 3 {
+                guard let p = Int(parts[2]), p >= 0 else { return nil }
+                pat = p
+            } else {
+                pat = 0
+            }
+            let trimmedBuild = rawBuild?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let parsedBuild = Int(trimmedBuild) ?? 0
+            self.major = maj
+            self.minor = min
+            self.patch = pat
+            self.build = max(0, parsedBuild)
+        }
+
+        public init?(infoPlist dict: [String: Any]) {
+            let shortVer = dict["CFBundleShortVersionString"] as? String
+            let buildStr: String?
+            if let s = dict["CFBundleVersion"] as? String {
+                buildStr = s
+            } else if let n = dict["CFBundleVersion"] as? NSNumber {
+                buildStr = n.stringValue
+            } else {
+                buildStr = nil
+            }
+            self.init(shortVersion: shortVer, buildString: buildStr)
+        }
+
+        public static func < (lhs: GuardBundleVersion, rhs: GuardBundleVersion) -> Bool {
+            if lhs.major != rhs.major { return lhs.major < rhs.major }
+            if lhs.minor != rhs.minor { return lhs.minor < rhs.minor }
+            if lhs.patch != rhs.patch { return lhs.patch < rhs.patch }
+            if lhs.build > 0 && rhs.build > 0 {
+                return lhs.build < rhs.build
+            }
+            return false
+        }
+    }
+
     public enum Command: String, Codable, Sendable {
         case status
         case register
@@ -93,6 +170,7 @@ public enum SelfGuardProtocol {
         public var pausedUntilNextLaunch: Bool
         public var pausedBootTimeSec: Int64?
         public var pinnedDebugCDHash: String?
+        public var minimumAllowedVersion: GuardBundleVersion?
         public var lastUnexpectedExit: UnexpectedExitRecord?
         public var unfrozenStopAttempts: Int?
 
@@ -102,6 +180,7 @@ public enum SelfGuardProtocol {
             pausedUntilNextLaunch: Bool = false,
             pausedBootTimeSec: Int64? = nil,
             pinnedDebugCDHash: String? = nil,
+            minimumAllowedVersion: GuardBundleVersion? = nil,
             lastUnexpectedExit: UnexpectedExitRecord? = nil,
             unfrozenStopAttempts: Int? = nil
         ) {
@@ -110,6 +189,7 @@ public enum SelfGuardProtocol {
             self.pausedUntilNextLaunch = pausedUntilNextLaunch
             self.pausedBootTimeSec = pausedBootTimeSec
             self.pinnedDebugCDHash = pinnedDebugCDHash
+            self.minimumAllowedVersion = minimumAllowedVersion
             self.lastUnexpectedExit = lastUnexpectedExit
             self.unfrozenStopAttempts = unfrozenStopAttempts
         }

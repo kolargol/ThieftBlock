@@ -603,7 +603,15 @@ public final class SelfGuardManager: @unchecked Sendable {
         guard selfGuardEnabled else {
             return .disabled
         }
-        guard let resp = sendIPCRequest(SelfGuardProtocol.IPCRequest(command: .status)), resp.ok else {
+        var statusResponse = sendIPCRequest(SelfGuardProtocol.IPCRequest(command: .status))
+        if statusResponse == nil && isDaemonPlistInstalled {
+            // Absorb brief (~50 ms) launchd KeepAlive respawn window during zero-prompt daemon binary self-upgrade
+            for _ in 0..<2 where statusResponse == nil {
+                usleep(100_000)
+                statusResponse = sendIPCRequest(SelfGuardProtocol.IPCRequest(command: .status))
+            }
+        }
+        guard let resp = statusResponse, resp.ok else {
             if !isDaemonPlistInstalled {
                 return .degraded(
                     reason: L10n.tr(

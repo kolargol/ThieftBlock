@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 import Security
@@ -28,7 +29,10 @@ private struct RuntimePaths {
     let socketPath: String
     let helperBinaryPath: String
     let isTestMode: Bool
+    let allowTestHelperSelfUpgrade: Bool
+    let exitOnSelfUpgradeInTestMode: Bool
     let allowedTestExecPaths: Set<String>
+    let testObserverExecPaths: Set<String>
 
     static let production = RuntimePaths(
         rootDir: SelfGuardProtocol.rootDirectoryPath,
@@ -39,7 +43,10 @@ private struct RuntimePaths {
         socketPath: SelfGuardProtocol.productionSocketPath,
         helperBinaryPath: SelfGuardProtocol.installedDaemonBinaryPath,
         isTestMode: false,
-        allowedTestExecPaths: []
+        allowTestHelperSelfUpgrade: false,
+        exitOnSelfUpgradeInTestMode: false,
+        allowedTestExecPaths: [],
+        testObserverExecPaths: []
     )
 }
 
@@ -51,6 +58,19 @@ private enum GuardSecurity {
     private static let teamRequirement: SecRequirement? = {
         let reqStr = """
         (identifier "\(SelfGuardProtocol.expectedAppBundleID)" or identifier "\(SelfGuardProtocol.expectedDebugAppBundleID)") \
+        and anchor apple generic and certificate leaf[subject.OU] = "\(SelfGuardProtocol.expectedTeamID)"
+        """
+        var req: SecRequirement?
+        guard SecRequirementCreateWithString(reqStr as CFString, [], &req) == errSecSuccess else {
+            return nil
+        }
+        return req
+    }()
+
+    /// Compiled Apple-anchored Team ID requirement for the embedded `thieftblock-guardd` executable (`pro.thieftblock.selfguard`).
+    private static let helperRequirement: SecRequirement? = {
+        let reqStr = """
+        identifier "\(SelfGuardProtocol.daemonLabel)" \
         and anchor apple generic and certificate leaf[subject.OU] = "\(SelfGuardProtocol.expectedTeamID)"
         """
         var req: SecRequirement?
@@ -93,62 +113,177 @@ private enum GuardSecurity {
         return true
     }
 
-    /// Validates an on-disk `.app` bundle (or executable in `--test-root` mode), returning its main CDHash hex when valid.
+    /// Verifies an on-disk `thieftblock-guardd` executable (`S_IFREG`, non-symlink, executable, and Apple Team signed).
+    static func verifyHelperBinaryOnDisk(atPath path: String, allowTestModeUnsigned: Bool) -> Bool {
+        var st = stat()
+        guard lstat(path, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              access(path, X_OK) == 0 else {
+            return false
+        }
+        if allowTestModeUnsigned {
+            #if DEBUG
+            return true
+            #else
+            return false
+            #endif
+        }
+
+        var staticCode: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(URL(fileURLWithPath: path) as CFURL, [], &staticCode) == errSecSuccess,
+              let code = staticCode else {
+            return false
+        }
+        let flags = SecCSFlags(rawValue: kSecCSCheckAllArchitectures | kSecCSStrictValidate)
+        if let req = helperRequirement,
+           SecStaticCodeCheckValidityWithErrors(code, flags, req, nil) == errSecSuccess {
+            return true
+        }
+        #if DEBUG
+        if !isSelfSignedWithAppleTeam(),
+           SecStaticCodeCheckValidityWithErrors(code, [], nil, nil) == errSecSuccess {
+            return true
+        }
+        #endif
+        return false
+    }
+
+    static func hasEmbeddedSelfGuardHelper(atBundlePath bundlePath: String, allowTestModeUnsigned: Bool) -> Bool {
+        let contentsDir = (bundlePath as NSString).appendingPathComponent("Contents")
+        let macOSDir = (contentsDir as NSString).appendingPathComponent("MacOS")
+        var cStat = stat()
+        var mStat = stat()
+        guard lstat(contentsDir, &cStat) == 0, (cStat.st_mode & S_IFMT) == S_IFDIR,
+              lstat(macOSDir, &mStat) == 0, (mStat.st_mode & S_IFMT) == S_IFDIR else {
+            return false
+        }
+        let helperPath = (macOSDir as NSString).appendingPathComponent(SelfGuardProtocol.embeddedHelperExecutableName)
+        return verifyHelperBinaryOnDisk(atPath: helperPath, allowTestModeUnsigned: allowTestModeUnsigned)
+    }
+
+    private static func readBundleInfoPlistOnDisk(atBundlePath bundlePath: String) -> [String: Any]? {
+        let contentsDir = (bundlePath as NSString).appendingPathComponent("Contents")
+        let plistPath = (contentsDir as NSString).appendingPathComponent("Info.plist")
+        var cStat = stat()
+        var pStat = stat()
+        guard lstat(contentsDir, &cStat) == 0, (cStat.st_mode & S_IFMT) == S_IFDIR,
+              lstat(plistPath, &pStat) == 0, (pStat.st_mode & S_IFMT) == S_IFREG,
+              let data = try? Data(contentsOf: URL(fileURLWithPath: plistPath)),
+              let dict = (try? PropertyListSerialization.propertyList(from: data, options: [], format: nil)) as? [String: Any] else {
+            return nil
+        }
+        return dict
+    }
+
+    /// Validates an on-disk `.app` bundle (or executable in `--test-root` mode), enforcing:
+    /// 1) Apple Team ID signature (`74K56878JF`),
+    /// 2) Embedded `Contents/MacOS/thieftblock-guardd` presence & signature (blocking pre-`v1.7.1` `BYOVB` downgrades),
+    /// 3) `CFBundleShortVersionString` / `CFBundleVersion` >= `minimumVersion` (`CWE-494` anti-downgrade floor).
     static func verifyBundleOnDisk(
         atPath path: String,
         allowTestModeUnsigned: Bool,
-        pinnedDebugCDHash: String?
-    ) -> (valid: Bool, cdHash: String?) {
+        pinnedDebugCDHash: String?,
+        minimumVersion: SelfGuardProtocol.GuardBundleVersion? = nil
+    ) -> (valid: Bool, cdHash: String?, version: SelfGuardProtocol.GuardBundleVersion?) {
         var st = stat()
-        guard lstat(path, &st) == 0 else { return (false, nil) }
+        guard lstat(path, &st) == 0 else { return (false, nil, nil) }
         if (st.st_mode & S_IFMT) == S_IFLNK {
-            return (false, nil)
+            return (false, nil, nil)
         }
 
         if allowTestModeUnsigned {
             #if DEBUG
-            return FileManager.default.fileExists(atPath: path) ? (true, "test-mode") : (false, nil)
+            if path.hasSuffix(".app") {
+                guard (st.st_mode & S_IFMT) == S_IFDIR,
+                      hasEmbeddedSelfGuardHelper(atBundlePath: path, allowTestModeUnsigned: true),
+                      let plist = readBundleInfoPlistOnDisk(atBundlePath: path),
+                      let ver = SelfGuardProtocol.GuardBundleVersion(infoPlist: plist) else {
+                    return (false, nil, nil)
+                }
+                if let floor = minimumVersion, ver < floor {
+                    return (false, nil, ver)
+                }
+                let mainExec = (path as NSString).appendingPathComponent("Contents/MacOS/ThieftBlock")
+                let helperExec = (path as NSString).appendingPathComponent("Contents/MacOS/\(SelfGuardProtocol.embeddedHelperExecutableName)")
+                let plistPath = (path as NSString).appendingPathComponent("Contents/Info.plist")
+                guard let mainSHA = SecureFS.sha256Hex(forFileAt: mainExec),
+                      let helperSHA = SecureFS.sha256Hex(forFileAt: helperExec),
+                      let plistSHA = SecureFS.sha256Hex(forFileAt: plistPath) else {
+                    return (false, nil, ver)
+                }
+                let combined = Data("\(mainSHA):\(helperSHA):\(plistSHA)".utf8)
+                let digest = SHA256.hash(data: combined).map { String(format: "%02x", $0) }.joined()
+                return (true, digest, ver)
+            }
+            guard (st.st_mode & S_IFMT) == S_IFREG,
+                  let hash = SecureFS.sha256Hex(forFileAt: path) else {
+                return (false, nil, nil)
+            }
+            return (true, hash, nil)
             #else
-            return (false, nil)
+            return (false, nil, nil)
             #endif
+        }
+
+        guard path.hasSuffix(".app"),
+              (st.st_mode & S_IFMT) == S_IFDIR,
+              hasEmbeddedSelfGuardHelper(atBundlePath: path, allowTestModeUnsigned: false) else {
+            return (false, nil, nil)
         }
 
         let url = URL(fileURLWithPath: path)
         var staticCode: SecStaticCode?
         guard SecStaticCodeCreateWithPath(url as CFURL, [], &staticCode) == errSecSuccess,
               let code = staticCode else {
-            return (false, nil)
+            return (false, nil, nil)
         }
 
         let flags = SecCSFlags(rawValue: kSecCSCheckAllArchitectures | kSecCSCheckNestedCode | kSecCSStrictValidate)
         if let req = teamRequirement,
            SecStaticCodeCheckValidityWithErrors(code, flags, req, nil) == errSecSuccess {
-            return (true, extractCDHashHex(from: code))
+            let meta = extractCDHashAndVersion(from: code, fallbackBundlePath: nil)
+            guard let hash = meta.cdHash, let ver = meta.version else {
+                return (false, nil, nil)
+            }
+            if let floor = minimumVersion, ver < floor {
+                NSLog("[thieftblock-guardd] Rejected signed downgrade at %@ (%@ < floor %@)", path, ver.description, floor.description)
+                return (false, nil, ver)
+            }
+            return (true, hash, ver)
         }
 
         #if DEBUG
         if !isSelfSignedWithAppleTeam(),
-           SecStaticCodeCheckValidityWithErrors(code, SecCSFlags(rawValue: kSecCSCheckNestedCode), nil, nil) == errSecSuccess,
-           let hash = extractCDHashHex(from: code) {
-            if let expected = pinnedDebugCDHash, !expected.isEmpty {
-                return (hash == expected, hash)
+           SecStaticCodeCheckValidityWithErrors(code, SecCSFlags(rawValue: kSecCSCheckNestedCode), nil, nil) == errSecSuccess {
+            let meta = extractCDHashAndVersion(from: code, fallbackBundlePath: path)
+            guard let hash = meta.cdHash, let ver = meta.version else {
+                return (false, nil, nil)
             }
-            return (true, hash)
+            if let expected = pinnedDebugCDHash, !expected.isEmpty, hash != expected {
+                return (false, hash, ver)
+            }
+            if let floor = minimumVersion, ver < floor {
+                return (false, hash, ver)
+            }
+            return (true, hash, ver)
         }
         #endif
 
-        return (false, nil)
+        return (false, nil, nil)
     }
 
     /// Validates a connecting UNIX socket client directly from its kernel-stamped `LOCAL_PEERTOKEN` (`audit_token_t`).
     /// Performs `< 2 µs` `euid` and `proc_pidpath_audittoken` pre-filtering BEFORE invoking `SecCode` so flood connections
-    /// from arbitrary local binaries (`nc`, `python3`, `socat`) cannot burn `SecCode` CPU (`CWE-400`).
+    /// from arbitrary local binaries (`nc`, `python3`, `socat`) cannot burn `SecCode` CPU (`CWE-400`), and enforces
+    /// the anti-downgrade version floor (`CWE-494`).
     static func verifySocketPeer(
         auditToken: audit_token_t,
         expectedConsoleUID: uid_t,
         allowTestModeUnsigned: Bool,
         allowedTestExecPaths: Set<String>,
-        pinnedDebugCDHash: String?
+        testObserverExecPaths: Set<String> = [],
+        pinnedDebugCDHash: String?,
+        minimumVersion: SelfGuardProtocol.GuardBundleVersion? = nil
     ) -> (valid: Bool, pid: Int32, pidVersion: UInt32, euid: uid_t, executablePath: String) {
         let pid = Int32(bitPattern: auditToken.val.5)
         let euid = uid_t(auditToken.val.1)
@@ -167,15 +302,33 @@ private enum GuardSecurity {
 
         if allowTestModeUnsigned {
             #if DEBUG
-            let allowed = allowedTestExecPaths.isEmpty || allowedTestExecPaths.contains(execPath)
-            return (allowed, pid, pidVersion, euid, execPath)
+            guard allowedTestExecPaths.isEmpty || allowedTestExecPaths.contains(execPath) else {
+                return (false, pid, pidVersion, euid, execPath)
+            }
+            if !testObserverExecPaths.contains(execPath),
+               let range = execPath.range(of: ".app/Contents/MacOS/", options: .backwards) {
+                let bundlePath = String(execPath[..<range.lowerBound]) + ".app"
+                guard hasEmbeddedSelfGuardHelper(atBundlePath: bundlePath, allowTestModeUnsigned: true),
+                      let plist = readBundleInfoPlistOnDisk(atBundlePath: bundlePath),
+                      let ver = SelfGuardProtocol.GuardBundleVersion(infoPlist: plist) else {
+                    return (false, pid, pidVersion, euid, execPath)
+                }
+                if let floor = minimumVersion, ver < floor {
+                    return (false, pid, pidVersion, euid, execPath)
+                }
+            }
+            return (true, pid, pidVersion, euid, execPath)
             #else
             return (false, pid, pidVersion, euid, execPath)
             #endif
         }
 
         // Fast-path basename filter before invoking `SecCodeCopyGuestWithAttributes`
-        guard execPath.hasSuffix(".app/Contents/MacOS/ThieftBlock") else {
+        guard let appRange = execPath.range(of: ".app/Contents/MacOS/ThieftBlock", options: [.backwards, .anchored]) else {
+            return (false, pid, pidVersion, euid, execPath)
+        }
+        let peerBundlePath = String(execPath[..<appRange.lowerBound]) + ".app"
+        guard hasEmbeddedSelfGuardHelper(atBundlePath: peerBundlePath, allowTestModeUnsigned: false) else {
             return (false, pid, pidVersion, euid, execPath)
         }
 
@@ -200,6 +353,25 @@ private enum GuardSecurity {
             return (false, pid, pidVersion, euid, execPath)
         }
 
+        let peerVersion: SelfGuardProtocol.GuardBundleVersion? = {
+            if let plist = dict[kSecCodeInfoPList as String] as? [String: Any],
+               let v = SelfGuardProtocol.GuardBundleVersion(infoPlist: plist) {
+                return v
+            }
+            #if DEBUG
+            if let plist = readBundleInfoPlistOnDisk(atBundlePath: peerBundlePath) {
+                return SelfGuardProtocol.GuardBundleVersion(infoPlist: plist)
+            }
+            #endif
+            return nil
+        }()
+        guard let verifiedPeerVersion = peerVersion else {
+            return (false, pid, pidVersion, euid, execPath)
+        }
+        if let floor = minimumVersion, verifiedPeerVersion < floor {
+            return (false, pid, pidVersion, euid, execPath)
+        }
+
         let csFlags = (dict[kSecCodeInfoFlags as String] as? UInt32) ?? 0
         if let req = teamRequirement,
            SecCodeCheckValidity(liveGuest, [], req) == errSecSuccess {
@@ -216,7 +388,7 @@ private enum GuardSecurity {
            let expectedHash = pinnedDebugCDHash,
            !expectedHash.isEmpty,
            SecCodeCheckValidity(liveGuest, [], nil) == errSecSuccess,
-           extractCDHashHex(from: staticView) == expectedHash {
+           extractCDHashAndVersion(from: staticView, fallbackBundlePath: peerBundlePath).cdHash == expectedHash {
             return (true, pid, pidVersion, euid, execPath)
         }
         #endif
@@ -228,7 +400,8 @@ private enum GuardSecurity {
         _ pid: Int32,
         expectedUID: uid_t,
         allowTestModeUnsigned: Bool,
-        pinnedDebugCDHash: String?
+        pinnedDebugCDHash: String?,
+        minimumVersion: SelfGuardProtocol.GuardBundleVersion? = nil
     ) -> Bool {
         guard pid > 1 else { return false }
         var bsd = proc_bsdinfo()
@@ -237,19 +410,52 @@ private enum GuardSecurity {
               bsd.pbi_uid == expectedUID else {
             return false
         }
+        var pathBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        let execPath = proc_pidpath(pid, &pathBuf, UInt32(pathBuf.count)) > 0 ? String(cString: pathBuf) : ""
+        let bundlePath: String? = {
+            guard let r = execPath.range(of: ".app/Contents/MacOS/", options: .backwards) else { return nil }
+            return String(execPath[..<r.lowerBound]) + ".app"
+        }()
+
         if allowTestModeUnsigned {
             #if DEBUG
+            if let bPath = bundlePath {
+                guard hasEmbeddedSelfGuardHelper(atBundlePath: bPath, allowTestModeUnsigned: true),
+                      let plist = readBundleInfoPlistOnDisk(atBundlePath: bPath),
+                      let ver = SelfGuardProtocol.GuardBundleVersion(infoPlist: plist) else {
+                    return false
+                }
+                if let floor = minimumVersion, ver < floor {
+                    return false
+                }
+            }
             return true
             #else
             return false
             #endif
         }
+
+        guard let bPath = bundlePath,
+              hasEmbeddedSelfGuardHelper(atBundlePath: bPath, allowTestModeUnsigned: false) else {
+            return false
+        }
+
         let attrs = [kSecGuestAttributePid: NSNumber(value: pid)] as CFDictionary
         var guest: SecCode?
         guard SecCodeCopyGuestWithAttributes(nil, attrs, [], &guest) == errSecSuccess,
               let liveGuest = guest else {
             return false
         }
+        let staticView = unsafeBitCast(liveGuest, to: SecStaticCode.self)
+        let meta = extractCDHashAndVersion(from: staticView, fallbackBundlePath: nil)
+        if let floor = minimumVersion {
+            guard let ver = meta.version, ver >= floor else {
+                return false
+            }
+        } else if meta.version == nil {
+            return false
+        }
+
         if let req = teamRequirement, SecCodeCheckValidity(liveGuest, [], req) == errSecSuccess {
             return true
         }
@@ -258,22 +464,32 @@ private enum GuardSecurity {
            let expected = pinnedDebugCDHash,
            !expected.isEmpty,
            SecCodeCheckValidity(liveGuest, [], nil) == errSecSuccess {
-            let staticView = unsafeBitCast(liveGuest, to: SecStaticCode.self)
-            return extractCDHashHex(from: staticView) == expected
+            return meta.cdHash == expected
         }
         #endif
         return false
     }
 
-    private static func extractCDHashHex(from code: SecStaticCode) -> String? {
+    private static func extractCDHashAndVersion(
+        from code: SecStaticCode,
+        fallbackBundlePath: String?
+    ) -> (cdHash: String?, version: SelfGuardProtocol.GuardBundleVersion?) {
         var infoRef: CFDictionary?
         guard SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &infoRef) == errSecSuccess,
               let dict = infoRef as? [String: Any],
               let data = dict[kSecCodeInfoUnique as String] as? Data,
               !data.isEmpty else {
-            return nil
+            return (nil, nil)
         }
-        return data.map { String(format: "%02x", $0) }.joined()
+        let cdHash = data.map { String(format: "%02x", $0) }.joined()
+        var version: SelfGuardProtocol.GuardBundleVersion?
+        if let plist = dict[kSecCodeInfoPList as String] as? [String: Any] {
+            version = SelfGuardProtocol.GuardBundleVersion(infoPlist: plist)
+        }
+        if version == nil, let fb = fallbackBundlePath, let plist = readBundleInfoPlistOnDisk(atBundlePath: fb) {
+            version = SelfGuardProtocol.GuardBundleVersion(infoPlist: plist)
+        }
+        return (cdHash, version)
     }
 }
 
@@ -396,6 +612,34 @@ private enum SecureFS {
         }
     }
 
+    static func sha256Hex(forFileAt path: String) -> String? {
+        var st = stat()
+        guard lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            return nil
+        }
+        let fd = open(path, O_RDONLY | O_NOFOLLOW)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+
+        var hasher = SHA256()
+        var buf = [UInt8](repeating: 0, count: 64 * 1024)
+        while true {
+            let n = read(fd, &buf, buf.count)
+            if n > 0 {
+                buf.withUnsafeBytes { raw in
+                    hasher.update(bufferPointer: UnsafeRawBufferPointer(start: raw.baseAddress, count: n))
+                }
+            } else if n == 0 {
+                break
+            } else if errno == EINTR {
+                continue
+            } else {
+                return nil
+            }
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
     static func copyBundleWithDitto(from src: String, to dst: String, timeoutSeconds: Double = 15.0) throws {
         let status = PrivilegeDrop.runProcessWithTimeout(
             executable: "/usr/bin/ditto",
@@ -413,19 +657,21 @@ private enum SecureFS {
     }
 
     /// Stages `appPath` into a `0700` `root:wheel` staging directory inaccessible to unprivileged processes, verifies its
-    /// code signature inside staging (`CWE-367` TOCTOU defense), sets world-readable/root-only-writable permissions (`0755`),
-    /// and atomically swaps it into `paths.backupAppPath` (`0755` `root:wheel`).
+    /// code signature, embedded helper, and anti-downgrade floor inside staging (`CWE-367` + `CWE-494` defense), sets
+    /// world-readable/root-only-writable permissions (`0755`), and atomically swaps it into `paths.backupAppPath`.
     @discardableResult
     static func stageAndRefreshBackup(
         from appPath: String,
         paths: RuntimePaths,
-        pinnedDebugCDHash: String?
-    ) -> Bool {
+        pinnedDebugCDHash: String?,
+        minimumVersion: SelfGuardProtocol.GuardBundleVersion? = nil
+    ) -> (succeeded: Bool, cdHash: String?, version: SelfGuardProtocol.GuardBundleVersion?) {
         let fm = FileManager.default
         do {
             try ensureSafeDirectory(paths.stagingDir, mode: 0o700, requireRootOwnership: !paths.isTestMode)
             try ensureSafeDirectory(paths.backupDir, mode: 0o755, requireRootOwnership: !paths.isTestMode)
-            let stagingPath = (paths.stagingDir as NSString).appendingPathComponent("stage-\(UUID().uuidString.prefix(8)).app")
+            let suffix = appPath.hasSuffix(".app") ? ".app" : ""
+            let stagingPath = (paths.stagingDir as NSString).appendingPathComponent("stage-\(UUID().uuidString.prefix(8))\(suffix)")
             defer { try? fm.removeItem(atPath: stagingPath) }
 
             if paths.isTestMode {
@@ -439,23 +685,97 @@ private enum SecureFS {
             let check = GuardSecurity.verifyBundleOnDisk(
                 atPath: stagingPath,
                 allowTestModeUnsigned: paths.isTestMode,
-                pinnedDebugCDHash: pinnedDebugCDHash
+                pinnedDebugCDHash: pinnedDebugCDHash,
+                minimumVersion: minimumVersion
             )
             guard check.valid else {
-                return false
+                return (false, nil, check.version)
             }
 
             if fm.fileExists(atPath: paths.backupAppPath) {
                 if renamex_np(stagingPath, paths.backupAppPath, UInt32(RENAME_SWAP)) == 0 {
                     try? fm.removeItem(atPath: stagingPath)
-                    return true
+                    return (true, check.cdHash, check.version)
                 }
                 try? fm.removeItem(atPath: paths.backupAppPath)
             }
             try fm.moveItem(atPath: stagingPath, toPath: paths.backupAppPath)
-            return true
+            return (true, check.cdHash, check.version)
         } catch {
             NSLog("[thieftblock-guardd] Failed to refresh backup bundle: %@", error.localizedDescription)
+            return (false, nil, nil)
+        }
+    }
+
+    /// Zero-prompt root daemon self-upgrade:
+    /// After `Backup/ThieftBlock.app` has been cryptographically verified in `0700` `.staging` and swapped into `root:wheel`
+    /// `Backup/ThieftBlock.app`, checks whether `Backup/ThieftBlock.app/Contents/MacOS/thieftblock-guardd` differs from
+    /// the installed `paths.helperBinaryPath`. If newer/different, stages a copy into `0700` `.staging`, re-verifies its
+    /// `pro.thieftblock.selfguard` Team `74K56878JF` signature, and atomically `rename`s it into place.
+    static func upgradeInstalledDaemonBinaryIfChanged(paths: RuntimePaths) -> Bool {
+        guard !paths.isTestMode || paths.allowTestHelperSelfUpgrade else {
+            return false
+        }
+        guard paths.backupAppPath.hasSuffix(".app"), !paths.helperBinaryPath.isEmpty else {
+            return false
+        }
+
+        let candidateHelper = (paths.backupAppPath as NSString)
+            .appendingPathComponent("Contents/MacOS/\(SelfGuardProtocol.embeddedHelperExecutableName)")
+        guard candidateHelper != paths.helperBinaryPath else {
+            return false
+        }
+
+        var st = stat()
+        guard lstat(candidateHelper, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            return false
+        }
+        if !paths.isTestMode {
+            // Candidate MUST reside inside root:wheel-owned immutable Backup/ with no group/world write bits
+            guard st.st_uid == 0, st.st_gid == 0, (st.st_mode & 0o022) == 0 else {
+                return false
+            }
+        }
+
+        guard let candidateSHA = sha256Hex(forFileAt: candidateHelper) else {
+            return false
+        }
+        if let installedSHA = sha256Hex(forFileAt: paths.helperBinaryPath),
+           installedSHA == candidateSHA {
+            return false
+        }
+
+        let fm = FileManager.default
+        do {
+            try ensureSafeDirectory(paths.stagingDir, mode: 0o700, requireRootOwnership: !paths.isTestMode)
+            let stagedHelper = (paths.stagingDir as NSString).appendingPathComponent("guardd-up-\(UUID().uuidString.prefix(8))")
+            defer { try? fm.removeItem(atPath: stagedHelper) }
+
+            try fm.copyItem(atPath: candidateHelper, toPath: stagedHelper)
+            if !paths.isTestMode {
+                _ = chown(stagedHelper, 0, 0)
+            }
+            _ = chmod(stagedHelper, 0o755)
+
+            guard sha256Hex(forFileAt: stagedHelper) == candidateSHA,
+                  GuardSecurity.verifyHelperBinaryOnDisk(
+                      atPath: stagedHelper,
+                      allowTestModeUnsigned: paths.isTestMode
+                  ) else {
+                return false
+            }
+
+            guard Darwin.rename(stagedHelper, paths.helperBinaryPath) == 0 else {
+                return false
+            }
+            if !paths.isTestMode {
+                _ = chown(paths.helperBinaryPath, 0, 0)
+            }
+            _ = chmod(paths.helperBinaryPath, 0o755)
+            NSLog("[thieftblock-guardd] Upgraded installed daemon binary to SHA-256 %@", String(candidateSHA.prefix(12)))
+            return true
+        } catch {
+            NSLog("[thieftblock-guardd] Daemon binary self-upgrade failed: %@", error.localizedDescription)
             return false
         }
     }
@@ -466,13 +786,15 @@ private enum SecureFS {
         to targetAppPath: String,
         consoleUID: UInt32,
         paths: RuntimePaths,
-        pinnedDebugCDHash: String?
+        pinnedDebugCDHash: String?,
+        minimumVersion: SelfGuardProtocol.GuardBundleVersion?
     ) -> Bool {
         guard GuardSecurity.isPermittedPermanentBundlePath(targetAppPath, isTestMode: paths.isTestMode),
               GuardSecurity.verifyBundleOnDisk(
                   atPath: paths.backupAppPath,
                   allowTestModeUnsigned: paths.isTestMode,
-                  pinnedDebugCDHash: pinnedDebugCDHash
+                  pinnedDebugCDHash: pinnedDebugCDHash,
+                  minimumVersion: minimumVersion
               ).valid else {
             NSLog("[thieftblock-guardd] Backup bundle missing or failed signature verification")
             return false
@@ -483,7 +805,8 @@ private enum SecureFS {
                 && GuardSecurity.verifyBundleOnDisk(
                     atPath: targetAppPath,
                     allowTestModeUnsigned: true,
-                    pinnedDebugCDHash: pinnedDebugCDHash
+                    pinnedDebugCDHash: pinnedDebugCDHash,
+                    minimumVersion: minimumVersion
                 ).valid
         }
 
@@ -501,7 +824,8 @@ private enum SecureFS {
         return GuardSecurity.verifyBundleOnDisk(
             atPath: targetAppPath,
             allowTestModeUnsigned: false,
-            pinnedDebugCDHash: pinnedDebugCDHash
+            pinnedDebugCDHash: pinnedDebugCDHash,
+            minimumVersion: minimumVersion
         ).valid
     }
 
@@ -552,9 +876,12 @@ private final class SelfGuardDaemon {
     private let queue = DispatchQueue(label: "pro.thieftblock.selfguard.daemon")
     private let ipcWorkerQueue = DispatchQueue(label: "pro.thieftblock.selfguard.ipc", qos: .userInitiated, attributes: .concurrent)
     private let clientCounterLock = NSLock()
+    private let backupRefreshLock = NSLock()
     private var activeClientCount = 0
 
     private var state: SelfGuardProtocol.PersistedDaemonState
+    private var cachedBackupCDHash: String?
+    private var selfUpgradeExitScheduled = false
     private var listenFD: Int32 = -1
     private var acceptSource: DispatchSourceRead?
     private var processSource: DispatchSourceProcess?
@@ -598,7 +925,30 @@ private final class SelfGuardDaemon {
         }
 
         queue.async { [weak self] in
+            self?.initializeBackupBaseline()
             self?.bootstrapInitialSupervision()
+        }
+    }
+
+    private func initializeBackupBaseline() {
+        let backupCheck = GuardSecurity.verifyBundleOnDisk(
+            atPath: paths.backupAppPath,
+            allowTestModeUnsigned: paths.isTestMode,
+            pinnedDebugCDHash: state.pinnedDebugCDHash,
+            minimumVersion: nil
+        )
+        guard backupCheck.valid else { return }
+        cachedBackupCDHash = backupCheck.cdHash
+        if let backupVer = backupCheck.version {
+            if let existingFloor = state.minimumAllowedVersion {
+                if backupVer > existingFloor {
+                    state.minimumAllowedVersion = backupVer
+                    saveState()
+                }
+            } else {
+                state.minimumAllowedVersion = backupVer
+                saveState()
+            }
         }
     }
 
@@ -808,12 +1158,54 @@ private final class SelfGuardDaemon {
                 pid,
                 expectedUID: uid_t(state.consoleUID),
                 allowTestModeUnsigned: paths.isTestMode,
-                pinnedDebugCDHash: state.pinnedDebugCDHash
+                pinnedDebugCDHash: state.pinnedDebugCDHash,
+                minimumVersion: state.minimumAllowedVersion
             ) {
                 return pid
             }
         }
         return nil
+    }
+
+    /// Terminates any unverified or downgraded squatter process owned by `consoleUID` executing out of `monitoredAppPath`
+    /// so LaunchServices (`/usr/bin/open`) cannot reuse a downgraded `v1.7.0` squatter instead of launching the restored app.
+    private func terminateUnverifiedSquattersInMonitoredBundle() {
+        guard state.monitoredAppPath.hasSuffix(".app") else { return }
+        let count = proc_listpids(UInt32(PROC_ALL_PIDS), 0, nil, 0)
+        guard count > 0 else { return }
+        let capacity = Int(count) / MemoryLayout<Int32>.size + 32
+        var pids = [Int32](repeating: 0, count: capacity)
+        let bytes = pids.withUnsafeMutableBytes { buf in
+            proc_listpids(UInt32(PROC_ALL_PIDS), 0, buf.baseAddress, Int32(buf.count))
+        }
+        guard bytes > 0 else { return }
+        let total = min(pids.count, Int(bytes) / MemoryLayout<Int32>.size)
+        let selfPID = getpid()
+        let prefix = state.monitoredAppPath + "/"
+
+        for idx in 0..<total {
+            let pid = pids[idx]
+            guard pid > 1, pid != selfPID else { continue }
+            var bsd = proc_bsdinfo()
+            let bsdSz = Int32(MemoryLayout<proc_bsdinfo>.size)
+            guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, bsdSz) == bsdSz,
+                  bsd.pbi_uid == uid_t(state.consoleUID) else {
+                continue
+            }
+            var pathBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+            guard proc_pidpath(pid, &pathBuf, UInt32(pathBuf.count)) > 0 else { continue }
+            let execPath = String(cString: pathBuf)
+            guard execPath.hasPrefix(prefix) else { continue }
+            if !GuardSecurity.verifyLivePID(
+                pid,
+                expectedUID: uid_t(state.consoleUID),
+                allowTestModeUnsigned: paths.isTestMode,
+                pinnedDebugCDHash: state.pinnedDebugCDHash,
+                minimumVersion: state.minimumAllowedVersion
+            ) {
+                _ = kill(pid, SIGKILL)
+            }
+        }
     }
 
     private func acceptPendingClients() {
@@ -843,8 +1235,12 @@ private final class SelfGuardDaemon {
             activeClientCount += 1
             clientCounterLock.unlock()
 
-            let consoleUID = uid_t(state.consoleUID)
-            let pinnedHash = state.pinnedDebugCDHash
+            // `acceptPendingClients()` executes directly on `self.queue` (`acceptSource` target queue)
+            let snapshot = (
+                uid: uid_t(state.consoleUID),
+                pinned: state.pinnedDebugCDHash,
+                floor: state.minimumAllowedVersion
+            )
             ipcWorkerQueue.async { [weak self] in
                 defer {
                     close(clientFD)
@@ -856,8 +1252,9 @@ private final class SelfGuardDaemon {
                 }
                 self?.handleAcceptedClientOffQueue(
                     clientFD: clientFD,
-                    expectedConsoleUID: consoleUID,
-                    pinnedDebugCDHash: pinnedHash
+                    expectedConsoleUID: snapshot.uid,
+                    pinnedDebugCDHash: snapshot.pinned,
+                    minimumVersion: snapshot.floor
                 )
             }
         }
@@ -866,7 +1263,8 @@ private final class SelfGuardDaemon {
     private func handleAcceptedClientOffQueue(
         clientFD: Int32,
         expectedConsoleUID: uid_t,
-        pinnedDebugCDHash: String?
+        pinnedDebugCDHash: String?,
+        minimumVersion: SelfGuardProtocol.GuardBundleVersion?
     ) {
         var noSigPipe: Int32 = 1
         _ = setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
@@ -887,7 +1285,9 @@ private final class SelfGuardDaemon {
             expectedConsoleUID: expectedConsoleUID,
             allowTestModeUnsigned: paths.isTestMode,
             allowedTestExecPaths: paths.allowedTestExecPaths,
-            pinnedDebugCDHash: pinnedDebugCDHash
+            testObserverExecPaths: paths.testObserverExecPaths,
+            pinnedDebugCDHash: pinnedDebugCDHash,
+            minimumVersion: minimumVersion
         )
         guard peer.valid else {
             sendResponse(SelfGuardProtocol.IPCResponse(ok: false, error: "unauthorized_peer"), to: clientFD)
@@ -911,11 +1311,56 @@ private final class SelfGuardDaemon {
         sendResponse(result.response, to: clientFD)
 
         if let refreshTarget = result.backupRefreshTarget {
-            _ = SecureFS.stageAndRefreshBackup(
-                from: refreshTarget,
-                paths: paths,
-                pinnedDebugCDHash: pinnedDebugCDHash
-            )
+            refreshBackupAndSelfUpgradeDaemonIfNeeded(from: refreshTarget)
+        }
+    }
+
+    private func refreshBackupAndSelfUpgradeDaemonIfNeeded(from refreshTarget: String) {
+        backupRefreshLock.lock()
+        defer { backupRefreshLock.unlock() }
+
+        let policy: (pinned: String?, floor: SelfGuardProtocol.GuardBundleVersion?) = queue.sync {
+            (self.state.pinnedDebugCDHash, self.state.minimumAllowedVersion)
+        }
+        let staged = SecureFS.stageAndRefreshBackup(
+            from: refreshTarget,
+            paths: paths,
+            pinnedDebugCDHash: policy.pinned,
+            minimumVersion: policy.floor
+        )
+        guard staged.succeeded else { return }
+
+        let didUpgradeDaemonBinary = SecureFS.upgradeInstalledDaemonBinaryIfChanged(paths: paths)
+
+        queue.sync {
+            self.cachedBackupCDHash = staged.cdHash
+            if let newVer = staged.version {
+                if let existingFloor = self.state.minimumAllowedVersion {
+                    if newVer > existingFloor {
+                        self.state.minimumAllowedVersion = newVer
+                    }
+                } else {
+                    self.state.minimumAllowedVersion = newVer
+                }
+            }
+            self.saveState()
+
+            if didUpgradeDaemonBinary,
+               (!self.paths.isTestMode || self.paths.exitOnSelfUpgradeInTestMode),
+               !self.selfUpgradeExitScheduled {
+                self.selfUpgradeExitScheduled = true
+                let handoverDelayMs = self.paths.isTestMode ? 120 : 450
+                self.queue.asyncAfter(deadline: .now() + .milliseconds(handoverDelayMs)) { [weak self] in
+                    guard let self else { Darwin.exit(0) }
+                    self.saveState()
+                    self.acceptSource?.cancel()
+                    var st = stat()
+                    if lstat(self.paths.socketPath, &st) == 0, (st.st_mode & S_IFMT) == S_IFSOCK {
+                        unlink(self.paths.socketPath)
+                    }
+                    Darwin.exit(0)
+                }
+            }
         }
     }
 
@@ -943,12 +1388,22 @@ private final class SelfGuardDaemon {
                 let verify = GuardSecurity.verifyBundleOnDisk(
                     atPath: verifiedBundlePath,
                     allowTestModeUnsigned: paths.isTestMode,
-                    pinnedDebugCDHash: state.pinnedDebugCDHash
+                    pinnedDebugCDHash: state.pinnedDebugCDHash,
+                    minimumVersion: state.minimumAllowedVersion
                 )
-                if verify.valid, verifiedBundlePath != paths.backupAppPath {
+                guard verify.valid else {
+                    return (currentStatusResponse(ok: false, error: "bundle_verification_or_downgrade_rejected"), nil)
+                }
+                if verifiedBundlePath != paths.backupAppPath {
                     let pathChanged = (state.monitoredAppPath != verifiedBundlePath)
+                    let backupMissing = !FileManager.default.fileExists(atPath: paths.backupAppPath)
+                    let cdHashChanged: Bool = {
+                        guard let liveHash = verify.cdHash, !liveHash.isEmpty else { return true }
+                        guard let backupHash = self.cachedBackupCDHash, !backupHash.isEmpty else { return true }
+                        return liveHash != backupHash
+                    }()
                     state.monitoredAppPath = verifiedBundlePath
-                    if pathChanged || !FileManager.default.fileExists(atPath: paths.backupAppPath) || updateLeaseDeadline > Date() {
+                    if pathChanged || backupMissing || cdHashChanged || updateLeaseDeadline > Date() {
                         backupTargetToRefresh = verifiedBundlePath
                     }
                 }
@@ -999,10 +1454,18 @@ private final class SelfGuardDaemon {
     /// rejecting any mismatched client-supplied path or ephemeral `/tmp` / `/Volumes` / `/.Trash` paths (`CWE-20` / `CWE-73`).
     private func resolveVerifiedRegistrationBundlePath(requestedPath: String?, peerExecPath: String) -> String? {
         if paths.isTestMode {
-            guard let raw = requestedPath, !raw.isEmpty else { return nil }
-            var buf = [CChar](repeating: 0, count: Int(PATH_MAX))
-            let resolved = Darwin.realpath(raw, &buf) != nil ? String(cString: buf) : raw
-            return GuardSecurity.isPermittedPermanentBundlePath(resolved, isTestMode: true) ? resolved : nil
+            if let raw = requestedPath, !raw.isEmpty {
+                var buf = [CChar](repeating: 0, count: Int(PATH_MAX))
+                let resolved = Darwin.realpath(raw, &buf) != nil ? String(cString: buf) : raw
+                return GuardSecurity.isPermittedPermanentBundlePath(resolved, isTestMode: true) ? resolved : nil
+            }
+            if let range = peerExecPath.range(of: ".app/Contents/MacOS/", options: .backwards) {
+                let derived = String(peerExecPath[..<range.lowerBound]) + ".app"
+                var buf = [CChar](repeating: 0, count: Int(PATH_MAX))
+                let resolved = Darwin.realpath(derived, &buf) != nil ? String(cString: buf) : derived
+                return GuardSecurity.isPermittedPermanentBundlePath(resolved, isTestMode: true) ? resolved : nil
+            }
+            return nil
         }
 
         guard let range = peerExecPath.range(of: ".app/Contents/MacOS/", options: .backwards) else {
@@ -1121,21 +1584,25 @@ private final class SelfGuardDaemon {
         let diskVerify = GuardSecurity.verifyBundleOnDisk(
             atPath: effectiveLaunchPath,
             allowTestModeUnsigned: paths.isTestMode,
-            pinnedDebugCDHash: state.pinnedDebugCDHash
+            pinnedDebugCDHash: state.pinnedDebugCDHash,
+            minimumVersion: state.minimumAllowedVersion
         )
         if !diskVerify.valid {
-            NSLog("[thieftblock-guardd] Monitored bundle missing or tampered at %@; restoring verified backup", effectiveLaunchPath)
+            NSLog("[thieftblock-guardd] Monitored bundle missing, tampered, or downgraded at %@; restoring verified backup", effectiveLaunchPath)
+            terminateUnverifiedSquattersInMonitoredBundle()
             if SecureFS.restoreFromVerifiedBackup(
                 to: effectiveLaunchPath,
                 consoleUID: state.consoleUID,
                 paths: paths,
-                pinnedDebugCDHash: state.pinnedDebugCDHash
+                pinnedDebugCDHash: state.pinnedDebugCDHash,
+                minimumVersion: state.minimumAllowedVersion
             ) {
                 restoredBackup = true
             } else if GuardSecurity.verifyBundleOnDisk(
                 atPath: paths.backupAppPath,
                 allowTestModeUnsigned: paths.isTestMode,
-                pinnedDebugCDHash: state.pinnedDebugCDHash
+                pinnedDebugCDHash: state.pinnedDebugCDHash,
+                minimumVersion: state.minimumAllowedVersion
             ).valid {
                 // Fallback if user parent directory was chmod 000'd (`CWE-400` restore-block DoS):
                 // launch directly from the immutable `root:wheel` `Backup/ThieftBlock.app`!
@@ -1158,8 +1625,11 @@ private final class SelfGuardDaemon {
         }
 
         if paths.isTestMode {
+            let execToRun = effectiveLaunchPath.hasSuffix(".app")
+                ? (effectiveLaunchPath as NSString).appendingPathComponent("Contents/MacOS/ThieftBlock")
+                : effectiveLaunchPath
             let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: effectiveLaunchPath)
+            proc.executableURL = URL(fileURLWithPath: execToRun)
             proc.arguments = [paths.socketPath]
             proc.standardInput = FileHandle.nullDevice
             proc.standardOutput = FileHandle.nullDevice
@@ -1399,20 +1869,23 @@ private enum GuardCLI {
             }
 
             // Stage & verify root-owned backup copy of `ThieftBlock.app` inside `0700` `.staging` BEFORE trusting it (`CWE-367`)
-            guard SecureFS.stageAndRefreshBackup(
+            let stagedBackup = SecureFS.stageAndRefreshBackup(
                 from: appBundlePath,
                 paths: paths,
-                pinnedDebugCDHash: nil
-            ) else {
+                pinnedDebugCDHash: nil,
+                minimumVersion: nil
+            )
+            guard stagedBackup.succeeded else {
                 fputs("ThieftBlock.app failed cryptographic signature verification during root staging.\n", stderr)
                 return 7
             }
 
-            // Extract pinned debug hash (when in `#if DEBUG`) strictly from the immutable root-owned backup copy!
+            // Extract pinned debug hash (when in `#if DEBUG`) and initial version floor strictly from the immutable root-owned backup copy!
             let backupVerify = GuardSecurity.verifyBundleOnDisk(
                 atPath: paths.backupAppPath,
                 allowTestModeUnsigned: false,
-                pinnedDebugCDHash: nil
+                pinnedDebugCDHash: nil,
+                minimumVersion: nil
             )
             guard backupVerify.valid else {
                 fputs("Staged backup copy failed post-swap verification.\n", stderr)
@@ -1433,6 +1906,7 @@ private enum GuardCLI {
                 pausedUntilNextLaunch: false,
                 pausedBootTimeSec: nil,
                 pinnedDebugCDHash: pinnedDebugHash,
+                minimumAllowedVersion: backupVerify.version,
                 lastUnexpectedExit: nil
             )
             let encoder = JSONEncoder()
@@ -1546,6 +2020,7 @@ private enum GuardCLI {
             return 2
         }
         var allowedExecs = Set<String>()
+        var observerExecs = Set<String>()
         var realAppBuf = [CChar](repeating: 0, count: Int(PATH_MAX))
         let canonicalApp = Darwin.realpath(appPath, &realAppBuf) != nil ? String(cString: realAppBuf) : appPath
         allowedExecs.insert(canonicalApp)
@@ -1554,6 +2029,7 @@ private enum GuardCLI {
             let raw = args[idx + 1]
             let resolved = Darwin.realpath(raw, &cBuf) != nil ? String(cString: cBuf) : raw
             allowedExecs.insert(resolved)
+            observerExecs.insert(resolved)
         }
 
         var selfBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
@@ -1562,19 +2038,37 @@ private enum GuardCLI {
 
         let stagingDir = (testRoot as NSString).appendingPathComponent(".staging")
         let backupDir = (testRoot as NSString).appendingPathComponent("Backup")
+        let backupAppPath = canonicalApp.hasSuffix(".app")
+            ? (backupDir as NSString).appendingPathComponent("ThieftBlock.app")
+            : (backupDir as NSString).appendingPathComponent("TargetBin")
+        if canonicalApp.hasSuffix(".app") {
+            allowedExecs.insert((canonicalApp as NSString).appendingPathComponent("Contents/MacOS/ThieftBlock"))
+            allowedExecs.insert((backupAppPath as NSString).appendingPathComponent("Contents/MacOS/ThieftBlock"))
+        }
+
+        let explicitHelperPath = argumentValue("--installed-helper", in: args)
+        let exitOnSelfUpgrade = args.contains("--exit-on-self-upgrade")
         let paths = RuntimePaths(
             rootDir: testRoot,
             stagingDir: stagingDir,
             backupDir: backupDir,
-            backupAppPath: (backupDir as NSString).appendingPathComponent("TargetBin"),
+            backupAppPath: backupAppPath,
             stateFilePath: (testRoot as NSString).appendingPathComponent("state.json"),
             socketPath: socketPath,
-            helperBinaryPath: selfPath,
+            helperBinaryPath: explicitHelperPath ?? selfPath,
             isTestMode: true,
-            allowedTestExecPaths: allowedExecs
+            allowTestHelperSelfUpgrade: explicitHelperPath != nil,
+            exitOnSelfUpgradeInTestMode: exitOnSelfUpgrade,
+            allowedTestExecPaths: allowedExecs,
+            testObserverExecPaths: observerExecs
         )
         try? FileManager.default.createDirectory(atPath: testRoot, withIntermediateDirectories: true)
-        _ = SecureFS.stageAndRefreshBackup(from: canonicalApp, paths: paths, pinnedDebugCDHash: nil)
+        let staged = SecureFS.stageAndRefreshBackup(
+            from: canonicalApp,
+            paths: paths,
+            pinnedDebugCDHash: nil,
+            minimumVersion: nil
+        )
 
         let initialState: SelfGuardProtocol.PersistedDaemonState
         if let existing = try? Data(contentsOf: URL(fileURLWithPath: paths.stateFilePath)),
@@ -1583,7 +2077,8 @@ private enum GuardCLI {
         } else {
             initialState = SelfGuardProtocol.PersistedDaemonState(
                 monitoredAppPath: canonicalApp,
-                consoleUID: UInt32(getuid())
+                consoleUID: UInt32(getuid()),
+                minimumAllowedVersion: staged.version
             )
         }
 

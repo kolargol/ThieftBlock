@@ -667,4 +667,343 @@ final class SelfGuardTests: XCTestCase {
             "Even under 10 concurrent slowloris socket connections and a read-only parent directory, guardd must launch from immutable Backup/"
         )
     }
+
+    // MARK: - 5. Manual Finder Upgrade Backup Sync, Anti-Downgrade Floor (`CWE-494`), & Daemon Self-Upgrade
+
+    func testGuardBundleVersionComparisonAndCodecCWE494() throws {
+        let v130 = try XCTUnwrap(SelfGuardProtocol.GuardBundleVersion(shortVersion: "1.3.0", buildString: "90"))
+        let v170 = try XCTUnwrap(SelfGuardProtocol.GuardBundleVersion(shortVersion: "v1.7.0", buildString: "132"))
+        let v171b10 = try XCTUnwrap(SelfGuardProtocol.GuardBundleVersion(shortVersion: "1.7.1", buildString: "10"))
+        let v171b11 = try XCTUnwrap(SelfGuardProtocol.GuardBundleVersion(shortVersion: "1.7.1-rc1", buildString: "11"))
+        let v172b1 = try XCTUnwrap(SelfGuardProtocol.GuardBundleVersion(shortVersion: "1.7.2", buildString: "1"))
+
+        XCTAssertLessThan(v130, v170)
+        XCTAssertLessThan(v170, v171b10)
+        XCTAssertLessThan(v171b10, v171b11)
+        XCTAssertEqual(v171b11, SelfGuardProtocol.GuardBundleVersion(major: 1, minor: 7, patch: 1, build: 11))
+        // Higher semantic version wins even when CFBundleVersion resets to 1
+        XCTAssertGreaterThan(v172b1, v171b11)
+
+        let plistParsed = try XCTUnwrap(
+            SelfGuardProtocol.GuardBundleVersion(infoPlist: [
+                "CFBundleShortVersionString": "1.8.0",
+                "CFBundleVersion": "140"
+            ])
+        )
+        XCTAssertEqual(plistParsed, SelfGuardProtocol.GuardBundleVersion(major: 1, minor: 8, patch: 0, build: 140))
+
+        let state = SelfGuardProtocol.PersistedDaemonState(
+            monitoredAppPath: "/Applications/ThieftBlock.app",
+            consoleUID: 501,
+            minimumAllowedVersion: v172b1
+        )
+        let data = try JSONEncoder().encode(state)
+        let decoded = try JSONDecoder().decode(SelfGuardProtocol.PersistedDaemonState.self, from: data)
+        XCTAssertEqual(decoded.minimumAllowedVersion, v172b1)
+    }
+
+    func testLiveBundleManualUpgradeRefreshesBackupBlocksDowngradesAndSelfUpgradesDaemonBinary() async throws {
+        let guardHelperURL = Bundle.main.bundleURL
+            .appendingPathComponent("Contents/MacOS/thieftblock-guardd", isDirectory: false)
+        XCTAssertTrue(FileManager.default.isExecutableFile(atPath: guardHelperURL.path))
+
+        let appsDir = tempRoot.appendingPathComponent("Apps", isDirectory: true)
+        try FileManager.default.createDirectory(at: appsDir, withIntermediateDirectories: true)
+        let appBundleURL = appsDir.appendingPathComponent("ThieftBlock.app", isDirectory: true)
+
+        let helperV2Src = tempRoot.appendingPathComponent("helper_v2.c")
+        let helperV2Bin = tempRoot.appendingPathComponent("helper_v2_bin")
+        try """
+        int main(void) { return 0; }
+        """.write(to: helperV2Src, atomically: true, encoding: .utf8)
+        do {
+            let cc = Process()
+            cc.executableURL = URL(fileURLWithPath: "/usr/bin/clang")
+            cc.arguments = ["-DHELPER_TAG=2", helperV2Src.path, "-o", helperV2Bin.path]
+            cc.standardInput = FileHandle.nullDevice
+            cc.standardOutput = FileHandle.nullDevice
+            cc.standardError = FileHandle.nullDevice
+            try cc.run()
+            while cc.isRunning { usleep(5_000) }
+            XCTAssertEqual(cc.terminationStatus, 0)
+        }
+
+        // Helper builder that materializes a complete `.app` bundle layout with compiled main binary, Info.plist, and optional helper
+        func writeAppBundle(
+            at bundleURL: URL,
+            shortVersion: String,
+            buildNumber: String,
+            markerTag: String,
+            helperSourceURL: URL?
+        ) throws {
+            let fm = FileManager.default
+            let stagingBundle = tempRoot.appendingPathComponent("build-\(UUID().uuidString.prefix(8)).app", isDirectory: true)
+            let contentsURL = stagingBundle.appendingPathComponent("Contents", isDirectory: true)
+            let macOSURL = contentsURL.appendingPathComponent("MacOS", isDirectory: true)
+            try fm.createDirectory(at: macOSURL, withIntermediateDirectories: true)
+
+            let plistDict: [String: Any] = [
+                "CFBundleIdentifier": "pro.thieftblock.macos",
+                "CFBundleName": "ThieftBlock",
+                "CFBundleExecutable": "ThieftBlock",
+                "CFBundleShortVersionString": shortVersion,
+                "CFBundleVersion": buildNumber
+            ]
+            let plistData = try PropertyListSerialization.data(fromPropertyList: plistDict, format: .xml, options: 0)
+            try plistData.write(to: contentsURL.appendingPathComponent("Info.plist"))
+
+            let sentinelPath = tempRoot.appendingPathComponent("done-\(markerTag)").path
+            let mainSrc = tempRoot.appendingPathComponent("app_\(markerTag).c")
+            try """
+            #include <fcntl.h>
+            #include <stdio.h>
+            #include <string.h>
+            #include <sys/socket.h>
+            #include <sys/un.h>
+            #include <unistd.h>
+            const char *TB_VERSION_MARKER = "\(markerTag)";
+            int main(int argc, char **argv) {
+                if (argc > 1) {
+                    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+                    if (fd >= 0) {
+                        struct sockaddr_un addr;
+                        memset(&addr, 0, sizeof(addr));
+                        addr.sun_family = AF_UNIX;
+                        strncpy(addr.sun_path, argv[1], sizeof(addr.sun_path) - 1);
+                        if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
+                            const char *msg = "{\\"command\\":\\"register\\"}\\n";
+                            (void)write(fd, msg, strlen(msg));
+                            char buf[512];
+                            (void)read(fd, buf, sizeof(buf));
+                        }
+                        close(fd);
+                    }
+                }
+                int sfd = open("\(sentinelPath)", O_CREAT | O_WRONLY | O_TRUNC, 0600);
+                if (sfd >= 0) close(sfd);
+                sleep(30);
+                return TB_VERSION_MARKER[0] == 0;
+            }
+            """.write(to: mainSrc, atomically: true, encoding: .utf8)
+
+            let mainExecURL = macOSURL.appendingPathComponent("ThieftBlock")
+            let cc = Process()
+            cc.executableURL = URL(fileURLWithPath: "/usr/bin/clang")
+            cc.arguments = [mainSrc.path, "-o", mainExecURL.path]
+            cc.standardInput = FileHandle.nullDevice
+            cc.standardOutput = FileHandle.nullDevice
+            cc.standardError = FileHandle.nullDevice
+            try cc.run()
+            while cc.isRunning { usleep(5_000) }
+            XCTAssertEqual(cc.terminationStatus, 0)
+
+            if let helperSourceURL {
+                let dstHelper = macOSURL.appendingPathComponent("thieftblock-guardd")
+                try fm.copyItem(at: helperSourceURL, to: dstHelper)
+                _ = chmod(dstHelper.path, 0o755)
+            }
+
+            if fm.fileExists(atPath: bundleURL.path) {
+                try fm.removeItem(at: bundleURL)
+            }
+            try fm.moveItem(at: stagingBundle, to: bundleURL)
+        }
+
+        func readBundleVersion(_ bundleURL: URL) -> String? {
+            let plistURL = bundleURL.appendingPathComponent("Contents/Info.plist")
+            guard let data = try? Data(contentsOf: plistURL),
+                  let dict = (try? PropertyListSerialization.propertyList(from: data, options: [], format: nil)) as? [String: Any] else {
+                return nil
+            }
+            return dict["CFBundleShortVersionString"] as? String
+        }
+
+        // Initial install: v1.7.1 (build 10) with helper v1
+        try writeAppBundle(
+            at: appBundleURL,
+            shortVersion: "1.7.1",
+            buildNumber: "10",
+            markerTag: "MARKER_171",
+            helperSourceURL: guardHelperURL
+        )
+
+        let daemonRoot = tempRoot.appendingPathComponent("guard_update_state", isDirectory: true)
+        try FileManager.default.createDirectory(at: daemonRoot, withIntermediateDirectories: true)
+        let installedHelperCopy = daemonRoot.appendingPathComponent("thieftblock-guardd")
+        try FileManager.default.copyItem(at: guardHelperURL, to: installedHelperCopy)
+        _ = chmod(installedHelperCopy.path, 0o755)
+        let initialHelperSHA = try XCTUnwrap(CodeSignatureInspector.sha256Hex(forFileAt: installedHelperCopy.path))
+        let helperV2SHA = try XCTUnwrap(CodeSignatureInspector.sha256Hex(forFileAt: helperV2Bin.path))
+        XCTAssertNotEqual(initialHelperSHA, helperV2SHA)
+
+        let socketPath = shortSocketURL.path
+        let testHostExec = try XCTUnwrap(Bundle.main.executablePath)
+        let backupBundleURL = daemonRoot.appendingPathComponent("Backup/ThieftBlock.app", isDirectory: true)
+        let stateFileURL = daemonRoot.appendingPathComponent("state.json")
+
+        let daemonProc = Process()
+        daemonProc.executableURL = guardHelperURL
+        daemonProc.arguments = [
+            "--test-root", daemonRoot.path,
+            "--socket", socketPath,
+            "--app-bundle", appBundleURL.path,
+            "--installed-helper", installedHelperCopy.path,
+            "--exit-on-self-upgrade",
+            "--allow-client", testHostExec
+        ]
+        daemonProc.standardInput = FileHandle.nullDevice
+        daemonProc.standardOutput = FileHandle.nullDevice
+        daemonProc.standardError = FileHandle.nullDevice
+        try daemonProc.run()
+        let daemonPID = daemonProc.processIdentifier
+
+        let client = SelfGuardManager(socketPath: socketPath)
+        var spawnedPIDs: Set<Int32> = []
+        defer {
+            if daemonPID > 1 && daemonProc.isRunning {
+                _ = kill(daemonPID, SIGKILL)
+                for _ in 0..<40 where daemonProc.isRunning { usleep(5_000) }
+            }
+            for pid in spawnedPIDs where pid > 1 {
+                _ = kill(pid, SIGKILL)
+            }
+        }
+
+        // Wait for initial v1.7.1 launch, socket handshake completion, & supervision
+        let sentinel171 = tempRoot.appendingPathComponent("done-MARKER_171").path
+        var pid171: Int32 = 0
+        for _ in 0..<40 {
+            if FileManager.default.fileExists(atPath: sentinel171),
+               let resp = client.sendIPCRequest(SelfGuardProtocol.IPCRequest(command: .status)),
+               resp.ok, resp.monitoring, resp.monitoredPID > 1 {
+                pid171 = resp.monitoredPID
+                spawnedPIDs.insert(pid171)
+                break
+            }
+            try await Task.sleep(nanoseconds: 60_000_000)
+        }
+        XCTAssertGreaterThan(pid171, 1)
+        XCTAssertEqual(readBundleVersion(backupBundleURL), "1.7.1")
+
+        // ── Improvement 1: Manual Finder Replacement (`v1.7.1` -> `v1.7.2`, NO `prepare_update`!) ──
+        // Replace `ThieftBlock.app` in-place with `v1.7.2` (same helper binary) and launch `v1.7.2` so it registers.
+        try writeAppBundle(
+            at: appBundleURL,
+            shortVersion: "1.7.2",
+            buildNumber: "1",
+            markerTag: "MARKER_172",
+            helperSourceURL: guardHelperURL
+        )
+        let manualApp172 = Process()
+        manualApp172.executableURL = appBundleURL.appendingPathComponent("Contents/MacOS/ThieftBlock")
+        manualApp172.arguments = [socketPath]
+        manualApp172.standardInput = FileHandle.nullDevice
+        manualApp172.standardOutput = FileHandle.nullDevice
+        manualApp172.standardError = FileHandle.nullDevice
+        try manualApp172.run()
+        let pid172 = manualApp172.processIdentifier
+        spawnedPIDs.insert(pid172)
+
+        var backupRefreshedTo172 = false
+        for _ in 0..<40 {
+            if readBundleVersion(backupBundleURL) == "1.7.2",
+               let stateData = try? Data(contentsOf: stateFileURL),
+               let st = try? JSONDecoder().decode(SelfGuardProtocol.PersistedDaemonState.self, from: stateData),
+               st.minimumAllowedVersion?.shortVersionString == "1.7.2" {
+                backupRefreshedTo172 = true
+                break
+            }
+            try await Task.sleep(nanoseconds: 60_000_000)
+        }
+        XCTAssertTrue(
+            backupRefreshedTo172,
+            "Manual Finder replacement at the same .app path must automatically refresh Backup/ThieftBlock.app and advance minimumAllowedVersion to 1.7.2"
+        )
+        if pid171 > 1 { _ = kill(pid171, SIGKILL) }
+        // Daemon must still be running (helper binary did not change between 1.7.1 and 1.7.2)
+        XCTAssertTrue(daemonProc.isRunning)
+
+        // ── Improvement 2: Signed-Downgrade / Pre-Self-Guard BYOVB Attack (`CWE-494`) ──
+        // Attack A: Attacker replaces `ThieftBlock.app` with `v1.7.1` (< floor `1.7.2`) and tries to launch/register it, then kills `pid172`!
+        try writeAppBundle(
+            at: appBundleURL,
+            shortVersion: "1.7.1",
+            buildNumber: "10",
+            markerTag: "DOWNGRADE_171",
+            helperSourceURL: guardHelperURL
+        )
+        let downgradeAttempt = Process()
+        downgradeAttempt.executableURL = appBundleURL.appendingPathComponent("Contents/MacOS/ThieftBlock")
+        downgradeAttempt.arguments = [socketPath]
+        downgradeAttempt.standardInput = FileHandle.nullDevice
+        downgradeAttempt.standardOutput = FileHandle.nullDevice
+        downgradeAttempt.standardError = FileHandle.nullDevice
+        try downgradeAttempt.run()
+        let downgradePID = downgradeAttempt.processIdentifier
+        spawnedPIDs.insert(downgradePID)
+        let sentinelDowngrade = tempRoot.appendingPathComponent("done-DOWNGRADE_171").path
+        for _ in 0..<40 where !FileManager.default.fileExists(atPath: sentinelDowngrade) {
+            try await Task.sleep(nanoseconds: 30_000_000)
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sentinelDowngrade))
+
+        // Watchdog must still monitor `pid172`, NOT `downgradePID`!
+        let statusDuringDowngrade = try XCTUnwrap(client.sendIPCRequest(SelfGuardProtocol.IPCRequest(command: .status)))
+        XCTAssertEqual(statusDuringDowngrade.monitoredPID, pid172, "Downgraded v1.7.1 peer must be rejected by verifySocketPeer")
+
+        // Also test pre-Self-Guard `v1.7.0` (no `Contents/MacOS/thieftblock-guardd`) dropped on disk + `SIGKILL` of `pid172`:
+        try writeAppBundle(
+            at: appBundleURL,
+            shortVersion: "1.7.0",
+            buildNumber: "132",
+            markerTag: "PRE_SELFGUARD_170",
+            helperSourceURL: nil
+        )
+        XCTAssertEqual(kill(pid172, SIGKILL), 0)
+
+        var restoredPID: Int32 = 0
+        for _ in 0..<50 {
+            if let resp = client.sendIPCRequest(SelfGuardProtocol.IPCRequest(command: .status)),
+               resp.ok, resp.monitoring, resp.monitoredPID > 1, resp.monitoredPID != pid172,
+               readBundleVersion(appBundleURL) == "1.7.2" {
+                restoredPID = resp.monitoredPID
+                spawnedPIDs.insert(restoredPID)
+                break
+            }
+            try await Task.sleep(nanoseconds: 60_000_000)
+        }
+        XCTAssertGreaterThan(restoredPID, 1, "thieftblock-guardd must reject downgraded v1.7.0, restore v1.7.2 from Backup/, and relaunch")
+        XCTAssertEqual(readBundleVersion(appBundleURL), "1.7.2")
+
+        // ── Improvement 3: Zero-Prompt Daemon Binary (`thieftblock-guardd`) Self-Upgrade (`v1.7.2` -> `v1.8.0` with helper v2) ──
+        try writeAppBundle(
+            at: appBundleURL,
+            shortVersion: "1.8.0",
+            buildNumber: "1",
+            markerTag: "MARKER_180",
+            helperSourceURL: helperV2Bin
+        )
+        let upgradeApp180 = Process()
+        upgradeApp180.executableURL = appBundleURL.appendingPathComponent("Contents/MacOS/ThieftBlock")
+        upgradeApp180.arguments = [socketPath]
+        upgradeApp180.standardInput = FileHandle.nullDevice
+        upgradeApp180.standardOutput = FileHandle.nullDevice
+        upgradeApp180.standardError = FileHandle.nullDevice
+        try upgradeApp180.run()
+        spawnedPIDs.insert(upgradeApp180.processIdentifier)
+
+        // Wait for `thieftblock-guardd` to refresh Backup/ to 1.8.0, upgrade `installedHelperCopy` to `helperV2SHA`, and exit(0) for launchd KeepAlive!
+        for _ in 0..<50 where daemonProc.isRunning {
+            try await Task.sleep(nanoseconds: 60_000_000)
+        }
+        XCTAssertFalse(daemonProc.isRunning, "thieftblock-guardd must exit cleanly after upgrading its binary so launchd KeepAlive starts the new version")
+        XCTAssertEqual(daemonProc.terminationStatus, 0)
+        XCTAssertEqual(readBundleVersion(backupBundleURL), "1.8.0")
+        let upgradedHelperSHA = try XCTUnwrap(CodeSignatureInspector.sha256Hex(forFileAt: installedHelperCopy.path))
+        XCTAssertEqual(
+            upgradedHelperSHA,
+            helperV2SHA,
+            "Installed thieftblock-guardd binary must be atomically upgraded from the verified Backup/ bundle"
+        )
+    }
 }
