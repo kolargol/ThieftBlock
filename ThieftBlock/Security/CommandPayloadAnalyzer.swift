@@ -37,11 +37,6 @@ public enum CommandPayloadAnalyzer {
         "unix-connect:", "unix-client:", "unix:", "file://"
     ]
 
-    /// Pure directory/inode metadata tools (`lstat` only, never open/read secret file contents)
-    private static let metadataListingOnlyTools: Set<String> = [
-        "ls", "gls", "exa", "eza", "stat", "gstat"
-    ]
-
     /// Relative vault markers used to detect embedded vault paths and SDK credential loaders inside inline code (`python3 -c`, `bash -c`) and script files (`s3cmd`, `steal.py`).
     private static let embeddedVaultMarkers: [(needle: String, relativeExpanded: String)] = [
         (".thieftblock-canary", ".thieftblock-canary"),
@@ -113,36 +108,11 @@ public enum CommandPayloadAnalyzer {
         ("Application Support/MailMate", "Library/Application Support/MailMate")
     ]
 
-    /// Verifies that a metadata-only directory/inode listing command (`ls`, `stat`, `gls`, `gstat`, `exa`, `eza`)
-    /// is executing from its genuine system/package location rather than a renamed credential harvester such as `/tmp/ls` (CWE-290).
+    /// Only macOS metadata tools at their exact system paths receive the exemption.
     static func isTrustedMetadataListingTool(executablePath: String?, processName: String) -> Bool {
-        let lowerName = processName.lowercased()
-        guard metadataListingOnlyTools.contains(lowerName),
-              let execPath = executablePath,
-              !execPath.isEmpty,
-              !execPath.hasPrefix(PolicyEngine.dataVolumeRoot + "/"),
-              !execPath.contains("/../"),
-              ProcessInspector.fastLastPathComponent(execPath).lowercased() == lowerName else {
-            return false
-        }
-
-        switch lowerName {
-        case "ls":
-            return execPath == "/bin/ls"
-        case "stat":
-            return execPath == "/usr/bin/stat"
-        case "gls", "gstat", "exa", "eza":
-            let packagePrefixes = [
-                "/opt/homebrew/bin/",
-                "/opt/homebrew/Cellar/",
-                "/usr/local/bin/",
-                "/usr/local/Cellar/",
-                "/opt/local/bin/",
-                "/nix/store/"
-            ]
-            return packagePrefixes.contains { execPath.hasPrefix($0) }
-        default:
-            return false
+        switch (processName, executablePath) {
+        case ("ls", "/bin/ls"), ("stat", "/usr/bin/stat"): return true
+        default: return false
         }
     }
 
@@ -200,8 +170,6 @@ public enum CommandPayloadAnalyzer {
         guard !watchedPrefixes.isEmpty, arguments.count > 1 else {
             return []
         }
-        // Skip pure directory/inode metadata commands (`/bin/ls -la ~/.s3cfg*`, `/opt/homebrew/bin/gls`) ONLY when
-        // executing from verified system/package locations so masquerading binaries (`/tmp/ls ~/.ssh/id_rsa`) are caught (CWE-290).
         if isTrustedMetadataListingTool(executablePath: executablePath, processName: processName) {
             return []
         }
@@ -340,11 +308,10 @@ public enum CommandPayloadAnalyzer {
                         //    inspect the script body for embedded references to protected vaults!
                         //    Only inspect the primary script operand (or explicit `-f`/`-r`/`--require` module), never trailing data files (`python3 tool.py log.json`).
                         if canInspectAsInterpreterScriptFile,
-                           isInspectableUserScriptFile(atPath: resolved.filePath) {
+                           let scriptText = loadScriptFileHead(atPath: resolved.filePath) {
                             if !previousFlagAllowsScriptFile && !currentIsPreloadShortAttached {
                                 inspectedPrimaryScriptOperand = true
                             }
-                            let scriptText = loadScriptFileHead(atPath: resolved.filePath)
                             if !scriptText.isEmpty {
                                 for scriptHit in scanCodeTextForVaultTargets(
                                     scriptText,
@@ -626,28 +593,30 @@ public enum CommandPayloadAnalyzer {
         "log", "csv", "tsv"
     ]
 
-    private static func isInspectableUserScriptFile(atPath path: String) -> Bool {
+    static func loadScriptFileHead(atPath path: String) -> String? {
         if (path.hasPrefix("/System/") && !path.hasPrefix(PolicyEngine.dataVolumeRoot + "/"))
             || (path.hasPrefix("/usr/") && !path.hasPrefix("/usr/local/"))
             || path.hasPrefix("/bin/")
             || path.hasPrefix("/sbin/") {
-            return false
+            return nil
         }
         let ext = (path as NSString).pathExtension.lowercased()
         if !ext.isEmpty && nonExecutableDataExtensions.contains(ext) {
-            return false
+            return nil
         }
         var st = stat()
-        guard lstat(path, &st) == 0 else { return false }
-        let isRegular = (st.st_mode & S_IFMT) == S_IFREG
-        // Inspect scripts up to 512 KB (covers Homebrew CLI Python scripts such as `/opt/homebrew/bin/s3cmd` at ~168 KB)
-        return isRegular && st.st_size > 0 && st.st_size <= 524_288
-    }
-
-    private static func loadScriptFileHead(atPath path: String) -> String {
-        guard let handle = FileHandle(forReadingAtPath: path) else { return "" }
+        let limit = 524_288
+        guard lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_size > 0, st.st_size <= limit else { return nil }
+        let fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? handle.close() }
-        guard let data = try? handle.read(upToCount: 524_288), !data.isEmpty else { return "" }
+        var opened = stat()
+        guard fstat(fd, &opened) == 0, (opened.st_mode & S_IFMT) == S_IFREG,
+              opened.st_dev == st.st_dev, opened.st_ino == st.st_ino,
+              opened.st_size > 0, opened.st_size <= limit else { return nil }
+        guard let data = try? handle.read(upToCount: limit), !data.isEmpty else { return "" }
         guard let text = String(data: data, encoding: .utf8) else { return "" }
 
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
