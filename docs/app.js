@@ -20,6 +20,8 @@
     "shots.reviewDesc": "W tym przykładzie polecenie kopiowania wskazuje plik secrets.txt i niezatwierdzony dysk. Na osi czasu widać osobno polecenie oraz żądania wstrzymania i wznowienia procesu.",
     "shots.menuTitle": "Pasek menu",
     "shots.menuDesc": "Kliknij tarczę na pasku menu, aby zobaczyć ostatnie zdarzenia i oczekujące decyzje. Wybierz „Szczegóły”, żeby sprawdzić polecenie.",
+    "shots.guardTitle": "Self-Guard",
+    "shots.guardDesc": "Przy włączonym Self-Guard ThieftBlock przechwycił zewnętrzny sygnał zakończenia i kontynuował pracę. Standardowe sygnały POSIX nie przekazują PID nadawcy, dlatego źródło widnieje jako PID 0.",
     "incidents.evidenceTitle": "Sprawdź powiązane procesy",
     "incidents.evidence": "Aktywność może grupować zdarzenia jednego procesu lub procesów ze wspólnym rodzicem. Rozwiń grupę, aby zobaczyć daty, pliki i wyniki. Przeciągnij krawędź kolumny, aby zmieścić długie nazwy.",
     "incidents.reviewTitle": "Zapisz wynik analizy",
@@ -29,6 +31,9 @@
     "checks.label": "Centrum sterowania",
     "vaults.title": "Co możesz monitorować",
     "vaults.desc": "Sejf grupuje pliki i foldery obserwowane przez ThieftBlock. Dodanie sejfu nie szyfruje danych ani nie zmienia uprawnień.",
+    "selfguard.title": "Self-Guard (zalecane)",
+    "selfguard.body": "Domyślnie wyłączony w Ustawieniach — zdecydowanie zalecamy jego włączenie po wstępnej konfiguracji. Ponieważ ThieftBlock działa na koncie użytkownika, bez tej ochrony lokalny skrypt mógłby go zatrzymać poleceniem kill lub przez AppleScript przed odczytem chronionych plików. Self-Guard instaluje minimalnego strażnika root, blokuje zewnętrzne sygnały zakończenia, zamknięcie przez AppleScript i sztuczne kliknięcia Dostępności oraz wymaga Touch ID lub hasła macOS przy zamykaniu aplikacji.",
+    "selfguard.limits": "Po sygnale SIGKILL, zamrożeniu przez SIGSTOP lub usunięciu aplikacji strażnik wznawia lub przywraca ją z kopii zweryfikowanej przez root. Proces z uprawnieniami root nadal może wyładować usługę LaunchDaemon.",
     "mail.title": "Programy pocztowe",
     "mail.body": "ThieftBlock automatycznie wykrywa lokalne dane siedmiu programów pocztowych. Są to Apple Mail, Proton Mail, Thunderbird, Microsoft Outlook, Spark Mail, Superhuman i MailMate. Każdy sejf poczty domyślnie działa w trybie uzbrojonym. Obowiązuje też globalny tryb ochrony.",
     "mail.review": "W Aktywności wybierz filtr „Poczta”, aby sprawdzić, które procesy otwierały pliki poczty. Po incydencie lista zaleceń przypomni Ci o sprawdzeniu sesji konta, reguł przekazywania poczty i ostatnich wiadomości weryfikacyjnych.",
@@ -61,14 +66,14 @@
     "demo.allowBtn": "Zezwól raz",
     "demo.denyBtn": "Odmów i zakończ",
     "demo.replayBtn": "Następny przykład",
-    "cta.version": "v1.7.0 · macOS 14+",
+    "cta.version": "v1.7.1 · macOS 14+",
     "cta.title": "Instalacja ThieftBlock",
     "cta.source": "Przykłady pokazują aplikację zbudowaną z bieżącego kodu. W Twojej wersji niektóre funkcje mogą wyglądać inaczej lub być niedostępne.",
-    "cta.downloadBtn": "Pobierz ThieftBlock-1.7.0-macOS.dmg",
+    "cta.downloadBtn": "Pobierz ThieftBlock-1.7.1-macOS.dmg",
     "setup.install": "Otwórz obraz dysku i przeciągnij ThieftBlock do folderu Aplikacje. Uruchom program i kliknij tarczę na pasku menu.",
     "setup.files": "Wybierz pliki w sekcji Sejfy. Aby monitorować więcej folderów, włącz pełny dostęp do dysku w Ustawieniach systemowych → Prywatność i ochrona.",
     "setup.test": "Aby wywołać alert bez używania prawdziwego klucza, ustaw dla przynęty tryb uzbrojony lub ścisły i uruchom autotest w sekcji Ochrona. Przynęta pozostanie włączona.",
-    "setup.settings": "W Ustawieniach możesz włączyć uruchamianie przy logowaniu i automatyczne pobieranie podpisanych aktualizacji. Instalacja wymaga Twojej zgody.",
+    "setup.settings": "W Ustawieniach włącz Self-Guard (domyślnie wyłączony, zdecydowanie zalecany), aby lokalne skrypty nie mogły zabić ani zamknąć ThieftBlock, oraz zdecyduj o uruchamianiu przy logowaniu i automatycznym pobieraniu podpisanych aktualizacji. Instalacja aktualizacji wymaga Twojej zgody.",
     "footer.security": "Bezpieczeństwo i ograniczenia",
     "footer.license": "Licencja MIT",
     zoom: "Rozmiar oryginalny",
@@ -79,7 +84,8 @@
     alert: "Wstrzymane polecenie cp, prywatny klucz SSH i dysk T7",
     activity: "Aktywność z datami zdarzeń i szczegółami zapytania do Pęku kluczy",
     investigation: "Oś czasu incydentu z poleceniem kopiowania na dysk T7",
-    menu: "Panel paska menu z oczekującą decyzją i ostatnimi zdarzeniami"
+    menu: "Panel paska menu z oczekującą decyzją i ostatnimi zdarzeniami",
+    selfguard: "Alert Self-Guard po zablokowaniu zewnętrznego sygnału zakończenia wysłanego do ThieftBlock.app"
   };
   const byId = id => document.getElementById(id);
   const strings = Array.from(document.querySelectorAll("[data-i18n]"), el => [el, el.textContent]);

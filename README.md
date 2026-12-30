@@ -62,6 +62,16 @@ Related events are grouped by process identity, birth time and ancestry, with a 
 
 Activity history, review timestamps and recovery progress are encrypted locally with AES-GCM. Restored holds are historical records, not live decisions. Redacted incident reports (text or schema-3 JSON) omit paths, raw arguments and drive identifiers but retain timestamps, PIDs and signing metadata. **The full Activity JSON export can contain sensitive data.**
 
+## Self-Guard
+
+**Self-Guard** is disabled by default in **Settings**, and enabling it is strongly recommended. Because ThieftBlock runs as the logged-in user, any process under the same account could otherwise terminate it with `kill`, `osascript` or synthetic UI events before reading protected files.
+
+When enabled, Self-Guard installs a minimal `root` LaunchDaemon (`thieftblock-guardd`), ignores catchable termination and job-control stop signals in-process, blocks external `kAEQuitApplication` events unless sent by `loginwindow` during logout or shutdown, rejects synthetic Accessibility and `CGEvent` clicks on sensitive controls, and requires Touch ID or the macOS account password to quit or disarm. If ThieftBlock is killed with `SIGKILL`, suspended with `SIGSTOP` or deleted from `/Applications`, the daemon resumes or relaunches it from a root-owned signature-verified backup and blocks downgrades to older releases. A process with `root` privileges can still unload the LaunchDaemon.
+
+<img src="docs/assets/term-block.png" width="440" alt="Self-Guard alert after blocking an external termination signal sent to ThieftBlock.app">
+
+Standard POSIX signal delivery does not expose the sender’s PID to user space, so intercepted signals report `PID 0`.
+
 ## System checks
 
 Credential audits are read-only. A single-item repair rechecks the device and inode before `fchmod`; bulk hardening can recurse into custom vaults. Separate checks verify known app signatures and compare startup items, shell profiles, Git configuration and SSH authorized keys against a local baseline.

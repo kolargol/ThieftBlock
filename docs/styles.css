@@ -143,8 +143,8 @@ dialog button { background: #e5edfa; }
   .actions { gap: 1rem; }
   .hero, .split { gap: 2rem; }
   .hero { padding-top: 2rem; }
-  .chooser { width: 100%; font-size: .8rem; }
-  .chooser button { flex: auto; padding: .65rem .25rem; }
+  .chooser { width: 100%; font-size: .8rem; flex-wrap: wrap; }
+  .chooser button { flex: auto; padding: .65rem .35rem; }
   .preview { border-radius: .85rem; }
   .preview::after { bottom: .3rem; right: .3rem; width: 1.75rem; line-height: 1.75rem; }
   .examples .preview { aspect-ratio: auto; padding: 2rem .5rem; }
