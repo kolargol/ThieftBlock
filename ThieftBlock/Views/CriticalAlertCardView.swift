@@ -29,15 +29,15 @@ struct AlertActionState: Equatable {
             self.canAllowAlways = false
             self.canAllowKeychainSession = false
             self.inlineNotice = event.isSelfGuardNotice ? nil : L10n.tr(
-                "Process exited before identification — only access timestamp change was observed.",
-                "Proces zakończył się przed identyfikacją — wykryto tylko zmianę czasu dostępu.",
+                "The reader could not be identified.",
+                "Nie zidentyfikowano procesu odczytującego.",
                 lang: lang
             )
             self.allowMenuTooltip = nil
             return
         }
 
-        let canResume = event.isProcessCurrentlyHeld
+        let canResume = event.requiresLiveDecision
         let repeatOK = isWorkspace
             ? canTimedWorkspaceGrant
             : (event.hasRepeatApprovalIdentity && (!lookup || event.actor.keychainCaller != nil))
@@ -49,39 +49,7 @@ struct AlertActionState: Equatable {
 
         if !repeatOK {
             if !canResume {
-                if !event.hasRepeatApprovalIdentity {
-                    self.inlineNotice = L10n.tr(
-                        "Process already exited and has no verified code identity — cannot resume or create an allow rule.",
-                        "Proces już się zakończył i nie ma zweryfikowanej tożsamości kodu — nie można go wznowić ani utworzyć reguły.",
-                        lang: lang
-                    )
-                } else if isWorkspace {
-                    if event.threatKind == .symlinkOrAliasBypass {
-                        self.inlineNotice = L10n.tr(
-                            "Process exited and link escapes workspace boundary — task grant unavailable.",
-                            "Proces zakończył się, a dowiązanie wychodzi poza obszar — zgoda niedostępna.",
-                            lang: lang
-                        )
-                    } else if attribution.hasAmbiguousAncestry {
-                        self.inlineNotice = L10n.tr(
-                            "Process exited with ambiguous ancestry — timed workspace grant unavailable.",
-                            "Proces zakończył się przy niejednoznacznym pochodzeniu — zgoda czasowa niedostępna.",
-                            lang: lang
-                        )
-                    } else {
-                        self.inlineNotice = L10n.tr(
-                            "Process exited without verifiable script identity — timed workspace grant unavailable.",
-                            "Proces zakończył się bez weryfikowalnej tożsamości skryptu — zgoda czasowa niedostępna.",
-                            lang: lang
-                        )
-                    }
-                } else {
-                    self.inlineNotice = L10n.tr(
-                        "Process exited and requesting caller is unknown — repeat approval unavailable.",
-                        "Proces zakończył się, a wywołujący program jest nieznany — ponowna zgoda niedostępna.",
-                        lang: lang
-                    )
-                }
+                self.inlineNotice = event.reviewMessage(lang)
             } else {
                 if !event.hasRepeatApprovalIdentity {
                     self.inlineNotice = L10n.tr(
@@ -105,8 +73,8 @@ struct AlertActionState: Equatable {
                     }
                 } else {
                     self.inlineNotice = L10n.tr(
-                        "Requesting caller exited — only one-time resume is permitted.",
-                        "Proces wywołujący zakończył się — dostępne tylko jednorazowe wznowienie.",
+                        "Caller identity unavailable. Only a one-time resume is permitted.",
+                        "Brak tożsamości procesu wywołującego. Dostępne tylko jednorazowe wznowienie.",
                         lang: lang
                     )
                 }
@@ -143,7 +111,7 @@ public struct CriticalAlertCardView: View {
     public let event: AccessEvent
     private let recentLookupCount: Int
     public let onAllow: (RuleDuration, Bool) -> Void
-    public let onDenyKill: (Bool) -> Void
+    public let onDenyKill: () -> Void
     public let onMute: (MutedAlertScope) -> Void
     public let onViewDetails: () -> Void
     public let onDismiss: () -> Void
@@ -153,7 +121,7 @@ public struct CriticalAlertCardView: View {
         event: AccessEvent,
         recentLookupCount: Int = 0,
         onAllow: @escaping (RuleDuration, Bool) -> Void,
-        onDenyKill: @escaping (Bool) -> Void,
+        onDenyKill: @escaping () -> Void,
         onMute: @escaping (MutedAlertScope) -> Void = { _ in },
         onViewDetails: @escaping () -> Void,
         onDismiss: @escaping () -> Void
@@ -177,29 +145,52 @@ public struct CriticalAlertCardView: View {
     }
 
     public var body: some View {
-        if event.isSelfGuardNotice {
-            selfGuardNotice
-        } else {
+        if event.requiresLiveDecision {
             accessDecision
+        } else {
+            reviewNotice
         }
     }
 
-    private var selfGuardNotice: some View {
+    private var reviewNotice: some View {
         let lang = l10n.activeLanguage
+        let vault = event.localizedVaultDisplayName(lang: lang)
+        let target = AccessEvent.shortTargetLabel(for: event.touchedPath)
         return VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Label("Self-Guard", systemImage: "shield.lefthalf.filled")
-                    .font(.headline)
+                if event.isSelfGuardNotice {
+                    Label("Self-Guard", systemImage: "shield.lefthalf.filled").font(.headline)
+                } else {
+                    Label(event.statusLabel(lang), systemImage: event.intervention == .failed ? "exclamationmark.triangle.fill" : "info.circle")
+                        .font(.headline)
+                        .foregroundStyle(event.intervention == .failed ? TBTheme.critical : TBTheme.warning)
+                }
                 Spacer()
                 Text(Self.timeString(event.timestamp)).font(.caption.monospacedDigit())
             }
             if event.isSelfGuardRecovery {
+                Text(event.localizedAlertHeadline(lang: lang)).font(.title3.bold())
+            } else if !event.isSelfGuardNotice {
                 Text(event.localizedAlertHeadline(lang: lang))
-                    .font(.title3.bold())
+                    .font(.title3.bold()).lineLimit(3).truncationMode(.middle)
+                Text(event.evidenceLabel(lang)).font(.callout).foregroundStyle(.secondary)
             }
-            Text(event.selfGuardMessage(lang))
+            Text(event.isSelfGuardNotice ? event.selfGuardMessage(lang) : event.reviewMessage(lang))
                 .fixedSize(horizontal: false, vertical: true)
             HStack {
+                if event.canMuteAlert {
+                    Menu(L10n.tr("Mute", "Wycisz", lang: lang)) {
+                        if !target.isEmpty && target != event.vaultName && target != vault {
+                            Button(L10n.tr("Mute alert for \(target)", "Wycisz alert dla \(target)", lang: lang)) {
+                                onMute(.targetPath)
+                            }
+                        }
+                        Button(L10n.tr("Mute alert-only events for \(vault)", "Wycisz same powiadomienia dla \(vault)", lang: lang)) {
+                            onMute(.vault)
+                        }
+                    }
+                    .fixedSize()
+                }
                 Spacer()
                 Button(L10n.tr("Dismiss", "Zamknij", lang: lang), action: onDismiss)
                     .buttonStyle(.bordered)
@@ -372,9 +363,6 @@ public struct CriticalAlertCardView: View {
             let lookup = event.actor.isKeychainPasswordLookup
             let actionState = AlertActionState(event: event, lang: lang)
             let scope = lookup ? L10n.tr("same caller & lookup", "ten sam proces i zapytanie", lang: lang) : localizedVault
-            let shortTarget = AccessEvent.shortTargetLabel(for: event.touchedPath)
-            let hasDistinctTarget = !shortTarget.isEmpty && shortTarget != event.vaultName && shortTarget != localizedVault
-
             HStack(spacing: 8) {
                 Menu {
                     if actionState.canResumeHeldPID {
@@ -446,74 +434,18 @@ public struct CriticalAlertCardView: View {
                 .disabled(!actionState.hasAnyAllowAction)
                 .help(actionState.inlineNotice ?? actionState.allowMenuTooltip ?? "")
 
-                if event.readerUnconfirmed {
-                    Menu {
-                        if hasDistinctTarget {
-                            Button(L10n.tr("Mute Alert for \(shortTarget)", "Wycisz alert dla \(shortTarget)", lang: lang)) {
-                                onMute(.targetPath)
-                            }
-                        }
-                        Button(L10n.tr("Mute All Alert-Only for \(localizedVault)", "Wycisz 'tylko alert' dla \(localizedVault)", lang: lang)) {
-                            onMute(.vault)
-                        }
-                        Divider()
-                        Button(L10n.tr("Dismiss", "Zamknij", lang: lang)) {
-                            onDismiss()
-                        }
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "bell.slash.fill")
-                                .font(.system(size: 10))
-                            Text(L10n.tr("MUTE", "WYCISZ", lang: lang))
-                                .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                .lineLimit(1)
-                        }
+                Menu {
+                    Button(L10n.tr("Deny & Kill Process (SIGKILL)", "Odrzuć i zakończ proces (SIGKILL)", lang: lang)) {
+                        onDenyKill()
+                    }
+                } label: {
+                    Label(L10n.tr("DENY", "ODRZUĆ", lang: lang), systemImage: "hand.raised.fill")
+                        .font(.system(size: 11, weight: .bold, design: .monospaced))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 8)
-                    }
-                    .menuStyle(.borderedButton)
-                    .tint(TBTheme.warning)
-                } else {
-                    Menu {
-                        if event.isProcessCurrentlyHeld {
-                            Button(L10n.tr("Deny & Kill Process (SIGKILL)", "Odrzuć i zakończ proces (SIGKILL)", lang: lang)) {
-                                onDenyKill(false)
-                            }
-                        }
-                        Button(L10n.tr("Permanently Block \(event.actor.processName)", "Trwale zablokuj \(event.actor.processName)", lang: lang)) {
-                            onDenyKill(true)
-                        }
-                        if event.isAlertOnlyEvent {
-                            Divider()
-                            if hasDistinctTarget {
-                                Button(L10n.tr("Mute Alert-Only for \(shortTarget)", "Wycisz 'tylko alert' dla \(shortTarget)", lang: lang)) {
-                                    onMute(.targetPath)
-                                }
-                            }
-                            Button(L10n.tr("Mute All Alert-Only for \(localizedVault)", "Wycisz 'tylko alert' dla \(localizedVault)", lang: lang)) {
-                                onMute(.vault)
-                            }
-                        }
-                        if !event.isProcessCurrentlyHeld {
-                            Divider()
-                            Button(L10n.tr("Dismiss", "Zamknij", lang: lang)) {
-                                onDismiss()
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "hand.raised.fill")
-                                .font(.system(size: 10))
-                            Text(L10n.tr("DENY", "ODRZUĆ", lang: lang))
-                                .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                .lineLimit(1)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
-                    }
-                    .menuStyle(.borderedButton)
-                    .tint(TBTheme.critical)
                 }
+                .menuStyle(.borderedButton)
+                .tint(TBTheme.critical)
 
                 Button(action: onViewDetails) {
                     HStack(spacing: 4) {
@@ -601,7 +533,7 @@ public struct CriticalAlertCardView: View {
             isProcessCurrentlyHeld: true
         ),
         onAllow: { _, _ in },
-        onDenyKill: { _ in },
+        onDenyKill: {},
         onViewDetails: {},
         onDismiss: {}
     )

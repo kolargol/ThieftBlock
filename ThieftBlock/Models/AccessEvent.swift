@@ -331,6 +331,36 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
         }
         return reason
     }
+    var requiresLiveDecision: Bool {
+        isProcessCurrentlyHeld && !isSelfGuardNotice && !readerUnconfirmed
+    }
+
+    func reviewMessage(_ lang: ResolvedLanguage) -> String {
+        if readerUnconfirmed {
+            return L10n.tr("Only the access timestamp changed. The reader is unknown.",
+                           "Zmienił się tylko czas dostępu. Nie ustalono, który proces odczytał plik.", lang: lang)
+        }
+        switch intervention {
+        case .exited:
+            return L10n.tr("The process exited before intervention. It may have accessed protected data.",
+                           "Proces zakończył się przed interwencją. Mógł uzyskać dostęp do chronionych danych.", lang: lang)
+        case .recycled:
+            return L10n.tr("The process ID was reused. The original process may have accessed protected data.",
+                           "Identyfikator procesu został użyty ponownie. Poprzedni proces mógł uzyskać dostęp do chronionych danych.", lang: lang)
+        case .failed:
+            return L10n.tr("Intervention failed. The process may still be running and may have accessed protected data.",
+                           "Interwencja nie powiodła się. Proces może nadal działać i mógł uzyskać dostęp do chronionych danych.", lang: lang)
+        case .killSent:
+            return L10n.tr("ThieftBlock sent SIGKILL. The process may already have accessed protected data.",
+                           "ThieftBlock wysłał SIGKILL. Proces mógł wcześniej uzyskać dostęp do chronionych danych.", lang: lang)
+        case .protectedSystemProcess, .openDenied, .terminationBlocked:
+            return interventionExplanation(lang)
+        default:
+            return L10n.tr("Review the recorded evidence in Activity. No decision is pending for this event.",
+                           "Sprawdź szczegóły w Aktywności. To zdarzenie nie wymaga decyzji.", lang: lang)
+        }
+    }
+
     var canMuteAlert: Bool { isAlertOnlyEvent && !isSelfGuardNotice }
     var readerUnconfirmed: Bool { detectionLayer == "APFS Atime Sentinel" }
     public var isAlertOnlyEvent: Bool {

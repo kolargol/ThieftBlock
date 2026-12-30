@@ -265,7 +265,7 @@ final class LocalizationTests: XCTestCase {
             rootView: CriticalAlertCardView(
                 event: sampleHeldEvent,
                 onAllow: { _, _ in },
-                onDenyKill: { _ in },
+                onDenyKill: {},
                 onViewDetails: {},
                 onDismiss: {}
             )

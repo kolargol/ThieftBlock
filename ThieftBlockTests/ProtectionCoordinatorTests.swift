@@ -2258,6 +2258,23 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertNil(alertController.currentDisplayedEvent)
     }
 
+    func testReviewNoticesUseRecordedOutcomeAndKeepOnlyLiveHoldsActionable() {
+        var event = AccessEvent(actor: ProcessInfoRecord(pid: 47001, executablePath: "/usr/bin/ssh"),
+                                vaultID: "shell.ssh", vaultName: "SSH", vaultCategory: .shellCredential,
+                                touchedPath: "SSH_AUTH_SOCK", verdict: .held, threatKind: .sshAgentAbuse,
+                                reason: "Test", intervention: .exited)
+        for outcome in [InterventionOutcome.exited, .recycled, .killSent, .failed, .protectedSystemProcess, .alertOnly] {
+            event.intervention = outcome
+            XCTAssertFalse(event.requiresLiveDecision)
+            XCTAssertEqual(event.canMuteAlert, outcome == .alertOnly)
+            XCTAssertEqual(event.reviewMessage(.english).contains("exited"), outcome == .exited)
+            XCTAssertNotEqual(event.reviewMessage(.english), event.reviewMessage(.polish))
+        }
+        event.isProcessCurrentlyHeld = true
+        event.intervention = .failed
+        XCTAssertTrue(event.requiresLiveDecision, "A failed signal can leave an outstanding hold")
+    }
+
     func testProcessGoneUnsignedAlertDisablesAllowMenuAndFormatsSSHAgentTargetCleanly() throws {
         let coordinator = ProtectionCoordinator(
             homeDirectory: tempRoot.path,
