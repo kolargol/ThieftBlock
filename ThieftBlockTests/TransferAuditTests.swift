@@ -651,6 +651,21 @@ final class TransferAuditTests: XCTestCase {
         }
     }
 
+    func testDirectoryEvidenceComesFromTheOpenDescriptor() throws {
+        let dir = Darwin.open(sshDir.path, O_RDONLY | O_DIRECTORY)
+        XCTAssertGreaterThanOrEqual(dir, 0)
+        defer { if dir >= 0 { Darwin.close(dir) } }
+        let file = Darwin.open(sshDir.appendingPathComponent("id_ed25519").path, O_RDONLY)
+        XCTAssertGreaterThanOrEqual(file, 0)
+        defer { if file >= 0 { Darwin.close(file) } }
+        var buffer = ProcessInspector.DescriptorBuffer()
+        let paths = ProcessInspector.openDescriptorCandidates(for: getpid(), buffer: &buffer,
+            vaultCPrefixes: ProcessInspector.buildWatchedCPrefixes(from: [sshDir.path]), transferDestCPrefixes: [])
+        let names = paths.vaultPaths.map(ProcessInspector.fastLastPathComponent)
+        XCTAssertTrue(paths.readOnlyDirectoryIndices.contains(try XCTUnwrap(names.firstIndex(of: ".ssh"))))
+        XCTAssertFalse(paths.readOnlyDirectoryIndices.contains(try XCTUnwrap(names.firstIndex(of: "id_ed25519"))))
+    }
+
     func testLiveSinglePassFWriteDescriptorScanningAndPerformanceBudget() throws {
         // Open 3 real descriptors in our own process:
         //  - fdSource (`O_RDONLY`): protected SSH file

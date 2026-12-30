@@ -94,6 +94,39 @@ final class PolicyEngineTests: XCTestCase {
         XCTAssertEqual(decision?.verdict, .held)
     }
 
+    func testXProtectExceptionRequiresReadOnlyDirectoryAndExactService() {
+        let root = "/Library/Apple/System/Library/CoreServices/XProtect.app/Contents/"
+        let parent = AncestorProcess(pid: 51, name: "XProtectPluginService",
+            executablePath: root + "XPCServices/XProtectPluginService.xpc/Contents/MacOS/XProtectPluginService")
+        var actor = ProcessInfoRecord(pid: 52, ppid: 51, executablePath: root + "MacOS/XProtectRemediatorPirrit",
+            processName: "XProtectRemediatorPirrit", ancestry: [parent],
+            codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, isApplePlatformBinary: true,
+                                               bundleID: "com.apple.XProtectFramework.plugins.Pirrit"))
+        let profile = home + "/Library/Application Support/Firefox/Profiles/test.default-release"
+        func verdict(_ suffix: String, operation: String = FileAccessMonitor.directoryOperation,
+                     rules: [TrustRule] = []) -> AccessVerdict? {
+            engine.evaluateFileAccess(actor: actor, touchedPath: profile + suffix, operation: operation,
+                                      detectionLayer: "VNode/libproc", vaults: vaults, rules: rules, homeDirectory: home)?.verdict
+        }
+        XCTAssertEqual(verdict(""), .allowed)
+        XCTAssertEqual(verdict("/weave/logs"), .allowed)
+        XCTAssertEqual(verdict("", operation: "open file observed"), .held)
+        for file in ["/logins.json", "/cookies.sqlite", "/key4.db", "/weave/logs/foo"] {
+            XCTAssertEqual(verdict(file), .held)
+            XCTAssertEqual(verdict(file, operation: "open file observed"), .held)
+        }
+        let deny = TrustRule(executablePath: actor.executablePath, processName: actor.processName, vaultID: "browser.firefox", action: .deny)
+        XCTAssertEqual(verdict("", rules: [deny]), .stopped)
+        actor.suspiciousFlags = ["DYLD_INSERT_LIBRARIES"]
+        XCTAssertEqual(verdict(""), .held)
+        actor.suspiciousFlags = []
+        actor.ppid = 123
+        XCTAssertEqual(verdict(""), .held)
+        actor.ppid = 51
+        actor.codeSignature.isApplePlatformBinary = false
+        XCTAssertEqual(verdict(""), .held)
+    }
+
     func testDockerBuildOwnsOnlyVerifiedDirectConfigOpens() {
         let actor = ProcessInfoRecord(pid: 451, executablePath: "/Applications/Docker.app/Contents/MacOS/com.docker.build",
             processName: "com.docker.build", codeSignature: CodeSignatureSummary(

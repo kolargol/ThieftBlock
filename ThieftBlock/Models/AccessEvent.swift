@@ -439,6 +439,8 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
         switch detectionLayer {
         case "APFS Atime Sentinel": return L10n.tr("Access time changed; reader unknown", "Zmiana czasu dostępu; czytelnik nieznany", lang: lang)
         case "CLI Guard", "EVFILT_PROC/Exec": return L10n.tr("Command intent", "Zamiar polecenia", lang: lang)
+        case "VNode/libproc" where operation == FileAccessMonitor.directoryOperation:
+            return L10n.tr("Read-only directory observed", "Katalog otwarty tylko do odczytu", lang: lang)
         case "VNode/libproc": return L10n.tr("Open file observed", "Otwarty plik", lang: lang)
         case FileAccessMonitor.transferOnlyLayer:
             return L10n.tr("Destination open for writing", "Cel otwarty do zapisu", lang: lang)

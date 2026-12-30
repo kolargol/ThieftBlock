@@ -746,6 +746,8 @@ public final class ProcessInspector: @unchecked Sendable {
 
     struct OpenDescriptorCandidates {
         var vaultPaths: [String] = []
+        // Bind type and flags to the same descriptor observation, never to a later path lookup.
+        var readOnlyDirectoryIndices: Set<Int> = []
         var readableVaultPaths: [String] = []
         var writableTransferPaths: [String] = []
     }
@@ -861,6 +863,10 @@ public final class ProcessInspector: @unchecked Sendable {
                             String(cString: cStr)
                         }
                         if matchedVault {
+                            if vnodeInfo.pvip.vip_vi.vi_stat.vst_mode & S_IFMT == S_IFDIR,
+                               vnodeInfo.pfi.fi_openflags & UInt32(FREAD | FWRITE) == UInt32(FREAD) {
+                                result.readOnlyDirectoryIndices.insert(result.vaultPaths.count)
+                            }
                             result.vaultPaths.append(str)
                             if checkTransfers && vnodeInfo.pfi.fi_openflags & UInt32(FREAD) != 0 {
                                 result.readableVaultPaths.append(str)

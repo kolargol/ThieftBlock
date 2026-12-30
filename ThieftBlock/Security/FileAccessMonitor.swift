@@ -82,9 +82,10 @@ public final class FileAccessMonitor: @unchecked Sendable {
     private var vnodeScanScheduled = false
     private var lastScanUptimeNS: UInt64 = 0
 
-    /// Tracks active `(pid|imageToken|canonicalPath)` file descriptors currently open so an unclosed FD
+    /// Tracks active `(pid|imageToken|descriptorKind|canonicalPath)` file descriptors currently open so an unclosed FD
     /// triggers on rising edge while still re-evaluating immediately if `pid` retains an open FD across `execve()` (CWE-863).
     private var activeOpenProcessFiles: Set<String> = []
+    static let directoryOperation = "read-only directory observed"
     static let transferOnlyLayer = "Destination FD/libproc"
     private var seenCLIEvents: Set<String> = []
     private var isRunning = false
@@ -626,11 +627,13 @@ public final class FileAccessMonitor: @unchecked Sendable {
                     resolveWatchedVaultPath($0)
                 })
 
-                for rawPath in candidates.vaultPaths {
+                for (index, rawPath) in candidates.vaultPaths.enumerated() {
                     let normPath = resolveWatchedVaultPath(rawPath)
                     guard matchesWatchedPrefix(normPath) else { continue }
 
-                    let openKey = "\(pid)|\(activeImageToken)|\(normPath)"
+                    // A directory and a regular file can occupy the same path across scans.
+                    let directory = candidates.readOnlyDirectoryIndices.contains(index)
+                    let openKey = "\(pid)|\(activeImageToken)|\(directory ? "d" : "f")|\(normPath)"
                     pidOpenVaultKeys.insert(openKey)
                     let isAlreadyOpenInThisScan = !currentScanOpenFiles.insert(openKey).inserted
                     if isAlreadyOpenInThisScan {
@@ -648,10 +651,14 @@ public final class FileAccessMonitor: @unchecked Sendable {
                     if let actor = inspectedActor {
                         if !wasAlreadyOpenBefore { self.lifecycleMonitor.recordHandledPathAccess(normPath) }
                         let isAgentSock = ProcessInspector.isSSHAgentSocketPath(normPath, homeDirectory: self.activeHomeDirectory)
+                        let verifiedDirectory = directory && rawPath == normPath && stamp.startSec > 0
+                            && actor.startTimeMicroseconds == stamp.startSec * 1_000_000 + stamp.startUsec
+                            && effectiveWritableDests.isEmpty
+                        let operation = verifiedDirectory ? Self.directoryOperation : "open file observed"
                         _ = onDetection(
                             actor,
                             normPath,
-                            isAgentSock ? "connects" : "open file observed",
+                            isAgentSock ? "connects" : operation,
                             wasAlreadyOpenBefore ? Self.transferOnlyLayer : (isAgentSock ? "UNIX Socket/libproc" : "VNode/libproc"),
                             false,
                             nil,

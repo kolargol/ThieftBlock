@@ -163,7 +163,8 @@ public final class PolicyEngine: @unchecked Sendable {
             homeDirectory: homeDirectory,
             now: now,
             fromPayloadMatch: false,
-            directVNodeOpen: detectionLayer == "VNode/libproc" && operation == "open file observed"
+            directVNodeOpen: detectionLayer == "VNode/libproc" && operation == "open file observed",
+            readOnlyDirectory: detectionLayer == "VNode/libproc" && operation == FileAccessMonitor.directoryOperation
         )
     }
 
@@ -177,7 +178,8 @@ public final class PolicyEngine: @unchecked Sendable {
         homeDirectory: String,
         now: Date,
         fromPayloadMatch: Bool,
-        directVNodeOpen: Bool = false
+        directVNodeOpen: Bool = false,
+        readOnlyDirectory: Bool = false
     ) -> PolicyDecision? {
         guard globalMode != .disabled else { return nil }
         guard let initialVault = matchingVault(forPath: touchedPath, in: vaults, homeDirectory: homeDirectory) else {
@@ -291,6 +293,13 @@ public final class PolicyEngine: @unchecked Sendable {
                 threatKind: .codeInjectionOrFlagAbuse,
                 reason: "\(actor.processName) carries dangerous runtime injection/debug flags (\(flags))."
             )
+        }
+
+        if readOnlyDirectory, vault.id == "browser.firefox",
+           Self.isXProtectDirectoryInspection(actor, path: touchedPath, home: homeDirectory) {
+            return PolicyDecision(vault: vault, touchedPath: touchedPath, operation: operation,
+                                  verdict: .allowed, threatKind: .ownerAccess,
+                                  reason: "Verified XProtect opened a Firefox directory read-only.")
         }
 
         // 4. Verify Genuine Vault Owner Identity
@@ -2694,6 +2703,23 @@ public final class PolicyEngine: @unchecked Sendable {
               suffix.dropFirst(8).first == "-",
               suffix.suffix(6).allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) else { return nil }
         return "temporary_candidate"
+    }
+
+    private static func isXProtectDirectoryInspection(_ actor: ProcessInfoRecord, path: String, home: String) -> Bool {
+        let root = "/Library/Apple/System/Library/CoreServices/XProtect.app/Contents/"
+        let sig = actor.codeSignature
+        guard actor.executablePath == root + "MacOS/XProtectRemediatorPirrit",
+              sig.isSigned, sig.isValid, sig.isApplePlatformBinary, !sig.isAdHoc,
+              sig.bundleID == "com.apple.XProtectFramework.plugins.Pirrit",
+              actor.uid == getuid(), actor.supplyChainManager == nil,
+              actor.ppid > 1, let parent = actor.ancestry.last, parent.pid == actor.ppid,
+              parent.executablePath == root + "XPCServices/XProtectPluginService.xpc/Contents/MacOS/XProtectPluginService",
+              home.hasPrefix("/") else { return false }
+        let profiles = home + "/Library/Application Support/Firefox/Profiles/"
+        guard path.hasPrefix(profiles) else { return false }
+        let parts = path.dropFirst(profiles.count).split(separator: "/", omittingEmptySubsequences: false)
+        guard let profile = parts.first, !profile.isEmpty, profile != ".", profile != ".." else { return false }
+        return parts.count == 1 || (parts.count == 3 && parts[1] == "weave" && parts[2] == "logs")
     }
 
     static func keychainServiceIdentifier(_ actor: ProcessInfoRecord) -> String? {
