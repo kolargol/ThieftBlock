@@ -146,6 +146,7 @@ public final class PolicyEngine: @unchecked Sendable {
         actor: ProcessInfoRecord,
         touchedPath: String,
         operation: String = "reads",
+        detectionLayer: String? = nil,
         vaults: [ProtectedVault],
         rules: [TrustRule],
         globalMode: VaultProtectionMode = .armedHold,
@@ -161,7 +162,9 @@ public final class PolicyEngine: @unchecked Sendable {
             globalMode: globalMode,
             homeDirectory: homeDirectory,
             now: now,
-            fromPayloadMatch: false
+            fromPayloadMatch: false,
+            directVNodeOpen: detectionLayer == "VNode/libproc" && operation == "open file observed",
+            readOnlyDirectory: detectionLayer == "VNode/libproc" && operation == FileAccessMonitor.directoryOperation
         )
     }
 
@@ -174,7 +177,9 @@ public final class PolicyEngine: @unchecked Sendable {
         globalMode: VaultProtectionMode,
         homeDirectory: String,
         now: Date,
-        fromPayloadMatch: Bool
+        fromPayloadMatch: Bool,
+        directVNodeOpen: Bool = false,
+        readOnlyDirectory: Bool = false
     ) -> PolicyDecision? {
         guard globalMode != .disabled else { return nil }
         guard let initialVault = matchingVault(forPath: touchedPath, in: vaults, homeDirectory: homeDirectory) else {
@@ -209,8 +214,7 @@ public final class PolicyEngine: @unchecked Sendable {
 
         // 0. Verified ThieftBlock self-handoff during in-place update restart (strictly pinned to Apple Developer ID Team 74K56878JF, zero injection flags)
         if !vault.isOwnerlessCustomVault, actor.suspiciousFlags.isEmpty,
-           actor.codeSignature.isValid,
-           !actor.codeSignature.isAdHoc,
+           actor.codeSignature.hasVerifiedDeveloperTeam,
            actor.codeSignature.teamID == AutoUpdateSecurityPolicy.expectedTeamID,
            actor.codeSignature.bundleID == AutoUpdateSecurityPolicy.expectedBundleID {
             return nil
@@ -290,8 +294,16 @@ public final class PolicyEngine: @unchecked Sendable {
             )
         }
 
+        if readOnlyDirectory, vault.id == "browser.firefox",
+           Self.isXProtectDirectoryInspection(actor, path: touchedPath, home: homeDirectory) {
+            return PolicyDecision(vault: vault, touchedPath: touchedPath, operation: operation,
+                                  verdict: .allowed, threatKind: .ownerAccess,
+                                  reason: "Verified XProtect opened a Firefox directory read-only.")
+        }
+
         // 4. Verify Genuine Vault Owner Identity
-        switch verifyOwner(actor: actor, vault: vault, touchedPath: touchedPath, homeDirectory: homeDirectory) {
+        switch verifyOwner(actor: actor, vault: vault, touchedPath: touchedPath,
+                           homeDirectory: homeDirectory, directVNodeOpen: directVNodeOpen) {
         case .authorizedOwner(let note):
             if !fromPayloadMatch,
                let transferReason = Self.ownerToolTransferReason(
@@ -712,13 +724,16 @@ public final class PolicyEngine: @unchecked Sendable {
             return nil
 
         case "aws":
+            if Self.requestsAWSCredentials(arguments) {
+                return "requested AWS credentials in plaintext"
+            }
             let lowerTokens = tokens.map { $0.lowercased() }
             if lowerTokens.contains("s3"),
                lowerTokens.contains(where: { ["cp", "mv", "sync"].contains($0) }),
                hasExplicitVaultOperand() {
                 return "was invoked to copy \(displayPath) via 'aws s3'"
             }
-            if !lowerTokens.contains("configure"), hasExplicitVaultOperand() {
+            if hasExplicitVaultOperand() {
                 return "was invoked with \(displayPath) as an explicit file/payload operand"
             }
             return nil
@@ -780,6 +795,33 @@ public final class PolicyEngine: @unchecked Sendable {
         }
     }
 
+    // Parse the command independently of profile/format options. No argument values
+    // are copied into the alert because they may themselves contain credentials.
+    static func requestsAWSCredentials(_ arguments: [String]) -> Bool {
+        let optionsWithValues: Set<String> = [
+            "--profile", "--region", "--output", "--query", "--color", "--endpoint-url", "--ca-bundle",
+            "--cli-read-timeout", "--cli-connect-timeout", "--cli-binary-format", "--format"
+        ]
+        var operands: [String] = []
+        var skipValue = false
+        for token in arguments.dropFirst() {
+            if skipValue { skipValue = false; continue }
+            if optionsWithValues.contains(token) { skipValue = true; continue }
+            if token.hasPrefix("-") { continue }
+            operands.append(token)
+            if operands.count == 3 { break }
+        }
+        guard operands.first == "configure", operands.count >= 2 else { return false }
+        if operands[1] == "export-credentials" { return true }
+        guard operands[1] == "get", operands.count == 3 else { return false }
+        let key = operands[2].lowercased()
+        let sensitive: Set<String> = [
+            "aws_access_key_id", "aws_secret_access_key", "aws_session_token", "aws_security_token",
+            "aws_account_id_token", "aws_bearer_token", "sso_access_token", "credential_process"
+        ]
+        return key.split(separator: ".").contains { sensitive.contains(String($0)) }
+    }
+
     /// Detects command-line credential harvesting techniques common to macOS infostealers
     /// (e.g., `security find-generic-password -w -s "Chrome Safe Storage"`, `security dump-keychain`,
     /// `osascript` fake hidden-answer prompts, supply-chain `ssh-add` agent queries, and `pbpaste` clipboard scraping).
@@ -798,6 +840,19 @@ public final class PolicyEngine: @unchecked Sendable {
         let lowerArgs = fullArgs.lowercased()
         let isInlineShell = ["sh", "bash", "zsh", "dash", "ksh", "fish"].contains(name)
             && Self.hasInlineShellCommandFlag(actor.arguments)
+
+        if name == "aws", Self.requestsAWSCredentials(actor.arguments),
+           let vault = vaults.first(where: { $0.id == "shell.aws" && $0.mode != .disabled }) {
+            let mode = Self.resolveEffectiveMode(globalMode: globalMode, vaultMode: vault.mode)
+            let target = "AWS credentials"
+            if let rule = Self.evaluateCLITrustRules(actor: actor, vault: vault, effectiveMode: mode,
+                                                   touchedPath: target, operation: "exports", rules: rules, now: now) {
+                return rule
+            }
+            return PolicyDecision(vault: vault, touchedPath: target, operation: "exports",
+                                  verdict: Self.unauthorizedVerdict(for: mode), threatKind: .heuristicDataLeak,
+                                  reason: "AWS CLI requested plaintext credential output.")
+        }
 
         // A. `/usr/bin/security` Keychain password & private-key extraction (direct, `-i`/`-p` stdin batch mode, or wrapped in `sh -c`)
         if let sub = Self.detectSecurityCLIExtractionMode(processName: name, arguments: actor.arguments, isInlineShell: isInlineShell) {
@@ -1427,7 +1482,8 @@ public final class PolicyEngine: @unchecked Sendable {
         actor: ProcessInfoRecord,
         vault: ProtectedVault,
         touchedPath: String,
-        homeDirectory: String
+        homeDirectory: String,
+        directVNodeOpen: Bool = false
     ) -> OwnerCheckResult {
         let matcher = vault.ownerMatcher
 
@@ -1538,11 +1594,25 @@ public final class PolicyEngine: @unchecked Sendable {
             return .authorizedOwner("Verified Apple Safari Cryptex service (\(actor.processName)) for Safari.")
         }
 
+        // Keep this helper out of the broader installed-app rule, even if copied into an app.
+        if vault.id == "pm.keychain", actor.codeSignature.bundleID == Self.safariHelperID {
+            guard directVNodeOpen, actor.uid == getuid(), actor.suspiciousFlags.isEmpty,
+                  homeDirectory.hasPrefix("/"),
+                  touchedPath == homeDirectory + "/Library/Keychains/login.keychain-db",
+                  Self.isSafariPlatformHelper(actor) else { return .notOwner }
+            return .authorizedOwner("Verified Safari Platform Support helper opened the user's login keychain.")
+        }
+
         // 3c. Verified vendor-signed browsers, password managers & installed /Applications/*.app clients reading macOS Keychain via Security.framework
         if vault.id == "pm.keychain",
            Self.isVerifiedInstalledMacAppKeychainClient(actor) {
             let bundleLabel = actor.codeSignature.bundleID ?? actor.processName
             return .authorizedOwner("Verified signed macOS app (\(bundleLabel)) accessing macOS Keychain via Security.framework.")
+        }
+
+        if directVNodeOpen, vault.id == "pm.keychain",
+           Self.isKeychainMaintenanceOpen(actor, path: touchedPath, home: homeDirectory) {
+            return .authorizedOwner("Verified \(ProcessInspector.fastLastPathComponent(actor.executablePath)) opened a Keychain maintenance file.")
         }
 
         // 3d. Match the service's exact path, signing identity and vault together.
@@ -1599,14 +1669,19 @@ public final class PolicyEngine: @unchecked Sendable {
         }
 
         if vault.id == "shell.tokens",
-           actor.processName == "com.docker.backend",
-           actor.executablePath == "/Applications/Docker.app/Contents/MacOS/com.docker.backend",
            actor.codeSignature.hasVerifiedDeveloperTeam,
            actor.codeSignature.teamID == "9BNSXJN65R",
-           actor.codeSignature.bundleID == "com.docker.docker",
            actor.supplyChainManager == nil,
            touchedPath == "\(homeDirectory)/.docker/config.json" {
-            return .authorizedOwner("Verified Docker Desktop backend accessing its own configuration.")
+            switch (actor.processName, actor.executablePath, actor.codeSignature.bundleID) {
+            case ("com.docker.backend", "/Applications/Docker.app/Contents/MacOS/com.docker.backend", "com.docker.docker"):
+                return .authorizedOwner("Verified Docker Desktop backend accessing its own configuration.")
+            case ("com.docker.build", "/Applications/Docker.app/Contents/MacOS/com.docker.build", "com.docker")
+                where directVNodeOpen && actor.uid == getuid() && homeDirectory.hasPrefix("/"):
+                return .authorizedOwner("Verified Docker Desktop build service accessing its own configuration.")
+            default:
+                break
+            }
         }
 
         // 4. Check CLI tool executable names (e.g. `ssh`, `aws`, `az`, `git`, `kubectl`, `docker`, `gpg`)
@@ -2530,19 +2605,23 @@ public final class PolicyEngine: @unchecked Sendable {
         return true
     }
 
-    private static let genericRuntimeCacheSegments: [String] = [
-        "/GPUCache/",
-        "/GraphiteDawnCache/",
-        "/DawnGraphiteCache/",
-        "/DawnWebGPUCache/",
-        "/DawnCache/",
-        "/ShaderCache/",
-        "/GrShaderCache/",
-        "/Code Cache/",
-        "/Service Worker/CacheStorage/",
-        "/Cache/Cache_Data/",
-        "/Crashpad/"
-    ]
+    // Only recognized Chromium rendering cache entries at a profile root are
+    // low-risk. A directory name elsewhere in the vault is not sufficient.
+    private static func isRenderingCacheEntry(_ relative: String) -> Bool {
+        guard relative.contains("Cache/") else { return false }
+        let parts = relative.dropFirst().split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count >= 2 else { return false }
+        switch parts[parts.count - 2] {
+        case "GPUCache", "GraphiteDawnCache", "DawnGraphiteCache", "DawnWebGPUCache",
+             "DawnCache", "ShaderCache", "GrShaderCache": break
+        default: return false
+        }
+        let root = parts.dropLast(2)
+        guard root.isEmpty || root.elementsEqual(["Partitions", "app"]) ||
+              (root.count == 1 && (parts[0] == "Default" || parts[0] == "Guest Profile" ||
+                parts[0].wholeMatch(of: #/Profile [0-9]+/#) != nil)) else { return false }
+        return parts.last?.wholeMatch(of: #/index|data_[0-3]|f_[a-fA-F0-9]{6}/#) != nil
+    }
 
     private static let messagesCacheSegments: [String] = [
         "/NickNameCache/",
@@ -2552,18 +2631,16 @@ public final class PolicyEngine: @unchecked Sendable {
     private static let safariCacheSegments: [String] = [
         "/Favicon Cache/",
         "/Touch Icons Cache/",
-        "/Metadata Cache/",
-        "/ReadingListArchives/"
+        "/Metadata Cache/"
     ]
 
-    /// Evaluates whether a vault-relative subpath (beginning with `"/"`, e.g. `"/Default/GPUCache/data_0"` or `"/Crashpad"`)
-    /// resides inside a non-secret WebGL/Metal shader, bytecode, web-worker asset cache, crashpad, iMessage avatar cache,
-    /// or Safari icon/link-preview cache directory.
+    /// Only match vault-relative cache entries. Offline pages, HTTP responses,
+    /// crash reports and code caches always pass through the normal owner policy.
     static func isNonSecretRuntimeCacheSubpath(_ relativeSubpath: String, vaultID: String?) -> Bool {
         guard relativeSubpath.hasPrefix("/"), relativeSubpath.count > 1 else {
             return false
         }
-        if matchesCacheSegments(relativeSubpath, segments: genericRuntimeCacheSegments) {
+        if isRenderingCacheEntry(relativeSubpath) {
             return true
         }
         if (vaultID == nil || vaultID == "system.messages"),
@@ -2665,11 +2742,81 @@ public final class PolicyEngine: @unchecked Sendable {
         return allowedPrefixes.contains { actor.executablePath.hasPrefix($0) }
     }
 
-    private static func isVerifiedAppleLaunchdSystemDaemon(_ actor: ProcessInfoRecord, vaultID: String) -> Bool {
+    // A filename alone never establishes ownership. Limit this exception to the
+    // observed names in the current user's Keychains directory, excluding subfolders.
+    static func keychainMaintenanceKind(_ name: String) -> String? {
+        if name.utf8.count == 11, name.hasPrefix(".fl"),
+           name.dropFirst(3).allSatisfy({ $0.isASCII && $0.isHexDigit }) {
+            return "lock_candidate"
+        }
+        let prefix = "login.keychain-db.sb-"
+        guard name.utf8.count == prefix.utf8.count + 15, name.hasPrefix(prefix) else { return nil }
+        let suffix = name.dropFirst(prefix.count)
+        guard suffix.prefix(8).allSatisfy({ $0.isASCII && $0.isHexDigit }),
+              suffix.dropFirst(8).first == "-",
+              suffix.suffix(6).allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) else { return nil }
+        return "temporary_candidate"
+    }
+
+    private static func isXProtectDirectoryInspection(_ actor: ProcessInfoRecord, path: String, home: String) -> Bool {
+        let root = "/Library/Apple/System/Library/CoreServices/XProtect.app/Contents/"
+        let sig = actor.codeSignature
+        guard actor.executablePath == root + "MacOS/XProtectRemediatorPirrit",
+              sig.isSigned, sig.isValid, sig.isApplePlatformBinary, !sig.isAdHoc,
+              sig.bundleID == "com.apple.XProtectFramework.plugins.Pirrit",
+              actor.uid == getuid(), actor.supplyChainManager == nil,
+              actor.ppid > 1, let parent = actor.ancestry.last, parent.pid == actor.ppid,
+              parent.executablePath == root + "XPCServices/XProtectPluginService.xpc/Contents/MacOS/XProtectPluginService",
+              home.hasPrefix("/") else { return false }
+        let profiles = home + "/Library/Application Support/Firefox/Profiles/"
+        guard path.hasPrefix(profiles) else { return false }
+        let parts = path.dropFirst(profiles.count).split(separator: "/", omittingEmptySubsequences: false)
+        guard let profile = parts.first, !profile.isEmpty, profile != ".", profile != ".." else { return false }
+        return parts.count == 1 || (parts.count == 3 && parts[1] == "weave" && parts[2] == "logs")
+    }
+
+    private static let safariHelperID = "com.apple.SafariPlatformSupport.Helper"
+
+    private static func isSafariPlatformHelper(_ actor: ProcessInfoRecord) -> Bool {
+        let id = safariHelperID
+        guard verifiedLaunchdIdentifier(actor) == id, actor.arguments.count == 1 else { return false }
+        let path = "/System/Library/PrivateFrameworks/SafariPlatformSupport.framework/Versions/A/"
+            + "XPCServices/\(id).xpc/Contents/MacOS/\(id)"
+        let cryptexPath = "/System/Volumes/Preboot/Cryptexes/OS" + path
+        return (actor.executablePath == path || actor.executablePath == cryptexPath)
+            && (actor.arguments[0] == path || actor.arguments[0] == cryptexPath)
+    }
+
+    static func keychainServiceIdentifier(_ actor: ProcessInfoRecord) -> String? {
+        guard let id = verifiedLaunchdIdentifier(actor) else { return nil }
+        switch (actor.executablePath, id) {
+        case ("/usr/libexec/sharingd", "com.apple.sharingd"),
+             ("/System/Library/PrivateFrameworks/TelephonyUtilities.framework/callservicesd", "com.apple.TelephonyUtilities"),
+             ("/System/Library/PrivateFrameworks/AssistantServices.framework/Versions/A/Support/assistantd", "com.apple.assistantd"):
+            return id
+        default:
+            return nil
+        }
+    }
+
+    private static func isKeychainMaintenanceOpen(_ actor: ProcessInfoRecord, path: String, home: String) -> Bool {
+        guard actor.uid == getuid(), keychainServiceIdentifier(actor) != nil,
+              home.hasPrefix("/") else { return false }
+        let directory = home + "/Library/Keychains/"
+        guard path.hasPrefix(directory) else { return false }
+        return keychainMaintenanceKind(String(path.dropFirst(directory.count))) != nil
+    }
+
+    private static func verifiedLaunchdIdentifier(_ actor: ProcessInfoRecord) -> String? {
         let sig = actor.codeSignature
         guard actor.ppid == 1, sig.isSigned, sig.isValid, sig.isApplePlatformBinary, !sig.isAdHoc,
               !actor.hasInjectionOrDebugAbuse, actor.supplyChainManager == nil,
-              let id = sig.bundleID else { return false }
+              let id = sig.bundleID else { return nil }
+        return id
+    }
+
+    private static func isVerifiedAppleLaunchdSystemDaemon(_ actor: ProcessInfoRecord, vaultID: String) -> Bool {
+        guard let id = verifiedLaunchdIdentifier(actor) else { return false }
         switch (vaultID, actor.executablePath, id) {
         case ("pm.keychain", "/usr/libexec/secd", "com.apple.secd"),
              ("pm.keychain", "/usr/sbin/securityd", "com.apple.securityd"),

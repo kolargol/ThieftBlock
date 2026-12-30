@@ -709,6 +709,11 @@ public final class ProtectionCoordinator: ObservableObject {
 
             // B. CLI credential-harvester & heuristic check (`security`, `osascript`, `gpg --export-secret*`, `op`, `git credential fill`, heuristics)
             let lowerName = processName.lowercased()
+            if lowerName == "aws", PolicyEngine.requestsAWSCredentials(arguments),
+               let aws = snap.vaults.first(where: { $0.id == "shell.aws" }) {
+                let mode = PolicyEngine.resolveEffectiveMode(globalMode: snap.globalMode, vaultMode: aws.mode)
+                return mode == .armedHold || mode == .strictStop
+            }
             let joinedLower = arguments.joined(separator: " ").lowercased()
             let isInlineShell = ["sh", "bash", "zsh", "dash", "ksh", "fish"].contains(lowerName)
                 && PolicyEngine.hasInlineShellCommandFlag(arguments)
@@ -831,6 +836,7 @@ public final class ProtectionCoordinator: ObservableObject {
                         actor: actor,
                         touchedPath: touchedPath,
                         operation: operation,
+                        detectionLayer: layer,
                         vaults: snap.vaults,
                         rules: effectiveRules,
                         globalMode: snap.globalMode,
@@ -1001,6 +1007,18 @@ public final class ProtectionCoordinator: ObservableObject {
                     finalThreatKind = .removableOrCloudTransfer
                     finalOperation = transferOp
                     finalReason = "\(resolvedDecision.reason) Destination: \(transfer.destinationLabel) (\(transfer.confidence.localizedBadge(lang: .english).lowercased())). \(deliveryNote)."
+                }
+            }
+
+            // Keep the observation in Activity. An atime change alone cannot identify a reader.
+            if isHeuristicAtimeOnly, !isKernelPreOpen, payloadMatch == nil, writableTransferPaths.isEmpty,
+               resolvedDecision.vault.id == "shell.gnupg", resolvedDecision.matchedRuleID == nil,
+               finalThreatKind == .unauthorizedVaultAccess, finalVerdict.isThreat,
+               !actor.hasInjectionOrDebugAbuse, actor.supplyChainManager == nil {
+                let root = snap.homeDirectory + "/.gnupg/"
+                if touchedPath.hasPrefix(root),
+                   touchedPath.dropFirst(root.count).wholeMatch(of: #/reader_[0-9]+\.status/#) != nil {
+                    finalVerdict = .watched
                 }
             }
 
@@ -1184,13 +1202,17 @@ public final class ProtectionCoordinator: ObservableObject {
                 continue
             case .stopped:
                 note = evidence?.watchdogKillNote ?? L10n.tr("Watchdog sent SIGKILL.", "Strażnik wysłał SIGKILL.")
-            case .permissionDenied(let code):
-                note = L10n.tr("Watchdog could not verify or enforce hold (\(code)).",
-                               "Strażnik nie mógł sprawdzić lub wymusić wstrzymania (\(code)).")
+            case .protectedSystemProcess, .permissionDenied:
+                if case .permissionDenied(let code) = outcome {
+                    note = L10n.tr("Watchdog could not verify or enforce hold (\(code)).",
+                                   "Strażnik nie mógł sprawdzić lub wymusić wstrzymania (\(code)).")
+                } else {
+                    note = InterventionOutcome.protectedSystemProcess.label(L10n.current)
+                }
                 guard event.resolutionNote != note,
                       let index = accessLog.firstIndex(where: { $0.id == event.id }) else { continue }
                 accessLog[index].resolutionNote = note
-                accessLog[index].intervention = .failed
+                accessLog[index].intervention = InterventionOutcome(outcome)
                 onCriticalAlert?(accessLog[index])
                 continue
             case .processAlreadyExited, .targetProcessRecycled, .resumed:
@@ -1299,8 +1321,37 @@ public final class ProtectionCoordinator: ObservableObject {
     public func allowEvent(
         _ event: AccessEvent,
         duration: RuleDuration,
-        applyToAllVaults: Bool = false
+        applyToAllVaults: Bool = false,
+        triggerEvent: NSEvent? = nil
     ) {
+        guard !event.isSelfGuardNotice, !event.readerUnconfirmed else { return }
+        guard selfGuardEnabled else {
+            applyApproval(event, duration: duration, applyToAllVaults: applyToAllVaults)
+            return
+        }
+        let scope = applyToAllVaults ? L10n.tr("all vaults", "wszystkich sejfów") : event.vaultName
+        let period = duration.localizedTitle(lang: L10n.current)
+        performGuardedAction("Approve access", triggerEvent: triggerEvent, reason: L10n.tr(
+            "Allow \(event.actor.processName) to access \(scope) (\(period)).",
+            "Zezwól aplikacji \(event.actor.processName) na dostęp do \(scope) (\(period))."),
+            requireOwner: duration != .once || applyToAllVaults) { coordinator in
+            // The original hold may have expired or been resolved during authentication.
+            guard let current = coordinator.accessLog.first(where: { $0.id == event.id }),
+                  current.actor == event.actor, current.vaultID == event.vaultID,
+                  current.verdict == event.verdict, current.requiresLiveDecision == event.requiresLiveDecision,
+                  current.resolutionNote == event.resolutionNote else { return }
+            if current.requiresLiveDecision {
+                guard coordinator.pendingHeldEvents.contains(where: { $0.id == current.id }),
+                      coordinator.interceptor.canApproveHold(pid: current.actor.pid,
+                          expectedStartTimeMicroseconds: current.actor.startTimeMicroseconds) else { return }
+            } else {
+                guard current.canManageFutureAccess else { return }
+            }
+            coordinator.applyApproval(current, duration: duration, applyToAllVaults: applyToAllVaults)
+        }
+    }
+
+    private func applyApproval(_ event: AccessEvent, duration: RuleDuration, applyToAllVaults: Bool) {
         guard !event.isSelfGuardNotice else { return }
         guard !event.readerUnconfirmed else {
             NSLog("Cannot grant trust based on an access timestamp")
@@ -1320,7 +1371,8 @@ public final class ProtectionCoordinator: ObservableObject {
             }
         }
         let now = Date()
-        let isResumingFrozenPID = event.isProcessCurrentlyHeld || interceptor.currentlyHeldPIDs().contains(event.actor.pid)
+        // A historical PID can already belong to a different pending decision.
+        let isResumingFrozenPID = event.requiresLiveDecision
         let lookup = KeychainLookupScope(event.actor, isSessionBound: duration == .session)
 
         var resolvedWorkspaceScope: AgentWorkspaceScope? = nil
@@ -1427,8 +1479,8 @@ public final class ProtectionCoordinator: ObservableObject {
             return
         }
 
-        // Suppress duplicate APFS atime notification when the resumed process finishes reading the file
-        monitor.recordAllowedPathAccess(event.touchedPath)
+        // Future approvals must not suppress observations of the historical path.
+        if isResumingFrozenPID { monitor.recordAllowedPathAccess(event.touchedPath) }
 
         let pinnedPID: Int32? = (duration == .once && isResumingFrozenPID) ? event.actor.pid : nil
         let remainingUses: Int? = (duration == .once && !isResumingFrozenPID) ? 1 : nil
@@ -1492,6 +1544,13 @@ public final class ProtectionCoordinator: ObservableObject {
             }
         }
 
+        guard isResumingFrozenPID else {
+            if let index = accessLog.firstIndex(where: { $0.id == event.id }) {
+                accessLog[index].resolutionNote = "Allow rule added for future access"
+            }
+            return
+        }
+
         let coveredSamePIDEvents = pendingHeldEvents.filter { pending in
             guard pending.actor.pid == event.actor.pid else { return false }
             if pending.id == event.id || pending.vaultID == event.vaultID {
@@ -1504,7 +1563,7 @@ public final class ProtectionCoordinator: ObservableObject {
             $0.actor.pid == event.actor.pid && !coveredSamePIDVaultIDs.contains($0.vaultID)
         }
 
-        let shouldResumeFrozenPIDNow = isResumingFrozenPID && !hasRemainingHoldsOnSamePID
+        let shouldResumeFrozenPIDNow = !hasRemainingHoldsOnSamePID
         let resumeOutcome = shouldResumeFrozenPIDNow ? resumeApprovedProcess(pid: event.actor.pid) : nil
 
         // If this PID was our benign self-test probe and has no other pending holds, terminate it cleanly after resuming
@@ -1655,6 +1714,7 @@ public final class ProtectionCoordinator: ObservableObject {
         }
         var createdDenyRule: TrustRule?
         if createPermanentBlockRule {
+            guard event.canManageFutureAccess else { return }
             trustRules.removeAll { existing in
                 existing.action == .deny
                     && existing.executablePath == event.actor.executablePath
@@ -1673,12 +1733,14 @@ public final class ProtectionCoordinator: ObservableObject {
             createdDenyRule = rule
         }
 
-        denyHeldProcess(event)
-        if !event.isProcessCurrentlyHeld, createdDenyRule != nil,
-           let index = accessLog.firstIndex(where: { $0.id == event.id }) {
-            // The new rule applies to future attempts. No intervention occurred on this event.
-            accessLog[index].resolutionNote = "Block rule added for future access"
+        // Reviewing a past event must never signal a current process, including a reused PID.
+        guard event.requiresLiveDecision else {
+            if createdDenyRule != nil, let index = accessLog.firstIndex(where: { $0.id == event.id }) {
+                accessLog[index].resolutionNote = "Block rule added for future access"
+            }
+            return
         }
+        denyHeldProcess(event)
         if let denyRule = createdDenyRule {
             let now = Date()
             let matchingQueued = pendingHeldEvents.filter { pending in
@@ -1732,14 +1794,22 @@ public final class ProtectionCoordinator: ObservableObject {
             return false
         }
 
-        if case .permissionDenied(let code) = outcome, interceptor.currentlyHeldPIDs().contains(pid) {
+        if let outcome, outcome == .protectedSystemProcess || InterventionOutcome(outcome) == .failed,
+           interceptor.currentlyHeldPIDs().contains(pid) {
+            let intervention = InterventionOutcome(outcome)
+            let pendingNote: String
+            if case .permissionDenied(let code) = outcome {
+                pendingNote = L10n.tr("Signal failed (\(code)). Decision still pending.",
+                                      "Błąd sygnału (\(code)). Sprawa nadal oczekuje na decyzję.")
+            } else {
+                pendingNote = intervention.label(L10n.current)
+            }
             for idx in accessLog.indices where matchesTarget(accessLog[idx]) && accessLog[idx].isProcessCurrentlyHeld {
-                accessLog[idx].intervention = .failed
-                accessLog[idx].resolutionNote = L10n.tr("Signal failed (\(code)); hold still pending.",
-                                                       "Błąd sygnału (\(code)); sprawa nadal oczekuje na decyzję.")
+                accessLog[idx].intervention = intervention
+                accessLog[idx].resolutionNote = pendingNote
             }
             for idx in pendingHeldEvents.indices where matchesTarget(pendingHeldEvents[idx]) {
-                pendingHeldEvents[idx].intervention = .failed
+                pendingHeldEvents[idx].intervention = intervention
             }
             return
         }
@@ -1760,10 +1830,69 @@ public final class ProtectionCoordinator: ObservableObject {
 
     // MARK: - Vault & Rule Management
 
-    public func setVaultMode(vaultID: String, mode: VaultProtectionMode) {
-        guard let idx = vaults.firstIndex(where: { $0.id == vaultID }) else { return }
-        vaults[idx].mode = mode
-        monitor.updateVaults(vaults, homeDirectory: homeDirectory, onDetection: makeTransferAwareDetectionCallback())
+    static func reducesProtection(from old: VaultProtectionMode, to new: VaultProtectionMode) -> Bool {
+        func rank(_ mode: VaultProtectionMode) -> Int {
+            switch mode {
+            case .disabled: return 0
+            case .watchOnly: return 1
+            case .armedHold: return 2
+            case .strictStop: return 3
+            }
+        }
+        return rank(new) < rank(old)
+    }
+
+    #if DEBUG
+    var testPhysicalInputVerified = false
+    #endif
+
+    private var authorizingGuardedAction = false
+
+    private func performGuardedAction(
+        _ action: String, triggerEvent: NSEvent?, reason: String, requireOwner: Bool = true,
+        allowVerifiedMenuSession: Bool = false,
+        perform: @escaping @MainActor (ProtectionCoordinator) -> Void
+    ) {
+        guard selfGuardEnabled else { perform(self); return }
+        let input = SelfGuardManager.verifyPhysicalUserEvent(triggerEvent, allowVerifiedMenuSession: allowVerifiedMenuSession)
+        #if DEBUG
+        let verified = input.authentic || (AppRuntime.isXCTestHost && testPhysicalInputVerified)
+        #else
+        let verified = input.authentic
+        #endif
+        guard verified else {
+            recordSelfGuardTamperEvent(.syntheticUIInteraction(action: action, senderPID: input.syntheticSenderPID))
+            return
+        }
+        guard requireOwner else { perform(self); return }
+        guard !authorizingGuardedAction else { return }
+        authorizingGuardedAction = true
+        lastSelfGuardError = nil
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.authorizingGuardedAction = false }
+            switch await self.selfGuardManager.authenticateDeviceOwner(reason: reason) {
+            case .success:
+                guard self.selfGuardEnabled else { return }
+                perform(self)
+            case .failure(.userCancelled): break
+            case .failure(let err): self.lastSelfGuardError = err
+            }
+        }
+    }
+
+    public func setVaultMode(vaultID: String, mode: VaultProtectionMode, triggerEvent: NSEvent? = nil) {
+        guard let vault = vaults.first(where: { $0.id == vaultID }), vault.mode != mode else { return }
+        let apply: @MainActor (ProtectionCoordinator) -> Void = { coordinator in
+            guard let idx = coordinator.vaults.firstIndex(of: vault) else { return }
+            coordinator.vaults[idx].mode = mode
+            coordinator.monitor.updateVaults(coordinator.vaults, homeDirectory: coordinator.homeDirectory,
+                                            onDetection: coordinator.makeTransferAwareDetectionCallback())
+        }
+        guard Self.reducesProtection(from: vault.mode, to: mode) else { apply(self); return }
+        performGuardedAction("Reduce protection", triggerEvent: triggerEvent, reason: L10n.tr(
+            "Reduce protection for \(vault.name) to \(mode.localizedTitle(lang: .english)).",
+            "Ogranicz ochronę sejfu \(vault.name) do trybu \(mode.localizedTitle(lang: .polish))."), perform: apply)
     }
 
     #if DEBUG
@@ -1787,36 +1916,29 @@ public final class ProtectionCoordinator: ObservableObject {
     public func requestGlobalProtectionModeChange(
         _ mode: VaultProtectionMode,
         triggerEvent: NSEvent? = nil,
-        allowVerifiedMenuSession: Bool = false,
-        requirePhysicalHID: Bool = true
+        allowVerifiedMenuSession: Bool = false
     ) {
-        guard mode != globalMode else { return }
-        let stopsEnforcement = mode == .watchOnly && (globalMode == .armedHold || globalMode == .strictStop)
-        guard selfGuardEnabled && (mode == .disabled || stopsEnforcement) else {
+        let previous = globalMode
+        guard mode != previous else { return }
+        guard Self.reducesProtection(from: previous, to: mode) else {
             setGlobalProtectionMode(mode)
             return
         }
-        if requirePhysicalHID {
-            let hid = SelfGuardManager.verifyPhysicalUserEvent(triggerEvent, allowVerifiedMenuSession: allowVerifiedMenuSession)
-            if !hid.authentic {
-                recordSelfGuardTamperEvent(.syntheticUIInteraction(action: "Reduce protection", senderPID: hid.syntheticSenderPID))
-                return
-            }
+        performGuardedAction("Reduce protection", triggerEvent: triggerEvent, reason: L10n.tr(
+            "Reduce global protection to \(mode.localizedTitle(lang: .english)).",
+            "Ogranicz ochronę globalną do trybu \(mode.localizedTitle(lang: .polish))."),
+            allowVerifiedMenuSession: allowVerifiedMenuSession) { coordinator in
+            guard coordinator.globalMode == previous else { return }
+            coordinator.setGlobalProtectionMode(mode)
         }
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            let reason = L10n.tr(
-                "Verify your identity to reduce ThieftBlock protection while Self-Guard is active.",
-                "Potwierdź tożsamość, aby ograniczyć ochronę ThieftBlock przy aktywnym Self-Guard."
-            )
-            switch await self.selfGuardManager.authenticateDeviceOwner(reason: reason) {
-            case .success:
-                self.setGlobalProtectionMode(mode)
-            case .failure(.userCancelled):
-                break
-            case .failure(let err):
-                self.lastSelfGuardError = err
-            }
+    }
+
+    private func requestRemoval(of vault: ProtectedVault, triggerEvent: NSEvent?,
+                                perform: @escaping @MainActor (ProtectionCoordinator) -> Void) {
+        performGuardedAction("Remove vault", triggerEvent: triggerEvent, reason: L10n.tr(
+            "Remove protection for \(vault.name).", "Usuń ochronę sejfu \(vault.name).")) { coordinator in
+            guard coordinator.vaults.contains(vault) else { return }
+            perform(coordinator)
         }
     }
 
@@ -1853,7 +1975,12 @@ public final class ProtectionCoordinator: ObservableObject {
         return true
     }
 
-    public func removeCustomVault(id: String) {
+    public func removeCustomVault(id: String, triggerEvent: NSEvent? = nil) {
+        guard let vault = vaults.first(where: { $0.id == id && ($0.category == .custom || $0.category == .canaryTrap) }) else { return }
+        requestRemoval(of: vault, triggerEvent: triggerEvent) { $0.deleteCustomVault(id: id) }
+    }
+
+    private func deleteCustomVault(id: String) {
         vaults.removeAll { $0.id == id && ($0.category == .custom || $0.category == .canaryTrap) }
         mutedAlerts.removeAll { $0.vaultID == id }
         refreshCredentialAudit()
@@ -1910,7 +2037,12 @@ public final class ProtectionCoordinator: ObservableObject {
         }
     }
 
-    public func removeAgentWorkspace(id: String) {
+    public func removeAgentWorkspace(id: String, triggerEvent: NSEvent? = nil) {
+        guard let vault = vaults.first(where: { $0.id == id && $0.isAgentWorkspace }) else { return }
+        requestRemoval(of: vault, triggerEvent: triggerEvent) { $0.deleteAgentWorkspace(id: id) }
+    }
+
+    private func deleteAgentWorkspace(id: String) {
         guard vaults.contains(where: { $0.id == id && $0.isAgentWorkspace }) else {
             NSLog("Cannot remove unknown workspace %@", id)
             return
@@ -2494,7 +2626,13 @@ public final class ProtectionCoordinator: ObservableObject {
         refreshCredentialAudit()
     }
 
-    public func setCanaryTrapEnabled(_ enabled: Bool) {
+    public func setCanaryTrapEnabled(_ enabled: Bool, triggerEvent: NSEvent? = nil) {
+        guard !enabled else { applyCanaryChange(true); return }
+        performGuardedAction("Remove canary", triggerEvent: triggerEvent, reason: L10n.tr(
+            "Disable the canary trap.", "Wyłącz pułapkę.")) { $0.applyCanaryChange(false) }
+    }
+
+    private func applyCanaryChange(_ enabled: Bool) {
         canaryStatus = nil
         do {
             if enabled {
@@ -3048,6 +3186,31 @@ public final class ProtectionCoordinator: ObservableObject {
         }
     }
 
+    // The sender PID is a hint. It can inform the message but never authorizes input.
+    static func blockedInputMessage(action: String, actor: ProcessInfoRecord, lang: ResolvedLanguage) -> String {
+        let sig = actor.codeSignature
+        if actor.executablePath == "/System/Library/CoreServices/RemoteManagement/ScreensharingAgent.bundle/Contents/MacOS/ScreensharingAgent",
+           actor.ppid == 1, sig.isSigned, sig.isValid, sig.isApplePlatformBinary, !sig.isAdHoc,
+           sig.bundleID == "com.apple.screensharing.agent", !actor.hasInjectionOrDebugAbuse,
+           actor.supplyChainManager == nil {
+            let localizedAction: String
+            switch action {
+            case "Reduce protection": localizedAction = L10n.tr(action, "Zmniejsz ochronę", lang: lang)
+            case "Disable Self-Guard": localizedAction = L10n.tr(action, "Wyłącz Self-Guard", lang: lang)
+            case "Quit ThieftBlock": localizedAction = L10n.tr(action, "Zakończ ThieftBlock", lang: lang)
+            default: localizedAction = action
+            }
+            return L10n.tr(
+                "Self-Guard blocked “\(localizedAction)”. The input appears to have come through macOS Screen Sharing. To continue, use the Mac’s local controls and authenticate.",
+                "Self-Guard zablokował akcję „\(localizedAction)”. Prawdopodobnym źródłem jest funkcja Udostępnianie ekranu w macOS. Wykonaj tę czynność lokalnie na Macu i potwierdź swoją tożsamość.",
+                lang: lang)
+        }
+        return L10n.tr(
+            "Self-Guard blocked non-hardware Accessibility or synthetic input attempting '\(action)'.",
+            "Self-Guard zablokował próbę wykonania akcji '\(action)' przez API Dostępności lub sztuczne zdarzenie wejścia.",
+            lang: lang)
+    }
+
     public func recordSelfGuardTamperEvent(_ kind: SelfGuardTamperKind, exitObservedAt: Date? = nil) {
         let appPath = Bundle.main.bundleURL.path
         let actor: ProcessInfoRecord
@@ -3103,10 +3266,7 @@ public final class ProtectionCoordinator: ObservableObject {
             operation = "synthetic UI (\(action))"
             verdict = .stopped
             intervention = .terminationBlocked
-            reason = L10n.tr(
-                "Self-Guard blocked non-hardware Accessibility or synthetic input attempting '\(action)'.",
-                "Self-Guard zablokował próbę wykonania akcji '\(action)' przez API Dostępności lub sztuczne zdarzenie wejścia."
-            )
+            reason = Self.blockedInputMessage(action: action, actor: actor, lang: L10n.current)
 
         case .unexpectedTerminationRecovery(let previousPID, _, let restoredFromBackup):
             actor = ProcessInfoRecord(pid: 0, executablePath: "",

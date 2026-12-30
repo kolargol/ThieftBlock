@@ -114,16 +114,9 @@ public final class CodeSignatureInspector: @unchecked Sendable {
             return CodeSignatureSummary()
         }
 
-        let csFlags = (dict[kSecCodeInfoFlags as String] as? UInt32) ?? 0
-        let isAdHoc = (csFlags & Self.adhocFlag) != 0
-        let platformID = (dict[kSecCodeInfoPlatformIdentifier as String] as? Int) ?? 0
-        let hasThirdPartyTeam = ((dict[kSecCodeInfoTeamIdentifier as String] as? String)?.isEmpty == false)
-        let isApplePlatform = !isAdHoc && (
-            ((status & SecCodeStatus.platform.rawValue) != 0)
-                || platformID > 0
-                || (!hasThirdPartyTeam && Self.satisfiesAnchorApple(dynamicAsStatic))
-        )
-        return Self.buildSummary(from: dict, isValid: true, isApplePlatform: isApplePlatform, sha256: nil)
+        return Self.buildSummary(from: dict, isValid: true, sha256: nil) {
+            SecCodeCheckValidity(liveGuest, [], $0) == errSecSuccess
+        }
     }
 
     private enum VMMappingMatch {
@@ -214,16 +207,9 @@ public final class CodeSignatureInspector: @unchecked Sendable {
                 let hasValidDynamicFlag = (dict[kSecCodeInfoStatus as String] == nil)
                     || ((status & SecCodeStatus.valid.rawValue) != 0)
                 let isValid = (validStatus == errSecSuccess) && hasValidDynamicFlag
-                let csFlags = (dict[kSecCodeInfoFlags as String] as? UInt32) ?? 0
-                let isAdHoc = (csFlags & Self.adhocFlag) != 0
-                let platformID = (dict[kSecCodeInfoPlatformIdentifier as String] as? Int) ?? 0
-                let hasThirdPartyTeam = ((dict[kSecCodeInfoTeamIdentifier as String] as? String)?.isEmpty == false)
-                let isApplePlatform = isValid && !isAdHoc && (
-                    ((status & SecCodeStatus.platform.rawValue) != 0)
-                        || platformID > 0
-                        || (!hasThirdPartyTeam && Self.satisfiesAnchorApple(dynamicAsStatic))
-                )
-                let summary = Self.buildSummary(from: dict, isValid: isValid, isApplePlatform: isApplePlatform, sha256: nil)
+                let summary = Self.buildSummary(from: dict, isValid: isValid, sha256: nil) {
+                    SecCodeCheckValidity(liveGuest, [], $0) == errSecSuccess
+                }
                 if summary.isValid,
                    let stamp = currentStamp,
                    stamp.isSafeToCache,
@@ -405,14 +391,9 @@ public final class CodeSignatureInspector: @unchecked Sendable {
             return CodeSignatureSummary(sha256: hash)
         }
 
-        let flags = (dict[kSecCodeInfoFlags as String] as? UInt32) ?? 0
-        let isAdHoc = (flags & 0x0002) != 0 // kSecCodeSignatureAdhoc
-        let platformID = (dict[kSecCodeInfoPlatformIdentifier as String] as? Int) ?? 0
-        let hasThirdPartyTeam = ((dict[kSecCodeInfoTeamIdentifier as String] as? String)?.isEmpty == false)
-        let isApplePlatform = isValid && !isAdHoc && (
-            platformID > 0 || (!hasThirdPartyTeam && Self.satisfiesAnchorApple(code))
-        )
-        let summary = Self.buildSummary(from: dict, isValid: isValid, isApplePlatform: isApplePlatform, sha256: hash)
+        let summary = Self.buildSummary(from: dict, isValid: isValid, sha256: hash) {
+            SecStaticCodeCheckValidity(code, validation, $0) == errSecSuccess
+        }
         if let stamp = currentStamp, stamp.isSafeToCache {
             storeCache(path: path, stamp: stamp, summary: summary)
         }
@@ -454,25 +435,37 @@ public final class CodeSignatureInspector: @unchecked Sendable {
         )
     }
 
-    private static func satisfiesAnchorApple(_ code: SecStaticCode) -> Bool {
-        guard let appleReq = anchorAppleRequirement else { return false }
-        return SecStaticCodeCheckValidity(
-            code,
-            SecCSFlags(rawValue: kSecCSDoNotValidateResources),
-            appleReq
-        ) == errSecSuccess
+    // Never use a claimed Team ID as an authorization principal without verifying
+    // both the certificate chain and the leaf's organizational unit on this guest.
+    static func teamRequirement(_ team: String, developerIDOnly: Bool) -> SecRequirement? {
+        guard team.wholeMatch(of: #/[A-Z0-9]{10}/#) != nil else { return nil }
+        let developerID = "(certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists)"
+        let distribution = developerIDOnly ? developerID : "(\(developerID) or certificate leaf[field.1.2.840.113635.100.6.1.9] exists)"
+        let expression = "anchor apple generic and certificate leaf[subject.OU] = \"\(team)\" and \(distribution)"
+        var requirement: SecRequirement?
+        guard SecRequirementCreateWithString(expression as CFString, [], &requirement) == errSecSuccess else { return nil }
+        return requirement
     }
 
     private static func buildSummary(
         from dict: [String: Any],
         isValid: Bool,
-        isApplePlatform: Bool,
-        sha256: String?
+        sha256: String?,
+        satisfies: (SecRequirement) -> Bool
     ) -> CodeSignatureSummary {
         let bundleID = dict[kSecCodeInfoIdentifier as String] as? String
-        let teamID = dict[kSecCodeInfoTeamIdentifier as String] as? String
         let flags = (dict[kSecCodeInfoFlags as String] as? UInt32) ?? 0
         let isAdHoc = (flags & adhocFlag) != 0
+
+        let anchored = isValid && !isAdHoc
+        let isApplePlatform = anchored && anchorAppleRequirement.map(satisfies) == true
+        var teamID: String?
+        if anchored, !isApplePlatform,
+           let claim = dict[kSecCodeInfoTeamIdentifier as String] as? String,
+           let requirement = teamRequirement(claim, developerIDOnly: bundleID == AutoUpdateSecurityPolicy.expectedBundleID),
+           satisfies(requirement) {
+            teamID = claim
+        }
 
         var authority: String?
         if let certs = dict[kSecCodeInfoCertificates as String] as? [SecCertificate],

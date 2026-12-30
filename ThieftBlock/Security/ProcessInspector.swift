@@ -676,6 +676,7 @@ public final class ProcessInspector: @unchecked Sendable {
                 let first = cStr[0]
                 // 's'=115 ("security"/"ssh"/"ssh-add"/"scp"/"sftp"), 'o'=111 ("osascript"/"op"), 'g'=103 ("gpg"/"gpg2"/"gcore"), 'l'=108 ("lldb"), 'm'=109 ("mdfind")
                 switch first {
+                case 97: return strcmp(cStr, "aws") == 0
                 case 115:
                     return strcmp(cStr, "security") == 0
                         || strcmp(cStr, "ssh") == 0
@@ -746,6 +747,8 @@ public final class ProcessInspector: @unchecked Sendable {
 
     struct OpenDescriptorCandidates {
         var vaultPaths: [String] = []
+        // Bind type and flags to the same descriptor observation, never to a later path lookup.
+        var readOnlyDirectoryIndices: Set<Int> = []
         var readableVaultPaths: [String] = []
         var writableTransferPaths: [String] = []
     }
@@ -861,6 +864,10 @@ public final class ProcessInspector: @unchecked Sendable {
                             String(cString: cStr)
                         }
                         if matchedVault {
+                            if vnodeInfo.pvip.vip_vi.vi_stat.vst_mode & S_IFMT == S_IFDIR,
+                               vnodeInfo.pfi.fi_openflags & UInt32(FREAD | FWRITE) == UInt32(FREAD) {
+                                result.readOnlyDirectoryIndices.insert(result.vaultPaths.count)
+                            }
                             result.vaultPaths.append(str)
                             if checkTransfers && vnodeInfo.pfi.fi_openflags & UInt32(FREAD) != 0 {
                                 result.readableVaultPaths.append(str)

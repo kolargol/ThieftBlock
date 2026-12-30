@@ -82,9 +82,10 @@ public final class FileAccessMonitor: @unchecked Sendable {
     private var vnodeScanScheduled = false
     private var lastScanUptimeNS: UInt64 = 0
 
-    /// Tracks active `(pid|imageToken|canonicalPath)` file descriptors currently open so an unclosed FD
+    /// Tracks active `(pid|imageToken|descriptorKind|canonicalPath)` file descriptors currently open so an unclosed FD
     /// triggers on rising edge while still re-evaluating immediately if `pid` retains an open FD across `execve()` (CWE-863).
     private var activeOpenProcessFiles: Set<String> = []
+    static let directoryOperation = "read-only directory observed"
     static let transferOnlyLayer = "Destination FD/libproc"
     private var seenCLIEvents: Set<String> = []
     private var isRunning = false
@@ -626,11 +627,14 @@ public final class FileAccessMonitor: @unchecked Sendable {
                     resolveWatchedVaultPath($0)
                 })
 
-                for rawPath in candidates.vaultPaths {
+                for (index, rawPath) in candidates.vaultPaths.enumerated() {
                     let normPath = resolveWatchedVaultPath(rawPath)
                     guard matchesWatchedPrefix(normPath) else { continue }
 
-                    let openKey = "\(pid)|\(activeImageToken)|\(normPath)"
+                    let policyPath = Self.descriptorPolicyPath(raw: rawPath, normalized: normPath)
+                    // A directory and a regular file can occupy the same path across scans.
+                    let directory = candidates.readOnlyDirectoryIndices.contains(index)
+                    let openKey = "\(pid)|\(activeImageToken)|\(directory ? "d" : "f")|\(policyPath)"
                     pidOpenVaultKeys.insert(openKey)
                     let isAlreadyOpenInThisScan = !currentScanOpenFiles.insert(openKey).inserted
                     if isAlreadyOpenInThisScan {
@@ -648,10 +652,14 @@ public final class FileAccessMonitor: @unchecked Sendable {
                     if let actor = inspectedActor {
                         if !wasAlreadyOpenBefore { self.lifecycleMonitor.recordHandledPathAccess(normPath) }
                         let isAgentSock = ProcessInspector.isSSHAgentSocketPath(normPath, homeDirectory: self.activeHomeDirectory)
+                        let verifiedDirectory = directory && rawPath == normPath && stamp.startSec > 0
+                            && actor.startTimeMicroseconds == stamp.startSec * 1_000_000 + stamp.startUsec
+                            && effectiveWritableDests.isEmpty
+                        let operation = verifiedDirectory ? Self.directoryOperation : "open file observed"
                         _ = onDetection(
                             actor,
-                            normPath,
-                            isAgentSock ? "connects" : "open file observed",
+                            policyPath,
+                            isAgentSock ? "connects" : operation,
                             wasAlreadyOpenBefore ? Self.transferOnlyLayer : (isAgentSock ? "UNIX Socket/libproc" : "VNode/libproc"),
                             false,
                             nil,
@@ -672,7 +680,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
                     let last = ProcessInspector.fastLastPathComponent(execPath)
                     let cliGuardBinaries: Set<String> = [
                         "security", "osascript", "gpg", "gpg2", "op", "lldb", "gcore", "mdfind",
-                        "ssh", "ssh-add", "scp", "sftp"
+                        "ssh", "ssh-add", "scp", "sftp", "aws"
                     ]
                     if cliGuardBinaries.contains(last) {
                         seenCLIEvents.insert(cliKey)
@@ -741,6 +749,18 @@ public final class FileAccessMonitor: @unchecked Sendable {
             return rawNorm
         }
         return canonical
+    }
+
+    // Keep sidecar grouping for real databases. Trimming or stripping a suffix must
+    // never turn a different descriptor into an exact maintenance or config match.
+    static func descriptorPolicyPath(raw: String, normalized: String) -> String {
+        guard raw != normalized else { return normalized }
+        if normalized.hasSuffix("/.docker/config.json") ||
+            normalized.hasSuffix("/Library/Keychains/login.keychain-db") ||
+            PolicyEngine.keychainMaintenanceKind(ProcessInspector.fastLastPathComponent(normalized)) != nil {
+            return raw
+        }
+        return normalized
     }
 
     /// Normalizes high-churn rotating filenames (LevelDB `.ldb`/`.log` compaction segments and Keychain `.flXXXXXXXX` lockfiles)

@@ -25,12 +25,217 @@ final class PolicyEngineTests: XCTestCase {
         }
     }
 
+    func testSharingMaintenanceRequiresDirectOpenAndVerifiedIdentity() {
+        let actor = ProcessInfoRecord(pid: 1262, ppid: 1, executablePath: "/usr/libexec/sharingd", processName: "sharingd",
+            codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, isApplePlatformBinary: true, bundleID: "com.apple.sharingd"))
+        let root = home + "/Library/Keychains/"
+        let lock = root + ".fl34AC2A0A"
+        func verdict(_ process: ProcessInfoRecord, _ path: String, layer: String = "VNode/libproc",
+                     rules: [TrustRule] = []) -> AccessVerdict? {
+            engine.evaluateFileAccess(actor: process, touchedPath: path, operation: "open file observed",
+                                      detectionLayer: layer, vaults: vaults, rules: rules, homeDirectory: home)?.verdict
+        }
+        XCTAssertEqual(verdict(actor, lock), .allowed)
+        XCTAssertEqual(verdict(actor, root + "login.keychain-db.sb-49edacb7-HPILCH"), .allowed)
+        for path in [root + "login.keychain-db", root + "sub/.fl34AC2A0A", lock + ".bak",
+                     root + "login.keychain-db.sb-49edacb7-HPILC/", "/Library/Keychains/.fl34AC2A0A",
+                     home + "/.ssh/id_rsa"] {
+            XCTAssertEqual(verdict(actor, path), .held, path)
+        }
+        XCTAssertEqual(verdict(actor, lock, layer: "CLI Guard"), .held)
+        let deny = TrustRule(executablePath: actor.executablePath, processName: "sharingd", vaultID: "pm.keychain", action: .deny)
+        XCTAssertEqual(verdict(actor, lock, rules: [deny]), .stopped)
+        let changes: [(inout ProcessInfoRecord) -> Void] = [
+            { $0.ppid = 42 }, { $0.uid += 1 }, { $0.executablePath = "/tmp/sharingd" },
+            { $0.codeSignature.isValid = false }, { $0.codeSignature.bundleID = "com.apple.other" },
+            { $0.codeSignature.isApplePlatformBinary = false }, { $0.codeSignature.isAdHoc = true },
+            { $0.suspiciousFlags = ["DYLD_INSERT_LIBRARIES"] }
+        ]
+        for change in changes {
+            var other = actor
+            change(&other)
+            XCTAssertNotEqual(verdict(other, lock), .allowed)
+        }
+    }
+
+    func testSafariPlatformHelperOnlyOwnsDirectLoginKeychainOpens() {
+        let id = "com.apple.SafariPlatformSupport.Helper"
+        let path = "/System/Library/PrivateFrameworks/SafariPlatformSupport.framework/Versions/A/"
+            + "XPCServices/\(id).xpc/Contents/MacOS/\(id)"
+        let login = home + "/Library/Keychains/login.keychain-db"
+        let helper = ProcessInfoRecord(pid: 74855, ppid: 1,
+            executablePath: "/System/Volumes/Preboot/Cryptexes/OS" + path, processName: id,
+            arguments: [path], codeSignature: CodeSignatureSummary(
+                isSigned: true, isValid: true, isApplePlatformBinary: true, bundleID: id))
+        func decision(_ actor: ProcessInfoRecord, _ file: String, layer: String = "VNode/libproc",
+                      operation: String = "open file observed", rules: [TrustRule] = []) -> PolicyDecision? {
+            engine.evaluateFileAccess(actor: actor, touchedPath: file, operation: operation,
+                                      detectionLayer: layer, vaults: vaults, rules: rules, homeDirectory: home)
+        }
+        var system = helper
+        system.executablePath = path
+        for actor in [helper, system] {
+            XCTAssertEqual(decision(actor, login)?.verdict, .allowed)
+            XCTAssertEqual(decision(actor, login)?.threatKind, .ownerAccess)
+            let deny = TrustRule(executablePath: actor.executablePath, processName: id, vaultID: "pm.keychain", action: .deny)
+            XCTAssertEqual(decision(actor, login, rules: [deny])?.verdict, .stopped)
+        }
+        XCTAssertEqual(decision(helper, login, layer: "CLI Guard")?.verdict, .held)
+        XCTAssertEqual(decision(helper, login, operation: "reads")?.verdict, .held)
+        for file in [login + "-wal", login + " ", login + ".sb-49edacb7-HPILCH",
+                     home + "/Library/Keychains/other.keychain-db", "/Library/Keychains/System.keychain"] {
+            XCTAssertEqual(decision(helper, file)?.verdict, .held, file)
+        }
+        let changes: [(inout ProcessInfoRecord) -> Void] = [
+            { $0.ppid = 42 }, { $0.uid += 1 }, { $0.executablePath = "/tmp" + path },
+            { $0.executablePath = "/Applications/Test.app/Contents/MacOS/" + id },
+            { $0.arguments = [] }, { $0.arguments = [path, login] }, { $0.arguments = ["/tmp/" + id] },
+            { $0.codeSignature.isValid = false }, { $0.codeSignature.bundleID = "com.apple.Safari" },
+            { $0.codeSignature.isApplePlatformBinary = false }, { $0.codeSignature.isAdHoc = true },
+            { $0.suspiciousFlags = ["DYLD_INSERT_LIBRARIES"] }
+        ]
+        for change in changes {
+            var other = helper
+            change(&other)
+            XCTAssertEqual(decision(other, login)?.verdict, .held)
+        }
+    }
+
+    func testDescriptorNormalizationCannotManufactureAnOwnerException() {
+        let temp = home + "/Library/Keychains/login.keychain-db.sb-49edacb7-HPILCH"
+        for raw in [temp + "-wal", temp + "-journal", home + "/Library/Keychains/.fl34AC2A0A ",
+                    home + "/Library/Keychains/login.keychain-db-wal", home + "/Library/Keychains/login.keychain-db ",
+                    home + "/.docker/config.json "] {
+            let normalized = FileAccessMonitor.canonicalizeSQLiteSidecar(PolicyEngine.normalizePath(raw, homeDirectory: home))
+            XCTAssertNotEqual(normalized, raw)
+            XCTAssertEqual(FileAccessMonitor.descriptorPolicyPath(raw: raw, normalized: normalized), raw)
+        }
+        let db = home + "/Library/Safari/History.db"
+        XCTAssertEqual(FileAccessMonitor.descriptorPolicyPath(raw: db + "-wal", normalized: db), db)
+    }
+
+    func testAppleKeychainServiceMaintenanceIsBoundToServiceAndFile() {
+        let services = [
+            ("/System/Library/PrivateFrameworks/TelephonyUtilities.framework/callservicesd", "com.apple.TelephonyUtilities"),
+            ("/System/Library/PrivateFrameworks/AssistantServices.framework/Versions/A/Support/assistantd", "com.apple.assistantd")
+        ]
+        for (path, id) in services {
+            var actor = ProcessInfoRecord(pid: 450, ppid: 1, executablePath: path, processName: (path as NSString).lastPathComponent,
+                codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, isApplePlatformBinary: true, bundleID: id))
+            func verdict(_ file: String, rules: [TrustRule] = []) -> AccessVerdict? {
+                engine.evaluateFileAccess(actor: actor, touchedPath: home + "/Library/Keychains/" + file,
+                    operation: "open file observed", detectionLayer: "VNode/libproc", vaults: vaults,
+                    rules: rules, homeDirectory: home)?.verdict
+            }
+            let lock = ".fl34AC2A0A"
+            XCTAssertEqual(verdict(lock), .allowed)
+            XCTAssertEqual(verdict("login.keychain-db.sb-49edacb7-HPILCH"), .allowed)
+            XCTAssertEqual(verdict("login.keychain-db"), .held)
+            XCTAssertEqual(verdict("nested/" + lock), .held)
+            let deny = TrustRule(executablePath: path, processName: actor.processName, vaultID: "pm.keychain", action: .deny)
+            XCTAssertEqual(verdict(lock, rules: [deny]), .stopped)
+            actor.ppid = 42
+            XCTAssertEqual(verdict(lock), .held)
+            actor.ppid = 1
+            actor.codeSignature.bundleID = "com.apple.sharingd"
+            XCTAssertEqual(verdict(lock), .held)
+        }
+    }
+
     func testAppleServiceRequiresMatchingIdentityAndVault() {
         let actor = ProcessInfoRecord(pid: 100, ppid: 1, executablePath: "/usr/libexec/networkserviceproxy", processName: "networkserviceproxy",
             codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, isApplePlatformBinary: true, bundleID: "com.apple.other"))
         let decision = engine.evaluateFileAccess(actor: actor, touchedPath: "\(home)/Library/Keychains/login.keychain-db",
                                                 vaults: vaults, rules: [], homeDirectory: home)
         XCTAssertEqual(decision?.verdict, .held)
+    }
+
+    func testXProtectExceptionRequiresReadOnlyDirectoryAndExactService() {
+        let root = "/Library/Apple/System/Library/CoreServices/XProtect.app/Contents/"
+        let parent = AncestorProcess(pid: 51, name: "XProtectPluginService",
+            executablePath: root + "XPCServices/XProtectPluginService.xpc/Contents/MacOS/XProtectPluginService")
+        var actor = ProcessInfoRecord(pid: 52, ppid: 51, executablePath: root + "MacOS/XProtectRemediatorPirrit",
+            processName: "XProtectRemediatorPirrit", ancestry: [parent],
+            codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, isApplePlatformBinary: true,
+                                               bundleID: "com.apple.XProtectFramework.plugins.Pirrit"))
+        let profile = home + "/Library/Application Support/Firefox/Profiles/test.default-release"
+        func verdict(_ suffix: String, operation: String = FileAccessMonitor.directoryOperation,
+                     rules: [TrustRule] = []) -> AccessVerdict? {
+            engine.evaluateFileAccess(actor: actor, touchedPath: profile + suffix, operation: operation,
+                                      detectionLayer: "VNode/libproc", vaults: vaults, rules: rules, homeDirectory: home)?.verdict
+        }
+        XCTAssertEqual(verdict(""), .allowed)
+        XCTAssertEqual(verdict("/weave/logs"), .allowed)
+        XCTAssertEqual(verdict("", operation: "open file observed"), .held)
+        for file in ["/logins.json", "/cookies.sqlite", "/key4.db", "/weave/logs/foo"] {
+            XCTAssertEqual(verdict(file), .held)
+            XCTAssertEqual(verdict(file, operation: "open file observed"), .held)
+        }
+        let deny = TrustRule(executablePath: actor.executablePath, processName: actor.processName, vaultID: "browser.firefox", action: .deny)
+        XCTAssertEqual(verdict("", rules: [deny]), .stopped)
+        actor.suspiciousFlags = ["DYLD_INSERT_LIBRARIES"]
+        XCTAssertEqual(verdict(""), .held)
+        actor.suspiciousFlags = []
+        actor.ppid = 123
+        XCTAssertEqual(verdict(""), .held)
+        actor.ppid = 51
+        actor.codeSignature.isApplePlatformBinary = false
+        XCTAssertEqual(verdict(""), .held)
+    }
+
+    func testAWSPlaintextRequestsRequireApprovalAcrossDetectionPaths() {
+        var actor = ProcessInfoRecord(pid: 444, executablePath: "/usr/local/bin/aws", processName: "aws",
+            codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, bundleID: "aws", teamID: "94KV3E626L"))
+        let path = home + "/.aws/credentials"
+        for args in [["configure", "export-credentials"], ["--profile", "work", "configure", "get", "aws_secret_access_key"],
+                     ["configure", "--region=us-east-1", "get", "profile.work.aws_session_token"],
+                     ["configure", "get", "--profile", "other", "aws_access_key_id"],
+                     ["configure", "export-credentials", "--format", "env"]] {
+            actor.arguments = ["aws"] + args
+            for (mode, expected) in [(VaultProtectionMode.armedHold, AccessVerdict.held), (.watchOnly, .watched), (.strictStop, .stopped)] {
+                XCTAssertEqual(engine.evaluateCommandLineThreat(actor: actor, vaults: vaults, rules: [], globalMode: mode)?.verdict, expected)
+                XCTAssertEqual(engine.evaluateFileAccess(actor: actor, touchedPath: path, vaults: vaults, rules: [],
+                                                         globalMode: mode, homeDirectory: home)?.verdict, expected)
+            }
+        }
+        let deny = TrustRule(executablePath: actor.executablePath, processName: "aws", vaultID: "shell.aws", action: .deny)
+        XCTAssertEqual(engine.evaluateCommandLineThreat(actor: actor, vaults: vaults, rules: [deny])?.verdict, .stopped)
+        for args in [["configure"], ["configure", "get", "region"], ["configure", "get", "profile.work.output"],
+                     ["--profile", "configure", "s3", "ls"], ["sts", "get-caller-identity"]] {
+            actor.arguments = ["aws"] + args
+            XCTAssertFalse(PolicyEngine.requestsAWSCredentials(actor.arguments))
+            XCTAssertEqual(engine.evaluateFileAccess(actor: actor, touchedPath: path, vaults: vaults, rules: [],
+                                                     homeDirectory: home)?.verdict, .allowed)
+        }
+        XCTAssertNotNil(PolicyEngine.ownerToolTransferReason(processName: "aws",
+            arguments: ["aws", "configure", "import", "--csv", "file://" + path], matchedPath: path, homeDirectory: home))
+    }
+
+    func testDockerBuildOwnsOnlyVerifiedDirectConfigOpens() {
+        let actor = ProcessInfoRecord(pid: 451, executablePath: "/Applications/Docker.app/Contents/MacOS/com.docker.build",
+            processName: "com.docker.build", codeSignature: CodeSignatureSummary(
+                isSigned: true, isValid: true, bundleID: "com.docker", teamID: "9BNSXJN65R"))
+        func verdict(_ process: ProcessInfoRecord, _ file: String = ".docker/config.json",
+                     layer: String = "VNode/libproc", rules: [TrustRule] = []) -> AccessVerdict? {
+            engine.evaluateFileAccess(actor: process, touchedPath: home + "/" + file, operation: "open file observed",
+                                      detectionLayer: layer, vaults: vaults, rules: rules, homeDirectory: home)?.verdict
+        }
+        XCTAssertEqual(verdict(actor), .allowed)
+        XCTAssertEqual(verdict(actor, ".netrc"), .held)
+        XCTAssertEqual(verdict(actor, layer: "CLI Guard"), .held)
+        let deny = TrustRule(executablePath: actor.executablePath, processName: actor.processName, vaultID: "shell.tokens", action: .deny)
+        XCTAssertEqual(verdict(actor, rules: [deny]), .stopped)
+        let changes: [(inout ProcessInfoRecord) -> Void] = [
+            { $0.codeSignature.teamID = "OTHERTEAM1" }, { $0.codeSignature.bundleID = "com.docker.docker" },
+            { $0.codeSignature.isAdHoc = true }, { $0.codeSignature.isValid = false },
+            { $0.executablePath = "/tmp/com.docker.build" }, { $0.supplyChainManager = "npm" },
+            { $0.suspiciousFlags = ["DYLD_INSERT_LIBRARIES"] }, { $0.uid += 1 }
+        ]
+        for change in changes {
+            var other = actor
+            change(&other)
+            XCTAssertEqual(verdict(other), .held)
+        }
     }
 
     func testDockerDesktopBackendOwnsOnlyItsConfigWithVerifiedIdentity() {
@@ -497,6 +702,23 @@ final class PolicyEngineTests: XCTestCase {
             homeDirectory: home
         )
         XCTAssertEqual(protonKeychainDecision?.verdict, .allowed)
+    }
+
+    func testSensitiveCacheContentsRemainInVaultPolicy() {
+        let actor = ProcessInfoRecord(pid: 481, executablePath: "/tmp/reader", processName: "reader")
+        for app in ["Google/Chrome", "Proton Mail", "Proton Pass"] {
+            let root = home + "/Library/Application Support/" + app
+            for suffix in ["Default/Service Worker/CacheStorage/entry", "Cache/Cache_Data/data_0",
+                           "Crashpad/reports/sample.dmp", "Code Cache/js/entry", "GPUCache/Cookies",
+                           "Crashpad/GPUCache/data_0", "Default/GPUCache/nested/data_1"] {
+                let path = root + "/" + suffix
+                let result = engine.evaluateFileAccess(actor: actor, touchedPath: path, vaults: vaults,
+                                                       rules: [], homeDirectory: home)
+                XCTAssertEqual(result?.verdict, .held, path)
+            }
+        }
+        XCTAssertFalse(PolicyEngine.isNonSecretRuntimeCacheSubpath("/ReadingListArchives/entry", vaultID: "browser.safari"))
+        XCTAssertTrue(PolicyEngine.isNonSecretRuntimeCacheSubpath("/Profile 2/ShaderCache/data_1", vaultID: "browser.chrome"))
     }
 
     func testSpotlightMdworkerAndNonSecretGPUCacheHandling() {

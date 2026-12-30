@@ -242,6 +242,35 @@ final class IncidentResponseTests: XCTestCase {
         XCTAssertFalse(stepKinds.contains(.reviewMessagingSessions))
     }
 
+    func testSharingReportSeparatesFileKindsWithoutDisclosingNames() throws {
+        var signature = appleSig
+        signature.bundleID = "com.apple.sharingd"
+        let actor = ProcessInfoRecord(pid: 1262, ppid: 1, executablePath: "/usr/libexec/sharingd",
+                                      processName: "sharingd", codeSignature: signature, startTimeMicroseconds: 12345)
+        let names = [".fl34AC2A0A", "login.keychain-db.sb-49edacb7-HPILCH"]
+        let events = names.map { name in
+            AccessEvent(actor: actor, vaultID: "pm.keychain", vaultName: "Keychain", vaultCategory: .passwordManager,
+                        touchedPath: "/Users/private/Library/Keychains/" + name, operation: "open file observed",
+                        verdict: .held, threatKind: .unauthorizedVaultAccess, reason: "private",
+                        detectionLayer: "VNode/libproc", intervention: .protectedSystemProcess)
+        }
+        let incident = try XCTUnwrap(IncidentCorrelator.correlate(events: events).first)
+        let exporter = IncidentReportExporter(IncidentInvestigation(incident: incident), lang: .english)
+        let contexts = exporter.report.timeline.map(\.context)
+        XCTAssertEqual(Set(contexts.compactMap(\.keychainFileKind)), ["lock_candidate", "temporary_candidate"])
+        let context = try XCTUnwrap(contexts.first)
+        XCTAssertEqual(context.systemTool, "sharingd")
+        XCTAssertEqual(context.parentPID, 1)
+        XCTAssertEqual(context.signingIdentifier, "com.apple.sharingd")
+        XCTAssertEqual(context.applePlatformBinary, true)
+        XCTAssertEqual(context.interventionCode, "protectedSystemProcess")
+        XCTAssertEqual(context.detectionLayer, "VNode/libproc")
+        for output in [exporter.text(), String(decoding: try exporter.json(), as: UTF8.self)] {
+            XCTAssertTrue(output.contains("com.apple.sharingd"))
+            for secret in names + ["private"] { XCTAssertFalse(output.contains(secret)) }
+        }
+    }
+
     @MainActor
     func testRedactedReportExportScrubsSecretsInJSONAndTextAcrossLanguages() throws {
         let tempDir = FileManager.default.temporaryDirectory
@@ -260,6 +289,8 @@ final class IncidentResponseTests: XCTestCase {
         feed[1].actor.sshAuthSockPath = "/tmp/FixtureOnlyXYZ"
         feed[1].actor.suspiciousFlags.append("FixtureOnlyXYZ")
         feed[1].actor.processName = "FixtureOnlyXYZ"
+        feed[1].actor.codeSignature.bundleID = "com.apple.FixtureOnlyXYZ"
+        feed[1].detectionLayer = "FixtureOnlyXYZ"
         feed[1].touchedPath = "/Users/test/FixtureOnlyXYZ"
         feed[0].vaultName = "FixtureOnlyXYZ"
         feed[0].vaultID = "custom.FixtureOnlyXYZ"
@@ -291,7 +322,7 @@ final class IncidentResponseTests: XCTestCase {
             }
 
             let decoded = try decoder.decode(IncidentReportExporter.Report.self, from: jsonData)
-            XCTAssertEqual(decoded.schemaVersion, 3)
+            XCTAssertEqual(decoded.schemaVersion, 4)
             XCTAssertEqual(decoded.resolutionStatus, "resolved")
             XCTAssertEqual(decoded.timeline.count, 5)
             XCTAssertEqual(decoded.timeline.first?.context.systemTool, "cat")

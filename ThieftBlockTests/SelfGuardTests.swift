@@ -145,6 +145,29 @@ final class SelfGuardTests: XCTestCase {
     }
 
     @MainActor
+    func testScreenSharingHintRequiresPlatformIdentityAndNeverChangesEnforcement() throws {
+        var actor = ProcessInfoRecord(pid: 17, ppid: 1,
+            executablePath: "/System/Library/CoreServices/RemoteManagement/ScreensharingAgent.bundle/Contents/MacOS/ScreensharingAgent",
+            processName: "ScreensharingAgent", codeSignature: CodeSignatureSummary(
+                isSigned: true, isValid: true, isApplePlatformBinary: true, bundleID: "com.apple.screensharing.agent"))
+        func message(_ lang: ResolvedLanguage) -> String {
+            ProtectionCoordinator.blockedInputMessage(action: "Reduce protection", actor: actor, lang: lang)
+        }
+        XCTAssertTrue(message(.english).contains("Screen Sharing"))
+        XCTAssertTrue(message(.polish).contains("Zmniejsz ochronę"))
+        actor.codeSignature.isValid = false
+        XCTAssertFalse(message(.english).contains("Screen Sharing"))
+        actor.codeSignature.isValid = true
+        actor.executablePath = "/tmp/ScreensharingAgent"
+        XCTAssertFalse(message(.english).contains("Screen Sharing"))
+        let coordinator = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: tempRoot, autoStartMonitoring: false)
+        coordinator.recordSelfGuardTamperEvent(.syntheticUIInteraction(action: "Reduce protection", senderPID: nil))
+        let event = try XCTUnwrap(coordinator.accessLog.first)
+        XCTAssertEqual(event.intervention, .terminationBlocked)
+        XCTAssertFalse(event.canManageFutureAccess)
+    }
+
+    @MainActor
     func testSelfGuardNoticesCannotChangePolicyOrBeMuted() throws {
         let coordinator = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: tempRoot,
                                                 autoStartMonitoring: false)
@@ -337,8 +360,48 @@ final class SelfGuardTests: XCTestCase {
                 XCTAssertEqual(coordinator.globalMode, .armedHold)
             }
         }
+        let vault = try XCTUnwrap(coordinator.vaults.first { $0.id == "shell.ssh" })
+        coordinator.setVaultMode(vaultID: vault.id, mode: .strictStop)
+        for weaker in [VaultProtectionMode.armedHold, .watchOnly, .disabled] {
+            coordinator.setVaultMode(vaultID: vault.id, mode: weaker, triggerEvent: syntheticNSEvent)
+            XCTAssertEqual(coordinator.vaults.first { $0.id == vault.id }?.mode, .strictStop)
+        }
+        XCTAssertTrue(coordinator.addCustomVault(name: "Test", path: tempRoot.appendingPathComponent("protected").path,
+                                                  allowedExecutables: []))
+        let custom = try XCTUnwrap(coordinator.vaults.first { $0.category == .custom })
+        coordinator.removeCustomVault(id: custom.id)
+        XCTAssertTrue(coordinator.vaults.contains(custom))
+
+        let request = AccessEvent(actor: ProcessInfoRecord(pid: 47001, executablePath: "/usr/bin/ssh",
+            processName: "ssh", codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, isApplePlatformBinary: true)),
+            vaultID: vault.id, vaultName: vault.name, vaultCategory: vault.category, touchedPath: "SSH_AUTH_SOCK",
+            verdict: .held, threatKind: .sshAgentAbuse, reason: "Test", intervention: .exited)
+        coordinator.ingestDetectedEvent(request)
+        let before = coordinator.trustRules
+        for duration in [RuleDuration.once, .fiveMinutes, .forever] {
+            coordinator.allowEvent(request, duration: duration, triggerEvent: syntheticNSEvent)
+            coordinator.allowEvent(request, duration: duration)
+        }
+        XCTAssertEqual(coordinator.trustRules, before)
+        XCTAssertTrue(coordinator.accessLog.contains { $0.operation == "synthetic UI (Approve access)" })
+        coordinator.testPhysicalInputVerified = true
         authState.allowOwnerAuth = false
-        coordinator.requestGlobalProtectionModeChange(.disabled, requirePhysicalHID: false)
+        coordinator.allowEvent(request, duration: .forever)
+        for _ in 0..<50 where coordinator.lastSelfGuardError == nil {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertNotNil(coordinator.lastSelfGuardError)
+        XCTAssertEqual(coordinator.trustRules, before)
+        coordinator.allowEvent(request, duration: .once)
+        XCTAssertEqual(coordinator.trustRules.first?.remainingUses, 1)
+        authState.allowOwnerAuth = true
+        coordinator.setVaultMode(vaultID: vault.id, mode: .armedHold)
+        for _ in 0..<50 where coordinator.vaults.first(where: { $0.id == vault.id })?.mode != .armedHold {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(coordinator.vaults.first { $0.id == vault.id }?.mode, .armedHold)
+        authState.allowOwnerAuth = false
+        coordinator.requestGlobalProtectionModeChange(.disabled)
         for _ in 0..<50 where coordinator.lastSelfGuardError == nil {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
@@ -371,7 +434,7 @@ final class SelfGuardTests: XCTestCase {
         XCTAssertTrue(didTerminate)
         XCTAssertTrue(coordinator.isAuthorizedQuitApproved)
 
-        coordinator.requestGlobalProtectionModeChange(.disabled, requirePhysicalHID: false)
+        coordinator.requestGlobalProtectionModeChange(.disabled)
         for _ in 0..<50 where coordinator.globalMode != .disabled {
             try await Task.sleep(nanoseconds: 10_000_000)
         }

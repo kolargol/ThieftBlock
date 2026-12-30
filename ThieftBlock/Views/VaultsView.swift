@@ -221,7 +221,7 @@ public struct VaultsView: View {
             Menu {
                 ForEach(VaultProtectionMode.allCases) { mode in
                     Button {
-                        coordinator.setVaultMode(vaultID: vault.id, mode: mode)
+                        coordinator.setVaultMode(vaultID: vault.id, mode: mode, triggerEvent: NSApp.currentEvent)
                     } label: {
                         HStack {
                             Text(mode.localizedTitle(lang: lang))
@@ -234,7 +234,7 @@ public struct VaultsView: View {
                 if vault.category == .custom {
                     Divider()
                     Button(L10n.tr("Remove Custom Vault", "Usuń własny sejf", lang: lang), role: .destructive) {
-                        coordinator.removeCustomVault(id: vault.id)
+                        coordinator.removeCustomVault(id: vault.id, triggerEvent: NSApp.currentEvent)
                     }
                 }
             } label: {

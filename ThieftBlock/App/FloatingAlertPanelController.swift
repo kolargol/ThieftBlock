@@ -51,7 +51,6 @@ public final class FloatingAlertPanelController {
         }
         let stillPending = remainingPending.contains { pending in
             pending.id == displayed.id
-                || (pending.actor.pid == displayed.actor.pid && pending.vaultID == displayed.vaultID)
         }
         guard !stillPending else { return }
 
@@ -84,11 +83,13 @@ public final class FloatingAlertPanelController {
             event: event,
             recentLookupCount: coordinator.recentLookupCount(for: event),
             onAllow: { [weak self, weak coordinator] duration, allVaults in
-                coordinator?.allowEvent(event, duration: duration, applyToAllVaults: allVaults)
+                guard let pending = coordinator?.pendingHeldEvents.first(where: { $0.id == event.id }) else { return }
+                coordinator?.allowEvent(pending, duration: duration, applyToAllVaults: allVaults, triggerEvent: NSApp.currentEvent)
                 self?.closeOrShowNext()
             },
-            onDenyKill: { [weak self, weak coordinator] permanent in
-                coordinator?.denyAndKillEvent(event, createPermanentBlockRule: permanent)
+            onDenyKill: { [weak self, weak coordinator] in
+                guard let pending = coordinator?.pendingHeldEvents.first(where: { $0.id == event.id }) else { return }
+                coordinator?.denyAndKillEvent(pending)
                 self?.closeOrShowNext()
             },
             onMute: { [weak self, weak coordinator] scope in

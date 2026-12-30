@@ -36,7 +36,7 @@ Use **Activity → Mail Clients** to see which processes accessed mail files. Th
 - **Open files.** The monitor periodically samples file descriptors with `libproc` and matches vnode paths against vaults. `EVFILT_VNODE` changes trigger additional scans, not read notifications. A change in access time alone cannot identify a reader.
 - **Policy.** The app checks executable paths, code signatures, bundle and Team IDs against known owners and user rules. **Watch Only** logs activity. **Armed** requests suspension (`SIGSTOP`) pending a decision to resume (`SIGCONT`) or terminate (`SIGKILL`). **Strict** requests termination without prompting and can cause data loss. **Off** disables monitoring.
 
-<img src="docs/assets/alert.png" width="440" alt="Held cp command naming an SSH private key and the T7 drive">
+<img src="docs/assets/alert.png" width="480" alt="ThieftBlock holding cp as it attempts to copy id_ed25519 to the T7 drive">
 
 The SSH vault policy triggered this hold. The `cp` arguments identify the intended destination, not a completed copy.
 
@@ -74,9 +74,9 @@ Self-Guard helps keep ThieftBlock running if another process tries to stop it. I
 | **Paused** | You authorized a quit. | Reopen ThieftBlock to resume, or sign in again. |
 | **Degraded** | The app could not confirm monitoring, backup integrity or recovery. | Choose **Repair…** in Settings, approve the administrator prompt and check for **Active**. |
 
-<img src="docs/assets/term-block.png" width="440" alt="Self-Guard alert showing a blocked termination signal with an unknown sender">
+<img src="docs/assets/term-block.png" width="440" alt="Self-Guard notice confirming that ThieftBlock ignored SIGTERM">
 
-The alert shows `PID 0` when ThieftBlock cannot identify the sender.
+Choose **Review Activity** to inspect the event. In Activity, `PID 0` indicates an unidentified sender.
 
 ### Recovery and limits
 

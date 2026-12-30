@@ -265,12 +265,25 @@ final class LocalizationTests: XCTestCase {
             rootView: CriticalAlertCardView(
                 event: sampleHeldEvent,
                 onAllow: { _, _ in },
-                onDenyKill: { _ in },
+                onDenyKill: {},
                 onViewDetails: {},
                 onDismiss: {}
             )
         )
         XCTAssertEqual(alertHosting.fittingSize.width, 440)
+
+        for outcome in [InterventionOutcome.exited, .alertOnly, .protectedSystemProcess, .failed] {
+            var historical = sampleHeldEvent
+            historical.isProcessCurrentlyHeld = false
+            historical.intervention = outcome
+            let notice = NSHostingView(rootView: CriticalAlertCardView(
+                event: historical, onAllow: { _, _ in XCTFail() }, onDenyKill: { XCTFail() },
+                onViewDetails: {}, onDismiss: {}
+            ))
+            XCTAssertEqual(notice.fittingSize.width, 440)
+            XCTAssertFalse(historical.localizedAlertHeadline(lang: .polish, includeStatus: false)
+                .contains(historical.statusLabel(.polish)))
+        }
 
         let polishReport = sampleHeldEvent.formattedForensicReport(lang: .polish)
         XCTAssertTrue(polishReport.contains("ThieftBlock — Analiza zdarzenia"))

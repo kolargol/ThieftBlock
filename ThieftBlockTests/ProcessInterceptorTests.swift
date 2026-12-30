@@ -117,11 +117,17 @@ final class ProcessInterceptorTests: XCTestCase {
 
         try await waitForTestCondition("BSD SSTOP after SIGSTOP") { interceptor.isProcessSuspended(pid: pid) }
 
+        let birth = try XCTUnwrap(ProcessInspector.birthTimestampMicroseconds(for: pid))
+        XCTAssertFalse(interceptor.canApproveHold(pid: pid, expectedStartTimeMicroseconds: birth &- 1))
+        XCTAssertTrue(interceptor.canApproveHold(pid: pid, expectedStartTimeMicroseconds: birth))
+
         // 2. Resume child via SIGCONT
         let resumeOutcome = interceptor.resumeProcess(pid: pid)
         XCTAssertEqual(resumeOutcome, .resumed)
         XCTAssertFalse(interceptor.currentlyHeldPIDs().contains(pid))
         try await waitForTestCondition("child to leave SSTOP after SIGCONT") { !interceptor.isProcessSuspended(pid: pid) }
+
+        XCTAssertFalse(interceptor.canApproveHold(pid: pid, expectedStartTimeMicroseconds: birth))
 
         // 3. Mismatched expected executable path (simulating recycled PID) must refuse SIGKILL
         XCTAssertEqual(
@@ -388,6 +394,14 @@ final class ProcessInterceptorTests: XCTestCase {
         )
     }
 
+    func testProtectedProcessSkipIsDistinctFromPermissionFailure() {
+        let skipped = InterventionOutcome(.protectedSystemProcess)
+        XCTAssertEqual(skipped, .protectedSystemProcess)
+        XCTAssertEqual(InterventionOutcome(.permissionDenied(EPERM)), .failed)
+        XCTAssertTrue(skipped.label(.english).contains("protected"))
+        XCTAssertTrue(skipped.label(.polish).contains("chroniony"))
+    }
+
     func testHoldAndTerminateRejectMismatchedBirthTimestampAndProtectedSystemDaemonCWE367() throws {
         let interceptor = ProcessInterceptor()
         let child = Process()
@@ -445,7 +459,7 @@ final class ProcessInterceptorTests: XCTestCase {
                     executablePath: "/tmp/evil",
                     expectedStartTimeMicroseconds: daemonBirth
                 ),
-                .permissionDenied(EPERM)
+                .protectedSystemProcess
             )
             XCTAssertFalse(interceptor.isProcessSuspended(pid: protectedDaemonPID))
         }

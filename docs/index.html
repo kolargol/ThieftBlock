@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>ThieftBlock — File access monitor for macOS</title>
-  <meta name="description" content="Monitor access to SSH keys, browser profiles and local data from seven mail clients on your Mac. Review alerts and possible copies from the menu bar.">
+  <meta name="description" content="Protect SSH keys, browser profiles and email on your Mac. Get alerts about unexpected access and review paused processes from the menu bar.">
   <meta name="theme-color" content="#f7f9fc">
   <link rel="icon" href="assets/app-icon.png">
   <link rel="stylesheet" href="styles.css">
@@ -32,36 +32,22 @@
     <section class="wrap hero">
       <div>
         <p class="kicker"><span class="dot"></span><span data-i18n="hero.badge">macOS 14+ · Apple silicon &amp; Intel</span></p>
-        <h1 data-i18n="hero.title">Which apps open your files?</h1>
-        <p class="lead" data-i18n="hero.subtitle">ThieftBlock watches SSH keys, browser profiles and local mail files from the menu bar. In Armed mode, it can try to pause a process while you check what launched it.</p>
+        <h1 data-i18n="hero.title">Protect the files that unlock your accounts</h1>
+        <p class="lead" data-i18n="hero.subtitle">ThieftBlock alerts you when an unexpected app accesses your SSH keys, browser profiles or email on your Mac. In Armed mode, you decide whether a paused process can continue.</p>
         <div class="actions">
-          <a class="button primary" href="https://saturn.onefellow.com/d/ThieftBlock-1.7.1-macOS.dmg" download>
+          <a class="button primary" href="https://saturn.onefellow.com/d/ThieftBlock-1.7.2-macOS.dmg" download>
             <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>
             <span data-i18n="hero.downloadCta">Download for macOS</span>
           </a>
           <a class="text-link" href="#screenshots"><span data-i18n="hero.example">See examples</span> ↓</a>
         </div>
-        <p class="fine" data-i18n="hero.limit">ThieftBlock can miss a quick read. A process may finish reading between scans or before it pauses.</p>
+        <p class="fine" data-i18n="hero.privacy">Free and open source. Your activity history stays encrypted on your Mac.</p>
       </div>
       <figure>
         <a class="landscape preview" href="assets/alert.png">
-          <svg class="hills" viewBox="0 0 660 510" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
-            <defs>
-              <linearGradient id="sky" x2="0" y2="1"><stop stop-color="#91caff"/><stop offset=".6" stop-color="#e0edff"/></linearGradient>
-              <linearGradient id="ridge" x2=".9" y2=".6"><stop stop-color="#4a88fd"/><stop offset="1" stop-color="#123998"/></linearGradient>
-            </defs>
-            <path fill="url(#sky)" d="M0 0h660v510H0z"/>
-            <circle cx="549" cy="94" r="52" fill="#fff2ce"/>
-            <path fill="#8aaff6" d="M0 216Q84 105 188 145T422 191Q568 120 660 142V510H0Z"/>
-            <path fill="#6494ea" d="M0 262Q91 155 223 232T454 237T660 173V510H0Z"/>
-            <path fill="url(#ridge)" d="M0 199C132 223 160 368 346 341S568 188 660 228V510H0Z"/>
-            <path fill="#184bc5" d="M0 363C147 260 302 436 470 365S594 267 660 277V510H0Z"/>
-            <path fill="#102f82" d="M0 407C167 321 285 520 523 381L660 314V510H0Z"/>
-            <path fill="#0c225d" d="M0 486C237 330 367 595 660 380V510H0Z"/>
-          </svg>
-          <img src="assets/alert.png" width="880" height="631" fetchpriority="high" alt="Held alert for cp, an SSH private key and the T7 drive" data-alt="alert">
+          <img src="assets/alert.png" width="960" height="694" fetchpriority="high" alt="Held alert for cp, an SSH private key and the T7 drive" data-alt="alert">
         </a>
-        <figcaption data-i18n="alert.caption">Here, cp names an SSH key and a drive called T7. The command shows intent, not whether the copy finished.</figcaption>
+        <figcaption data-i18n="alert.caption">A command tries to copy your private SSH key to the T7 drive. ThieftBlock pauses the process so you can check what launched it and decide whether to let it continue.</figcaption>
       </figure>
     </section>
 
@@ -79,24 +65,24 @@
         <div class="examples" aria-live="polite">
           <figure id="activity">
             <a class="preview" href="assets/activity.png"><img src="assets/activity.png" width="2918" height="1700" loading="lazy" alt="Activity with dated events and the inspector showing a Keychain request" data-alt="activity"></a>
-            <figcaption data-i18n="shots.logDesc">A language server requested a Keychain lookup. The inspector shows the calling process and the session approval. It can’t tell you whether Keychain returned a password.</figcaption>
+            <figcaption data-i18n="shots.logDesc">See which program requested a Keychain lookup and how long its approval lasts. Here, the language server has approval for this session.</figcaption>
           </figure>
           <figure id="investigation">
             <a class="preview" href="assets/investigation.png"><img src="assets/investigation.png" width="1639" height="1195" loading="lazy" alt="Investigation timeline showing a copy command targeting the T7 drive" data-alt="investigation"></a>
-            <figcaption data-i18n="shots.reviewDesc">In this example, a copy command names secrets.txt and an unapproved drive. The timeline separates the command from the pause and resume requests.</figcaption>
+            <figcaption data-i18n="shots.reviewDesc">Trace an attempt to copy secrets.txt to an unapproved drive. The timeline shows the command and when ThieftBlock asked macOS to pause and resume the process.</figcaption>
           </figure>
           <figure id="menu">
             <a class="preview" href="assets/menu-alert.png"><img src="assets/menu-alert.png" width="836" height="1022" loading="lazy" alt="Menu bar panel with a pending decision and recent events" data-alt="menu"></a>
             <figcaption data-i18n="shots.menuDesc">The shield in the menu bar shows recent activity and pending decisions. Choose Details to inspect the command before you act.</figcaption>
           </figure>
           <figure id="selfguard">
-            <a class="preview" href="assets/term-block.png"><img src="assets/term-block.png" width="904" height="646" loading="lazy" alt="Self-Guard alert after blocking an external termination signal sent to ThieftBlock.app" data-alt="selfguard"></a>
-            <figcaption><span data-i18n="shots.guardDesc">Self-Guard blocked a request to stop ThieftBlock. PID 0 means the sender was unknown.</span> <a class="text-link" href="#self-guard" data-i18n="selfguard.link">How Self-Guard works</a></figcaption>
+            <a class="preview" href="assets/term-block.png"><img src="assets/term-block.png" width="960" height="360" loading="lazy" alt="Self-Guard alert after blocking an external termination signal sent to ThieftBlock.app" data-alt="selfguard"></a>
+            <figcaption><span data-i18n="shots.guardDesc">Self-Guard blocked an attempt to quit ThieftBlock and alerted you to it.</span> <a class="text-link" href="#self-guard" data-i18n="selfguard.link">How Self-Guard works</a></figcaption>
           </figure>
         </div>
         <div class="notes">
-          <article><h3 data-i18n="incidents.evidenceTitle">Follow the process</h3><p data-i18n="incidents.evidence">Activity can group events from the same process or parent. Expand a group to see dates, files and outcomes. Drag the column dividers to make room for long names.</p></article>
-          <article><h3 data-i18n="incidents.reviewTitle">Record your review</h3><p data-i18n="incidents.review">Investigate shows the timeline, signatures and a recovery checklist. Mark Resolved records your review. It doesn’t approve an app or resume a process. New activity is flagged separately.</p></article>
+          <article><h3 data-i18n="incidents.evidenceTitle">Follow the process</h3><p data-i18n="incidents.evidence">Trace related events back to the app that started them. Expand a group to see the files, times and outcomes.</p></article>
+          <article><h3 data-i18n="incidents.reviewTitle">Decide what to do next</h3><p data-i18n="incidents.review">Check app signatures, follow the recovery checklist and mark the incident resolved. ThieftBlock flags new activity separately.</p></article>
           <article><h3 data-i18n="incidents.reportTitle">Share an incident report</h3><p data-i18n="incidents.report">The text and JSON reports omit file paths and command arguments, but include the entire group. Check them before sharing. The full Activity export contains more detail.</p></article>
         </div>
       </div>
@@ -105,16 +91,16 @@
     <section class="wrap section split" id="vaults">
       <div>
         <p class="kicker" data-i18n="checks.label">Control Center</p>
-        <h2 data-i18n="vaults.title">What you can watch</h2>
-        <p data-i18n="vaults.desc">A vault groups the files and folders ThieftBlock watches. Adding one doesn’t encrypt them or change their permissions.</p>
-        <a class="text-link" href="https://github.com/kolargol/ThieftBlock/blob/main/SECURITY.md"><span data-i18n="footer.security">Security and limits</span> ↗</a>
+        <h2 data-i18n="vaults.title">Choose what to protect</h2>
+        <p data-i18n="vaults.desc">Start with built-in vaults for credentials, browsers and mail. Add a custom vault for a project folder or even a single file.</p>
+        <a class="text-link" href="https://github.com/kolargol/ThieftBlock/blob/main/SECURITY.md"><span data-i18n="footer.security">Security details</span> ↗</a>
       </div>
       <div class="checks">
-        <details open><summary data-i18n="mail.title">Mail clients</summary><p data-i18n="mail.body">ThieftBlock automatically detects local data for Apple Mail, Proton Mail, Thunderbird, Microsoft Outlook, Spark Mail, Superhuman and MailMate. Each built-in mail vault starts in Armed mode. Your global mode also applies.</p><p data-i18n="mail.review">Filter Activity by Mail Clients to see which processes opened mail files. If an incident involves mail, the recovery checklist covers account sessions, forwarding rules and recent verification messages.</p></details>
-        <details><summary data-i18n="mute.title">Repeated alerts</summary><p data-i18n="mute.body">Expand a group in Activity to inspect individual events, including those with an unknown reader. Mute alert-only popups for a file or vault without losing the activity history. Holds and blocks still trigger alerts. Manage mutes in Rules.</p></details>
-        <details open><summary data-i18n="files.title">Files, credentials and rules</summary><p data-i18n="files.body">Watch SSH keys, AWS credentials, browser cookies, Keychain activity and local password manager files. Add a project’s .env file as a custom vault. Use Rules to review temporary approvals and remove exceptions.</p></details>
-        <details><summary data-i18n="agents.title">AI workspaces</summary><p data-i18n="agents.body">Choose a project folder and start in Watch Only. Where possible, Activity separates the editor, agent, shell and child process. A task approval lasts for one use, 5 minutes, 15 minutes, an hour or a session. It doesn’t cover other projects or separate credential vaults. This isn’t a sandbox.</p></details>
-        <details><summary data-i18n="transfers.title">External drives, shares and sync folders</summary><p data-i18n="transfers.body">Activity → Transfers shows possible copies, their destination and the evidence behind the confidence rating. A local sync folder doesn’t prove an upload. Approving a drive in Transfer Audit doesn’t grant access to files. Transfer detection alone never stops a process.</p></details>
+        <details><summary data-i18n="mail.title">Mail clients</summary><p data-i18n="mail.body">ThieftBlock automatically detects local data for Apple Mail, Proton Mail, Thunderbird, Microsoft Outlook, Spark Mail, Superhuman and MailMate. Each built-in mail vault starts in Armed mode. Your global mode also applies.</p><p data-i18n="mail.review">Filter Activity by Mail Clients to see which processes opened mail files. If an incident involves mail, the recovery checklist covers account sessions, forwarding rules and recent verification messages.</p></details>
+        <details><summary data-i18n="mute.title">Repeated alerts</summary><p data-i18n="mute.body">Mute repeated notifications for a file or vault while keeping the activity history. Holds and blocks still trigger alerts. Manage muted notifications in Rules.</p></details>
+        <details><summary data-i18n="files.title">Files, credentials and rules</summary><p data-i18n="files.body">Watch SSH keys, AWS credentials, browser cookies, Keychain activity and local password manager files. Add a project’s .env file as a custom vault. Use Rules to review temporary approvals and remove exceptions.</p></details>
+        <details><summary data-i18n="agents.title">AI workspaces</summary><p data-i18n="agents.body">See which tools your AI agent runs in a project folder. Approve a task once, for 5 or 15 minutes, for an hour or for the session. Other projects and credential vaults keep their own rules.</p></details>
+        <details><summary data-i18n="transfers.title">External drives, shares and sync folders</summary><p data-i18n="transfers.body">Spot attempts to copy sensitive files to external drives, network shares or sync folders. Open Activity → Transfers to check the destination and see what triggered the alert.</p></details>
         <details><summary data-i18n="permissions.title">File permissions</summary><p data-i18n="permissions.body">Filter for insecure files. Click Fix to check the path and proposed permissions before changing just that item. Fixing a folder leaves its contents alone. The separate bulk action also covers nested custom vault files.</p></details>
         <details><summary data-i18n="startup.title">App signatures and startup items</summary><p data-i18n="startup.body">Check supported apps against their expected signing identities. Startup Items compares launch agents, daemons and shell profiles with the first scan. Review changes before accepting a new baseline.</p></details>
         <details><summary data-i18n="history.title">Local history and privacy</summary><p data-i18n="history.body">Activity history is encrypted on your Mac. Keep one day, three days (the default), a week or everything. Purging history keeps pending decisions. Exported files are separate and aren’t removed.</p></details>
@@ -125,31 +111,44 @@
       <div class="wrap section split">
         <div>
           <p class="kicker" data-i18n="modes.label">Protection</p>
-          <h2 data-i18n="why.title">Choose a mode</h2>
-          <p data-i18n="why.desc">Start with Watch Only to learn which apps normally use your files. Choose Off to stop monitoring.</p>
+          <h2 data-i18n="why.title">Choose how ThieftBlock responds</h2>
+          <p data-i18n="why.desc">Start with Watch Only to learn which apps use your files. Switch to Armed to decide which paused processes can continue.</p>
           <dl>
             <dt data-i18n="why.card1Title">Watch Only</dt><dd data-i18n="why.card1Desc">Log activity without interrupting apps.</dd>
-            <dt data-i18n="why.card2Title">Armed</dt><dd data-i18n="why.card2Desc">Try to pause a process your rules don’t allow. You decide whether to resume it or end it.</dd>
-            <dt data-i18n="why.card3Title">Strict</dt><dd data-i18n="why.card3Desc">Try to end the process without asking. You may lose unsaved work.</dd>
+            <dt data-i18n="why.card2Title">Armed</dt><dd data-i18n="why.card2Desc">ThieftBlock sends a pause request when it detects unauthorized access. Review the paused process, then resume it or end it.</dd>
+            <dt data-i18n="why.card3Title">Strict</dt><dd data-i18n="why.card3Desc">ThieftBlock automatically asks macOS to end the process. Unsaved changes can be lost.</dd>
           </dl>
         </div>
         <div id="demo" hidden>
-          <p class="demo-caption" data-i18n="demo.caption">Try an example. These buttons only change the preview.</p>
-          <div id="demoCard" data-state="held">
-            <div class="demo-top"><span id="demoSeverityLabel"></span><time id="demoTime"></time></div>
-            <h3 id="demoHeadline"></h3>
-            <div class="mono"><span id="demoChain"></span> · <span id="demoPid"></span><br><span id="demoPath"></span></div>
-            <dl>
-              <dt data-i18n="demo.factTouched">File</dt><dd id="demoTouched"></dd>
-              <dt data-i18n="demo.factSigning">Rule</dt><dd id="demoSigning"></dd>
-            </dl>
-            <div class="actions" id="demoActions">
-              <button class="button" id="btnDemoAllow" data-i18n="demo.allowBtn">Allow once</button>
-              <button class="button" id="btnDemoDeny" data-i18n="demo.denyBtn">Deny &amp; terminate</button>
-            </div>
-            <div id="demoResult" hidden>
-              <p id="demoResultText" role="status"></p>
-              <button class="button" id="btnDemoReplay" data-i18n="demo.replayBtn">Next example</button>
+          <p class="demo-caption" id="demoCaption" data-i18n="demo.caption">Choose a scenario and try a decision. This simulation runs only in your browser.</p>
+          <div class="scenarios" role="group" aria-labelledby="demoCaption">
+            <button data-i18n="demo.drive">USB drive</button>
+            <button data-i18n="demo.mail">Mail</button>
+            <button data-i18n="demo.keychain">Keychain</button>
+            <button>AWS</button>
+          </div>
+          <div class="desktop">
+            <div id="demoCard" data-state="held">
+              <div class="demo-top">
+                <svg width="15" height="17" viewBox="0 0 16 18" aria-hidden="true"><path fill="#ed8100" d="M8 0 1 3v6q0 5 7 9 7-4 7-9V3Zm0 2 5 2v5q0 4-5 7Z" fill-rule="evenodd"/></svg>
+                <strong>ThieftBlock</strong><span id="demoSeverityLabel"></span><time id="demoTime"></time>
+              </div>
+              <h3 id="demoHeadline" aria-live="polite"></h3>
+              <div class="actor">
+                <span aria-hidden="true">›_</span>
+                <div><strong id="demoChain"></strong> <span id="demoPid"></span><br><span id="demoPath"></span></div>
+              </div>
+              <dl id="demoFacts"></dl>
+              <div id="demoDetails" hidden><code id="demoCommand"></code><p id="demoHint"></p></div>
+              <div id="demoActions">
+                <button id="btnDemoAllow" data-i18n="demo.allowBtn">Allow once</button>
+                <button id="btnDemoDeny" data-i18n="demo.denyBtn">Deny &amp; terminate</button>
+                <button id="btnDemoDetails" aria-expanded="false" aria-controls="demoDetails" data-i18n="demo.details">Details</button>
+              </div>
+              <div id="demoResult" hidden>
+                <p id="demoResultText" role="status"></p>
+                <button id="btnDemoReplay" data-i18n="demo.replayBtn">Next example</button>
+              </div>
             </div>
           </div>
         </div>
@@ -161,9 +160,9 @@
         <div>
           <p class="kicker" data-i18n="selfguard.label">Optional · Off by default</p>
           <h2 id="guard-heading">Self-Guard</h2>
-          <p data-i18n="selfguard.body">Self-Guard blocks unwanted quit requests. If ThieftBlock freezes after a stop signal or exits unexpectedly, a helper tries to resume or restart it. If the app is missing, the helper can restore a verified backup.</p>
+          <p data-i18n="selfguard.body">Self-Guard blocks unwanted quit requests and helps ThieftBlock recover from interruptions. It can resume the app, restart it after an unexpected exit or restore it from a verified backup.</p>
           <p data-i18n="selfguard.setup">Turn on Self-Guard in Settings. macOS asks for administrator approval to install the helper, which runs as root.</p>
-          <p class="fine" data-i18n="selfguard.limits">Monitoring can pause during recovery. A process with root privileges can stop the helper.</p>
+          <p class="fine" data-i18n="selfguard.identity">Use Touch ID or your password to confirm when you want to turn off protection.</p>
         </div>
         <div class="guard-status">
           <h3 data-i18n="selfguard.status">Check the status in Settings</h3>
@@ -185,10 +184,10 @@
 
     <section class="wrap section split" id="opensource">
       <div>
-        <p class="kicker" data-i18n="cta.version">v1.7.1 · macOS 14+</p>
-        <h2 data-i18n="cta.title">Install ThieftBlock</h2>
-        <p data-i18n="cta.source">The examples show the current source. Your build may have different controls or fewer features.</p>
-        <a class="button primary" href="https://saturn.onefellow.com/d/ThieftBlock-1.7.1-macOS.dmg" download data-i18n="cta.downloadBtn">Download ThieftBlock-1.7.1-macOS.dmg</a>
+        <p class="kicker" data-i18n="cta.version">v1.7.2 · macOS 14+</p>
+        <h2 data-i18n="cta.title">Start protecting your Mac</h2>
+        <p data-i18n="cta.start">Install ThieftBlock, choose your vaults and try your first alert with a built-in decoy file.</p>
+        <a class="button primary" href="https://saturn.onefellow.com/d/ThieftBlock-1.7.2-macOS.dmg" download data-i18n="cta.downloadBtn">Download ThieftBlock-1.7.2-macOS.dmg</a>
       </div>
       <ol>
         <li data-i18n="setup.install">Open the disk image and drag ThieftBlock into Applications. Launch it and click the shield in the menu bar.</li>
@@ -202,7 +201,7 @@
     <div class="wrap bar">
       <a href="#top" class="brand"><img src="assets/app-icon.png" width="32" height="32" alt="">ThieftBlock ↑</a>
       <a href="https://github.com/kolargol/ThieftBlock" data-i18n="hero.githubCta">Source on GitHub</a>
-      <a href="https://github.com/kolargol/ThieftBlock/blob/main/SECURITY.md" data-i18n="footer.security">Security and limits</a>
+      <a href="https://github.com/kolargol/ThieftBlock/blob/main/SECURITY.md" data-i18n="footer.security">Security details</a>
       <a href="https://github.com/kolargol/ThieftBlock/blob/main/LICENSE" data-i18n="footer.license">MIT license</a>
     </div>
   </footer>

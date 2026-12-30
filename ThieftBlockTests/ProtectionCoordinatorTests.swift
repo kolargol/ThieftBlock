@@ -403,6 +403,43 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertFalse(scope.matches(restartedSessionLookup, callerInspector: { _, _, _, _ in vendorSig }))
     }
 
+    func testGPGReaderStatusOnlyQuietsStandaloneTimestampChanges() async throws {
+        let coordinator = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: tempRoot,
+                                                autoStartMonitoring: false)
+        let actor = ProcessInfoRecord(pid: 999_997, executablePath: "/tmp/reader", processName: "reader")
+        let detect = coordinator.makeDetectionCallback()
+        let root = tempRoot.appendingPathComponent(".gnupg").path
+        let status = root + "/reader_0.status"
+        var alerts = 0
+        coordinator.onCriticalAlert = { _ in alerts += 1 }
+        _ = detect(actor, status, "reads", "APFS Atime Sentinel", false, nil, false)
+        await Task.yield()
+        let observed = try XCTUnwrap(coordinator.accessLog.first)
+        XCTAssertEqual(observed.verdict, .watched)
+        XCTAssertTrue(observed.readerUnconfirmed)
+        XCTAssertFalse(observed.wasAlerted)
+        XCTAssertEqual(alerts, 0)
+        for file in ["reader_0.status.bak", "reader_X.status", "nested/reader_0.status", "private-keys-v1.d/key"] {
+            _ = detect(actor, root + "/" + file, "reads", "APFS Atime Sentinel", false, nil, false)
+            await Task.yield()
+            XCTAssertEqual(coordinator.accessLog.first?.verdict, .alertOnly)
+        }
+        _ = detect(actor, status, "open file observed", "VNode/libproc", false, nil, false)
+        await Task.yield()
+        XCTAssertEqual(coordinator.accessLog.first?.intervention, .exited)
+        var flagged = actor
+        flagged.suspiciousFlags = ["DYLD_INSERT_LIBRARIES"]
+        _ = detect(flagged, status, "reads", "APFS Atime Sentinel", false, nil, false)
+        await Task.yield()
+        XCTAssertEqual(coordinator.accessLog.first?.verdict, .alertOnly)
+        coordinator.trustRules = [TrustRule(executablePath: actor.executablePath, processName: actor.processName,
+                                            vaultID: "shell.gnupg", action: .deny)]
+        _ = detect(actor, status, "reads", "APFS Atime Sentinel", false, nil, false)
+        await Task.yield()
+        XCTAssertEqual(coordinator.accessLog.first?.verdict, .alertOnly)
+        XCTAssertEqual(alerts, 7)
+    }
+
     func testTimestampAlertsDoNotAuthorizeActionsOrReportSuspension() async throws {
         let coordinator = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: tempRoot.appendingPathComponent("settings"),
                                                 autoStartMonitoring: false)
@@ -2258,6 +2295,23 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertNil(alertController.currentDisplayedEvent)
     }
 
+    func testReviewNoticesUseRecordedOutcomeAndKeepOnlyLiveHoldsActionable() {
+        var event = AccessEvent(actor: ProcessInfoRecord(pid: 47001, executablePath: "/usr/bin/ssh"),
+                                vaultID: "shell.ssh", vaultName: "SSH", vaultCategory: .shellCredential,
+                                touchedPath: "SSH_AUTH_SOCK", verdict: .held, threatKind: .sshAgentAbuse,
+                                reason: "Test", intervention: .exited)
+        for outcome in [InterventionOutcome.exited, .recycled, .killSent, .failed, .protectedSystemProcess, .alertOnly] {
+            event.intervention = outcome
+            XCTAssertFalse(event.requiresLiveDecision)
+            XCTAssertEqual(event.canMuteAlert, outcome == .alertOnly)
+            XCTAssertEqual(event.reviewMessage(.english).contains("exited"), outcome == .exited)
+            XCTAssertNotEqual(event.reviewMessage(.english), event.reviewMessage(.polish))
+        }
+        event.isProcessCurrentlyHeld = true
+        event.intervention = .failed
+        XCTAssertTrue(event.requiresLiveDecision, "A failed signal can leave an outstanding hold")
+    }
+
     func testProcessGoneUnsignedAlertDisablesAllowMenuAndFormatsSSHAgentTargetCleanly() throws {
         let coordinator = ProtectionCoordinator(
             homeDirectory: tempRoot.path,
@@ -2350,6 +2404,69 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertEqual(coordinator.accessLog.first?.intervention, .exited)
         XCTAssertNotNil(coordinator.accessLog.first?.resolutionNote)
         XCTAssertFalse(alertController.isPanelVisible)
+    }
+
+    func testFutureApprovalPreservesHistoryAndMatchingHolds() throws {
+        for duration in [RuleDuration.once, .fiveMinutes, .forever] {
+            let coordinator = ProtectionCoordinator(homeDirectory: tempRoot.path,
+                storageDirectory: tempRoot.appendingPathComponent(UUID().uuidString), autoStartMonitoring: false)
+            let actor = ProcessInfoRecord(pid: 47001, executablePath: "/usr/bin/ssh", processName: "ssh",
+                codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, isApplePlatformBinary: true, cdHash: "ssh-hash"))
+            let past = AccessEvent(actor: actor, vaultID: "shell.ssh", vaultName: "SSH Keys",
+                                   vaultCategory: .shellCredential, touchedPath: "SSH_AUTH_SOCK",
+                                   verdict: .held, threatKind: .sshAgentAbuse, reason: "Test", intervention: .exited)
+            let actions = AlertActionState(event: past)
+            XCTAssertTrue(actions.canAllowRepeat)
+            XCTAssertFalse(actions.canResumeHeldPID)
+            coordinator.ingestDetectedEvent(past)
+            for pid in [actor.pid, actor.pid + 1] {
+                var held = past
+                held.id = UUID()
+                held.actor.pid = pid
+                held.isProcessCurrentlyHeld = true
+                held.intervention = .suspended
+                coordinator.ingestDetectedEvent(held)
+            }
+            coordinator.allowEvent(past, duration: duration)
+            XCTAssertEqual(coordinator.pendingHeldEvents.count, 2)
+            let recorded = try XCTUnwrap(coordinator.accessLog.first { $0.id == past.id })
+            XCTAssertEqual(recorded.intervention, .exited)
+            XCTAssertEqual(recorded.verdict, .held)
+            XCTAssertEqual(recorded.resolutionNote, "Allow rule added for future access")
+            let rule = try XCTUnwrap(coordinator.trustRules.first)
+            XCTAssertNil(rule.allowedPID)
+            XCTAssertEqual(rule.remainingUses, duration == .once ? 1 : nil)
+            XCTAssertEqual(rule.vaultID, "shell.ssh")
+        }
+    }
+
+    func testHistoricalSSHBlockDoesNotResolveMatchingPendingHolds() throws {
+        let coordinator = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: tempRoot,
+                                                autoStartMonitoring: false)
+        var past = AccessEvent(actor: ProcessInfoRecord(pid: 47001, executablePath: "/usr/bin/ssh", processName: "ssh"),
+                               vaultID: "shell.ssh", vaultName: "SSH Keys", vaultCategory: .shellCredential,
+                               touchedPath: "SSH_AUTH_SOCK", verdict: .held, threatKind: .sshAgentAbuse,
+                               reason: "Test", intervention: .exited)
+        XCTAssertTrue(past.canManageFutureAccess)
+        for lang in [ResolvedLanguage.english, .polish] {
+            let warning = past.permanentBlockWarning(lang)
+            XCTAssertTrue(warning.contains("/usr/bin/ssh"))
+            XCTAssertTrue(warning.contains(past.localizedVaultDisplayName(lang: lang)))
+            XCTAssertTrue(warning.contains("Git"))
+        }
+        coordinator.ingestDetectedEvent(past)
+        var held = past
+        held.id = UUID()
+        held.isProcessCurrentlyHeld = true
+        held.intervention = .suspended
+        coordinator.ingestDetectedEvent(held)
+        coordinator.denyAndKillEvent(past, createPermanentBlockRule: true)
+        XCTAssertEqual(coordinator.pendingHeldEvents.map(\.id), [held.id])
+        let rule = try XCTUnwrap(coordinator.trustRules.first)
+        XCTAssertTrue(rule.matches(actor: held.actor, targetVaultID: "shell.ssh"))
+        XCTAssertFalse(rule.matches(actor: held.actor, targetVaultID: "pm.keychain"))
+        past.detectionLayer = "APFS Atime Sentinel"
+        XCTAssertFalse(past.canManageFutureAccess)
     }
 
     func testBlockingFutureAccessPreservesAlertOnlyHistory() throws {

@@ -435,7 +435,7 @@ public struct IncidentInvestigation: Equatable, Sendable {
                 failedCount += 1
             case .previousSession:
                 previousSessionHoldCount += 1
-            case .alertOnly, nil:
+            case .protectedSystemProcess, .alertOnly, nil:
                 observedWithoutSignalCount += 1
             case .suspended, .stopSent:
                 break

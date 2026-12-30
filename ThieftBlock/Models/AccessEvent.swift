@@ -94,6 +94,7 @@ public enum ThreatKind: String, Codable, CaseIterable, Sendable {
 }
 
 public enum InterventionOutcome: String, Codable, Sendable {
+    case protectedSystemProcess
     case alertOnly, stopSent, suspended, killSent, exited, recycled, failed, resumeSent, openDenied, terminationBlocked, previousSession
 
     init(_ outcome: InterceptOutcome) {
@@ -103,6 +104,7 @@ public enum InterventionOutcome: String, Codable, Sendable {
         case .resumed: self = .resumeSent
         case .processAlreadyExited: self = .exited
         case .targetProcessRecycled: self = .recycled
+        case .protectedSystemProcess: self = .protectedSystemProcess
         case .permissionDenied: self = .failed
         }
     }
@@ -116,6 +118,8 @@ public enum InterventionOutcome: String, Codable, Sendable {
         case .resumeSent: return L10n.tr("SIGCONT sent", "Wysłano SIGCONT", lang: lang)
         case .exited: return L10n.tr("Process gone", "Brak procesu", lang: lang)
         case .recycled: return L10n.tr("PID reused", "PID zmieniony", lang: lang)
+        case .protectedSystemProcess:
+            return L10n.tr("Skipped — protected system process", "Pominięto — chroniony proces systemowy", lang: lang)
         case .failed: return L10n.tr("Action failed", "Błąd działania", lang: lang)
         case .openDenied: return L10n.tr("Open denied", "Odmowa otwarcia", lang: lang)
         case .terminationBlocked: return L10n.tr("Termination blocked", "Zablokowano zamknięcie", lang: lang)
@@ -327,6 +331,61 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
         }
         return reason
     }
+    var canManageFutureAccess: Bool {
+        verdict.isThreat && !isSelfGuardNotice && !readerUnconfirmed &&
+            actor.executablePath.hasPrefix("/") && !vaultID.isEmpty
+    }
+
+    func permanentBlockWarning(_ lang: ResolvedLanguage) -> String {
+        let vault = localizedVaultDisplayName(lang: lang)
+        var lines = [actor.executablePath, vault,
+                     L10n.tr("This rule applies to future matching processes across this vault, including other files and commands.",
+                             "Reguła obejmie przyszłe pasujące procesy w całym sejfie, także inne pliki i polecenia.", lang: lang)]
+        if actor.codeSignature.bundleID?.isEmpty == false && actor.codeSignature.teamID?.isEmpty == false {
+            lines.append(L10n.tr("The same signed app can also match at other locations.",
+                                 "Ta sama podpisana aplikacja może pasować również w innych lokalizacjach.", lang: lang))
+        }
+        if vaultID == "shell.ssh" || ProcessInspector.fastLastPathComponent(actor.executablePath) == "ssh" {
+            lines.append(L10n.tr("SSH connections, Git operations and automation may be interrupted.",
+                                 "Połączenia SSH, operacje Git i automatyzacja mogą przestać działać.", lang: lang))
+        }
+        if requiresLiveDecision {
+            lines.append(L10n.tr("ThieftBlock will also try to terminate this process and other matching holds.",
+                                 "ThieftBlock spróbuje też zakończyć ten proces i inne pasujące wstrzymane procesy.", lang: lang))
+        }
+        return lines.joined(separator: "\n\n")
+    }
+
+    var requiresLiveDecision: Bool {
+        isProcessCurrentlyHeld && !isSelfGuardNotice && !readerUnconfirmed
+    }
+
+    func reviewMessage(_ lang: ResolvedLanguage) -> String {
+        if readerUnconfirmed {
+            return L10n.tr("Only the access timestamp changed. The reader is unknown.",
+                           "Zmienił się tylko czas dostępu. Nie ustalono, który proces odczytał plik.", lang: lang)
+        }
+        switch intervention {
+        case .exited:
+            return L10n.tr("The process has exited. It may have accessed protected data.",
+                           "Proces zakończył się. Mógł uzyskać dostęp do chronionych danych.", lang: lang)
+        case .recycled:
+            return L10n.tr("The process ID was reused. The original process may have accessed protected data.",
+                           "Identyfikator procesu został użyty ponownie. Poprzedni proces mógł uzyskać dostęp do chronionych danych.", lang: lang)
+        case .failed:
+            return L10n.tr("Intervention failed. The process may still be running and may have accessed protected data.",
+                           "Interwencja nie powiodła się. Proces może nadal działać i mógł uzyskać dostęp do chronionych danych.", lang: lang)
+        case .killSent:
+            return L10n.tr("ThieftBlock sent SIGKILL. The process may already have accessed protected data.",
+                           "ThieftBlock wysłał SIGKILL. Proces mógł wcześniej uzyskać dostęp do chronionych danych.", lang: lang)
+        case .protectedSystemProcess, .openDenied, .terminationBlocked:
+            return interventionExplanation(lang)
+        default:
+            return L10n.tr("Review the recorded evidence in Activity. No decision is pending for this event.",
+                           "Sprawdź szczegóły w Aktywności. To zdarzenie nie wymaga decyzji.", lang: lang)
+        }
+    }
+
     var canMuteAlert: Bool { isAlertOnlyEvent && !isSelfGuardNotice }
     var readerUnconfirmed: Bool { detectionLayer == "APFS Atime Sentinel" }
     public var isAlertOnlyEvent: Bool {
@@ -380,6 +439,8 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
         switch detectionLayer {
         case "APFS Atime Sentinel": return L10n.tr("Access time changed; reader unknown", "Zmiana czasu dostępu; czytelnik nieznany", lang: lang)
         case "CLI Guard", "EVFILT_PROC/Exec": return L10n.tr("Command intent", "Zamiar polecenia", lang: lang)
+        case "VNode/libproc" where operation == FileAccessMonitor.directoryOperation:
+            return L10n.tr("Read-only directory observed", "Katalog otwarty tylko do odczytu", lang: lang)
         case "VNode/libproc": return L10n.tr("Open file observed", "Otwarty plik", lang: lang)
         case FileAccessMonitor.transferOnlyLayer:
             return L10n.tr("Destination open for writing", "Cel otwarty do zapisu", lang: lang)
@@ -400,6 +461,9 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
 
     func interventionExplanation(_ lang: ResolvedLanguage) -> String {
         switch intervention {
+        case .protectedSystemProcess:
+            return L10n.tr("ThieftBlock skipped intervention to preserve macOS stability. File access may have occurred.",
+                           "ThieftBlock pominął interwencję dla zachowania stabilności macOS. Mogło dojść do odczytu pliku.", lang: lang)
         case .openDenied:
             return L10n.tr("Open denied before descriptor return", "Odmowa otwarcia przed zwróceniem deskryptora", lang: lang)
         case .terminationBlocked:
@@ -456,7 +520,7 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
         return "\(localizedVault) (\(last))"
     }
 
-    public func localizedAlertHeadline(lang: ResolvedLanguage = L10n.current) -> String {
+    public func localizedAlertHeadline(lang: ResolvedLanguage = L10n.current, includeStatus: Bool = true) -> String {
         if isSelfGuardRecovery {
             return L10n.tr("Protection was interrupted", "Przerwa w ochronie", lang: lang)
         }
@@ -468,7 +532,8 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
             return L10n.tr("\(caller) requested a Keychain lookup via security: \(service)",
                            "\(caller) żąda wyszukania w Pęku kluczy przez security: \(service)", lang: lang)
         }
-        return "\(backgroundServiceName(lang) ?? actor.effectiveDisplayName) · \(target) — \(statusLabel(lang))"
+        let subject = "\(backgroundServiceName(lang) ?? actor.effectiveDisplayName) · \(target)"
+        return includeStatus ? "\(subject) — \(statusLabel(lang))" : subject
     }
 
     var redactedCommandLine: String {
