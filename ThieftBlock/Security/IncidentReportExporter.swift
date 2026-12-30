@@ -85,8 +85,8 @@ struct IncidentReportExporter {
             // Export only known system identities and fixed categories, never raw process or file names.
             let platform = signature.isSigned && signature.isValid && signature.isApplePlatformBinary && !signature.isAdHoc
             let path = event.actor.executablePath
-            let sharing = platform && path == "/usr/libexec/sharingd" && signature.bundleID == "com.apple.sharingd"
-            let tool = sharing || (platform && Self.systemTools.contains(path))
+            let serviceID = PolicyEngine.keychainServiceIdentifier(event.actor)
+            let tool = serviceID != nil || (platform && Self.systemTools.contains(path))
                 ? ProcessInspector.fastLastPathComponent(path) : nil
             let fileKind = event.vaultID == "pm.keychain"
                 ? PolicyEngine.keychainMaintenanceKind(ProcessInspector.fastLastPathComponent(event.touchedPath)) : nil
@@ -96,7 +96,7 @@ struct IncidentReportExporter {
             default: interventionCode = nil
             }
             let context = Context(
-                systemTool: tool, signingIdentifier: sharing ? "com.apple.sharingd" : nil,
+                systemTool: tool, signingIdentifier: serviceID,
                 applePlatformBinary: platform, parentPID: event.actor.ppid > 0 ? event.actor.ppid : nil,
                 detectionLayer: Self.layers.contains(event.detectionLayer) ? event.detectionLayer : nil,
                 keychainFileKind: fileKind, interventionCode: interventionCode,

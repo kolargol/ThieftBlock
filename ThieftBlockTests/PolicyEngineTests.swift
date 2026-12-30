@@ -58,6 +58,34 @@ final class PolicyEngineTests: XCTestCase {
         }
     }
 
+    func testAppleKeychainServiceMaintenanceIsBoundToServiceAndFile() {
+        let services = [
+            ("/System/Library/PrivateFrameworks/TelephonyUtilities.framework/callservicesd", "com.apple.TelephonyUtilities"),
+            ("/System/Library/PrivateFrameworks/AssistantServices.framework/Versions/A/Support/assistantd", "com.apple.assistantd")
+        ]
+        for (path, id) in services {
+            var actor = ProcessInfoRecord(pid: 450, ppid: 1, executablePath: path, processName: (path as NSString).lastPathComponent,
+                codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, isApplePlatformBinary: true, bundleID: id))
+            func verdict(_ file: String, rules: [TrustRule] = []) -> AccessVerdict? {
+                engine.evaluateFileAccess(actor: actor, touchedPath: home + "/Library/Keychains/" + file,
+                    operation: "open file observed", detectionLayer: "VNode/libproc", vaults: vaults,
+                    rules: rules, homeDirectory: home)?.verdict
+            }
+            let lock = ".fl34AC2A0A"
+            XCTAssertEqual(verdict(lock), .allowed)
+            XCTAssertEqual(verdict("login.keychain-db.sb-49edacb7-HPILCH"), .allowed)
+            XCTAssertEqual(verdict("login.keychain-db"), .held)
+            XCTAssertEqual(verdict("nested/" + lock), .held)
+            let deny = TrustRule(executablePath: path, processName: actor.processName, vaultID: "pm.keychain", action: .deny)
+            XCTAssertEqual(verdict(lock, rules: [deny]), .stopped)
+            actor.ppid = 42
+            XCTAssertEqual(verdict(lock), .held)
+            actor.ppid = 1
+            actor.codeSignature.bundleID = "com.apple.sharingd"
+            XCTAssertEqual(verdict(lock), .held)
+        }
+    }
+
     func testAppleServiceRequiresMatchingIdentityAndVault() {
         let actor = ProcessInfoRecord(pid: 100, ppid: 1, executablePath: "/usr/libexec/networkserviceproxy", processName: "networkserviceproxy",
             codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, isApplePlatformBinary: true, bundleID: "com.apple.other"))

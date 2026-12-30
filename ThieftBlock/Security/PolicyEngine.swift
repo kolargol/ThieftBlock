@@ -1551,8 +1551,8 @@ public final class PolicyEngine: @unchecked Sendable {
         }
 
         if directVNodeOpen, vault.id == "pm.keychain",
-           Self.isSharingMaintenanceOpen(actor, path: touchedPath, home: homeDirectory) {
-            return .authorizedOwner("Verified sharingd opened a temporary Keychain maintenance file.")
+           Self.isKeychainMaintenanceOpen(actor, path: touchedPath, home: homeDirectory) {
+            return .authorizedOwner("Verified \(ProcessInspector.fastLastPathComponent(actor.executablePath)) opened a Keychain maintenance file.")
         }
 
         // 3d. Match the service's exact path, signing identity and vault together.
@@ -2691,10 +2691,21 @@ public final class PolicyEngine: @unchecked Sendable {
         return "temporary_candidate"
     }
 
-    private static func isSharingMaintenanceOpen(_ actor: ProcessInfoRecord, path: String, home: String) -> Bool {
-        guard actor.executablePath == "/usr/libexec/sharingd", actor.uid == getuid(),
-              verifiedLaunchdIdentifier(actor) == "com.apple.sharingd",
-              !home.isEmpty, home.hasPrefix("/") else { return false }
+    static func keychainServiceIdentifier(_ actor: ProcessInfoRecord) -> String? {
+        guard let id = verifiedLaunchdIdentifier(actor) else { return nil }
+        switch (actor.executablePath, id) {
+        case ("/usr/libexec/sharingd", "com.apple.sharingd"),
+             ("/System/Library/PrivateFrameworks/TelephonyUtilities.framework/callservicesd", "com.apple.TelephonyUtilities"),
+             ("/System/Library/PrivateFrameworks/AssistantServices.framework/Versions/A/Support/assistantd", "com.apple.assistantd"):
+            return id
+        default:
+            return nil
+        }
+    }
+
+    private static func isKeychainMaintenanceOpen(_ actor: ProcessInfoRecord, path: String, home: String) -> Bool {
+        guard actor.uid == getuid(), keychainServiceIdentifier(actor) != nil,
+              home.hasPrefix("/") else { return false }
         let directory = home + "/Library/Keychains/"
         guard path.hasPrefix(directory) else { return false }
         return keychainMaintenanceKind(String(path.dropFirst(directory.count))) != nil
