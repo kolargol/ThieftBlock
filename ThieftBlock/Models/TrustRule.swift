@@ -59,7 +59,7 @@ public struct MutedAlertRule: Codable, Identifiable, Equatable, Sendable {
     }
 
     public func matchesAlertOnlyEvent(_ event: AccessEvent, homeDirectory: String) -> Bool {
-        guard event.isAlertOnlyEvent, event.vaultID == vaultID else { return false }
+        guard event.canMuteAlert, event.vaultID == vaultID else { return false }
         switch scope {
         case .vault:
             return true

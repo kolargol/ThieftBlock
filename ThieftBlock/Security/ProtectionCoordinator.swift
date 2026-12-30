@@ -1301,6 +1301,7 @@ public final class ProtectionCoordinator: ObservableObject {
         duration: RuleDuration,
         applyToAllVaults: Bool = false
     ) {
+        guard !event.isSelfGuardNotice else { return }
         guard !event.readerUnconfirmed else {
             NSLog("Cannot grant trust based on an access timestamp")
             return
@@ -1647,6 +1648,7 @@ public final class ProtectionCoordinator: ObservableObject {
         _ event: AccessEvent,
         createPermanentBlockRule: Bool = false
     ) {
+        guard !event.isSelfGuardNotice else { return }
         guard !event.readerUnconfirmed else {
             NSLog("Cannot deny a process based on an access timestamp")
             return
@@ -2045,13 +2047,13 @@ public final class ProtectionCoordinator: ObservableObject {
     }
 
     public func isEventMuted(_ event: AccessEvent) -> Bool {
-        guard event.isAlertOnlyEvent else { return false }
+        guard event.canMuteAlert else { return false }
         return mutedAlerts.contains { $0.matchesAlertOnlyEvent(event, homeDirectory: homeDirectory) }
     }
 
     @discardableResult
     public func muteAlert(for event: AccessEvent, scope: MutedAlertScope) -> MutedAlertRule? {
-        guard event.isAlertOnlyEvent else { return nil }
+        guard event.canMuteAlert else { return nil }
         let normalizedPath = scope == .targetPath
             ? MutedAlertRule.normalizedTargetPath(event.touchedPath, homeDirectory: homeDirectory)
             : nil

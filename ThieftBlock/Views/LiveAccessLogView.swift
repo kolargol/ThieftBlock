@@ -1458,7 +1458,7 @@ public struct LiveAccessLogView: View {
                         .buttonStyle(.borderedProminent)
                         .tint(TBTheme.critical)
                     }
-                } else if event.isAlertOnlyEvent {
+                } else if event.canMuteAlert {
                     let localizedVault = event.localizedVaultDisplayName(lang: lang)
                     let shortTarget = AccessEvent.shortTargetLabel(for: event.touchedPath)
                     let hasDistinctTarget = !shortTarget.isEmpty && shortTarget != event.vaultName && shortTarget != localizedVault

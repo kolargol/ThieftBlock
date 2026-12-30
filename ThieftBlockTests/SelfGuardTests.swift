@@ -144,6 +144,27 @@ final class SelfGuardTests: XCTestCase {
         )
     }
 
+    @MainActor
+    func testSelfGuardNoticesCannotChangePolicyOrBeMuted() throws {
+        let coordinator = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: tempRoot,
+                                                autoStartMonitoring: false)
+        let rules = coordinator.trustRules
+        for kind in [SelfGuardTamperKind.posixSignal("SIGTERM"),
+                     .unexpectedTerminationRecovery(previousPID: 456, summary: "exit", restoredFromBackup: false)] {
+            coordinator.recordSelfGuardTamperEvent(kind)
+            let event = try XCTUnwrap(coordinator.accessLog.first)
+            XCTAssertTrue(event.isSelfGuardNotice)
+            XCTAssertFalse(AlertActionState(event: event).hasAnyAllowAction)
+            XCTAssertFalse(event.canMuteAlert)
+            XCTAssertNil(coordinator.muteAlert(for: event, scope: .vault))
+            XCTAssertNil(coordinator.muteAlert(for: event, scope: .targetPath))
+            coordinator.allowEvent(event, duration: .forever)
+            coordinator.denyAndKillEvent(event, createPermanentBlockRule: true)
+            XCTAssertEqual(coordinator.trustRules, rules)
+            XCTAssertTrue(coordinator.mutedAlerts.isEmpty)
+        }
+    }
+
     // MARK: - 2. Accessibility (`AXPress`) & Synthetic `CGEventPost` Shield + Touch ID Gate
 
     @MainActor

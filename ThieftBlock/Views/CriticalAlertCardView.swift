@@ -23,12 +23,12 @@ struct AlertActionState: Equatable {
         let lookup = event.actor.isKeychainPasswordLookup
         let localizedVault = event.localizedVaultDisplayName(lang: lang)
 
-        if event.readerUnconfirmed {
+        if event.isSelfGuardNotice || event.readerUnconfirmed {
             self.canResumeHeldPID = false
             self.canAllowRepeat = false
             self.canAllowAlways = false
             self.canAllowKeychainSession = false
-            self.inlineNotice = L10n.tr(
+            self.inlineNotice = event.isSelfGuardNotice ? nil : L10n.tr(
                 "Process exited before identification — only access timestamp change was observed.",
                 "Proces zakończył się przed identyfikacją — wykryto tylko zmianę czasu dostępu.",
                 lang: lang
@@ -177,6 +177,38 @@ public struct CriticalAlertCardView: View {
     }
 
     public var body: some View {
+        if event.isSelfGuardNotice {
+            selfGuardNotice
+        } else {
+            accessDecision
+        }
+    }
+
+    private var selfGuardNotice: some View {
+        let lang = l10n.activeLanguage
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Label("Self-Guard", systemImage: "shield.lefthalf.filled")
+                    .font(.headline)
+                Spacer()
+                Text(Self.timeString(event.timestamp)).font(.caption.monospacedDigit())
+            }
+            Text(event.reason)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Spacer()
+                Button(L10n.tr("Dismiss", "Zamknij", lang: lang), action: onDismiss)
+                    .buttonStyle(.bordered)
+                Button(L10n.tr("Review Activity", "Przejrzyj aktywność", lang: lang), action: onViewDetails)
+                    .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(20)
+        .frame(width: 440, alignment: .leading)
+        .background(TBTheme.canvas, in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    private var accessDecision: some View {
         let lang = l10n.activeLanguage
         return VStack(alignment: .leading, spacing: 0) {
             // Top Header Bar (matches antitheft.pro .notif-head)

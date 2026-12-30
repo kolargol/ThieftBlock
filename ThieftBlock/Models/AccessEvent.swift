@@ -250,6 +250,9 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
     }
 
     var wasAlerted: Bool { isMuted != true && (initialVerdict ?? verdict).isThreat }
+    // A Self-Guard notification describes the app's state, never a pending file access decision.
+    var isSelfGuardNotice: Bool { detectionLayer == "Self-Guard" }
+    var canMuteAlert: Bool { isAlertOnlyEvent && !isSelfGuardNotice }
     var readerUnconfirmed: Bool { detectionLayer == "APFS Atime Sentinel" }
     public var isAlertOnlyEvent: Bool {
         !isProcessCurrentlyHeld && (verdict == .alertOnly || intervention == .alertOnly || readerUnconfirmed)
@@ -925,7 +928,7 @@ public enum AccessLogGrouping {
     }
 
     public static func isGroupableAlertOnlyEvent(_ event: AccessEvent) -> Bool {
-        event.isAlertOnlyEvent && !event.isProcessCurrentlyHeld
+        event.canMuteAlert && !event.isProcessCurrentlyHeld
     }
 
     public static func isGroupableRoutineAllowedEvent(_ event: AccessEvent) -> Bool {
