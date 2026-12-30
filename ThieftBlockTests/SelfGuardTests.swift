@@ -165,6 +165,24 @@ final class SelfGuardTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testRecoveryNoticeDistinguishesBackupAndUnknownCause() throws {
+        let coordinator = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: tempRoot,
+                                                autoStartMonitoring: false)
+        for restored in [false, true] {
+            coordinator.recordSelfGuardTamperEvent(.unexpectedTerminationRecovery(
+                previousPID: 456, summary: "exit", restoredFromBackup: restored))
+            let event = try XCTUnwrap(coordinator.accessLog.first)
+            XCTAssertTrue(event.isSelfGuardRecovery)
+            XCTAssertEqual(event.selfGuardRecovery?.previousPID, 456)
+            XCTAssertEqual(event.actor.pid, 0)
+            XCTAssertEqual(event.localizedAlertHeadline(lang: .english), "Protection was interrupted")
+            XCTAssertEqual(event.selfGuardMessage(.english).contains("verified backup"), restored)
+            XCTAssertTrue(event.selfGuardMessage(.polish).contains("nieznana"))
+            XCTAssertTrue(event.selfGuardMessage(.english).contains("undetected"))
+        }
+    }
+
     // MARK: - 2. Accessibility (`AXPress`) & Synthetic `CGEventPost` Shield + Touch ID Gate
 
     @MainActor

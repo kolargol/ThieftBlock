@@ -193,7 +193,11 @@ public struct CriticalAlertCardView: View {
                 Spacer()
                 Text(Self.timeString(event.timestamp)).font(.caption.monospacedDigit())
             }
-            Text(event.reason)
+            if event.isSelfGuardRecovery {
+                Text(event.localizedAlertHeadline(lang: lang))
+                    .font(.title3.bold())
+            }
+            Text(event.selfGuardMessage(lang))
                 .fixedSize(horizontal: false, vertical: true)
             HStack {
                 Spacer()

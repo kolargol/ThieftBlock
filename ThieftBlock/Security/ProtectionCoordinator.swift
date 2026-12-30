@@ -3041,6 +3041,7 @@ public final class ProtectionCoordinator: ObservableObject {
         let verdict: AccessVerdict
         let intervention: InterventionOutcome
         let reason: String
+        var recovery: SelfGuardRecovery?
 
         switch kind {
         case .posixSignal(let sigName):
@@ -3094,25 +3095,14 @@ public final class ProtectionCoordinator: ObservableObject {
             )
 
         case .unexpectedTerminationRecovery(let previousPID, _, let restoredFromBackup):
-            actor = ProcessInfoRecord(
-                pid: 0,
-                executablePath: "",
-                processName: L10n.tr("External kill or crash", "Zewnętrzne ubicie lub awaria")
-            )
-            operation = restoredFromBackup ? "bundle restored & relaunched" : "relaunched after termination"
+            actor = ProcessInfoRecord(pid: 0, executablePath: "",
+                                      processName: L10n.tr("Unknown cause", "Nieznana przyczyna"))
+            operation = restoredFromBackup ? "restarted using verified backup" : "restarted after unexpected exit"
             verdict = .alertOnly
             intervention = .alertOnly
-            if restoredFromBackup {
-                reason = L10n.tr(
-                    "Self-Guard root daemon detected unexpected termination of ThieftBlock (PID \(previousPID)) with missing/tampered bundle, restored the verified root backup, and relaunched protection.",
-                    "Demon root Self-Guard wykrył nieoczekiwane zakończenie ThieftBlock (PID \(previousPID)) oraz brak lub modyfikację pakietu aplikacji — przywrócono zweryfikowaną kopię root i wznowiono ochronę."
-                )
-            } else {
-                reason = L10n.tr(
-                    "Self-Guard root daemon relaunched ThieftBlock immediately after unexpected external termination or crash (previous PID \(previousPID)).",
-                    "Demon root Self-Guard natychmiast uruchomił ponownie ThieftBlock po nieoczekiwanym ubiciu procesu lub awarii (poprzedni PID \(previousPID))."
-                )
-            }
+            let report = SelfGuardRecovery(previousPID: previousPID, restoredFromBackup: restoredFromBackup)
+            recovery = report
+            reason = report.description(L10n.current)
 
         case .externalSigstopUnfrozen(let count):
             actor = ProcessInfoRecord(
@@ -3129,7 +3119,7 @@ public final class ProtectionCoordinator: ObservableObject {
             )
         }
 
-        let event = AccessEvent(
+        var event = AccessEvent(
             actor: actor,
             vaultID: "pm.thieftblock",
             vaultName: "ThieftBlock",
@@ -3143,6 +3133,7 @@ public final class ProtectionCoordinator: ObservableObject {
             isProcessCurrentlyHeld: false,
             intervention: intervention
         )
+        event.selfGuardRecovery = recovery
         ingestDetectedEvent(event)
     }
 

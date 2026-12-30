@@ -168,6 +168,22 @@ struct HoldEvidence: Codable, Equatable, Sendable {
     }
 }
 
+struct SelfGuardRecovery: Codable, Equatable, Sendable {
+    let previousPID: Int32
+    let restoredFromBackup: Bool
+
+    func description(_ lang: ResolvedLanguage) -> String {
+        let restart = restoredFromBackup
+            ? L10n.tr("Self-Guard used a verified backup to restart ThieftBlock.",
+                      "Self-Guard użył zweryfikowanej kopii zapasowej, aby ponownie uruchomić ThieftBlock.", lang: lang)
+            : L10n.tr("ThieftBlock restarted after an unexpected exit.",
+                      "ThieftBlock uruchomił się ponownie po nieoczekiwanym zakończeniu.", lang: lang)
+        return restart + " " + L10n.tr(
+            "The cause is unknown. File access while the app was down may have gone undetected.",
+            "Przyczyna jest nieznana. Dostęp do plików podczas przerwy mógł pozostać niewykryty.", lang: lang)
+    }
+}
+
 public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
     public var id: UUID
     public var timestamp: Date
@@ -191,6 +207,7 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
     public var isFirstWorkspaceAccess: Bool?
     public var transferObservation: TransferObservation?
     public var isMuted: Bool?
+    var selfGuardRecovery: SelfGuardRecovery?
 
     mutating func recordHoldObservation(_ evidence: HoldEvidence, outcome: InterceptOutcome) {
         holdEvidence = evidence
@@ -252,6 +269,15 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
     var wasAlerted: Bool { isMuted != true && (initialVerdict ?? verdict).isThreat }
     // A Self-Guard notification describes the app's state, never a pending file access decision.
     var isSelfGuardNotice: Bool { detectionLayer == "Self-Guard" }
+    var isSelfGuardRecovery: Bool { isSelfGuardNotice && verdict == .alertOnly }
+    func selfGuardMessage(_ lang: ResolvedLanguage) -> String {
+        if let selfGuardRecovery { return selfGuardRecovery.description(lang) }
+        if isSelfGuardRecovery {
+            return L10n.tr("ThieftBlock restarted. The cause and duration of the interruption are unknown.",
+                           "ThieftBlock uruchomił się ponownie. Przyczyna i czas trwania przerwy są nieznane.", lang: lang)
+        }
+        return reason
+    }
     var canMuteAlert: Bool { isAlertOnlyEvent && !isSelfGuardNotice }
     var readerUnconfirmed: Bool { detectionLayer == "APFS Atime Sentinel" }
     public var isAlertOnlyEvent: Bool {
@@ -382,6 +408,9 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
     }
 
     public func localizedAlertHeadline(lang: ResolvedLanguage = L10n.current) -> String {
+        if isSelfGuardRecovery {
+            return L10n.tr("Protection was interrupted", "Przerwa w ochronie", lang: lang)
+        }
         let target = localizedTargetSummary(lang: lang)
         if readerUnconfirmed { return "\(evidenceLabel(lang)): \(target)" }
         if actor.isKeychainPasswordLookup {
