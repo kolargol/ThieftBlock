@@ -28,7 +28,10 @@ private final class MockUpdateURLProtocol: URLProtocol {
                 return
             }
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-            client?.urlProtocol(self, didLoad: data)
+            // Deliver multiple chunks to exercise cumulative response limits.
+            let midpoint = data.count / 2
+            if midpoint > 0 { client?.urlProtocol(self, didLoad: data.prefix(midpoint)) }
+            client?.urlProtocol(self, didLoad: data.suffix(from: midpoint))
             client?.urlProtocolDidFinishLoading(self)
         } catch {
             client?.urlProtocol(self, didFailWithError: error)
@@ -285,6 +288,56 @@ final class AutoUpdateTests: XCTestCase {
         }
     }
 
+    func testStreamingLimitsRejectOversizedHeadersAndBodiesAndRemovePartialArchive() async throws {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [MockUpdateURLProtocol.self]
+        let staging = tempDir.appendingPathComponent("Limits")
+        let manager = AutoUpdateManager(stagingRootDirectory: staging, urlSessionConfiguration: cfg)
+        let manifest = UpdateManifest(version: "2.0.0", downloadURL: "https://saturn.onefellow.com/d/test.dmg",
+                                      sha256: String(repeating: "a", count: 64), sizeBytes: 8)
+        for headerOnly in [true, false] {
+            MockUpdateURLProtocol.handler = { request in
+                let headers = headerOnly ? ["Content-Length": "300000000"] : [:]
+                let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: headers)!
+                return (response, Data(count: headerOnly ? 1 : AutoUpdateSecurityPolicy.maxManifestBytes + 1))
+            }
+            do {
+                _ = try await manager.fetchLatestManifest(currentVersion: "1.0.0", currentBuild: 1)
+                XCTFail("Expected manifest limit")
+            } catch AutoUpdateError.invalidManifest(let reason) {
+                XCTAssertTrue(reason.contains("64 KiB"))
+            }
+            do {
+                _ = try await manager.downloadAndStageVerifiedUpdate(manifest: manifest, currentVersion: "1.0.0", currentBuild: 1)
+                XCTFail("Expected archive limit")
+            } catch AutoUpdateError.downloadSizeExceeded(let bytes) {
+                XCTAssertGreaterThan(bytes, 8)
+            }
+            XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: staging.path).isEmpty)
+        }
+    }
+
+    func testBoundedTransferAcceptsValidManifestAndVerifiesExactSizeArchive() async throws {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [MockUpdateURLProtocol.self]
+        let manager = AutoUpdateManager(stagingRootDirectory: tempDir.appendingPathComponent("Exact"),
+                                        urlSessionConfiguration: cfg)
+        let manifest = UpdateManifest(version: "2.0.0", downloadURL: "https://saturn.onefellow.com/d/test.dmg",
+                                      sha256: String(repeating: "a", count: 64), sizeBytes: 8)
+        let payload = try JSONEncoder().encode(manifest)
+        MockUpdateURLProtocol.handler = { request in
+            let url = request.url!
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (response, url.pathExtension == "dmg" ? Data(count: 8) : payload)
+        }
+        let result = try await manager.fetchLatestManifest(currentVersion: "1.0.0", currentBuild: 1)
+        XCTAssertTrue(result.isNewer)
+        do {
+            _ = try await manager.downloadAndStageVerifiedUpdate(manifest: result.manifest, currentVersion: "1.0.0", currentBuild: 1)
+            XCTFail("Expected digest verification")
+        } catch AutoUpdateError.sha256Mismatch { }
+    }
+
     func testUnpinnedHTTPSRedirectIsBlockedAndCoordinatorPersistsAutoUpdatePreference() async throws {
         // 1. Simulate `https://saturn.onefellow.com/d/thieftblock-latest.json` issuing an HTTP 302 redirect to `https://evil.invalid/thieftblock-latest.json`
         let cfg = URLSessionConfiguration.ephemeral
@@ -302,7 +355,7 @@ final class AutoUpdateTests: XCTestCase {
                 )!
                 return (redirectResp, Data())
             } else {
-                XCTFail("PinnedHTTPSRedirectDelegate must block redirect before requesting \(url)")
+                XCTFail("UpdateTransfer must block redirect before requesting \(url)")
                 let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
                 return (resp, Data())
             }
