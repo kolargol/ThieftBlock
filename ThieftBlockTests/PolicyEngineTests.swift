@@ -58,6 +58,18 @@ final class PolicyEngineTests: XCTestCase {
         }
     }
 
+    func testDescriptorNormalizationCannotManufactureAnOwnerException() {
+        let temp = home + "/Library/Keychains/login.keychain-db.sb-49edacb7-HPILCH"
+        for raw in [temp + "-wal", temp + "-journal", home + "/Library/Keychains/.fl34AC2A0A ",
+                    home + "/.docker/config.json "] {
+            let normalized = FileAccessMonitor.canonicalizeSQLiteSidecar(PolicyEngine.normalizePath(raw, homeDirectory: home))
+            XCTAssertNotEqual(normalized, raw)
+            XCTAssertEqual(FileAccessMonitor.descriptorPolicyPath(raw: raw, normalized: normalized), raw)
+        }
+        let db = home + "/Library/Safari/History.db"
+        XCTAssertEqual(FileAccessMonitor.descriptorPolicyPath(raw: db + "-wal", normalized: db), db)
+    }
+
     func testAppleKeychainServiceMaintenanceIsBoundToServiceAndFile() {
         let services = [
             ("/System/Library/PrivateFrameworks/TelephonyUtilities.framework/callservicesd", "com.apple.TelephonyUtilities"),

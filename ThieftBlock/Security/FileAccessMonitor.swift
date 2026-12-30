@@ -631,9 +631,10 @@ public final class FileAccessMonitor: @unchecked Sendable {
                     let normPath = resolveWatchedVaultPath(rawPath)
                     guard matchesWatchedPrefix(normPath) else { continue }
 
+                    let policyPath = Self.descriptorPolicyPath(raw: rawPath, normalized: normPath)
                     // A directory and a regular file can occupy the same path across scans.
                     let directory = candidates.readOnlyDirectoryIndices.contains(index)
-                    let openKey = "\(pid)|\(activeImageToken)|\(directory ? "d" : "f")|\(normPath)"
+                    let openKey = "\(pid)|\(activeImageToken)|\(directory ? "d" : "f")|\(policyPath)"
                     pidOpenVaultKeys.insert(openKey)
                     let isAlreadyOpenInThisScan = !currentScanOpenFiles.insert(openKey).inserted
                     if isAlreadyOpenInThisScan {
@@ -657,7 +658,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
                         let operation = verifiedDirectory ? Self.directoryOperation : "open file observed"
                         _ = onDetection(
                             actor,
-                            normPath,
+                            policyPath,
                             isAgentSock ? "connects" : operation,
                             wasAlreadyOpenBefore ? Self.transferOnlyLayer : (isAgentSock ? "UNIX Socket/libproc" : "VNode/libproc"),
                             false,
@@ -748,6 +749,17 @@ public final class FileAccessMonitor: @unchecked Sendable {
             return rawNorm
         }
         return canonical
+    }
+
+    // Keep sidecar grouping for real databases. Trimming or stripping a suffix must
+    // never turn a different descriptor into an exact maintenance or config match.
+    static func descriptorPolicyPath(raw: String, normalized: String) -> String {
+        guard raw != normalized else { return normalized }
+        if normalized.hasSuffix("/.docker/config.json") ||
+            PolicyEngine.keychainMaintenanceKind(ProcessInspector.fastLastPathComponent(normalized)) != nil {
+            return raw
+        }
+        return normalized
     }
 
     /// Normalizes high-churn rotating filenames (LevelDB `.ldb`/`.log` compaction segments and Keychain `.flXXXXXXXX` lockfiles)
