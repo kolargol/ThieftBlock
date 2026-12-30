@@ -680,7 +680,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
                     let last = ProcessInspector.fastLastPathComponent(execPath)
                     let cliGuardBinaries: Set<String> = [
                         "security", "osascript", "gpg", "gpg2", "op", "lldb", "gcore", "mdfind",
-                        "ssh", "ssh-add", "scp", "sftp"
+                        "ssh", "ssh-add", "scp", "sftp", "aws"
                     ]
                     if cliGuardBinaries.contains(last) {
                         seenCLIEvents.insert(cliKey)

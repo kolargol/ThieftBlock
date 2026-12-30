@@ -139,6 +139,34 @@ final class PolicyEngineTests: XCTestCase {
         XCTAssertEqual(verdict(""), .held)
     }
 
+    func testAWSPlaintextRequestsRequireApprovalAcrossDetectionPaths() {
+        var actor = ProcessInfoRecord(pid: 444, executablePath: "/usr/local/bin/aws", processName: "aws",
+            codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, bundleID: "aws", teamID: "94KV3E626L"))
+        let path = home + "/.aws/credentials"
+        for args in [["configure", "export-credentials"], ["--profile", "work", "configure", "get", "aws_secret_access_key"],
+                     ["configure", "--region=us-east-1", "get", "profile.work.aws_session_token"],
+                     ["configure", "get", "--profile", "other", "aws_access_key_id"],
+                     ["configure", "export-credentials", "--format", "env"]] {
+            actor.arguments = ["aws"] + args
+            for (mode, expected) in [(VaultProtectionMode.armedHold, AccessVerdict.held), (.watchOnly, .watched), (.strictStop, .stopped)] {
+                XCTAssertEqual(engine.evaluateCommandLineThreat(actor: actor, vaults: vaults, rules: [], globalMode: mode)?.verdict, expected)
+                XCTAssertEqual(engine.evaluateFileAccess(actor: actor, touchedPath: path, vaults: vaults, rules: [],
+                                                         globalMode: mode, homeDirectory: home)?.verdict, expected)
+            }
+        }
+        let deny = TrustRule(executablePath: actor.executablePath, processName: "aws", vaultID: "shell.aws", action: .deny)
+        XCTAssertEqual(engine.evaluateCommandLineThreat(actor: actor, vaults: vaults, rules: [deny])?.verdict, .stopped)
+        for args in [["configure"], ["configure", "get", "region"], ["configure", "get", "profile.work.output"],
+                     ["--profile", "configure", "s3", "ls"], ["sts", "get-caller-identity"]] {
+            actor.arguments = ["aws"] + args
+            XCTAssertFalse(PolicyEngine.requestsAWSCredentials(actor.arguments))
+            XCTAssertEqual(engine.evaluateFileAccess(actor: actor, touchedPath: path, vaults: vaults, rules: [],
+                                                     homeDirectory: home)?.verdict, .allowed)
+        }
+        XCTAssertNotNil(PolicyEngine.ownerToolTransferReason(processName: "aws",
+            arguments: ["aws", "configure", "import", "--csv", "file://" + path], matchedPath: path, homeDirectory: home))
+    }
+
     func testDockerBuildOwnsOnlyVerifiedDirectConfigOpens() {
         let actor = ProcessInfoRecord(pid: 451, executablePath: "/Applications/Docker.app/Contents/MacOS/com.docker.build",
             processName: "com.docker.build", codeSignature: CodeSignatureSummary(

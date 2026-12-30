@@ -676,6 +676,7 @@ public final class ProcessInspector: @unchecked Sendable {
                 let first = cStr[0]
                 // 's'=115 ("security"/"ssh"/"ssh-add"/"scp"/"sftp"), 'o'=111 ("osascript"/"op"), 'g'=103 ("gpg"/"gpg2"/"gcore"), 'l'=108 ("lldb"), 'm'=109 ("mdfind")
                 switch first {
+                case 97: return strcmp(cStr, "aws") == 0
                 case 115:
                     return strcmp(cStr, "security") == 0
                         || strcmp(cStr, "ssh") == 0

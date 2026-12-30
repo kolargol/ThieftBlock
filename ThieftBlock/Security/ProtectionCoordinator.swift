@@ -709,6 +709,11 @@ public final class ProtectionCoordinator: ObservableObject {
 
             // B. CLI credential-harvester & heuristic check (`security`, `osascript`, `gpg --export-secret*`, `op`, `git credential fill`, heuristics)
             let lowerName = processName.lowercased()
+            if lowerName == "aws", PolicyEngine.requestsAWSCredentials(arguments),
+               let aws = snap.vaults.first(where: { $0.id == "shell.aws" }) {
+                let mode = PolicyEngine.resolveEffectiveMode(globalMode: snap.globalMode, vaultMode: aws.mode)
+                return mode == .armedHold || mode == .strictStop
+            }
             let joinedLower = arguments.joined(separator: " ").lowercased()
             let isInlineShell = ["sh", "bash", "zsh", "dash", "ksh", "fish"].contains(lowerName)
                 && PolicyEngine.hasInlineShellCommandFlag(arguments)

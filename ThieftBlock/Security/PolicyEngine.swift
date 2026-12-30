@@ -724,13 +724,16 @@ public final class PolicyEngine: @unchecked Sendable {
             return nil
 
         case "aws":
+            if Self.requestsAWSCredentials(arguments) {
+                return "requested AWS credentials in plaintext"
+            }
             let lowerTokens = tokens.map { $0.lowercased() }
             if lowerTokens.contains("s3"),
                lowerTokens.contains(where: { ["cp", "mv", "sync"].contains($0) }),
                hasExplicitVaultOperand() {
                 return "was invoked to copy \(displayPath) via 'aws s3'"
             }
-            if !lowerTokens.contains("configure"), hasExplicitVaultOperand() {
+            if hasExplicitVaultOperand() {
                 return "was invoked with \(displayPath) as an explicit file/payload operand"
             }
             return nil
@@ -792,6 +795,33 @@ public final class PolicyEngine: @unchecked Sendable {
         }
     }
 
+    // Parse the command independently of profile/format options. No argument values
+    // are copied into the alert because they may themselves contain credentials.
+    static func requestsAWSCredentials(_ arguments: [String]) -> Bool {
+        let optionsWithValues: Set<String> = [
+            "--profile", "--region", "--output", "--query", "--color", "--endpoint-url", "--ca-bundle",
+            "--cli-read-timeout", "--cli-connect-timeout", "--cli-binary-format", "--format"
+        ]
+        var operands: [String] = []
+        var skipValue = false
+        for token in arguments.dropFirst() {
+            if skipValue { skipValue = false; continue }
+            if optionsWithValues.contains(token) { skipValue = true; continue }
+            if token.hasPrefix("-") { continue }
+            operands.append(token)
+            if operands.count == 3 { break }
+        }
+        guard operands.first == "configure", operands.count >= 2 else { return false }
+        if operands[1] == "export-credentials" { return true }
+        guard operands[1] == "get", operands.count == 3 else { return false }
+        let key = operands[2].lowercased()
+        let sensitive: Set<String> = [
+            "aws_access_key_id", "aws_secret_access_key", "aws_session_token", "aws_security_token",
+            "aws_account_id_token", "aws_bearer_token", "sso_access_token", "credential_process"
+        ]
+        return key.split(separator: ".").contains { sensitive.contains(String($0)) }
+    }
+
     /// Detects command-line credential harvesting techniques common to macOS infostealers
     /// (e.g., `security find-generic-password -w -s "Chrome Safe Storage"`, `security dump-keychain`,
     /// `osascript` fake hidden-answer prompts, supply-chain `ssh-add` agent queries, and `pbpaste` clipboard scraping).
@@ -810,6 +840,19 @@ public final class PolicyEngine: @unchecked Sendable {
         let lowerArgs = fullArgs.lowercased()
         let isInlineShell = ["sh", "bash", "zsh", "dash", "ksh", "fish"].contains(name)
             && Self.hasInlineShellCommandFlag(actor.arguments)
+
+        if name == "aws", Self.requestsAWSCredentials(actor.arguments),
+           let vault = vaults.first(where: { $0.id == "shell.aws" && $0.mode != .disabled }) {
+            let mode = Self.resolveEffectiveMode(globalMode: globalMode, vaultMode: vault.mode)
+            let target = "AWS credentials"
+            if let rule = Self.evaluateCLITrustRules(actor: actor, vault: vault, effectiveMode: mode,
+                                                   touchedPath: target, operation: "exports", rules: rules, now: now) {
+                return rule
+            }
+            return PolicyDecision(vault: vault, touchedPath: target, operation: "exports",
+                                  verdict: Self.unauthorizedVerdict(for: mode), threatKind: .heuristicDataLeak,
+                                  reason: "AWS CLI requested plaintext credential output.")
+        }
 
         // A. `/usr/bin/security` Keychain password & private-key extraction (direct, `-i`/`-p` stdin batch mode, or wrapped in `sh -c`)
         if let sub = Self.detectSecurityCLIExtractionMode(processName: name, arguments: actor.arguments, isInlineShell: isInlineShell) {
