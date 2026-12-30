@@ -213,7 +213,7 @@ private final class SynchronizedSnapshotBox: @unchecked Sendable {
 public final class ProtectionCoordinator: ObservableObject {
     @Published public var selectedTab: ControlCenterTab = .accessLog
     @Published public var focusedEventID: UUID?
-    @Published public var globalMode: VaultProtectionMode {
+    @Published public private(set) var globalMode: VaultProtectionMode {
         didSet {
             syncSnapshot()
             persistConfiguration()
@@ -1764,7 +1764,15 @@ public final class ProtectionCoordinator: ObservableObject {
         monitor.updateVaults(vaults, homeDirectory: homeDirectory, onDetection: makeTransferAwareDetectionCallback())
     }
 
-    public func setGlobalProtectionMode(_ mode: VaultProtectionMode) {
+    #if DEBUG
+    /// Seed coordinator fixtures without starting filesystem monitors.
+    func seedTestMode(_ mode: VaultProtectionMode) {
+        precondition(!selfGuardEnabled)
+        globalMode = mode
+    }
+    #endif
+
+    private func setGlobalProtectionMode(_ mode: VaultProtectionMode) {
         globalMode = mode
         if mode == .disabled {
             pauseProtection()
@@ -1773,34 +1781,35 @@ public final class ProtectionCoordinator: ObservableObject {
         }
     }
 
-    /// UI entry point for changing Global Protection Mode: when Self-Guard is active, switching protection completely `Off`
-    /// requires both physical HID provenance and Touch ID / macOS password verification so Accessibility bots cannot disarm it.
+    /// Only the tray picker may reuse a recently verified menu interaction.
     public func requestGlobalProtectionModeChange(
         _ mode: VaultProtectionMode,
         triggerEvent: NSEvent? = nil,
+        allowVerifiedMenuSession: Bool = false,
         requirePhysicalHID: Bool = true
     ) {
-        guard selfGuardEnabled, mode == .disabled, globalMode != .disabled else {
+        guard mode != globalMode else { return }
+        let stopsEnforcement = mode == .watchOnly && (globalMode == .armedHold || globalMode == .strictStop)
+        guard selfGuardEnabled && (mode == .disabled || stopsEnforcement) else {
             setGlobalProtectionMode(mode)
             return
         }
         if requirePhysicalHID {
-            // SwiftUI Menu Picker dispatches through AppKit NSMenu tracking after the user clicked the status badge
-            let hid = SelfGuardManager.verifyPhysicalUserEvent(triggerEvent, allowVerifiedMenuSession: true)
+            let hid = SelfGuardManager.verifyPhysicalUserEvent(triggerEvent, allowVerifiedMenuSession: allowVerifiedMenuSession)
             if !hid.authentic {
-                recordSelfGuardTamperEvent(.syntheticUIInteraction(action: "Turn Protection Mode Off", senderPID: hid.syntheticSenderPID))
+                recordSelfGuardTamperEvent(.syntheticUIInteraction(action: "Reduce protection", senderPID: hid.syntheticSenderPID))
                 return
             }
         }
         Task { @MainActor [weak self] in
             guard let self else { return }
             let reason = L10n.tr(
-                "Verify your identity to turn ThieftBlock protection Off while Self-Guard is active.",
-                "Potwierdź tożsamość, aby wyłączyć ochronę ThieftBlock przy aktywnym Self-Guard."
+                "Verify your identity to reduce ThieftBlock protection while Self-Guard is active.",
+                "Potwierdź tożsamość, aby ograniczyć ochronę ThieftBlock przy aktywnym Self-Guard."
             )
             switch await self.selfGuardManager.authenticateDeviceOwner(reason: reason) {
             case .success:
-                self.setGlobalProtectionMode(.disabled)
+                self.setGlobalProtectionMode(mode)
             case .failure(.userCancelled):
                 break
             case .failure(let err):

@@ -262,7 +262,19 @@ final class SelfGuardTests: XCTestCase {
         })
 
         // Synthetic `CGEvent` click attempting to disarm Global Mode -> Off -> blocked!
-        coordinator.requestGlobalProtectionModeChange(.disabled, triggerEvent: syntheticNSEvent, requirePhysicalHID: true)
+        for isTray in [false, true] {
+            for mode in [VaultProtectionMode.disabled, .watchOnly] {
+                coordinator.requestGlobalProtectionModeChange(mode, triggerEvent: syntheticNSEvent,
+                                                               allowVerifiedMenuSession: isTray)
+                XCTAssertEqual(coordinator.globalMode, .armedHold)
+            }
+        }
+        authState.allowOwnerAuth = false
+        coordinator.requestGlobalProtectionModeChange(.disabled, requirePhysicalHID: false)
+        for _ in 0..<50 where coordinator.lastSelfGuardError == nil {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertNotNil(coordinator.lastSelfGuardError)
         XCTAssertEqual(coordinator.globalMode, .armedHold)
 
         // Failed Touch ID check blocks Quit even when confirmation dialog is accepted
@@ -290,6 +302,12 @@ final class SelfGuardTests: XCTestCase {
         }
         XCTAssertTrue(didTerminate)
         XCTAssertTrue(coordinator.isAuthorizedQuitApproved)
+
+        coordinator.requestGlobalProtectionModeChange(.disabled, requirePhysicalHID: false)
+        for _ in 0..<50 where coordinator.globalMode != .disabled {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(coordinator.globalMode, .disabled)
 
         // Authorized Disable cleanly uninstalls daemon & deactivates signal shields
         await coordinator.setSelfGuardEnabled(

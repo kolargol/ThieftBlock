@@ -53,7 +53,7 @@ public struct TrayPopoverView: View {
                 Menu {
                     Picker(L10n.tr("Protection mode", "Tryb ochrony", lang: lang), selection: Binding(
                         get: { coordinator.globalMode },
-                        set: { coordinator.requestGlobalProtectionModeChange($0, triggerEvent: NSApp.currentEvent) }
+                        set: { coordinator.requestGlobalProtectionModeChange($0, triggerEvent: NSApp.currentEvent, allowVerifiedMenuSession: true) }
                     )) {
                         ForEach(VaultProtectionMode.allCases) { mode in
                             Text(mode.localizedTitle(lang: lang)).tag(mode)

@@ -25,7 +25,7 @@ final class ProtectionCoordinatorTests: XCTestCase {
             ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: storage, autoStartMonitoring: false)
         }
         let first = load()
-        first.globalMode = .disabled
+        first.seedTestMode(.disabled)
         first.trustRules = [TrustRule(executablePath: "/bin/cat", processName: "cat", action: .allow)]
         XCTAssertNil(first.configurationError)
         XCTAssertEqual(load().globalMode, .disabled)
@@ -64,7 +64,7 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertNil(fresh.configurationError)
         XCTAssertEqual(try Data(contentsOf: legacyFile), bytes)
         XCTAssertEqual(loadLegacy().globalMode, .armedHold)
-        fresh.globalMode = .strictStop
+        fresh.seedTestMode(.strictStop)
         XCTAssertEqual(loadLegacy().globalMode, .strictStop)
         let current = legacy.appendingPathComponent("Config/config.json")
         let before = try Data(contentsOf: current)
@@ -443,7 +443,7 @@ final class ProtectionCoordinatorTests: XCTestCase {
                                                 autoStartMonitoring: false)
         defer { coordinator.stopMonitoring() }
         for mode in [VaultProtectionMode.disabled, .watchOnly] {
-            coordinator.globalMode = mode
+            coordinator.seedTestMode(mode)
             coordinator.runLiveProtectionSelfTest()
             XCTAssertNotNil(coordinator.canaryStatus)
             XCTAssertFalse(coordinator.isCanaryDeployed)
@@ -597,7 +597,7 @@ final class ProtectionCoordinatorTests: XCTestCase {
         let coordinator = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: tempRoot.appendingPathComponent("settings"),
                                                 autoStartMonitoring: false)
         coordinator.addCustomVault(name: "TestVault", path: folder.path, allowedExecutables: [])
-        coordinator.globalMode = .strictStop
+        coordinator.seedTestMode(.strictStop)
         var alert: AccessEvent?
         coordinator.onCriticalAlert = { alert = $0 }
         coordinator.startMonitoring()
@@ -1724,7 +1724,7 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertFalse(freeze(pid, "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder", "Finder", ["Finder", key], [key]))
         coordinator.setVaultMode(vaultID: "shell.aws", mode: .watchOnly)
         XCTAssertFalse(freeze(pid, tool, "aws", ["aws", aws], [aws]))
-        coordinator.globalMode = .disabled
+        coordinator.seedTestMode(.disabled)
         XCTAssertFalse(freeze(pid, tool, "aws", ["aws", key], [key]))
     }
 
@@ -1994,9 +1994,9 @@ final class ProtectionCoordinatorTests: XCTestCase {
                                 vaultCategory: .shellCredential, touchedPath: "/Users/test/.ssh/config",
                                 verdict: .allowed, threatKind: .ownerAccess, reason: "Test-only private event detail")
         first.ingestDetectedEvent(event)
-        first.globalMode = .watchOnly
-        first.globalMode = .watchOnly
-        first.globalMode = .strictStop
+        first.seedTestMode(.watchOnly)
+        first.seedTestMode(.watchOnly)
+        first.seedTestMode(.strictStop)
         var held = AccessEvent(actor: actor, vaultID: "shell.ssh", vaultName: "SSH Keys",
                                vaultCategory: .shellCredential, touchedPath: "/Users/test/.ssh/id_test",
                                verdict: .held, threatKind: .unauthorizedVaultAccess, reason: "Pending",
@@ -2008,7 +2008,7 @@ final class ProtectionCoordinatorTests: XCTestCase {
         held.actor.pid += 1
         held.timestamp = Date().addingTimeInterval(-4 * 24 * 3600)
         first.ingestDetectedEvent(held)
-        first.globalMode = .disabled
+        first.seedTestMode(.disabled)
         first.flushActivityHistory()
         XCTAssertNil(first.activityHistoryError)
         let archive = try Data(contentsOf: storage.appendingPathComponent("Config/activity-history.enc"))
@@ -2034,7 +2034,7 @@ final class ProtectionCoordinatorTests: XCTestCase {
     func testActivityHistorySavesWhileAppIsStillRunning() async throws {
         let storage = tempRoot.appendingPathComponent("background-activity-history")
         let first = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: storage, autoStartMonitoring: false)
-        first.globalMode = .watchOnly
+        first.seedTestMode(.watchOnly)
         let archive = storage.appendingPathComponent("Config/activity-history.enc")
         for _ in 0..<60 where !FileManager.default.fileExists(atPath: archive.path) {
             try await Task.sleep(nanoseconds: 50_000_000)
