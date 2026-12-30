@@ -214,8 +214,7 @@ public final class PolicyEngine: @unchecked Sendable {
 
         // 0. Verified ThieftBlock self-handoff during in-place update restart (strictly pinned to Apple Developer ID Team 74K56878JF, zero injection flags)
         if !vault.isOwnerlessCustomVault, actor.suspiciousFlags.isEmpty,
-           actor.codeSignature.isValid,
-           !actor.codeSignature.isAdHoc,
+           actor.codeSignature.hasVerifiedDeveloperTeam,
            actor.codeSignature.teamID == AutoUpdateSecurityPolicy.expectedTeamID,
            actor.codeSignature.bundleID == AutoUpdateSecurityPolicy.expectedBundleID {
             return nil

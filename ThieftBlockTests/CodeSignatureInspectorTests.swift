@@ -3,6 +3,20 @@ import XCTest
 @testable import ThieftBlock
 
 final class CodeSignatureInspectorTests: XCTestCase {
+    func testTeamRequirementRejectsMalformedClaimsAndUnrelatedSignatures() throws {
+        for claim in ["", "ABCDEFGHI", "1234567890\"", "123456789\n", "a234567890"] {
+            XCTAssertNil(CodeSignatureInspector.teamRequirement(claim, developerIDOnly: false))
+        }
+        var code: SecStaticCode?
+        XCTAssertEqual(SecStaticCodeCreateWithPath(URL(fileURLWithPath: "/bin/zsh") as CFURL, [], &code), errSecSuccess)
+        let systemCode = try XCTUnwrap(code)
+        for pinned in [true, false] {
+            let requirement = try XCTUnwrap(CodeSignatureInspector.teamRequirement(
+                AutoUpdateSecurityPolicy.expectedTeamID, developerIDOnly: pinned))
+            XCTAssertNotEqual(SecStaticCodeCheckValidity(systemCode, [], requirement), errSecSuccess)
+        }
+    }
+
     func testAppleSystemBinarySignatureVerification() async {
         let summary = await Task.detached(priority: .userInitiated) {
             let inspector = CodeSignatureInspector()
