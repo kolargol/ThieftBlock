@@ -303,22 +303,61 @@ final class SelfGuardTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: fakePlist.path))
     }
 
-    // MARK: - 3. In-Process POSIX Signal Interception (`SIGHUP` / `SIGTERM`)
+    // MARK: - 3. In-Process POSIX Signal Interception (`SIGHUP`, `SIGUSR1`, `SIGTSTP`) & Root Staging Script (`CWE-367`)
 
-    func testInProcessSignalShieldInterceptsTerminationSignalWithoutExiting() async throws {
+    func testInProcessSignalShieldInterceptsTerminationAndJobStopSignalsCWE693() async throws {
         let manager = SelfGuardManager(socketPath: tempRoot.appendingPathComponent("none.sock").path)
         defer { manager.deactivateInProcessShields() }
 
-        let receivedSignal = expectation(description: "Intercepted SIGHUP via Self-Guard signal source")
+        let gotHup = expectation(description: "Intercepted SIGHUP")
+        let gotUsr1 = expectation(description: "Intercepted SIGUSR1")
+        let gotTstp = expectation(description: "Intercepted SIGTSTP")
         manager.onTamperDetected = { kind in
-            if kind == .posixSignal("SIGHUP") {
-                receivedSignal.fulfill()
+            switch kind {
+            case .posixSignal("SIGHUP"): gotHup.fulfill()
+            case .posixSignal("SIGUSR1"): gotUsr1.fulfill()
+            case .posixSignal("SIGTSTP"): gotTstp.fulfill()
+            default: break
             }
         }
         manager.activateInProcessShields()
         XCTAssertEqual(kill(getpid(), SIGHUP), 0)
-        await fulfillment(of: [receivedSignal], timeout: 2.0)
+        XCTAssertEqual(kill(getpid(), SIGUSR1), 0)
+        XCTAssertEqual(kill(getpid(), SIGTSTP), 0)
+        await fulfillment(of: [gotHup, gotUsr1, gotTstp], timeout: 2.0)
+        XCTAssertFalse(ProcessInterceptor.shared.isProcessSuspended(pid: getpid()))
         manager.deactivateInProcessShields()
+    }
+
+    func testRootStagedInstallScriptPinsSHA256AndCodesignInsideRootDirectoryCWE367() {
+        let digest = String(repeating: "a9", count: 32)
+        let script = SelfGuardManager.buildRootStagedExecutionScript(
+            argv: ["/Applications/ThieftBlock's Copy.app/Contents/MacOS/thieftblock-guardd", "--install-daemon", "--console-uid", "501"],
+            expectedHelperSHA256: digest,
+            requireAppleTeamCodesign: true
+        )
+        XCTAssertTrue(script.contains("/usr/bin/umask 077"))
+        XCTAssertTrue(script.contains("/bin/mkdir -m 0700 \"$STAGE\""))
+        XCTAssertTrue(script.contains("/usr/sbin/chown 0:0 \"$STAGE/thieftblock-guardd\""))
+        XCTAssertTrue(script.contains("[ \"$ACTUAL_HASH\" = '\(digest)' ]"))
+        XCTAssertTrue(script.contains("/usr/bin/codesign --verify --strict -R="))
+        XCTAssertTrue(script.contains("74K56878JF"))
+        XCTAssertTrue(script.contains("\"$STAGE/thieftblock-guardd\" '--install-daemon' '--console-uid' '501'"))
+
+        // Spoofed `/tmp/thieftblock-guardd` must never gain ProcessInterceptor signal immunity, while root-owned installed path does
+        XCTAssertFalse(ProcessInterceptor.isProtectedSystemExecutable("/tmp/thieftblock-guardd", rootOwnershipVerifier: { _ in true }))
+        XCTAssertTrue(
+            ProcessInterceptor.isProtectedSystemExecutable(
+                SelfGuardProtocol.installedDaemonBinaryPath,
+                rootOwnershipVerifier: { $0 == SelfGuardProtocol.installedDaemonBinaryPath }
+            )
+        )
+        XCTAssertFalse(
+            ProcessInterceptor.isProtectedSystemExecutable(
+                SelfGuardProtocol.installedDaemonBinaryPath,
+                rootOwnershipVerifier: { _ in false }
+            )
+        )
     }
 
     // MARK: - 4. Live `thieftblock-guardd` Watchdog: `SIGKILL` + Deleted Binary Restore + `LOCAL_PEERTOKEN` Auth + Clean Quit
@@ -384,17 +423,22 @@ final class SelfGuardTests: XCTestCase {
             "--allow-client", testHostExec
         ]
         daemonProc.standardInput = FileHandle.nullDevice
+        daemonProc.standardOutput = FileHandle.nullDevice
+        daemonProc.standardError = FileHandle.nullDevice
         try daemonProc.run()
+        let daemonPID = daemonProc.processIdentifier
 
         let client = SelfGuardManager(socketPath: socketPath)
         var latestSpawnedPID: Int32 = 0
         defer {
+            if daemonPID > 1 {
+                _ = kill(daemonPID, SIGKILL)
+                for _ in 0..<40 where daemonProc.isRunning {
+                    usleep(5_000)
+                }
+            }
             if latestSpawnedPID > 1 {
                 _ = kill(latestSpawnedPID, SIGKILL)
-            }
-            if daemonProc.isRunning {
-                _ = kill(daemonProc.processIdentifier, SIGKILL)
-                daemonProc.waitUntilExit()
             }
         }
 
@@ -475,5 +519,152 @@ final class SelfGuardTests: XCTestCase {
         XCTAssertTrue(client.prepareAuthorizedQuit())
         let pausedStatus = try XCTUnwrap(client.sendIPCRequest(SelfGuardProtocol.IPCRequest(command: .status)))
         XCTAssertTrue(pausedStatus.pausedUntilNextLaunch)
+    }
+
+    func testLiveGuardDaemonUnfreezesSIGSTOPSurvivesSlowlorisSocketFloodAndFallsBackWhenDirReadOnly() async throws {
+        let guardHelperURL = Bundle.main.bundleURL
+            .appendingPathComponent("Contents/MacOS/thieftblock-guardd", isDirectory: false)
+        XCTAssertTrue(FileManager.default.isExecutableFile(atPath: guardHelperURL.path))
+
+        let appDir = tempRoot.appendingPathComponent("locked_dir", isDirectory: true)
+        try FileManager.default.createDirectory(at: appDir, withIntermediateDirectories: true)
+        defer { _ = chmod(appDir.path, 0o700) }
+
+        let targetSrc = tempRoot.appendingPathComponent("dummy_freeze.c")
+        let targetBin = appDir.appendingPathComponent("dummy_freeze_target")
+        try """
+        #include <unistd.h>
+        int main(void) {
+            sleep(30);
+            return 0;
+        }
+        """.write(to: targetSrc, atomically: true, encoding: .utf8)
+
+        let clang = Process()
+        clang.executableURL = URL(fileURLWithPath: "/usr/bin/clang")
+        clang.arguments = [targetSrc.path, "-o", targetBin.path]
+        try clang.run()
+        clang.waitUntilExit()
+        XCTAssertEqual(clang.terminationStatus, 0)
+
+        let daemonRoot = tempRoot.appendingPathComponent("guard_abuse_state", isDirectory: true)
+        let socketPath = shortSocketURL.path
+        let testHostExec = try XCTUnwrap(Bundle.main.executablePath)
+        let backupExecPath = daemonRoot.appendingPathComponent("Backup/TargetBin").path
+
+        let daemonProc = Process()
+        daemonProc.executableURL = guardHelperURL
+        daemonProc.arguments = [
+            "--test-root", daemonRoot.path,
+            "--socket", socketPath,
+            "--app-bundle", targetBin.path,
+            "--allow-client", testHostExec,
+            "--allow-client", backupExecPath
+        ]
+        daemonProc.standardInput = FileHandle.nullDevice
+        daemonProc.standardOutput = FileHandle.nullDevice
+        daemonProc.standardError = FileHandle.nullDevice
+        try daemonProc.run()
+        let daemonPID = daemonProc.processIdentifier
+
+        let client = SelfGuardManager(socketPath: socketPath)
+        var trackedPIDs: Set<Int32> = []
+        var slowlorisFDs: [Int32] = []
+        defer {
+            for fd in slowlorisFDs where fd >= 0 { close(fd) }
+            if daemonPID > 1 {
+                _ = kill(daemonPID, SIGKILL)
+                for _ in 0..<40 where daemonProc.isRunning {
+                    usleep(5_000)
+                }
+            }
+            _ = chmod(appDir.path, 0o700)
+            for pid in trackedPIDs where pid > 1 { _ = kill(pid, SIGKILL) }
+        }
+
+        var initialPID: Int32 = 0
+        for _ in 0..<40 {
+            if let resp = client.sendIPCRequest(SelfGuardProtocol.IPCRequest(command: .status)),
+               resp.ok, resp.monitoring, resp.monitoredPID > 1 {
+                initialPID = resp.monitoredPID
+                trackedPIDs.insert(initialPID)
+                break
+            }
+            try await Task.sleep(nanoseconds: 60_000_000)
+        }
+        XCTAssertGreaterThan(initialPID, 1)
+
+        // Abuse 1 (`CWE-693`): Attacker sends uncaught `SIGSTOP` (`kill -STOP`) to freeze the protected process without killing it!
+        XCTAssertEqual(kill(initialPID, SIGSTOP), 0)
+        var unfrozen = false
+        for _ in 0..<30 {
+            try await Task.sleep(nanoseconds: 60_000_000)
+            if let resp = client.sendIPCRequest(SelfGuardProtocol.IPCRequest(command: .status)),
+               resp.unfrozenStopAttempts >= 1,
+               !ProcessInterceptor.shared.isProcessSuspended(pid: initialPID) {
+                unfrozen = true
+                break
+            }
+        }
+        XCTAssertTrue(unfrozen, "thieftblock-guardd must detect BSD SSTOP and immediately unfreeze the process via SIGCONT")
+
+        // Abuse 2 (`CWE-400`): Attacker opens 10 idle slowloris UNIX socket connections AND `chmod 0500`s `appDir` after deleting `targetBin`,
+        // then sends `SIGKILL` to `initialPID`!
+        try FileManager.default.removeItem(at: targetBin)
+        XCTAssertEqual(chmod(appDir.path, 0o500), 0)
+
+        for _ in 0..<10 {
+            let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+            if fd >= 0 {
+                var addr = sockaddr_un()
+                addr.sun_family = sa_family_t(AF_UNIX)
+                let utf8 = Array(socketPath.utf8)
+                withUnsafeMutableBytes(of: &addr.sun_path) { buf in
+                    for idx in 0..<utf8.count { buf[idx] = utf8[idx] }
+                    buf[utf8.count] = 0
+                }
+                let rc = withUnsafePointer(to: &addr) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                        connect(fd, sa, socklen_t(MemoryLayout<sockaddr_un>.size))
+                    }
+                }
+                if rc == 0 {
+                    slowlorisFDs.append(fd)
+                } else {
+                    close(fd)
+                }
+            }
+        }
+
+        // Watchdog queue must NOT be stalled by slowloris connections, and must fall back to launching `Backup/TargetBin` directly!
+        XCTAssertEqual(kill(initialPID, SIGKILL), 0)
+        var fallbackPID: Int32 = 0
+        for _ in 0..<45 {
+            try await Task.sleep(nanoseconds: 70_000_000)
+            // Free slowloris slots partway or verify watchdog already spawned fallbackPID even while slowloris connections sit idle!
+            var pathBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+            let count = proc_listpids(UInt32(PROC_ALL_PIDS), 0, nil, 0)
+            if count > 0 {
+                var pids = [Int32](repeating: 0, count: Int(count) / 4 + 16)
+                let bytes = pids.withUnsafeMutableBytes { proc_listpids(UInt32(PROC_ALL_PIDS), 0, $0.baseAddress, Int32($0.count)) }
+                for idx in 0..<max(0, Int(bytes) / 4) {
+                    let cand = pids[idx]
+                    if cand > 1, cand != initialPID, proc_pidpath(cand, &pathBuf, UInt32(pathBuf.count)) > 0 {
+                        let p = String(cString: pathBuf)
+                        if p.hasSuffix("/Backup/TargetBin") {
+                            fallbackPID = cand
+                            trackedPIDs.insert(cand)
+                            break
+                        }
+                    }
+                }
+            }
+            if fallbackPID > 1 { break }
+        }
+        XCTAssertGreaterThan(
+            fallbackPID,
+            1,
+            "Even under 10 concurrent slowloris socket connections and a read-only parent directory, guardd must launch from immutable Backup/"
+        )
     }
 }

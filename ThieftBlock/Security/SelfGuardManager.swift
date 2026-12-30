@@ -127,6 +127,7 @@ public enum SelfGuardTamperKind: Equatable, Sendable {
     case externalAppleEventQuit(senderPID: Int32?)
     case syntheticUIInteraction(action: String, senderPID: Int32?)
     case unexpectedTerminationRecovery(previousPID: Int32, summary: String, restoredFromBackup: Bool)
+    case externalSigstopUnfrozen(count: Int)
 }
 
 public enum AppleEventQuitVerdict: Equatable, Sendable {
@@ -169,6 +170,11 @@ public final class SelfGuardManager: @unchecked Sendable {
     private var didApplyDenyAttach = false
     private var inProcessShieldsActive = false
 
+    private static let hidTrackerLock = NSLock()
+    private static var localEventMonitorToken: Any?
+    private static var lastPhysicalHIDUptime: TimeInterval = -1000
+    private static var lastSyntheticEvent: (pid: Int32, uptime: TimeInterval)?
+
     public var onTamperDetected: (@Sendable (SelfGuardTamperKind) -> Void)?
 
     public init(
@@ -192,24 +198,110 @@ public final class SelfGuardManager: @unchecked Sendable {
     /// Verifies that a security-sensitive UI click originated from genuine hardware HID input (`eventSourceUnixProcessID == 0`)
     /// rather than Accessibility automation (`AXUIElementPerformAction` where `currentEvent == nil`) or synthetic `CGEventPost`
     /// clicks/keystrokes (where WindowServer stamps the posting user-space process's non-zero UNIX PID).
-    public static func verifyPhysicalUserEvent(_ event: NSEvent?) -> (authentic: Bool, syntheticSenderPID: Int32?) {
-        guard let event else {
+    /// Supports native Carbon/AppKit `NSMenu` callbacks (`allowVerifiedMenuSession`) ONLY when a physical HID click opened the menu.
+    public static func verifyPhysicalUserEvent(
+        _ event: NSEvent?,
+        allowVerifiedMenuSession: Bool = false
+    ) -> (authentic: Bool, syntheticSenderPID: Int32?) {
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+
+        if let event {
+            if let cgEvent = event.cgEvent {
+                let senderPID = Int32(cgEvent.getIntegerValueField(.eventSourceUnixProcessID))
+                if senderPID != 0 {
+                    recordSyntheticHIDEvent(pid: senderPID, uptime: nowUptime)
+                    return (false, senderPID)
+                }
+                switch event.type {
+                case .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp, .keyDown, .keyUp:
+                    recordAuthenticPhysicalHIDEvent(uptime: nowUptime)
+                    return (true, nil)
+                default:
+                    break
+                }
+            }
+
+            // Native AppKit/Carbon `NSMenu` item selection often delivers `.systemDefined` / `.appKitDefined`
+            // immediately after the human's physical mouse click opened and selected from the menu.
+            if allowVerifiedMenuSession || event.type == .systemDefined || event.type == .appKitDefined {
+                return evaluateRecentPhysicalMenuSession(nowUptime: nowUptime)
+            }
             return (false, nil)
         }
-        switch event.type {
-        case .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp, .keyDown, .keyUp:
-            break
-        default:
-            return (false, nil)
+
+        if allowVerifiedMenuSession {
+            return evaluateRecentPhysicalMenuSession(nowUptime: nowUptime)
         }
-        guard let cgEvent = event.cgEvent else {
-            return (false, nil)
+        return (false, nil)
+    }
+
+    public static func recordVerifiedMenuOpenEvent(_ event: NSEvent?) -> Bool {
+        let check = verifyPhysicalUserEvent(event, allowVerifiedMenuSession: false)
+        if check.authentic {
+            recordAuthenticPhysicalHIDEvent(uptime: ProcessInfo.processInfo.systemUptime)
         }
-        let senderPID = Int32(cgEvent.getIntegerValueField(.eventSourceUnixProcessID))
-        if senderPID != 0 {
-            return (false, senderPID)
+        return check.authentic
+    }
+
+    private static func recordAuthenticPhysicalHIDEvent(uptime: TimeInterval) {
+        hidTrackerLock.lock()
+        lastPhysicalHIDUptime = uptime
+        hidTrackerLock.unlock()
+    }
+
+    private static func recordSyntheticHIDEvent(pid: Int32, uptime: TimeInterval) {
+        hidTrackerLock.lock()
+        lastSyntheticEvent = (pid, uptime)
+        hidTrackerLock.unlock()
+    }
+
+    private static func evaluateRecentPhysicalMenuSession(nowUptime: TimeInterval) -> (authentic: Bool, syntheticSenderPID: Int32?) {
+        hidTrackerLock.lock()
+        let lastPhys = lastPhysicalHIDUptime
+        let lastSynth = lastSyntheticEvent
+        hidTrackerLock.unlock()
+
+        if let synth = lastSynth, (nowUptime - synth.uptime) < 3.0 {
+            return (false, synth.pid)
         }
-        return (true, nil)
+        if (nowUptime - lastPhys) <= 12.0 {
+            return (true, nil)
+        }
+        return (false, nil)
+    }
+
+    private static func ensureLocalHIDMonitorInstalledOnMainIfAvailable() {
+        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
+        let installBlock = {
+            hidTrackerLock.lock()
+            let alreadyInstalled = (localEventMonitorToken != nil)
+            hidTrackerLock.unlock()
+            guard !alreadyInstalled else { return }
+
+            let mask: NSEvent.EventTypeMask = [
+                .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp, .keyDown
+            ]
+            let token = NSEvent.addLocalMonitorForEvents(matching: mask) { event in
+                if let cg = event.cgEvent {
+                    let pid = Int32(cg.getIntegerValueField(.eventSourceUnixProcessID))
+                    let up = ProcessInfo.processInfo.systemUptime
+                    if pid == 0 {
+                        recordAuthenticPhysicalHIDEvent(uptime: up)
+                    } else {
+                        recordSyntheticHIDEvent(pid: pid, uptime: up)
+                    }
+                }
+                return event
+            }
+            hidTrackerLock.lock()
+            localEventMonitorToken = token
+            hidTrackerLock.unlock()
+        }
+        if Thread.isMainThread {
+            installBlock()
+        } else {
+            DispatchQueue.main.async(execute: installBlock)
+        }
     }
 
     // MARK: - AppleEvent `kAEQuitApplication` Evaluation
@@ -309,11 +401,23 @@ public final class SelfGuardManager: @unchecked Sendable {
         guard !inProcessShieldsActive else { return }
         inProcessShieldsActive = true
 
+        // Intercept all 14 catchable POSIX termination and job-control stop signals (`CWE-693`)
+        // so `kill`, `killall`, `kill -USR1`, `kill -ALRM`, and `kill -TSTP` cannot terminate or freeze ThieftBlock.
         let guardedSignals: [(Int32, String)] = [
             (SIGTERM, "SIGTERM"),
             (SIGINT, "SIGINT"),
             (SIGHUP, "SIGHUP"),
-            (SIGQUIT, "SIGQUIT")
+            (SIGQUIT, "SIGQUIT"),
+            (SIGUSR1, "SIGUSR1"),
+            (SIGUSR2, "SIGUSR2"),
+            (SIGALRM, "SIGALRM"),
+            (SIGVTALRM, "SIGVTALRM"),
+            (SIGPROF, "SIGPROF"),
+            (SIGXCPU, "SIGXCPU"),
+            (SIGXFSZ, "SIGXFSZ"),
+            (SIGTSTP, "SIGTSTP"),
+            (SIGTTIN, "SIGTTIN"),
+            (SIGTTOU, "SIGTTOU")
         ]
 
         for (sigNum, sigName) in guardedSignals {
@@ -326,6 +430,7 @@ public final class SelfGuardManager: @unchecked Sendable {
             src.resume()
         }
 
+        Self.ensureLocalHIDMonitorInstalledOnMainIfAvailable()
         applyDenyAttachIfAppropriateLocked()
     }
 
@@ -409,8 +514,12 @@ public final class SelfGuardManager: @unchecked Sendable {
         consoleUID: uid_t = getuid()
     ) -> Result<Void, SelfGuardError> {
         let resolvedBundleURL = AutoUpdateManager.resolveUntranslocatedBundleURL(appBundleURL).standardizedFileURL
-        let bundlePath = resolvedBundleURL.path
+        var realBundleBuf = [CChar](repeating: 0, count: Int(PATH_MAX))
+        let bundlePath = Darwin.realpath(resolvedBundleURL.path, &realBundleBuf) != nil
+            ? String(cString: realBundleBuf)
+            : resolvedBundleURL.path
         guard bundlePath.hasSuffix(".app"),
+              !bundlePath.contains("/.Trash/"),
               !bundlePath.hasPrefix("/Volumes/"),
               !bundlePath.hasPrefix("/tmp/"),
               !bundlePath.hasPrefix("/private/tmp/"),
@@ -604,11 +713,66 @@ public final class SelfGuardManager: @unchecked Sendable {
         }.joined(separator: " ")
     }
 
+    /// Builds a TOCTOU-proof root shell command (`CWE-367` defense):
+    /// Copies `argv[0]` into a `0700` `root:wheel` staging directory in `/var/run`, verifies its pinned `SHA-256` digest
+    /// AND (in Release builds) its Apple-anchored Developer ID `codesign` requirement *inside* root-only storage, and executes
+    /// only the verified root-owned copy — preventing an unprivileged process from swapping `thieftblock-guardd` while the
+    /// macOS Administrator password prompt is displayed.
+    static func buildRootStagedExecutionScript(
+        argv: [String],
+        expectedHelperSHA256: String,
+        requireAppleTeamCodesign: Bool
+    ) -> String {
+        let helperPath = argv[0]
+        let quotedHelper = shellSingleQuotedCommand([helperPath])
+        let quotedArgs = argv.count > 1 ? (" " + shellSingleQuotedCommand(Array(argv.dropFirst()))) : ""
+        let safeHash = expectedHelperSHA256.lowercased().filter { $0.isHexDigit }
+
+        var steps: [String] = [
+            "set -eu",
+            "/usr/bin/umask 077",
+            "STAGE=\"/var/run/pro.thieftblock.sgstage.$$\"",
+            "/bin/rm -rf \"$STAGE\"",
+            "/bin/mkdir -m 0700 \"$STAGE\"",
+            "/usr/sbin/chown 0:0 \"$STAGE\"",
+            "trap '/bin/rm -rf \"$STAGE\"' EXIT INT TERM HUP",
+            "/bin/cp -p -- \(quotedHelper) \"$STAGE/thieftblock-guardd\"",
+            "/usr/sbin/chown 0:0 \"$STAGE/thieftblock-guardd\"",
+            "/bin/chmod 0700 \"$STAGE/thieftblock-guardd\"",
+            "ACTUAL_HASH=\"$(/usr/bin/shasum -a 256 \"$STAGE/thieftblock-guardd\" | /usr/bin/awk '{print $1}')\"",
+            "[ \"$ACTUAL_HASH\" = '\(safeHash)' ]"
+        ]
+
+        if requireAppleTeamCodesign {
+            let req = "anchor apple generic and identifier \"pro.thieftblock.selfguard\" and certificate leaf[subject.OU] = \"\(SelfGuardProtocol.expectedTeamID)\""
+            let quotedReq = shellSingleQuotedCommand([req])
+            steps.append("/usr/bin/codesign --verify --strict -R=\(quotedReq) \"$STAGE/thieftblock-guardd\"")
+        }
+
+        steps.append("\"$STAGE/thieftblock-guardd\"\(quotedArgs)")
+        return steps.joined(separator: "; ")
+    }
+
     private static let defaultPrivilegedRunner: PrivilegedCommandRunner = { argv in
-        guard !argv.isEmpty else {
+        guard let helperPath = argv.first, !helperPath.isEmpty else {
             return .failure(.privilegedOperationFailed("Empty command"))
         }
-        let shellCmd = shellSingleQuotedCommand(argv)
+        guard let expectedSHA256 = CodeSignatureInspector.sha256Hex(forFileAt: helperPath),
+              expectedSHA256.count == 64 else {
+            return .failure(.helperBinaryMissing(helperPath))
+        }
+
+        #if DEBUG
+        let requireTeamCodesign = false
+        #else
+        let requireTeamCodesign = true
+        #endif
+
+        let shellCmd = buildRootStagedExecutionScript(
+            argv: argv,
+            expectedHelperSHA256: expectedSHA256,
+            requireAppleTeamCodesign: requireTeamCodesign
+        )
         let appleScriptEscaped = shellCmd
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")

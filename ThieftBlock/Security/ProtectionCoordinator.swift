@@ -1785,7 +1785,8 @@ public final class ProtectionCoordinator: ObservableObject {
             return
         }
         if requirePhysicalHID {
-            let hid = SelfGuardManager.verifyPhysicalUserEvent(triggerEvent)
+            // SwiftUI Menu Picker dispatches through AppKit NSMenu tracking after the user clicked the status badge
+            let hid = SelfGuardManager.verifyPhysicalUserEvent(triggerEvent, allowVerifiedMenuSession: true)
             if !hid.authentic {
                 recordSelfGuardTamperEvent(.syntheticUIInteraction(action: "Turn Protection Mode Off", senderPID: hid.syntheticSenderPID))
                 return
@@ -2756,7 +2757,8 @@ public final class ProtectionCoordinator: ObservableObject {
         Task.detached(priority: .utility) { [selfGuardManager] in
             let response = selfGuardManager.registerActiveInstance()
             let unexpected = response?.lastUnexpectedExit
-            if unexpected != nil {
+            let unfrozenStops = response?.unfrozenStopAttempts ?? 0
+            if unexpected != nil || unfrozenStops > 0 {
                 _ = selfGuardManager.acknowledgeUnexpectedExit()
             }
             let status = selfGuardManager.queryDaemonStatus(selfGuardEnabled: true)
@@ -2771,6 +2773,9 @@ public final class ProtectionCoordinator: ObservableObject {
                             restoredFromBackup: unexpected.restoredFromBackup
                         )
                     )
+                }
+                if unfrozenStops > 0 {
+                    self.recordSelfGuardTamperEvent(.externalSigstopUnfrozen(count: unfrozenStops))
                 }
             }
         }
@@ -2793,6 +2798,12 @@ public final class ProtectionCoordinator: ObservableObject {
         guard selfGuardEnabled else {
             selfGuardStatus = .disabled
             return
+        }
+        if let resp = selfGuardManager.sendIPCRequest(SelfGuardProtocol.IPCRequest(command: .status)),
+           resp.ok,
+           resp.unfrozenStopAttempts > 0 {
+            _ = selfGuardManager.acknowledgeUnexpectedExit()
+            recordSelfGuardTamperEvent(.externalSigstopUnfrozen(count: resp.unfrozenStopAttempts))
         }
         selfGuardStatus = selfGuardManager.queryDaemonStatus(selfGuardEnabled: true)
     }
@@ -2963,12 +2974,16 @@ public final class ProtectionCoordinator: ObservableObject {
     public func beginInteractiveQuitFlow(
         triggerEvent: NSEvent?,
         requirePhysicalHID: Bool = true,
+        allowVerifiedMenuSession: Bool = false,
         closePopover: (() -> Void)? = nil,
         confirmationPrompt: (() -> Bool)? = nil,
         terminateHandler: (() -> Void)? = nil
     ) {
         if requirePhysicalHID {
-            let hid = SelfGuardManager.verifyPhysicalUserEvent(triggerEvent)
+            let hid = SelfGuardManager.verifyPhysicalUserEvent(
+                triggerEvent,
+                allowVerifiedMenuSession: allowVerifiedMenuSession
+            )
             if !hid.authentic {
                 recordSelfGuardTamperEvent(
                     .syntheticUIInteraction(action: "Quit ThieftBlock", senderPID: hid.syntheticSenderPID)
@@ -3100,6 +3115,20 @@ public final class ProtectionCoordinator: ObservableObject {
                     "Demon root Self-Guard natychmiast uruchomił ponownie ThieftBlock po nieoczekiwanym ubiciu procesu lub awarii (poprzedni PID \(previousPID))."
                 )
             }
+
+        case .externalSigstopUnfrozen(let count):
+            actor = ProcessInfoRecord(
+                pid: 0,
+                executablePath: "",
+                processName: L10n.tr("External SIGSTOP sender", "Zewnętrzny nadawca SIGSTOP")
+            )
+            operation = "unfrozen via SIGCONT"
+            verdict = .stopped
+            intervention = .terminationBlocked
+            reason = L10n.tr(
+                "Self-Guard root daemon detected \(count) external SIGSTOP suspension attempt(s) against ThieftBlock and immediately resumed protection via SIGCONT.",
+                "Demon root Self-Guard wykrył próbę zamrożenia ThieftBlock sygnałem SIGSTOP (\(count)×) i natychmiast wznowił ochronę sygnałem SIGCONT."
+            )
         }
 
         let event = AccessEvent(

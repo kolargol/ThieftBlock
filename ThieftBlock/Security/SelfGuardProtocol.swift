@@ -7,6 +7,7 @@ public enum SelfGuardProtocol {
     public static let daemonPlistPath = "/Library/LaunchDaemons/pro.thieftblock.selfguard.plist"
     public static let rootDirectoryPath = "/Library/Application Support/ThieftBlock/SelfGuard"
     public static let installedDaemonBinaryPath = "/Library/Application Support/ThieftBlock/SelfGuard/thieftblock-guardd"
+    public static let stagingDirectoryPath = "/Library/Application Support/ThieftBlock/SelfGuard/.staging"
     public static let backupDirectoryPath = "/Library/Application Support/ThieftBlock/SelfGuard/Backup"
     public static let backupAppBundlePath = "/Library/Application Support/ThieftBlock/SelfGuard/Backup/ThieftBlock.app"
     public static let stateFilePath = "/Library/Application Support/ThieftBlock/SelfGuard/state.json"
@@ -61,6 +62,7 @@ public enum SelfGuardProtocol {
         public var monitoredAppPath: String?
         public var hasVerifiedBackup: Bool
         public var lastUnexpectedExit: UnexpectedExitRecord?
+        public var unfrozenStopAttempts: Int
 
         public init(
             ok: Bool,
@@ -70,7 +72,8 @@ public enum SelfGuardProtocol {
             monitoredPID: Int32 = 0,
             monitoredAppPath: String? = nil,
             hasVerifiedBackup: Bool = false,
-            lastUnexpectedExit: UnexpectedExitRecord? = nil
+            lastUnexpectedExit: UnexpectedExitRecord? = nil,
+            unfrozenStopAttempts: Int = 0
         ) {
             self.ok = ok
             self.error = error
@@ -80,6 +83,7 @@ public enum SelfGuardProtocol {
             self.monitoredAppPath = monitoredAppPath
             self.hasVerifiedBackup = hasVerifiedBackup
             self.lastUnexpectedExit = lastUnexpectedExit
+            self.unfrozenStopAttempts = unfrozenStopAttempts
         }
     }
 
@@ -90,6 +94,7 @@ public enum SelfGuardProtocol {
         public var pausedBootTimeSec: Int64?
         public var pinnedDebugCDHash: String?
         public var lastUnexpectedExit: UnexpectedExitRecord?
+        public var unfrozenStopAttempts: Int?
 
         public init(
             monitoredAppPath: String,
@@ -97,7 +102,8 @@ public enum SelfGuardProtocol {
             pausedUntilNextLaunch: Bool = false,
             pausedBootTimeSec: Int64? = nil,
             pinnedDebugCDHash: String? = nil,
-            lastUnexpectedExit: UnexpectedExitRecord? = nil
+            lastUnexpectedExit: UnexpectedExitRecord? = nil,
+            unfrozenStopAttempts: Int? = nil
         ) {
             self.monitoredAppPath = monitoredAppPath
             self.consoleUID = consoleUID
@@ -105,6 +111,7 @@ public enum SelfGuardProtocol {
             self.pausedBootTimeSec = pausedBootTimeSec
             self.pinnedDebugCDHash = pinnedDebugCDHash
             self.lastUnexpectedExit = lastUnexpectedExit
+            self.unfrozenStopAttempts = unfrozenStopAttempts
         }
     }
 

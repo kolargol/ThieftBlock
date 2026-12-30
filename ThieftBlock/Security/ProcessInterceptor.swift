@@ -33,7 +33,7 @@ public final class ProcessInterceptor: @unchecked Sendable {
     /// Critical system processes that must never be signaled when running from verified macOS system locations.
     private static let protectedSystemNames: Set<String> = [
         "launchd", "WindowServer", "Finder", "Dock", "loginwindow", "SystemUIServer",
-        "kernel_task", "secd", "securityd", "authd", "trustd", "ThieftBlock",
+        "kernel_task", "secd", "securityd", "authd", "trustd", "ThieftBlock", "thieftblock-guardd",
         "AuthenticationServicesAgent", "PasswordBreachAgent", "SafariBookmarksSyncAgent",
         "SafariLaunchAgent", "SafariHistoryServiceAgent", "SafariNotificationAgent",
         "Passwords", "Keychain Access", "cookied", "nsurlsessiond", "cloudd",
@@ -97,7 +97,7 @@ public final class ProcessInterceptor: @unchecked Sendable {
         guard !execPath.isEmpty, !execPath.hasPrefix("/System/Volumes/Data/") else {
             return false
         }
-        if execPath == rootManagedGPGAgentPath {
+        if execPath == rootManagedGPGAgentPath || execPath == SelfGuardProtocol.installedDaemonBinaryPath {
             return rootOwnershipVerifier(execPath)
         }
         let name = ProcessInspector.fastLastPathComponent(execPath)
