@@ -336,7 +336,7 @@ final class SelfGuardTests: XCTestCase {
             expectedHelperSHA256: digest,
             requireAppleTeamCodesign: true
         )
-        XCTAssertTrue(script.contains("/usr/bin/umask 077"))
+        XCTAssertTrue(script.contains("umask 077"))
         XCTAssertTrue(script.contains("/bin/mkdir -m 0700 \"$STAGE\""))
         XCTAssertTrue(script.contains("/usr/sbin/chown 0:0 \"$STAGE/thieftblock-guardd\""))
         XCTAssertTrue(script.contains("[ \"$ACTUAL_HASH\" = '\(digest)' ]"))
@@ -827,6 +827,9 @@ final class SelfGuardTests: XCTestCase {
             helperSourceURL: guardHelperURL
         )
 
+        let nestedHelper = "Contents/MacOS/thieftblock-guardd"
+        XCTAssertEqual(chmod(appBundleURL.appendingPathComponent(nestedHelper).path, 0o777), 0)
+        XCTAssertEqual(chmod(appBundleURL.appendingPathComponent("Contents/Info.plist").path, 0o666), 0)
         let daemonRoot = tempRoot.appendingPathComponent("guard_update_state", isDirectory: true)
         try FileManager.default.createDirectory(at: daemonRoot, withIntermediateDirectories: true)
         let installedHelperCopy = daemonRoot.appendingPathComponent("thieftblock-guardd")
@@ -884,6 +887,10 @@ final class SelfGuardTests: XCTestCase {
         }
         XCTAssertGreaterThan(pid171, 1)
         XCTAssertEqual(readBundleVersion(backupBundleURL), "1.7.1")
+        for (item, expected) in [(nestedHelper, 0o755), ("Contents/Info.plist", 0o644)] {
+            let attrs = try FileManager.default.attributesOfItem(atPath: backupBundleURL.appendingPathComponent(item).path)
+            XCTAssertEqual(attrs[.posixPermissions] as? Int, expected)
+        }
 
         // ── Improvement 1: Manual Finder Replacement (`v1.7.1` -> `v1.7.2`, NO `prepare_update`!) ──
         // Replace `ThieftBlock.app` in-place with `v1.7.2` (same helper binary) and launch `v1.7.2` so it registers.

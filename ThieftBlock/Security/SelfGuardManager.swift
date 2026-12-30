@@ -738,7 +738,7 @@ public final class SelfGuardManager: @unchecked Sendable {
 
         var steps: [String] = [
             "set -eu",
-            "/usr/bin/umask 077",
+            "umask 077",
             "STAGE=\"/var/run/pro.thieftblock.sgstage.$$\"",
             "/bin/rm -rf \"$STAGE\"",
             "/bin/mkdir -m 0700 \"$STAGE\"",

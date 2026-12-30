@@ -594,20 +594,51 @@ private enum SecureFS {
                         userInfo: [NSLocalizedDescriptionKey: "Refusing non-directory or symlink component at \(current)"]
                     )
                 }
-                if requireRootOwnership && current.hasPrefix("/Library/Application Support/ThieftBlock") {
-                    _ = chown(current, 0, 0)
-                    if current == path {
-                        _ = chmod(current, mode)
-                    }
-                }
             } else {
-                guard mkdir(current, mode) == 0 else {
+                guard errno == ENOENT, mkdir(current, mode) == 0 else {
                     throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
                 }
-                if requireRootOwnership {
-                    _ = chown(current, 0, 0)
+            }
+            if requireRootOwnership && current == path {
+                try secureItem(current, mode: mode, directory: true)
+            }
+        }
+    }
+
+    /// The caller holds a private staging directory. Never follow links or touch device nodes.
+    static func secureItem(_ path: String, mode: mode_t, directory: Bool = false, asRoot: Bool = true) throws {
+        let flags = O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW_ANY | (directory ? O_DIRECTORY : 0)
+        let fd = open(path, flags)
+        guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        defer { close(fd) }
+        var st = stat()
+        guard fstat(fd, &st) == 0,
+              directory ? (st.st_mode & S_IFMT) == S_IFDIR : ((st.st_mode & S_IFMT) == S_IFREG && st.st_nlink == 1),
+              let empty = acl_init(0) else { throw CocoaError(.fileWriteNoPermission) }
+        defer { acl_free(UnsafeMutableRawPointer(empty)) }
+        guard (!asRoot || fchown(fd, 0, 0) == 0),
+              acl_set_fd(fd, empty) == 0,
+              fchmod(fd, mode) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+    }
+
+    /// The distributed bundle contains only regular files and directories.
+    /// Normalize every entry before validation and publication, including inherited ACLs.
+    static func secureStagedTree(_ path: String, asRoot: Bool) throws {
+        var pending = [path]
+        while let item = pending.popLast() {
+            var st = stat()
+            guard lstat(item, &st) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+            let kind = st.st_mode & S_IFMT
+            guard kind == S_IFREG || kind == S_IFDIR else { throw CocoaError(.fileWriteNoPermission) }
+            let directory = kind == S_IFDIR
+            let mode: mode_t = directory || st.st_mode & 0o111 != 0 ? 0o755 : 0o644
+            try secureItem(item, mode: mode, directory: directory, asRoot: asRoot)
+            if directory {
+                for name in try FileManager.default.contentsOfDirectory(atPath: item) {
+                    pending.append((item as NSString).appendingPathComponent(name))
                 }
-                _ = chmod(current, mode)
             }
         }
     }
@@ -643,7 +674,7 @@ private enum SecureFS {
     static func copyBundleWithDitto(from src: String, to dst: String, timeoutSeconds: Double = 15.0) throws {
         let status = PrivilegeDrop.runProcessWithTimeout(
             executable: "/usr/bin/ditto",
-            arguments: [src, dst],
+            arguments: ["--noacl", src, dst],
             environment: ["PATH": "/usr/bin:/bin"],
             timeoutSeconds: timeoutSeconds
         )
@@ -678,9 +709,14 @@ private enum SecureFS {
                 try fm.copyItem(atPath: appPath, toPath: stagingPath)
             } else {
                 try copyBundleWithDitto(from: appPath, to: stagingPath)
-                _ = chown(stagingPath, 0, 0)
-                _ = chmod(stagingPath, 0o755)
             }
+            var parent = [CChar](repeating: 0, count: Int(PATH_MAX))
+            guard Darwin.realpath(paths.stagingDir, &parent) != nil else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            let canonicalStage = (String(cString: parent) as NSString)
+                .appendingPathComponent((stagingPath as NSString).lastPathComponent)
+            try secureStagedTree(canonicalStage, asRoot: !paths.isTestMode)
 
             let check = GuardSecurity.verifyBundleOnDisk(
                 atPath: stagingPath,
@@ -697,7 +733,7 @@ private enum SecureFS {
                     try? fm.removeItem(atPath: stagingPath)
                     return (true, check.cdHash, check.version)
                 }
-                try? fm.removeItem(atPath: paths.backupAppPath)
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
             }
             try fm.moveItem(atPath: stagingPath, toPath: paths.backupAppPath)
             return (true, check.cdHash, check.version)
@@ -753,9 +789,8 @@ private enum SecureFS {
 
             try fm.copyItem(atPath: candidateHelper, toPath: stagedHelper)
             if !paths.isTestMode {
-                _ = chown(stagedHelper, 0, 0)
+                try secureItem(stagedHelper, mode: 0o755)
             }
-            _ = chmod(stagedHelper, 0o755)
 
             guard sha256Hex(forFileAt: stagedHelper) == candidateSHA,
                   GuardSecurity.verifyHelperBinaryOnDisk(
@@ -768,10 +803,6 @@ private enum SecureFS {
             guard Darwin.rename(stagedHelper, paths.helperBinaryPath) == 0 else {
                 return false
             }
-            if !paths.isTestMode {
-                _ = chown(paths.helperBinaryPath, 0, 0)
-            }
-            _ = chmod(paths.helperBinaryPath, 0o755)
             NSLog("[thieftblock-guardd] Upgraded installed daemon binary to SHA-256 %@", String(candidateSHA.prefix(12)))
             return true
         } catch {
@@ -1007,8 +1038,7 @@ private final class SelfGuardDaemon {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
         }
 
-        _ = chmod(sockPath, paths.isTestMode ? 0o600 : 0o666)
-        guard listen(fd, 16) == 0 else {
+        guard chmod(sockPath, paths.isTestMode ? 0o600 : 0o666) == 0, listen(fd, 16) == 0 else {
             let err = errno
             close(fd)
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
@@ -1733,10 +1763,13 @@ private final class SelfGuardDaemon {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         guard let data = try? encoder.encode(state) else { return }
         let url = URL(fileURLWithPath: paths.stateFilePath)
-        try? data.write(to: url, options: .atomic)
-        _ = chmod(paths.stateFilePath, 0o600)
-        if !paths.isTestMode {
-            _ = chown(paths.stateFilePath, 0, 0)
+        do {
+            try data.write(to: url, options: .atomic)
+            if !paths.isTestMode {
+                try SecureFS.secureItem(paths.stateFilePath, mode: 0o600)
+            }
+        } catch {
+            NSLog("[thieftblock-guardd] Could not persist guard state: %@", error.localizedDescription)
         }
     }
 }
@@ -1858,14 +1891,10 @@ private enum GuardCLI {
                 let stagedBinary = (paths.stagingDir as NSString).appendingPathComponent("guardd-\(UUID().uuidString.prefix(8))")
                 defer { try? fm.removeItem(atPath: stagedBinary) }
                 try fm.copyItem(atPath: selfExecPath, toPath: stagedBinary)
-                _ = chown(stagedBinary, 0, 0)
-                _ = chmod(stagedBinary, 0o755)
-                if fm.fileExists(atPath: SelfGuardProtocol.installedDaemonBinaryPath) {
-                    try? fm.removeItem(atPath: SelfGuardProtocol.installedDaemonBinaryPath)
+                try SecureFS.secureItem(stagedBinary, mode: 0o755)
+                guard Darwin.rename(stagedBinary, SelfGuardProtocol.installedDaemonBinaryPath) == 0 else {
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
                 }
-                try fm.moveItem(atPath: stagedBinary, toPath: SelfGuardProtocol.installedDaemonBinaryPath)
-                _ = chown(SelfGuardProtocol.installedDaemonBinaryPath, 0, 0)
-                _ = chmod(SelfGuardProtocol.installedDaemonBinaryPath, 0o755)
             }
 
             // Stage & verify root-owned backup copy of `ThieftBlock.app` inside `0700` `.staging` BEFORE trusting it (`CWE-367`)
@@ -1913,8 +1942,7 @@ private enum GuardCLI {
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             let stateData = try encoder.encode(state)
             try stateData.write(to: URL(fileURLWithPath: paths.stateFilePath), options: .atomic)
-            _ = chown(paths.stateFilePath, 0, 0)
-            _ = chmod(paths.stateFilePath, 0o600)
+            try SecureFS.secureItem(paths.stateFilePath, mode: 0o600)
 
             var plistStat = stat()
             if lstat(SelfGuardProtocol.daemonPlistPath, &plistStat) == 0,
@@ -1930,8 +1958,7 @@ private enum GuardCLI {
             ]
             let plistData = try PropertyListSerialization.data(fromPropertyList: plistDict, format: .xml, options: 0)
             try plistData.write(to: URL(fileURLWithPath: SelfGuardProtocol.daemonPlistPath), options: .atomic)
-            _ = chown(SelfGuardProtocol.daemonPlistPath, 0, 0)
-            _ = chmod(SelfGuardProtocol.daemonPlistPath, 0o644)
+            try SecureFS.secureItem(SelfGuardProtocol.daemonPlistPath, mode: 0o644)
 
             _ = runLaunchctl(["bootout", "system/\(SelfGuardProtocol.daemonLabel)"])
             usleep(80_000)
