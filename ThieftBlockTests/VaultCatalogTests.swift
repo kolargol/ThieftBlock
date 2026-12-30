@@ -326,8 +326,7 @@ final class VaultCatalogTests: XCTestCase {
             )
         }
 
-        // 4. Non-secret Electron GPU shader caches & Crashpad (`chrome_crashpad_handler --database=.../Crashpad`)
-        //    inside Proton Mail / Spark Desktop are ignored while embedded vendor-signed helpers are recognized as owners
+        // Rendering data remains quiet. Crashpad and Code Cache require a verified owner.
         XCTAssertNil(
             engine.matchingVault(
                 forPath: "\(home)/Library/Application Support/Proton Mail/GPUCache/data_0",
@@ -373,10 +372,14 @@ final class VaultCatalogTests: XCTestCase {
             ]
         )
         for match in crashpadMatches {
-            XCTAssertNil(
-                engine.evaluatePayloadMatch(actor: crashpadActor, match: match, vaults: vaults, rules: [], homeDirectory: home),
-                "Crashpad --database argument must not trigger a hold on Proton Mail"
-            )
+            let authorized = engine.evaluatePayloadMatch(actor: crashpadActor, match: match, vaults: vaults,
+                                                         rules: [], homeDirectory: home)
+            XCTAssertEqual(authorized?.verdict, .allowed)
+            XCTAssertEqual(authorized?.threatKind, .ownerAccess)
+            var impostor = crashpadActor
+            impostor.codeSignature.teamID = "WRONGTEAM9"
+            XCTAssertEqual(engine.evaluatePayloadMatch(actor: impostor, match: match, vaults: vaults,
+                                                       rules: [], homeDirectory: home)?.verdict, .held)
         }
         // Even if an embedded vendor-signed helper inside Proton Mail.app touches a real Proton Mail vault file, it is authorized
         let embeddedHelperDirectDecision = engine.evaluateFileAccess(

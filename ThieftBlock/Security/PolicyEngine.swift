@@ -2596,19 +2596,23 @@ public final class PolicyEngine: @unchecked Sendable {
         return true
     }
 
-    private static let genericRuntimeCacheSegments: [String] = [
-        "/GPUCache/",
-        "/GraphiteDawnCache/",
-        "/DawnGraphiteCache/",
-        "/DawnWebGPUCache/",
-        "/DawnCache/",
-        "/ShaderCache/",
-        "/GrShaderCache/",
-        "/Code Cache/",
-        "/Service Worker/CacheStorage/",
-        "/Cache/Cache_Data/",
-        "/Crashpad/"
-    ]
+    // Only recognized Chromium rendering cache entries at a profile root are
+    // low-risk. A directory name elsewhere in the vault is not sufficient.
+    private static func isRenderingCacheEntry(_ relative: String) -> Bool {
+        guard relative.contains("Cache/") else { return false }
+        let parts = relative.dropFirst().split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count >= 2 else { return false }
+        switch parts[parts.count - 2] {
+        case "GPUCache", "GraphiteDawnCache", "DawnGraphiteCache", "DawnWebGPUCache",
+             "DawnCache", "ShaderCache", "GrShaderCache": break
+        default: return false
+        }
+        let root = parts.dropLast(2)
+        guard root.isEmpty || root.elementsEqual(["Partitions", "app"]) ||
+              (root.count == 1 && (parts[0] == "Default" || parts[0] == "Guest Profile" ||
+                parts[0].wholeMatch(of: #/Profile [0-9]+/#) != nil)) else { return false }
+        return parts.last?.wholeMatch(of: #/index|data_[0-3]|f_[a-fA-F0-9]{6}/#) != nil
+    }
 
     private static let messagesCacheSegments: [String] = [
         "/NickNameCache/",
@@ -2618,18 +2622,16 @@ public final class PolicyEngine: @unchecked Sendable {
     private static let safariCacheSegments: [String] = [
         "/Favicon Cache/",
         "/Touch Icons Cache/",
-        "/Metadata Cache/",
-        "/ReadingListArchives/"
+        "/Metadata Cache/"
     ]
 
-    /// Evaluates whether a vault-relative subpath (beginning with `"/"`, e.g. `"/Default/GPUCache/data_0"` or `"/Crashpad"`)
-    /// resides inside a non-secret WebGL/Metal shader, bytecode, web-worker asset cache, crashpad, iMessage avatar cache,
-    /// or Safari icon/link-preview cache directory.
+    /// Only match vault-relative cache entries. Offline pages, HTTP responses,
+    /// crash reports and code caches always pass through the normal owner policy.
     static func isNonSecretRuntimeCacheSubpath(_ relativeSubpath: String, vaultID: String?) -> Bool {
         guard relativeSubpath.hasPrefix("/"), relativeSubpath.count > 1 else {
             return false
         }
-        if matchesCacheSegments(relativeSubpath, segments: genericRuntimeCacheSegments) {
+        if isRenderingCacheEntry(relativeSubpath) {
             return true
         }
         if (vaultID == nil || vaultID == "system.messages"),

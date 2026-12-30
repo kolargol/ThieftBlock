@@ -660,6 +660,23 @@ final class PolicyEngineTests: XCTestCase {
         XCTAssertEqual(protonKeychainDecision?.verdict, .allowed)
     }
 
+    func testSensitiveCacheContentsRemainInVaultPolicy() {
+        let actor = ProcessInfoRecord(pid: 481, executablePath: "/tmp/reader", processName: "reader")
+        for app in ["Google/Chrome", "Proton Mail", "Proton Pass"] {
+            let root = home + "/Library/Application Support/" + app
+            for suffix in ["Default/Service Worker/CacheStorage/entry", "Cache/Cache_Data/data_0",
+                           "Crashpad/reports/sample.dmp", "Code Cache/js/entry", "GPUCache/Cookies",
+                           "Crashpad/GPUCache/data_0", "Default/GPUCache/nested/data_1"] {
+                let path = root + "/" + suffix
+                let result = engine.evaluateFileAccess(actor: actor, touchedPath: path, vaults: vaults,
+                                                       rules: [], homeDirectory: home)
+                XCTAssertEqual(result?.verdict, .held, path)
+            }
+        }
+        XCTAssertFalse(PolicyEngine.isNonSecretRuntimeCacheSubpath("/ReadingListArchives/entry", vaultID: "browser.safari"))
+        XCTAssertTrue(PolicyEngine.isNonSecretRuntimeCacheSubpath("/Profile 2/ShaderCache/data_1", vaultID: "browser.chrome"))
+    }
+
     func testSpotlightMdworkerAndNonSecretGPUCacheHandling() {
         // 1. Non-secret WebGL/Metal shader caches (GPUCache / DawnGraphiteCache) are ignored as non-secret noise
         let randomActor = ProcessInfoRecord(pid: 5500, executablePath: "/usr/bin/python3", processName: "python3")
