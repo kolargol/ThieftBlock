@@ -34,8 +34,8 @@ public enum SelfGuardDaemonStatus: Equatable, Sendable {
         switch self {
         case .disabled:
             return L10n.tr(
-                "Protects ThieftBlock against kill -9, crashes, AppleScript quit commands, and synthetic Accessibility clicks. Quitting requires Touch ID or your macOS password.",
-                "Chroni ThieftBlock przed kill -9, awariami, zamknięciem przez AppleScript i sztucznymi kliknięciami Dostępności. Zamknięcie wymaga Touch ID lub hasła macOS.",
+                "Enabling the watchdog requires administrator approval. Quitting from the menu requires Touch ID or your macOS password.",
+                "Włączenie strażnika wymaga zgody administratora. Zamknięcie z menu wymaga Touch ID lub hasła macOS.",
                 lang: lang
             )
         case .transitioning:
@@ -49,8 +49,8 @@ public enum SelfGuardDaemonStatus: Equatable, Sendable {
                 ? L10n.tr("root backup verified", "kopia root zweryfikowana", lang: lang)
                 : L10n.tr("backup pending", "kopia w toku", lang: lang)
             return L10n.tr(
-                "Root watchdog monitoring PID \(pid) (\(backupText)). Signal, AppleEvent, Accessibility, and Touch ID shields active.",
-                "Strażnik root monitoruje PID \(pid) (\(backupText)). Aktywna ochrona sygnałów, AppleEvent, Dostępności i Touch ID.",
+                "The watchdog is monitoring ThieftBlock (PID \(pid), \(backupText)).",
+                "Strażnik monitoruje ThieftBlock (PID \(pid), \(backupText)).",
                 lang: lang
             )
         case .pausedUntilNextLaunch:

@@ -305,8 +305,8 @@ public struct RulesAndSettingsView: View {
                     HStack(spacing: 8) {
                         Text(
                             L10n.tr(
-                                "Self-Guard (Anti-Termination Protection)",
-                                "Samoochrona procesu (Self-Guard)",
+                                "Self-Guard (Automatic Recovery)",
+                                "Self-Guard (Automatyczny restart)",
                                 lang: lang
                             )
                         )
@@ -323,8 +323,16 @@ public struct RulesAndSettingsView: View {
                     Text(coordinator.selfGuardStatus.localizedSummary(lang: lang))
                         .font(.callout)
                         .foregroundStyle(TBTheme.textSecondary)
-                        .lineLimit(3)
                         .fixedSize(horizontal: false, vertical: true)
+
+                    Text(L10n.tr(
+                        "Self-Guard can restart ThieftBlock after a crash or force quit. It cannot prevent SIGKILL. File access during recovery may go undetected.",
+                        "Self-Guard może ponownie uruchomić ThieftBlock po awarii lub wymuszonym zamknięciu. Nie może zablokować SIGKILL. Dostęp do plików podczas przerwy może pozostać niewykryty.",
+                        lang: lang
+                    ))
+                    .font(.callout)
+                    .foregroundStyle(TBTheme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
 
                     if let err = coordinator.lastSelfGuardError {
                         Text(err.localizedMessage(lang: lang))
