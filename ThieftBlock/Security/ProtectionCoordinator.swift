@@ -1185,13 +1185,17 @@ public final class ProtectionCoordinator: ObservableObject {
                 continue
             case .stopped:
                 note = evidence?.watchdogKillNote ?? L10n.tr("Watchdog sent SIGKILL.", "Strażnik wysłał SIGKILL.")
-            case .permissionDenied(let code):
-                note = L10n.tr("Watchdog could not verify or enforce hold (\(code)).",
-                               "Strażnik nie mógł sprawdzić lub wymusić wstrzymania (\(code)).")
+            case .protectedSystemProcess, .permissionDenied:
+                if case .permissionDenied(let code) = outcome {
+                    note = L10n.tr("Watchdog could not verify or enforce hold (\(code)).",
+                                   "Strażnik nie mógł sprawdzić lub wymusić wstrzymania (\(code)).")
+                } else {
+                    note = InterventionOutcome.protectedSystemProcess.label(L10n.current)
+                }
                 guard event.resolutionNote != note,
                       let index = accessLog.firstIndex(where: { $0.id == event.id }) else { continue }
                 accessLog[index].resolutionNote = note
-                accessLog[index].intervention = .failed
+                accessLog[index].intervention = InterventionOutcome(outcome)
                 onCriticalAlert?(accessLog[index])
                 continue
             case .processAlreadyExited, .targetProcessRecycled, .resumed:
@@ -1733,14 +1737,22 @@ public final class ProtectionCoordinator: ObservableObject {
             return false
         }
 
-        if case .permissionDenied(let code) = outcome, interceptor.currentlyHeldPIDs().contains(pid) {
+        if let outcome, outcome == .protectedSystemProcess || InterventionOutcome(outcome) == .failed,
+           interceptor.currentlyHeldPIDs().contains(pid) {
+            let intervention = InterventionOutcome(outcome)
+            let pendingNote: String
+            if case .permissionDenied(let code) = outcome {
+                pendingNote = L10n.tr("Signal failed (\(code)). Decision still pending.",
+                                      "Błąd sygnału (\(code)). Sprawa nadal oczekuje na decyzję.")
+            } else {
+                pendingNote = intervention.label(L10n.current)
+            }
             for idx in accessLog.indices where matchesTarget(accessLog[idx]) && accessLog[idx].isProcessCurrentlyHeld {
-                accessLog[idx].intervention = .failed
-                accessLog[idx].resolutionNote = L10n.tr("Signal failed (\(code)); hold still pending.",
-                                                       "Błąd sygnału (\(code)); sprawa nadal oczekuje na decyzję.")
+                accessLog[idx].intervention = intervention
+                accessLog[idx].resolutionNote = pendingNote
             }
             for idx in pendingHeldEvents.indices where matchesTarget(pendingHeldEvents[idx]) {
-                pendingHeldEvents[idx].intervention = .failed
+                pendingHeldEvents[idx].intervention = intervention
             }
             return
         }

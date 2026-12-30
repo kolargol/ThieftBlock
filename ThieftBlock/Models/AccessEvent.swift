@@ -94,6 +94,7 @@ public enum ThreatKind: String, Codable, CaseIterable, Sendable {
 }
 
 public enum InterventionOutcome: String, Codable, Sendable {
+    case protectedSystemProcess
     case alertOnly, stopSent, suspended, killSent, exited, recycled, failed, resumeSent, openDenied, terminationBlocked, previousSession
 
     init(_ outcome: InterceptOutcome) {
@@ -103,6 +104,7 @@ public enum InterventionOutcome: String, Codable, Sendable {
         case .resumed: self = .resumeSent
         case .processAlreadyExited: self = .exited
         case .targetProcessRecycled: self = .recycled
+        case .protectedSystemProcess: self = .protectedSystemProcess
         case .permissionDenied: self = .failed
         }
     }
@@ -116,6 +118,8 @@ public enum InterventionOutcome: String, Codable, Sendable {
         case .resumeSent: return L10n.tr("SIGCONT sent", "Wysłano SIGCONT", lang: lang)
         case .exited: return L10n.tr("Process gone", "Brak procesu", lang: lang)
         case .recycled: return L10n.tr("PID reused", "PID zmieniony", lang: lang)
+        case .protectedSystemProcess:
+            return L10n.tr("Skipped — protected system process", "Pominięto — chroniony proces systemowy", lang: lang)
         case .failed: return L10n.tr("Action failed", "Błąd działania", lang: lang)
         case .openDenied: return L10n.tr("Open denied", "Odmowa otwarcia", lang: lang)
         case .terminationBlocked: return L10n.tr("Termination blocked", "Zablokowano zamknięcie", lang: lang)
@@ -400,6 +404,9 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
 
     func interventionExplanation(_ lang: ResolvedLanguage) -> String {
         switch intervention {
+        case .protectedSystemProcess:
+            return L10n.tr("ThieftBlock skipped intervention to preserve macOS stability. File access may have occurred.",
+                           "ThieftBlock pominął interwencję dla zachowania stabilności macOS. Mogło dojść do odczytu pliku.", lang: lang)
         case .openDenied:
             return L10n.tr("Open denied before descriptor return", "Odmowa otwarcia przed zwróceniem deskryptora", lang: lang)
         case .terminationBlocked:

@@ -388,6 +388,14 @@ final class ProcessInterceptorTests: XCTestCase {
         )
     }
 
+    func testProtectedProcessSkipIsDistinctFromPermissionFailure() {
+        let skipped = InterventionOutcome(.protectedSystemProcess)
+        XCTAssertEqual(skipped, .protectedSystemProcess)
+        XCTAssertEqual(InterventionOutcome(.permissionDenied(EPERM)), .failed)
+        XCTAssertTrue(skipped.label(.english).contains("protected"))
+        XCTAssertTrue(skipped.label(.polish).contains("chroniony"))
+    }
+
     func testHoldAndTerminateRejectMismatchedBirthTimestampAndProtectedSystemDaemonCWE367() throws {
         let interceptor = ProcessInterceptor()
         let child = Process()
@@ -445,7 +453,7 @@ final class ProcessInterceptorTests: XCTestCase {
                     executablePath: "/tmp/evil",
                     expectedStartTimeMicroseconds: daemonBirth
                 ),
-                .permissionDenied(EPERM)
+                .protectedSystemProcess
             )
             XCTAssertFalse(interceptor.isProcessSuspended(pid: protectedDaemonPID))
         }

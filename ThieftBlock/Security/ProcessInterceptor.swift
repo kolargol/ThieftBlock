@@ -7,6 +7,7 @@ public enum InterceptOutcome: Equatable, Sendable {
     case resumed
     case processAlreadyExited
     case targetProcessRecycled
+    case protectedSystemProcess
     case permissionDenied(Int32)
 }
 
@@ -344,7 +345,7 @@ public final class ProcessInterceptor: @unchecked Sendable {
             return .permissionDenied(EPERM)
         }
         if let explicitPath = executablePath, !explicitPath.isEmpty, Self.isProtectedSystemExecutable(explicitPath) {
-            return .permissionDenied(EPERM)
+            return .protectedSystemProcess
         }
 
         // Pre-signal birth-timestamp and live executable check (CWE-367):
@@ -361,7 +362,7 @@ public final class ProcessInterceptor: @unchecked Sendable {
         }
         if !preLive.executablePath.isEmpty {
             if Self.isProtectedSystemExecutable(preLive.executablePath) {
-                return .permissionDenied(EPERM)
+                return .protectedSystemProcess
             }
         } else if Self.protectedSystemNames.contains(processName) {
             return .permissionDenied(EPERM)
@@ -538,7 +539,7 @@ public final class ProcessInterceptor: @unchecked Sendable {
         }
         if recorded != nil && live.executablePath.isEmpty { return .permissionDenied(EPERM) }
         if !live.executablePath.isEmpty && Self.isProtectedSystemExecutable(live.executablePath) {
-            return .permissionDenied(EPERM)
+            return .protectedSystemProcess
         }
 
         if let expectedUs = expectedStartTimeMicroseconds, expectedUs > 0 {
