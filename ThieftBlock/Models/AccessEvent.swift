@@ -94,7 +94,7 @@ public enum ThreatKind: String, Codable, CaseIterable, Sendable {
 }
 
 public enum InterventionOutcome: String, Codable, Sendable {
-    case alertOnly, stopSent, suspended, killSent, exited, recycled, failed, resumeSent, openDenied, previousSession
+    case alertOnly, stopSent, suspended, killSent, exited, recycled, failed, resumeSent, openDenied, terminationBlocked, previousSession
 
     init(_ outcome: InterceptOutcome) {
         switch outcome {
@@ -118,6 +118,7 @@ public enum InterventionOutcome: String, Codable, Sendable {
         case .recycled: return L10n.tr("PID reused", "PID zmieniony", lang: lang)
         case .failed: return L10n.tr("Action failed", "Błąd działania", lang: lang)
         case .openDenied: return L10n.tr("Open denied", "Odmowa otwarcia", lang: lang)
+        case .terminationBlocked: return L10n.tr("Termination blocked", "Zablokowano zamknięcie", lang: lang)
         case .previousSession: return L10n.tr("Hold from a previous session", "Wstrzymanie z poprzedniej sesji", lang: lang)
         }
     }
@@ -313,7 +314,9 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
         threatKind == .canaryTripwire || vaultCategory == .canaryTrap || vaultID == "canary.honeypot"
     }
 
-    var hasUnresolvedReadExposure: Bool { !isDecoyObservation && intervention != .openDenied }
+    var hasUnresolvedReadExposure: Bool {
+        !isDecoyObservation && intervention != .openDenied && intervention != .terminationBlocked
+    }
     var suspensionConfirmed: Bool { intervention == .suspended || holdEvidence?.suspensionConfirmedAtMs != nil }
     var suspensionRequested: Bool { suspensionConfirmed || intervention == .stopSent || holdEvidence != nil }
 
@@ -321,6 +324,8 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
         switch intervention {
         case .openDenied:
             return L10n.tr("Open denied before descriptor return", "Odmowa otwarcia przed zwróceniem deskryptora", lang: lang)
+        case .terminationBlocked:
+            return L10n.tr("External termination attempt blocked by Self-Guard", "Próba zewnętrznego zamknięcia zablokowana przez Self-Guard", lang: lang)
         case .stopSent, .suspended:
             return suspensionConfirmed
                 ? L10n.tr("Suspension confirmed (SSTOP); prior read not ruled out", "Potwierdzono SSTOP; wcześniejszy odczyt niewykluczony", lang: lang)

@@ -234,6 +234,18 @@ else
 fi
 
 echo "==> Signing ThieftBlock.app (${SIGN_IDENTITY})..."
+if [[ -f "${STAGE_APP}/Contents/MacOS/thieftblock-guardd" ]]; then
+  HELPER_REQ_ARGS=(--identifier "pro.thieftblock.selfguard")
+  if [[ "${SIGN_MODE}" == "developer-id" && "${SIGN_IDENTITY}" != "-" ]]; then
+    HELPER_REQ_ARGS+=(--requirements "=designated => identifier \"pro.thieftblock.selfguard\" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = \"${TEAM_ID}\"")
+  fi
+  if ! /usr/bin/codesign "${CODESIGN_ARGS[@]}" "${HELPER_REQ_ARGS[@]}" "${STAGE_APP}/Contents/MacOS/thieftblock-guardd" 2>/dev/null; then
+    echo "    Warning: RFC-3161 timestamp server unreachable; retrying thieftblock-guardd without online timestamp..."
+    CODESIGN_ARGS=(--force --sign "${SIGN_IDENTITY}" --options runtime --timestamp=none)
+    /usr/bin/codesign "${CODESIGN_ARGS[@]}" "${HELPER_REQ_ARGS[@]}" "${STAGE_APP}/Contents/MacOS/thieftblock-guardd"
+  fi
+fi
+
 if [[ -d "${STAGE_APP}/Contents/Frameworks" ]]; then
   while IFS= read -r -d '' nested; do
     if ! /usr/bin/codesign "${CODESIGN_ARGS[@]}" "${nested}" 2>/dev/null; then
@@ -264,6 +276,9 @@ fi
 echo "==> Verifying code signature & Mach-O universal architectures..."
 /usr/bin/codesign --verify --deep --strict --verbose=2 "${STAGE_APP}"
 /usr/bin/lipo -info "${STAGE_APP}/Contents/MacOS/ThieftBlock"
+if [[ -f "${STAGE_APP}/Contents/MacOS/thieftblock-guardd" ]]; then
+  /usr/bin/lipo -info "${STAGE_APP}/Contents/MacOS/thieftblock-guardd"
+fi
 
 # 4. Package Distributable ZIP Archive (for GitHub Releases)
 ZIP_NAME="ThieftBlock-${VERSION}-macOS.zip"

@@ -300,17 +300,92 @@ public struct RulesAndSettingsView: View {
 
             Divider().overlay(TBTheme.hairline)
 
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 8) {
+                        Text(
+                            L10n.tr(
+                                "Self-Guard (Anti-Termination Protection)",
+                                "Samoochrona procesu (Self-Guard)",
+                                lang: lang
+                            )
+                        )
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(TBTheme.textPrimary)
+                            .lineLimit(1)
+
+                        ProtectionStatusBadge(
+                            title: coordinator.selfGuardStatus.localizedBadge(lang: lang),
+                            tint: selfGuardStatusTint
+                        )
+                    }
+
+                    Text(coordinator.selfGuardStatus.localizedSummary(lang: lang))
+                        .font(.callout)
+                        .foregroundStyle(TBTheme.textSecondary)
+                        .lineLimit(3)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    if let err = coordinator.lastSelfGuardError {
+                        Text(err.localizedMessage(lang: lang))
+                            .font(.callout)
+                            .foregroundStyle(TBTheme.critical)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                HStack(spacing: 8) {
+                    if case .degraded = coordinator.selfGuardStatus {
+                        Button(L10n.tr("Repair…", "Napraw…", lang: lang)) {
+                            Task { @MainActor in
+                                await coordinator.repairSelfGuardDaemon()
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .fixedSize(horizontal: true, vertical: false)
+                    }
+
+                    Toggle(L10n.tr("Self-Guard", "Self-Guard", lang: lang), isOn: Binding(
+                        get: { coordinator.selfGuardEnabled },
+                        set: { newValue in
+                            let triggerEvent = NSApp.currentEvent
+                            Task { @MainActor in
+                                await coordinator.setSelfGuardEnabled(newValue, triggerEvent: triggerEvent)
+                            }
+                        }
+                    ))
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+                    .disabled(coordinator.selfGuardStatus == .transitioning)
+                }
+                .layoutPriority(1)
+            }
+            .onAppear {
+                coordinator.refreshSelfGuardStatus()
+            }
+
+            Divider().overlay(TBTheme.hairline)
+
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(L10n.tr("Confirm Before Quitting ThieftBlock", "Potwierdzaj przed zamknięciem ThieftBlock", lang: lang))
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(TBTheme.textPrimary)
                     Text(
-                        L10n.tr(
-                            "Shows a confirmation prompt before disarming protection and exiting the menu bar tray.",
-                            "Wyświetla okno potwierdzenia przed wyłączeniem ochrony i zamknięciem ikony w pasku menu.",
-                            lang: lang
-                        )
+                        coordinator.selfGuardEnabled
+                            ? L10n.tr(
+                                "Always enforced with Touch ID / macOS password while Self-Guard is active.",
+                                "Zawsze wymuszane z weryfikacją Touch ID / hasła macOS, gdy Self-Guard jest aktywny.",
+                                lang: lang
+                            )
+                            : L10n.tr(
+                                "Shows a confirmation prompt before disarming protection and exiting the menu bar tray.",
+                                "Wyświetla okno potwierdzenia przed wyłączeniem ochrony i zamknięciem ikony w pasku menu.",
+                                lang: lang
+                            )
                     )
                         .font(.callout)
                         .foregroundStyle(TBTheme.textSecondary)
@@ -319,9 +394,13 @@ public struct RulesAndSettingsView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-                Toggle(L10n.tr("Confirm before quitting", "Potwierdzaj przed zamknięciem", lang: lang), isOn: $coordinator.confirmBeforeQuit)
+                Toggle(
+                    L10n.tr("Confirm before quitting", "Potwierdzaj przed zamknięciem", lang: lang),
+                    isOn: coordinator.selfGuardEnabled ? .constant(true) : $coordinator.confirmBeforeQuit
+                )
                     .toggleStyle(.switch)
                     .labelsHidden()
+                    .disabled(coordinator.selfGuardEnabled)
                     .layoutPriority(1)
             }
 
@@ -410,6 +489,19 @@ public struct RulesAndSettingsView: View {
         }
         .padding(18)
         .tbGlassCard(cornerRadius: 14)
+    }
+
+    private var selfGuardStatusTint: Color {
+        switch coordinator.selfGuardStatus {
+        case .active:
+            return TBTheme.good
+        case .pausedUntilNextLaunch, .transitioning:
+            return TBTheme.warning
+        case .degraded:
+            return TBTheme.critical
+        case .disabled:
+            return TBTheme.textMuted
+        }
     }
 
     private var updateStatusTint: Color {

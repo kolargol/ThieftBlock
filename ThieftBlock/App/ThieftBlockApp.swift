@@ -2,8 +2,21 @@ import AppKit
 import SwiftUI
 
 public final class AppDelegate: NSObject, NSApplicationDelegate {
+    private static let keyErrorNumberCode: AEKeyword = 0x6572_726E // 'errn'
     private var coordinator: ProtectionCoordinator?
     private var menuBarController: MenuBarController?
+
+    public func applicationWillFinishLaunching(_ notification: Notification) {
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
+            return
+        }
+        NSAppleEventManager.shared().setEventHandler(
+            self,
+            andSelector: #selector(handleQuitAppleEvent(_:withReplyEvent:)),
+            forEventClass: SelfGuardManager.aeCoreEventClass,
+            andEventID: SelfGuardManager.aeQuitApplicationID
+        )
+    }
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
         // Tray-only enforcement: hide from Dock & Cmd+Tab switcher
@@ -19,13 +32,43 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         self.menuBarController = MenuBarController(coordinator: liveCoordinator)
     }
 
+    @objc private func handleQuitAppleEvent(_ event: NSAppleEventDescriptor, withReplyEvent replyEvent: NSAppleEventDescriptor) {
+        MainActor.assumeIsolated {
+            switch SelfGuardManager.evaluateQuitAppleEvent(event) {
+            case .allowSystemLogoutOrShutdown:
+                coordinator?.approveSystemLogoutOrShutdown()
+                NSApplication.shared.terminate(nil)
+            case .inProcessQuitRequest:
+                NSApplication.shared.terminate(nil)
+            case .blockExternalQuit(let senderPID):
+                if let coordinator, coordinator.selfGuardEnabled {
+                    replyEvent.setParam(
+                        NSAppleEventDescriptor(int32: SelfGuardManager.errEventNotPermitted),
+                        forKeyword: Self.keyErrorNumberCode
+                    )
+                    coordinator.recordSelfGuardTamperEvent(.externalAppleEventQuit(senderPID: senderPID))
+                    return
+                }
+                NSApplication.shared.terminate(nil)
+            }
+        }
+    }
+
     public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
             return .terminateNow
         }
-        if coordinator?.isRestartingForVerifiedUpdate == true {
+        if coordinator?.isRestartingForVerifiedUpdate == true || coordinator?.isSystemLogoutOrShutdownApproved == true {
             coordinator?.stopMonitoring()
             return .terminateNow
+        }
+        if let coordinator, coordinator.selfGuardEnabled {
+            if coordinator.isAuthorizedQuitApproved {
+                coordinator.stopMonitoring()
+                return .terminateNow
+            }
+            // Reject any termination path that did not pass through the physical-HID + Touch ID in-app Quit gate
+            return .terminateCancel
         }
         guard let coordinator, coordinator.confirmBeforeQuit else {
             coordinator?.stopMonitoring()

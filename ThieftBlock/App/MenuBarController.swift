@@ -49,6 +49,14 @@ public final class MenuBarController: NSObject {
     }
 
     public func requestQuit() {
+        let triggerEvent = NSApp.currentEvent
+        if coordinator.selfGuardEnabled {
+            coordinator.beginInteractiveQuitFlow(
+                triggerEvent: triggerEvent,
+                closePopover: { [weak self] in self?.closePopover() }
+            )
+            return
+        }
         closePopover()
         // Delegates through AppDelegate.applicationShouldTerminate(_:) for confirmation
         NSApplication.shared.terminate(nil)
@@ -182,7 +190,7 @@ public final class MenuBarController: NSObject {
         let quitItem = NSMenuItem(
             title: L10n.tr("Quit ThieftBlock…", "Zakończ ThieftBlock…", lang: lang),
             action: #selector(quitAction),
-            keyEquivalent: "q"
+            keyEquivalent: coordinator.selfGuardEnabled ? "" : "q"
         )
         quitItem.target = self
         menu.addItem(quitItem)
