@@ -1316,8 +1316,37 @@ public final class ProtectionCoordinator: ObservableObject {
     public func allowEvent(
         _ event: AccessEvent,
         duration: RuleDuration,
-        applyToAllVaults: Bool = false
+        applyToAllVaults: Bool = false,
+        triggerEvent: NSEvent? = nil
     ) {
+        guard !event.isSelfGuardNotice, !event.readerUnconfirmed else { return }
+        guard selfGuardEnabled else {
+            applyApproval(event, duration: duration, applyToAllVaults: applyToAllVaults)
+            return
+        }
+        let scope = applyToAllVaults ? L10n.tr("all vaults", "wszystkich sejfów") : event.vaultName
+        let period = duration.localizedTitle(lang: L10n.current)
+        performGuardedAction("Approve access", triggerEvent: triggerEvent, reason: L10n.tr(
+            "Allow \(event.actor.processName) to access \(scope) (\(period)).",
+            "Zezwól aplikacji \(event.actor.processName) na dostęp do \(scope) (\(period))."),
+            requireOwner: duration != .once || applyToAllVaults) { coordinator in
+            // The original hold may have expired or been resolved during authentication.
+            guard let current = coordinator.accessLog.first(where: { $0.id == event.id }),
+                  current.actor == event.actor, current.vaultID == event.vaultID,
+                  current.verdict == event.verdict, current.requiresLiveDecision == event.requiresLiveDecision,
+                  current.resolutionNote == event.resolutionNote else { return }
+            if current.requiresLiveDecision {
+                guard coordinator.pendingHeldEvents.contains(where: { $0.id == current.id }),
+                      coordinator.interceptor.canApproveHold(pid: current.actor.pid,
+                          expectedStartTimeMicroseconds: current.actor.startTimeMicroseconds) else { return }
+            } else {
+                guard current.canManageFutureAccess else { return }
+            }
+            coordinator.applyApproval(current, duration: duration, applyToAllVaults: applyToAllVaults)
+        }
+    }
+
+    private func applyApproval(_ event: AccessEvent, duration: RuleDuration, applyToAllVaults: Bool) {
         guard !event.isSelfGuardNotice else { return }
         guard !event.readerUnconfirmed else {
             NSLog("Cannot grant trust based on an access timestamp")

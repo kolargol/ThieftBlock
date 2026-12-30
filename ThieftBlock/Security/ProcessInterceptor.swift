@@ -598,11 +598,25 @@ public final class ProcessInterceptor: @unchecked Sendable {
 
     /// Checks BSD process status (`pbi_status == SSTOP`, value 4 on Darwin) to verify if a PID is suspended.
     public func isProcessSuspended(pid: Int32) -> Bool {
+        Self.suspendedBirthTimestamp(pid: pid) != nil
+    }
+
+    /// An old alert must never purge a newer hold on the same PID. Check both
+    /// the recorded generation and the kernel's current status in one snapshot.
+    func canApproveHold(pid: Int32, expectedStartTimeMicroseconds: UInt64?) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let held = heldProcesses[pid] else { return false }
+        if let expected = expectedStartTimeMicroseconds, expected > 0,
+           held.startTimeMicroseconds != expected { return false }
+        return Self.suspendedBirthTimestamp(pid: pid) == held.startTimeMicroseconds
+    }
+
+    private static func suspendedBirthTimestamp(pid: Int32) -> UInt64? {
         var bsd = proc_bsdinfo()
         let sz = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, Int32(MemoryLayout<proc_bsdinfo>.size))
-        guard sz == Int32(MemoryLayout<proc_bsdinfo>.size) else { return false }
-        // SSTOP == 4 in <sys/proc.h>
-        return bsd.pbi_status == 4
+        guard sz == Int32(MemoryLayout<proc_bsdinfo>.size), bsd.pbi_status == 4 else { return nil }
+        return bsd.pbi_start_tvsec &* 1_000_000 &+ bsd.pbi_start_tvusec
     }
 
     /// Releases any still-held processes during graceful application shutdown so processes aren't orphaned frozen.

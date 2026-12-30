@@ -372,7 +372,29 @@ final class SelfGuardTests: XCTestCase {
         coordinator.removeCustomVault(id: custom.id)
         XCTAssertTrue(coordinator.vaults.contains(custom))
 
+        let request = AccessEvent(actor: ProcessInfoRecord(pid: 47001, executablePath: "/usr/bin/ssh",
+            processName: "ssh", codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, isApplePlatformBinary: true)),
+            vaultID: vault.id, vaultName: vault.name, vaultCategory: vault.category, touchedPath: "SSH_AUTH_SOCK",
+            verdict: .held, threatKind: .sshAgentAbuse, reason: "Test", intervention: .exited)
+        coordinator.ingestDetectedEvent(request)
+        let before = coordinator.trustRules
+        for duration in [RuleDuration.once, .fiveMinutes, .forever] {
+            coordinator.allowEvent(request, duration: duration, triggerEvent: syntheticNSEvent)
+            coordinator.allowEvent(request, duration: duration)
+        }
+        XCTAssertEqual(coordinator.trustRules, before)
+        XCTAssertTrue(coordinator.accessLog.contains { $0.operation == "synthetic UI (Approve access)" })
         coordinator.testPhysicalInputVerified = true
+        authState.allowOwnerAuth = false
+        coordinator.allowEvent(request, duration: .forever)
+        for _ in 0..<50 where coordinator.lastSelfGuardError == nil {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertNotNil(coordinator.lastSelfGuardError)
+        XCTAssertEqual(coordinator.trustRules, before)
+        coordinator.allowEvent(request, duration: .once)
+        XCTAssertEqual(coordinator.trustRules.first?.remainingUses, 1)
+        authState.allowOwnerAuth = true
         coordinator.setVaultMode(vaultID: vault.id, mode: .armedHold)
         for _ in 0..<50 where coordinator.vaults.first(where: { $0.id == vault.id })?.mode != .armedHold {
             try await Task.sleep(nanoseconds: 10_000_000)

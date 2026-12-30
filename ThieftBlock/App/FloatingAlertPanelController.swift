@@ -84,7 +84,7 @@ public final class FloatingAlertPanelController {
             recentLookupCount: coordinator.recentLookupCount(for: event),
             onAllow: { [weak self, weak coordinator] duration, allVaults in
                 guard let pending = coordinator?.pendingHeldEvents.first(where: { $0.id == event.id }) else { return }
-                coordinator?.allowEvent(pending, duration: duration, applyToAllVaults: allVaults)
+                coordinator?.allowEvent(pending, duration: duration, applyToAllVaults: allVaults, triggerEvent: NSApp.currentEvent)
                 self?.closeOrShowNext()
             },
             onDenyKill: { [weak self, weak coordinator] in

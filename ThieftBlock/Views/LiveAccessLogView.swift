@@ -1420,7 +1420,7 @@ public struct LiveAccessLogView: View {
                         .buttonStyle(.link)
 
                         Button {
-                            coordinator.allowEvent(event, duration: .once)
+                            coordinator.allowEvent(event, duration: .once, triggerEvent: NSApp.currentEvent)
                         } label: {
                             Label(L10n.tr("Allow Once & Resume (SIGCONT)", "Zezwól raz i wznów (SIGCONT)", lang: lang), systemImage: "play.fill")
                                 .font(.system(size: 11, weight: .bold, design: .monospaced))
@@ -1435,7 +1435,7 @@ public struct LiveAccessLogView: View {
                             Menu {
                                 ForEach([RuleDuration.session, .fiveMinutes, .fifteenMinutes, .oneHour]) { duration in
                                     Button(duration.localizedTitle(lang: lang)) {
-                                        coordinator.allowEvent(event, duration: duration)
+                                        coordinator.allowEvent(event, duration: duration, triggerEvent: NSApp.currentEvent)
                                     }
                                 }
                             } label: {
@@ -1451,7 +1451,7 @@ public struct LiveAccessLogView: View {
                             if let caller = event.actor.keychainCaller, event.detectionLayer == "CLI Guard" {
                                 let session = KeychainLookupScope.gitHubSessionCandidate(event.actor) ?? caller
                                 Button {
-                                    coordinator.allowEvent(event, duration: .session)
+                                    coordinator.allowEvent(event, duration: .session, triggerEvent: NSApp.currentEvent)
                                 } label: {
                                     Label(L10n.tr("Allow for This Session (\(session.name))", "Zezwól na tę sesję (\(session.name))", lang: lang),
                                           systemImage: "clock")
@@ -1463,7 +1463,7 @@ public struct LiveAccessLogView: View {
                                               "To samo zapytanie do zakończenia procesu \(session.name)", lang: lang))
                             }
                             Button {
-                                coordinator.allowEvent(event, duration: .fiveMinutes)
+                                coordinator.allowEvent(event, duration: .fiveMinutes, triggerEvent: NSApp.currentEvent)
                             } label: {
                                 Label(event.actor.isKeychainPasswordLookup
                                       ? L10n.tr("Allow 5m · Same caller & lookup", "Zezwól 5 min · Ten sam proces i zapytanie", lang: lang)
@@ -1532,7 +1532,7 @@ public struct LiveAccessLogView: View {
                                 ApprovalMenuItems(event: event, lang: lang, actionState: actions) { duration, allVaults in
                                     guard let current = coordinator.accessLog.first(where: { $0.id == event.id }),
                                           current.canManageFutureAccess, !current.requiresLiveDecision else { return }
-                                    coordinator.allowEvent(current, duration: duration, applyToAllVaults: allVaults)
+                                    coordinator.allowEvent(current, duration: duration, applyToAllVaults: allVaults, triggerEvent: NSApp.currentEvent)
                                 }
                             } label: {
                                 Label(L10n.tr("Allow future access", "Zezwól na przyszły dostęp", lang: lang),

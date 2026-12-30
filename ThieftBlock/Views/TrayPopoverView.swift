@@ -98,7 +98,7 @@ public struct TrayPopoverView: View {
                     Button(L10n.tr("Details", "Szczegóły", lang: lang)) { open(event) }
                     Spacer()
                     Button(L10n.tr("Allow Once", "Zezwól raz", lang: lang)) {
-                        coordinator.allowEvent(event, duration: .once)
+                        coordinator.allowEvent(event, duration: .once, triggerEvent: NSApp.currentEvent)
                     }
                     Button(L10n.tr("Deny & Kill", "Zablokuj i zakończ", lang: lang), role: .destructive) {
                         coordinator.denyAndKillEvent(event)
