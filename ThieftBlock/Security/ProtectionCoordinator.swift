@@ -831,6 +831,7 @@ public final class ProtectionCoordinator: ObservableObject {
                         actor: actor,
                         touchedPath: touchedPath,
                         operation: operation,
+                        detectionLayer: layer,
                         vaults: snap.vaults,
                         rules: effectiveRules,
                         globalMode: snap.globalMode,

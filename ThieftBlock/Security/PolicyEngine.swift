@@ -146,6 +146,7 @@ public final class PolicyEngine: @unchecked Sendable {
         actor: ProcessInfoRecord,
         touchedPath: String,
         operation: String = "reads",
+        detectionLayer: String? = nil,
         vaults: [ProtectedVault],
         rules: [TrustRule],
         globalMode: VaultProtectionMode = .armedHold,
@@ -161,7 +162,8 @@ public final class PolicyEngine: @unchecked Sendable {
             globalMode: globalMode,
             homeDirectory: homeDirectory,
             now: now,
-            fromPayloadMatch: false
+            fromPayloadMatch: false,
+            directVNodeOpen: detectionLayer == "VNode/libproc" && operation == "open file observed"
         )
     }
 
@@ -174,7 +176,8 @@ public final class PolicyEngine: @unchecked Sendable {
         globalMode: VaultProtectionMode,
         homeDirectory: String,
         now: Date,
-        fromPayloadMatch: Bool
+        fromPayloadMatch: Bool,
+        directVNodeOpen: Bool = false
     ) -> PolicyDecision? {
         guard globalMode != .disabled else { return nil }
         guard let initialVault = matchingVault(forPath: touchedPath, in: vaults, homeDirectory: homeDirectory) else {
@@ -291,7 +294,8 @@ public final class PolicyEngine: @unchecked Sendable {
         }
 
         // 4. Verify Genuine Vault Owner Identity
-        switch verifyOwner(actor: actor, vault: vault, touchedPath: touchedPath, homeDirectory: homeDirectory) {
+        switch verifyOwner(actor: actor, vault: vault, touchedPath: touchedPath,
+                           homeDirectory: homeDirectory, directVNodeOpen: directVNodeOpen) {
         case .authorizedOwner(let note):
             if !fromPayloadMatch,
                let transferReason = Self.ownerToolTransferReason(
@@ -1427,7 +1431,8 @@ public final class PolicyEngine: @unchecked Sendable {
         actor: ProcessInfoRecord,
         vault: ProtectedVault,
         touchedPath: String,
-        homeDirectory: String
+        homeDirectory: String,
+        directVNodeOpen: Bool = false
     ) -> OwnerCheckResult {
         let matcher = vault.ownerMatcher
 
@@ -1543,6 +1548,11 @@ public final class PolicyEngine: @unchecked Sendable {
            Self.isVerifiedInstalledMacAppKeychainClient(actor) {
             let bundleLabel = actor.codeSignature.bundleID ?? actor.processName
             return .authorizedOwner("Verified signed macOS app (\(bundleLabel)) accessing macOS Keychain via Security.framework.")
+        }
+
+        if directVNodeOpen, vault.id == "pm.keychain",
+           Self.isSharingMaintenanceOpen(actor, path: touchedPath, home: homeDirectory) {
+            return .authorizedOwner("Verified sharingd opened a temporary Keychain maintenance file.")
         }
 
         // 3d. Match the service's exact path, signing identity and vault together.
@@ -2665,11 +2675,41 @@ public final class PolicyEngine: @unchecked Sendable {
         return allowedPrefixes.contains { actor.executablePath.hasPrefix($0) }
     }
 
-    private static func isVerifiedAppleLaunchdSystemDaemon(_ actor: ProcessInfoRecord, vaultID: String) -> Bool {
+    // A filename alone never establishes ownership. Limit this exception to the
+    // observed names in the current user's Keychains directory, excluding subfolders.
+    static func keychainMaintenanceKind(_ name: String) -> String? {
+        if name.utf8.count == 11, name.hasPrefix(".fl"),
+           name.dropFirst(3).allSatisfy({ $0.isASCII && $0.isHexDigit }) {
+            return "lock_candidate"
+        }
+        let prefix = "login.keychain-db.sb-"
+        guard name.utf8.count == prefix.utf8.count + 15, name.hasPrefix(prefix) else { return nil }
+        let suffix = name.dropFirst(prefix.count)
+        guard suffix.prefix(8).allSatisfy({ $0.isASCII && $0.isHexDigit }),
+              suffix.dropFirst(8).first == "-",
+              suffix.suffix(6).allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) else { return nil }
+        return "temporary_candidate"
+    }
+
+    private static func isSharingMaintenanceOpen(_ actor: ProcessInfoRecord, path: String, home: String) -> Bool {
+        guard actor.executablePath == "/usr/libexec/sharingd", actor.uid == getuid(),
+              verifiedLaunchdIdentifier(actor) == "com.apple.sharingd",
+              !home.isEmpty, home.hasPrefix("/") else { return false }
+        let directory = home + "/Library/Keychains/"
+        guard path.hasPrefix(directory) else { return false }
+        return keychainMaintenanceKind(String(path.dropFirst(directory.count))) != nil
+    }
+
+    private static func verifiedLaunchdIdentifier(_ actor: ProcessInfoRecord) -> String? {
         let sig = actor.codeSignature
         guard actor.ppid == 1, sig.isSigned, sig.isValid, sig.isApplePlatformBinary, !sig.isAdHoc,
               !actor.hasInjectionOrDebugAbuse, actor.supplyChainManager == nil,
-              let id = sig.bundleID else { return false }
+              let id = sig.bundleID else { return nil }
+        return id
+    }
+
+    private static func isVerifiedAppleLaunchdSystemDaemon(_ actor: ProcessInfoRecord, vaultID: String) -> Bool {
+        guard let id = verifiedLaunchdIdentifier(actor) else { return false }
         switch (vaultID, actor.executablePath, id) {
         case ("pm.keychain", "/usr/libexec/secd", "com.apple.secd"),
              ("pm.keychain", "/usr/sbin/securityd", "com.apple.securityd"),

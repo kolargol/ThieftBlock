@@ -25,6 +25,39 @@ final class PolicyEngineTests: XCTestCase {
         }
     }
 
+    func testSharingMaintenanceRequiresDirectOpenAndVerifiedIdentity() {
+        let actor = ProcessInfoRecord(pid: 1262, ppid: 1, executablePath: "/usr/libexec/sharingd", processName: "sharingd",
+            codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, isApplePlatformBinary: true, bundleID: "com.apple.sharingd"))
+        let root = home + "/Library/Keychains/"
+        let lock = root + ".fl34AC2A0A"
+        func verdict(_ process: ProcessInfoRecord, _ path: String, layer: String = "VNode/libproc",
+                     rules: [TrustRule] = []) -> AccessVerdict? {
+            engine.evaluateFileAccess(actor: process, touchedPath: path, operation: "open file observed",
+                                      detectionLayer: layer, vaults: vaults, rules: rules, homeDirectory: home)?.verdict
+        }
+        XCTAssertEqual(verdict(actor, lock), .allowed)
+        XCTAssertEqual(verdict(actor, root + "login.keychain-db.sb-49edacb7-HPILCH"), .allowed)
+        for path in [root + "login.keychain-db", root + "sub/.fl34AC2A0A", lock + ".bak",
+                     root + "login.keychain-db.sb-49edacb7-HPILC/", "/Library/Keychains/.fl34AC2A0A",
+                     home + "/.ssh/id_rsa"] {
+            XCTAssertEqual(verdict(actor, path), .held, path)
+        }
+        XCTAssertEqual(verdict(actor, lock, layer: "CLI Guard"), .held)
+        let deny = TrustRule(executablePath: actor.executablePath, processName: "sharingd", vaultID: "pm.keychain", action: .deny)
+        XCTAssertEqual(verdict(actor, lock, rules: [deny]), .stopped)
+        let changes: [(inout ProcessInfoRecord) -> Void] = [
+            { $0.ppid = 42 }, { $0.uid += 1 }, { $0.executablePath = "/tmp/sharingd" },
+            { $0.codeSignature.isValid = false }, { $0.codeSignature.bundleID = "com.apple.other" },
+            { $0.codeSignature.isApplePlatformBinary = false }, { $0.codeSignature.isAdHoc = true },
+            { $0.suspiciousFlags = ["DYLD_INSERT_LIBRARIES"] }
+        ]
+        for change in changes {
+            var other = actor
+            change(&other)
+            XCTAssertNotEqual(verdict(other, lock), .allowed)
+        }
+    }
+
     func testAppleServiceRequiresMatchingIdentityAndVault() {
         let actor = ProcessInfoRecord(pid: 100, ppid: 1, executablePath: "/usr/libexec/networkserviceproxy", processName: "networkserviceproxy",
             codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, isApplePlatformBinary: true, bundleID: "com.apple.other"))
