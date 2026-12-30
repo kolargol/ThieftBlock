@@ -801,11 +801,17 @@ public final class PolicyEngine: @unchecked Sendable {
 
         // A. `/usr/bin/security` Keychain password & private-key extraction (direct, `-i`/`-p` stdin batch mode, or wrapped in `sh -c`)
         if let sub = Self.detectSecurityCLIExtractionMode(processName: name, arguments: actor.arguments, isInlineShell: isInlineShell) {
-            let targetedVault = vaults.first { v in
-                v.mode != .disabled && v.keychainServiceLabels.contains { label in
-                    lowerArgs.contains(label.lowercased())
+            // Only a parsed, unambiguous service operand identifies a specific vault.
+            // Prompt text, account names and shell wrappers do not establish an item identity.
+            let targetedVault: ProtectedVault? = {
+                if name == "security", sub == "find-generic-password",
+                   let query = Self.parseSecurityPasswordQuery(actor.arguments),
+                   query.subcommand == sub, !query.hasExtraOperands,
+                   let match = vaults.first(where: { $0.mode != .disabled && $0.keychainServiceLabels.contains(query.service) }) {
+                    return match
                 }
-            } ?? vaults.first { $0.id == "pm.keychain" && $0.mode != .disabled }
+                return vaults.first { $0.id == "pm.keychain" && $0.mode != .disabled }
+            }()
 
             guard let vault = targetedVault else { return nil }
             let effectiveMode = Self.resolveEffectiveMode(globalMode: globalMode, vaultMode: vault.mode)
@@ -1034,11 +1040,14 @@ public final class PolicyEngine: @unchecked Sendable {
             guard name == "git-credential-osxkeychain" && actor.arguments.contains("get") else {
                 return false
             }
-            let hasGitAncestor = actor.ancestry.contains { anc in
-                let lowerAnc = anc.name.lowercased()
-                return lowerAnc == "git" || lowerAnc.hasPrefix("git-remote-")
+            guard let parent = actor.ancestry.last, parent.pid == actor.ppid, parent.pid > 1,
+                  let start = parent.startTimeMicroseconds, start > 0,
+                  Self.gitCallerPaths.contains(parent.executablePath) else { return true }
+            let inspect = callerSignatureInspector ?? { pid, sec, usec, path in
+                CodeSignatureInspector.shared.inspectLiveProcess(pid: pid, startSec: sec, startUsec: usec, executablePath: path)
             }
-            return !hasGitAncestor
+            let signature = inspect(parent.pid, start / 1_000_000, start % 1_000_000, parent.executablePath)
+            return !(signature.isSigned && signature.isValid && signature.isApplePlatformBinary && !signature.isAdHoc)
         }()
         if isGitCredentialFill || isUnparentedKeychainHelper {
             guard let tokensVault = vaults.first(where: { $0.id == "shell.tokens" && $0.mode != .disabled }) else {
@@ -1536,10 +1545,8 @@ public final class PolicyEngine: @unchecked Sendable {
             return .authorizedOwner("Verified signed macOS app (\(bundleLabel)) accessing macOS Keychain via Security.framework.")
         }
 
-        // 3d. Apple launchd-spawned (`ppid == 1`) Signed System Volume daemons & System Settings extensions
-        //     accessing built-in macOS system vaults (`networkserviceproxy`, `AppleIDSettings`, `messagesescrowd`, `cfprefsd`, etc.)
-        if Self.appleSystemVaultIDs.contains(vault.id),
-           Self.isVerifiedAppleLaunchdSystemDaemon(actor) {
+        // 3d. Match the service's exact path, signing identity and vault together.
+        if Self.isVerifiedAppleLaunchdSystemDaemon(actor, vaultID: vault.id) {
             return .authorizedOwner("Verified macOS system daemon (\(actor.processName)) accessing \(vault.name).")
         }
 
@@ -1809,7 +1816,10 @@ public final class PolicyEngine: @unchecked Sendable {
                     } else {
                         return nil
                     }
-                    if ch == "s" { service = val }
+                    if ch == "s" {
+                        guard service == nil else { return nil }
+                        service = val
+                    }
                     if ch == "a" { account = val }
                     break
                 } else if boolOptions.contains(ch) {
@@ -2580,13 +2590,16 @@ public final class PolicyEngine: @unchecked Sendable {
         isNonSecretRuntimeCacheSubpath(normalizedPath, vaultID: nil)
     }
 
-    private static let appleSystemVaultIDs: Set<String> = [
-        "pm.keychain",
-        "pm.applenotes",
-        "system.messages",
-        "browser.safari",
-        "mail.apple"
-    ]
+    private static let gitCallerPaths: Set<String> = {
+        var paths: Set<String> = ["/usr/bin/git"]
+        for root in ["/Library/Developer/CommandLineTools/usr", "/Applications/Xcode.app/Contents/Developer/usr"] {
+            paths.insert(root + "/bin/git")
+            for tool in ["git", "git-remote-http", "git-remote-https"] {
+                paths.insert(root + "/libexec/git-core/" + tool)
+            }
+        }
+        return paths
+    }()
 
     /// Verifies launchd-spawned (`ppid == 1`) Apple Signed System Volume background indexers/scanners
     /// (`mdworker_shared`, `mdworker`, `mds`, `mds_stores`, `corespotlightd`, `backupd`, `syspolicyd`)
@@ -2652,32 +2665,23 @@ public final class PolicyEngine: @unchecked Sendable {
         return allowedPrefixes.contains { actor.executablePath.hasPrefix($0) }
     }
 
-    /// Authorizes genuine launchd-spawned (`ppid == 1`) Apple Signed System Volume daemons & `.appex`/XPC services
-    /// (`networkserviceproxy`, `AppleIDSettings`, `messagesescrowd`, `cfprefsd`, `rapportd`, `identityservicesd`, `apsd`, `sharingd`, `bird`, etc.)
-    /// accessing built-in Apple system vaults (`Keychain`, `Apple Notes`, `Messages`, `Safari`),
-    /// while NEVER authorizing user-invocable CLI binaries (`/usr/bin/security`, `/usr/bin/osascript`, `/bin/*`, `/usr/bin/sqlite3`, `/usr/bin/python3`).
-    private static func isVerifiedAppleLaunchdSystemDaemon(_ actor: ProcessInfoRecord) -> Bool {
-        guard actor.ppid == 1,
-              actor.codeSignature.isSigned,
-              actor.codeSignature.isValid,
-              actor.codeSignature.isApplePlatformBinary,
-              !actor.codeSignature.isAdHoc,
-              !actor.hasInjectionOrDebugAbuse,
-              actor.supplyChainManager == nil,
-              let bundleID = actor.codeSignature.bundleID,
-              bundleID.hasPrefix("com.apple.") else {
+    private static func isVerifiedAppleLaunchdSystemDaemon(_ actor: ProcessInfoRecord, vaultID: String) -> Bool {
+        let sig = actor.codeSignature
+        guard actor.ppid == 1, sig.isSigned, sig.isValid, sig.isApplePlatformBinary, !sig.isAdHoc,
+              !actor.hasInjectionOrDebugAbuse, actor.supplyChainManager == nil,
+              let id = sig.bundleID else { return false }
+        switch (vaultID, actor.executablePath, id) {
+        case ("pm.keychain", "/usr/libexec/secd", "com.apple.secd"),
+             ("pm.keychain", "/usr/sbin/securityd", "com.apple.securityd"),
+             ("pm.keychain", "/usr/libexec/networkserviceproxy", "com.apple.networkserviceproxy"),
+             ("pm.applenotes", "/System/Library/ExtensionKit/Extensions/AppleIDSettings.appex/Contents/MacOS/AppleIDSettings", "com.apple.systempreferences.AppleIDSettings"),
+             ("system.messages", "/System/Library/PrivateFrameworks/MessagesEscrow.framework/Daemon/messagesescrowd.xpc/Contents/MacOS/messagesescrowd", "com.apple.messagesescrowd"),
+             ("browser.safari", "/System/Volumes/Preboot/Cryptexes/App/usr/libexec/AuthenticationServicesAgent", "com.apple.AuthenticationServicesCore.AuthenticationServicesAgent"),
+             ("browser.safari", "/System/Cryptexes/App/usr/libexec/AuthenticationServicesAgent", "com.apple.AuthenticationServicesCore.AuthenticationServicesAgent"):
+            return true
+        default:
             return false
         }
-
-        let ssvDaemonPrefixes = [
-            "/usr/libexec/",
-            "/System/Library/",
-            "/System/Applications/",
-            "/System/Volumes/Preboot/Cryptexes/",
-            "/System/Cryptexes/",
-            "/usr/sbin/"
-        ]
-        return ssvDaemonPrefixes.contains { actor.executablePath.hasPrefix($0) }
     }
 
     /// Verifies GPG Suite (`MacGPG2`) official `root:wheel` maintenance helper `/usr/local/MacGPG2/libexec/fixGpgHome`
@@ -2724,14 +2728,11 @@ public final class PolicyEngine: @unchecked Sendable {
             return false
         }
 
-        // Case 1: `/bin/bash /usr/local/MacGPG2/libexec/fixGpgHome` itself (no `-c` inline code flag)
+        // Only the directory itself is needed by the maintenance shell. Never
+        // extend its script identity to reads of files inside the keyring.
         if actor.executablePath == "/bin/bash" || actor.executablePath == "/bin/sh" {
-            guard !actor.arguments.contains("-c"),
-                  let scriptArg = actor.arguments.dropFirst().first(where: { !$0.hasPrefix("-") }),
-                  scriptArg == macGPGFixHomeScriptPath else {
-                return false
-            }
-            return verifyRootOwnedScript(macGPGFixHomeScriptPath)
+            return normTouched == gnupgRoot && actor.arguments.count == 2
+                && actor.arguments.last == macGPGFixHomeScriptPath && verifyRootOwnedScript(macGPGFixHomeScriptPath)
         }
 
         // Case 2: Direct child maintenance utility spawned by a verified `fixGpgHome` parent
