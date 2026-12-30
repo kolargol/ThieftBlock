@@ -396,78 +396,21 @@ private enum GuardSecurity {
         return (false, pid, pidVersion, euid, execPath)
     }
 
-    static func verifyLivePID(
-        _ pid: Int32,
-        expectedUID: uid_t,
-        allowTestModeUnsigned: Bool,
-        pinnedDebugCDHash: String?,
-        minimumVersion: SelfGuardProtocol.GuardBundleVersion? = nil
-    ) -> Bool {
-        guard pid > 1 else { return false }
-        var bsd = proc_bsdinfo()
-        let bsdSize = Int32(MemoryLayout<proc_bsdinfo>.size)
-        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, bsdSize) == bsdSize,
-              bsd.pbi_uid == expectedUID else {
-            return false
-        }
-        var pathBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
-        let execPath = proc_pidpath(pid, &pathBuf, UInt32(pathBuf.count)) > 0 ? String(cString: pathBuf) : ""
-        let bundlePath: String? = {
-            guard let r = execPath.range(of: ".app/Contents/MacOS/", options: .backwards) else { return nil }
-            return String(execPath[..<r.lowerBound]) + ".app"
-        }()
-
-        if allowTestModeUnsigned {
-            #if DEBUG
-            if let bPath = bundlePath {
-                guard hasEmbeddedSelfGuardHelper(atBundlePath: bPath, allowTestModeUnsigned: true),
-                      let plist = readBundleInfoPlistOnDisk(atBundlePath: bPath),
-                      let ver = SelfGuardProtocol.GuardBundleVersion(infoPlist: plist) else {
-                    return false
-                }
-                if let floor = minimumVersion, ver < floor {
-                    return false
-                }
+    /// Discovery has no socket peer. Acquire a kernel token before verifying the process.
+    static func processToken(_ pid: pid_t) -> audit_token_t? {
+        var task: mach_port_t = 0
+        guard pid > 1, task_name_for_pid(mach_task_self_, pid, &task) == KERN_SUCCESS else { return nil }
+        defer { mach_port_deallocate(mach_task_self_, task) }
+        var token = audit_token_t()
+        let capacity = MemoryLayout<audit_token_t>.size / MemoryLayout<integer_t>.size
+        var count = mach_msg_type_number_t(capacity)
+        let result = withUnsafeMutablePointer(to: &token) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: capacity) {
+                task_info(task, task_flavor_t(TASK_AUDIT_TOKEN), $0, &count)
             }
-            return true
-            #else
-            return false
-            #endif
         }
-
-        guard let bPath = bundlePath,
-              hasEmbeddedSelfGuardHelper(atBundlePath: bPath, allowTestModeUnsigned: false) else {
-            return false
-        }
-
-        let attrs = [kSecGuestAttributePid: NSNumber(value: pid)] as CFDictionary
-        var guest: SecCode?
-        guard SecCodeCopyGuestWithAttributes(nil, attrs, [], &guest) == errSecSuccess,
-              let liveGuest = guest else {
-            return false
-        }
-        let staticView = unsafeBitCast(liveGuest, to: SecStaticCode.self)
-        let meta = extractCDHashAndVersion(from: staticView, fallbackBundlePath: nil)
-        if let floor = minimumVersion {
-            guard let ver = meta.version, ver >= floor else {
-                return false
-            }
-        } else if meta.version == nil {
-            return false
-        }
-
-        if let req = teamRequirement, SecCodeCheckValidity(liveGuest, [], req) == errSecSuccess {
-            return true
-        }
-        #if DEBUG
-        if !isSelfSignedWithAppleTeam(),
-           let expected = pinnedDebugCDHash,
-           !expected.isEmpty,
-           SecCodeCheckValidity(liveGuest, [], nil) == errSecSuccess {
-            return meta.cdHash == expected
-        }
-        #endif
-        return false
+        guard result == KERN_SUCCESS, count == capacity, token.val.5 == UInt32(pid) else { return nil }
+        return token
     }
 
     private static func extractCDHashAndVersion(
@@ -921,6 +864,7 @@ private final class SelfGuardDaemon {
 
     private var monitoredPID: Int32 = 0
     private var monitoredPIDVersion: UInt32 = 0
+    private var monitoredToken: audit_token_t?
     private var quitLeasePID: Int32 = 0
     private var quitLeasePIDVersion: UInt32 = 0
     private var quitLeaseDeadline: Date = .distantPast
@@ -1084,7 +1028,11 @@ private final class SelfGuardDaemon {
         if Self.isPIDTracedByDebugger(monitoredPID) {
             return
         }
-        if kill(monitoredPID, SIGCONT) == 0 {
+        guard var token = monitoredToken,
+              token.val.5 == UInt32(monitoredPID), token.val.7 == monitoredPIDVersion,
+              token.val.1 == state.consoleUID, bsd.pbi_uid == state.consoleUID else { return }
+        // The kernel checks the process generation at signal delivery, including across exec.
+        if proc_signal_with_audittoken(&token, SIGCONT) == 0 {
             state.unfrozenStopAttempts = (state.unfrozenStopAttempts ?? 0) + 1
             saveState()
             NSLog("[thieftblock-guardd] Unfroze SIGSTOP-suspended ThieftBlock PID %d via SIGCONT", monitoredPID)
@@ -1150,7 +1098,7 @@ private final class SelfGuardDaemon {
     private func bootstrapInitialSupervision() {
         guard !state.pausedUntilNextLaunch else { return }
         if let existingPID = findAlreadyRunningVerifiedInstance() {
-            attachProcessMonitor(pid: existingPID, pidVersion: 0)
+            attachProcessMonitor(token: existingPID)
             return
         }
         if isTargetUserOnConsole() {
@@ -1158,7 +1106,7 @@ private final class SelfGuardDaemon {
         }
     }
 
-    private func findAlreadyRunningVerifiedInstance() -> Int32? {
+    private func findAlreadyRunningVerifiedInstance() -> audit_token_t? {
         let count = proc_listpids(UInt32(PROC_ALL_PIDS), 0, nil, 0)
         guard count > 0 else { return nil }
         let capacity = Int(count) / MemoryLayout<Int32>.size + 32
@@ -1170,72 +1118,22 @@ private final class SelfGuardDaemon {
         let total = min(pids.count, Int(bytes) / MemoryLayout<Int32>.size)
         let selfPID = getpid()
 
-        let expectedExecPrefix = state.monitoredAppPath + "/"
-        let backupExecPrefix = paths.backupAppPath + "/"
-        for idx in 0..<total {
-            let pid = pids[idx]
-            guard pid > 1, pid != selfPID else { continue }
-            var pathBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
-            guard proc_pidpath(pid, &pathBuf, UInt32(pathBuf.count)) > 0 else { continue }
-            let execPath = String(cString: pathBuf)
-            guard execPath == state.monitoredAppPath
-                || execPath.hasPrefix(expectedExecPrefix)
-                || execPath == paths.backupAppPath
-                || execPath.hasPrefix(backupExecPrefix) else {
-                continue
-            }
-            if GuardSecurity.verifyLivePID(
-                pid,
-                expectedUID: uid_t(state.consoleUID),
-                allowTestModeUnsigned: paths.isTestMode,
-                pinnedDebugCDHash: state.pinnedDebugCDHash,
-                minimumVersion: state.minimumAllowedVersion
-            ) {
-                return pid
-            }
+        let targets = [state.monitoredAppPath, paths.backupAppPath].map {
+            $0.hasSuffix(".app") ? $0 + "/Contents/MacOS/ThieftBlock" : $0
+        }
+        for pid in pids.prefix(total) where pid > 1 && pid != selfPID {
+            var path = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+            guard proc_pidpath(pid, &path, UInt32(path.count)) > 0,
+                  targets.contains(String(cString: path)),
+                  let token = GuardSecurity.processToken(pid), token.val.1 == state.consoleUID else { continue }
+            let peer = GuardSecurity.verifySocketPeer(
+                auditToken: token, expectedConsoleUID: state.consoleUID,
+                allowTestModeUnsigned: paths.isTestMode, allowedTestExecPaths: paths.allowedTestExecPaths,
+                pinnedDebugCDHash: state.pinnedDebugCDHash, minimumVersion: state.minimumAllowedVersion
+            )
+            if peer.valid && targets.contains(peer.executablePath) { return token }
         }
         return nil
-    }
-
-    /// Terminates any unverified or downgraded squatter process owned by `consoleUID` executing out of `monitoredAppPath`
-    /// so LaunchServices (`/usr/bin/open`) cannot reuse a downgraded `v1.7.0` squatter instead of launching the restored app.
-    private func terminateUnverifiedSquattersInMonitoredBundle() {
-        guard state.monitoredAppPath.hasSuffix(".app") else { return }
-        let count = proc_listpids(UInt32(PROC_ALL_PIDS), 0, nil, 0)
-        guard count > 0 else { return }
-        let capacity = Int(count) / MemoryLayout<Int32>.size + 32
-        var pids = [Int32](repeating: 0, count: capacity)
-        let bytes = pids.withUnsafeMutableBytes { buf in
-            proc_listpids(UInt32(PROC_ALL_PIDS), 0, buf.baseAddress, Int32(buf.count))
-        }
-        guard bytes > 0 else { return }
-        let total = min(pids.count, Int(bytes) / MemoryLayout<Int32>.size)
-        let selfPID = getpid()
-        let prefix = state.monitoredAppPath + "/"
-
-        for idx in 0..<total {
-            let pid = pids[idx]
-            guard pid > 1, pid != selfPID else { continue }
-            var bsd = proc_bsdinfo()
-            let bsdSz = Int32(MemoryLayout<proc_bsdinfo>.size)
-            guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, bsdSz) == bsdSz,
-                  bsd.pbi_uid == uid_t(state.consoleUID) else {
-                continue
-            }
-            var pathBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
-            guard proc_pidpath(pid, &pathBuf, UInt32(pathBuf.count)) > 0 else { continue }
-            let execPath = String(cString: pathBuf)
-            guard execPath.hasPrefix(prefix) else { continue }
-            if !GuardSecurity.verifyLivePID(
-                pid,
-                expectedUID: uid_t(state.consoleUID),
-                allowTestModeUnsigned: paths.isTestMode,
-                pinnedDebugCDHash: state.pinnedDebugCDHash,
-                minimumVersion: state.minimumAllowedVersion
-            ) {
-                _ = kill(pid, SIGKILL)
-            }
-        }
     }
 
     private func acceptPendingClients() {
@@ -1333,8 +1231,7 @@ private final class SelfGuardDaemon {
         let result: (response: SelfGuardProtocol.IPCResponse, backupRefreshTarget: String?) = queue.sync {
             self.handleAuthenticatedRequestOnQueue(
                 request,
-                peerPID: peer.pid,
-                peerPIDVersion: peer.pidVersion,
+                token: peerToken,
                 peerExecPath: peer.executablePath
             )
         }
@@ -1396,25 +1293,25 @@ private final class SelfGuardDaemon {
 
     private func handleAuthenticatedRequestOnQueue(
         _ request: SelfGuardProtocol.IPCRequest,
-        peerPID: Int32,
-        peerPIDVersion: UInt32,
+        token: audit_token_t,
         peerExecPath: String
     ) -> (response: SelfGuardProtocol.IPCResponse, backupRefreshTarget: String?) {
+        let peerPID = Int32(bitPattern: token.val.5)
+        let peerPIDVersion = token.val.7
         switch request.command {
         case .status:
             return (currentStatusResponse(ok: true), nil)
 
         case .register:
-            pendingUpdateRecoveryWork?.cancel()
-            pendingUpdateRecoveryWork = nil
-            pendingRelaunchWork?.cancel()
-            pendingRelaunchWork = nil
+            guard token.val.1 == state.consoleUID,
+                  let verifiedBundlePath = resolveVerifiedRegistrationBundlePath(
+                    requestedPath: request.appPath, peerExecPath: peerExecPath
+                  ) ?? (paths.isTestMode ? state.monitoredAppPath : nil) else {
+                return (currentStatusResponse(ok: false, error: "invalid_registration"), nil)
+            }
 
             var backupTargetToRefresh: String?
-            if let verifiedBundlePath = resolveVerifiedRegistrationBundlePath(
-                requestedPath: request.appPath,
-                peerExecPath: peerExecPath
-            ) {
+            if !paths.isTestMode || verifiedBundlePath.hasSuffix(".app") {
                 let verify = GuardSecurity.verifyBundleOnDisk(
                     atPath: verifiedBundlePath,
                     allowTestModeUnsigned: paths.isTestMode,
@@ -1439,6 +1336,10 @@ private final class SelfGuardDaemon {
                 }
             }
 
+            pendingUpdateRecoveryWork?.cancel()
+            pendingUpdateRecoveryWork = nil
+            pendingRelaunchWork?.cancel()
+            pendingRelaunchWork = nil
             state.pausedUntilNextLaunch = false
             state.pausedBootTimeSec = nil
             sawConsoleLogoutWhilePaused = false
@@ -1447,7 +1348,7 @@ private final class SelfGuardDaemon {
             updateLeaseDeadline = .distantPast
             saveState()
 
-            attachProcessMonitor(pid: peerPID, pidVersion: peerPIDVersion)
+            attachProcessMonitor(token: token)
             return (currentStatusResponse(ok: true), backupTargetToRefresh)
 
         case .prepareQuit:
@@ -1520,11 +1421,11 @@ private final class SelfGuardDaemon {
         return canonicalKernelBundle
     }
 
-    private func attachProcessMonitor(pid: Int32, pidVersion: UInt32) {
-        if monitoredPID == pid && processSource != nil {
-            if pidVersion != 0 { monitoredPIDVersion = pidVersion }
-            return
-        }
+    private func attachProcessMonitor(token: audit_token_t) {
+        let pid = Int32(bitPattern: token.val.5)
+        let pidVersion = token.val.7
+        if monitoredPID == pid && monitoredPIDVersion == pidVersion && processSource != nil { return }
+        monitoredToken = token
         processSource?.cancel()
         processSource = nil
         monitoredPID = pid
@@ -1549,6 +1450,7 @@ private final class SelfGuardDaemon {
         let exitedVersion = monitoredPIDVersion
         monitoredPID = 0
         monitoredPIDVersion = 0
+        monitoredToken = nil
 
         let now = Date()
 
@@ -1594,7 +1496,7 @@ private final class SelfGuardDaemon {
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.monitoredPID == 0, !self.state.pausedUntilNextLaunch else { return }
             if let alreadyRunning = self.findAlreadyRunningVerifiedInstance() {
-                self.attachProcessMonitor(pid: alreadyRunning, pidVersion: 0)
+                self.attachProcessMonitor(token: alreadyRunning)
                 return
             }
             self.relaunchProtectedApplication(
@@ -1619,7 +1521,8 @@ private final class SelfGuardDaemon {
         )
         if !diskVerify.valid {
             NSLog("[thieftblock-guardd] Monitored bundle missing, tampered, or downgraded at %@; restoring verified backup", effectiveLaunchPath)
-            terminateUnverifiedSquattersInMonitoredBundle()
+            // An unverified process may be unrelated. Never terminate it based on its path.
+            // Request a new LaunchServices instance after restoring instead.
             if SecureFS.restoreFromVerifiedBackup(
                 to: effectiveLaunchPath,
                 consoleUID: state.consoleUID,
@@ -1666,7 +1569,9 @@ private final class SelfGuardDaemon {
             proc.standardError = FileHandle.nullDevice
             do {
                 try proc.run()
-                attachProcessMonitor(pid: proc.processIdentifier, pidVersion: 0)
+                if let token = GuardSecurity.processToken(proc.processIdentifier) {
+                    attachProcessMonitor(token: token)
+                }
             } catch {
                 NSLog("[thieftblock-guardd] Test relaunch failed: %@", error.localizedDescription)
             }
@@ -1677,10 +1582,11 @@ private final class SelfGuardDaemon {
         let uidStr = "\(state.consoleUID)"
         let helperBin = paths.helperBinaryPath
         let targetToOpen = effectiveLaunchPath
+        let openOptions = restoredBackup ? ["--new-instance"] : []
         DispatchQueue.global(qos: .userInitiated).async {
             _ = PrivilegeDrop.runProcessWithTimeout(
                 executable: "/bin/launchctl",
-                arguments: ["asuser", uidStr, helperBin, "--exec-open-as-user", uidStr, targetToOpen],
+                arguments: ["asuser", uidStr, helperBin, "--exec-open-as-user", uidStr, targetToOpen] + openOptions,
                 environment: ["PATH": "/usr/bin:/bin"],
                 timeoutSeconds: 6.0
             )
@@ -1689,7 +1595,7 @@ private final class SelfGuardDaemon {
         queue.asyncAfter(deadline: .now() + .seconds(3)) { [weak self] in
             guard let self, self.monitoredPID == 0, !self.state.pausedUntilNextLaunch else { return }
             if let pid = self.findAlreadyRunningVerifiedInstance() {
-                self.attachProcessMonitor(pid: pid, pidVersion: 0)
+                self.attachProcessMonitor(token: pid)
             }
         }
     }
@@ -1785,7 +1691,7 @@ private enum GuardCLI {
             return restoreAsUser(uidStr: args[idx + 1], backupPath: args[idx + 2], targetPath: args[idx + 3])
         }
         if let idx = args.firstIndex(of: "--exec-open-as-user"), idx + 2 < args.count {
-            return execOpenAsUser(uidStr: args[idx + 1], appPath: args[idx + 2])
+            return execOpenAsUser(uidStr: args[idx + 1], appPath: args[idx + 2], newInstance: args.contains("--new-instance"))
         }
         if args.contains("--install-daemon") {
             return installDaemon(args: args)
@@ -1815,7 +1721,7 @@ private enum GuardCLI {
     }
 
     /// Drops privileges irrevocably to `uidStr` inside the `launchctl asuser` Aqua domain and invokes `/usr/bin/open -g -- <appPath>`.
-    private static func execOpenAsUser(uidStr: String, appPath: String) -> Int32 {
+    private static func execOpenAsUser(uidStr: String, appPath: String, newInstance: Bool) -> Int32 {
         guard let targetUID = UInt32(uidStr),
               let account = PrivilegeDrop.dropIrrevocably(to: targetUID),
               GuardSecurity.isPermittedPermanentBundlePath(appPath, isTestMode: false) else {
@@ -1824,7 +1730,7 @@ private enum GuardCLI {
         let env = PrivilegeDrop.sanitizedEnvironment(home: account.home, user: account.user)
         return PrivilegeDrop.runProcessWithTimeout(
             executable: "/usr/bin/open",
-            arguments: ["-g", "--", appPath],
+            arguments: (newInstance ? ["-n"] : []) + ["-g", "--", appPath],
             environment: env,
             timeoutSeconds: 5.0
         )

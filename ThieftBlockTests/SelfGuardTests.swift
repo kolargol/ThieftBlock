@@ -999,6 +999,7 @@ final class SelfGuardTests: XCTestCase {
         }
         XCTAssertGreaterThan(restoredPID, 1, "thieftblock-guardd must reject downgraded v1.7.0, restore v1.7.2 from Backup/, and relaunch")
         XCTAssertEqual(readBundleVersion(appBundleURL), "1.7.2")
+        XCTAssertTrue(downgradeAttempt.isRunning, "Failed verification must never authorize killing another process")
 
         // ── Improvement 3: Zero-Prompt Daemon Binary (`thieftblock-guardd`) Self-Upgrade (`v1.7.2` -> `v1.8.0` with helper v2) ──
         try writeAppBundle(
