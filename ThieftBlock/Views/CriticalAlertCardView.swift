@@ -107,6 +107,73 @@ struct AlertActionState: Equatable {
     }
 }
 
+struct ApprovalMenuItems: View {
+    let event: AccessEvent
+    let lang: ResolvedLanguage
+    let actionState: AlertActionState
+    let onAllow: (RuleDuration, Bool) -> Void
+
+    var body: some View {
+        let localizedVault = event.localizedVaultDisplayName(lang: lang)
+        let isWorkspace = event.vaultCategory == .agentWorkspace
+        let scope = event.actor.isKeychainPasswordLookup
+            ? L10n.tr("same caller & lookup", "ten sam proces i zapytanie", lang: lang) : localizedVault
+        if actionState.canResumeHeldPID {
+            Button(L10n.tr("Allow Once (Resume PID \(event.actor.pid))", "Zezwól raz (wznów PID \(event.actor.pid))", lang: lang)) {
+                onAllow(.once, false)
+            }
+        } else if actionState.canAllowRepeat {
+            Button(L10n.tr("Allow Next Run Once (30s)", "Zezwól na kolejne uruchomienie (30 s)", lang: lang)) {
+                onAllow(.once, false)
+            }
+        }
+
+        if actionState.canAllowRepeat {
+            if isWorkspace {
+                Button(L10n.tr("Allow Task for This Session (\(localizedVault))",
+                               "Zezwól na zadanie w tej sesji (\(localizedVault))", lang: lang)) {
+                    onAllow(.session, false)
+                }
+                Button(L10n.tr("Allow Task for 5 Minutes (\(localizedVault))",
+                               "Zezwól na zadanie na 5 minut (\(localizedVault))", lang: lang)) {
+                    onAllow(.fiveMinutes, false)
+                }
+                Button(L10n.tr("Allow Task for 15 Minutes (\(localizedVault))",
+                               "Zezwól na zadanie na 15 minut (\(localizedVault))", lang: lang)) {
+                    onAllow(.fifteenMinutes, false)
+                }
+                Button(L10n.tr("Allow Task for 1 Hour (\(localizedVault))",
+                               "Zezwól na zadanie na 1 godzinę (\(localizedVault))", lang: lang)) {
+                    onAllow(.oneHour, false)
+                }
+            } else {
+                if actionState.canAllowKeychainSession, let caller = event.actor.keychainCaller {
+                    let session = KeychainLookupScope.gitHubSessionCandidate(event.actor) ?? caller
+                    Button(L10n.tr("Allow for This Session (until \(session.name) exits)",
+                                   "Zezwól na tę sesję (do zakończenia procesu \(session.name))", lang: lang)) {
+                        onAllow(.session, false)
+                    }
+                }
+                Button(L10n.tr("Allow for 5 Minutes (\(scope))", "Zezwól na 5 minut (\(scope))", lang: lang)) {
+                    onAllow(.fiveMinutes, false)
+                }
+                Button(L10n.tr("Allow for 1 Hour (\(scope))", "Zezwól na 1 godzinę (\(scope))", lang: lang)) {
+                    onAllow(.oneHour, false)
+                }
+                if actionState.canAllowAlways {
+                    Divider()
+                    Button(L10n.tr("Always Trust \(event.actor.processName) for \(localizedVault)", "Zawsze ufaj \(event.actor.processName) dla \(localizedVault)", lang: lang)) {
+                        onAllow(.forever, false)
+                    }
+                    Button(L10n.tr("Always Trust \(event.actor.processName) for All Vaults", "Zawsze ufaj \(event.actor.processName) dla wszystkich sejfów", lang: lang)) {
+                        onAllow(.forever, true)
+                    }
+                }
+            }
+        }
+    }
+}
+
 public struct CriticalAlertCardView: View {
     public let event: AccessEvent
     private let recentLookupCount: Int
@@ -171,9 +238,11 @@ public struct CriticalAlertCardView: View {
             if event.isSelfGuardRecovery {
                 Text(event.localizedAlertHeadline(lang: lang)).font(.title3.bold())
             } else if !event.isSelfGuardNotice {
-                Text(event.localizedAlertHeadline(lang: lang))
+                Text(event.localizedAlertHeadline(lang: lang, includeStatus: false))
                     .font(.title3.bold()).lineLimit(3).truncationMode(.middle)
-                Text(event.evidenceLabel(lang)).font(.callout).foregroundStyle(.secondary)
+                if !event.readerUnconfirmed {
+                    Text(event.evidenceLabel(lang)).font(.callout).foregroundStyle(.secondary)
+                }
             }
             Text(event.isSelfGuardNotice ? event.selfGuardMessage(lang) : event.reviewMessage(lang))
                 .fixedSize(horizontal: false, vertical: true)
@@ -358,66 +427,10 @@ public struct CriticalAlertCardView: View {
             .padding(.bottom, 14)
 
             // Action Buttons Row (uniform native .borderedButton style across every alert in ThieftBlock)
-            let localizedVault = event.localizedVaultDisplayName(lang: lang)
-            let isWorkspace = (event.vaultCategory == .agentWorkspace)
-            let lookup = event.actor.isKeychainPasswordLookup
             let actionState = AlertActionState(event: event, lang: lang)
-            let scope = lookup ? L10n.tr("same caller & lookup", "ten sam proces i zapytanie", lang: lang) : localizedVault
             HStack(spacing: 8) {
                 Menu {
-                    if actionState.canResumeHeldPID {
-                        Button(L10n.tr("Allow Once (Resume PID \(event.actor.pid))", "Zezwól raz (wznów PID \(event.actor.pid))", lang: lang)) {
-                            onAllow(.once, false)
-                        }
-                    } else if actionState.canAllowRepeat {
-                        Button(L10n.tr("Allow Next Run Once (30s)", "Zezwól na kolejne uruchomienie (30 s)", lang: lang)) {
-                            onAllow(.once, false)
-                        }
-                    }
-
-                    if actionState.canAllowRepeat {
-                        if isWorkspace {
-                            Button(L10n.tr("Allow Task for This Session (\(localizedVault))",
-                                           "Zezwól na zadanie w tej sesji (\(localizedVault))", lang: lang)) {
-                                onAllow(.session, false)
-                            }
-                            Button(L10n.tr("Allow Task for 5 Minutes (\(localizedVault))",
-                                           "Zezwól na zadanie na 5 minut (\(localizedVault))", lang: lang)) {
-                                onAllow(.fiveMinutes, false)
-                            }
-                            Button(L10n.tr("Allow Task for 15 Minutes (\(localizedVault))",
-                                           "Zezwól na zadanie na 15 minut (\(localizedVault))", lang: lang)) {
-                                onAllow(.fifteenMinutes, false)
-                            }
-                            Button(L10n.tr("Allow Task for 1 Hour (\(localizedVault))",
-                                           "Zezwól na zadanie na 1 godzinę (\(localizedVault))", lang: lang)) {
-                                onAllow(.oneHour, false)
-                            }
-                        } else {
-                            if actionState.canAllowKeychainSession, let caller = event.actor.keychainCaller {
-                                let session = KeychainLookupScope.gitHubSessionCandidate(event.actor) ?? caller
-                                Button(L10n.tr("Allow for This Session (until \(session.name) exits)",
-                                               "Zezwól na tę sesję (do zakończenia procesu \(session.name))", lang: lang)) {
-                                    onAllow(.session, false)
-                                }
-                            }
-                            Button(L10n.tr("Allow for 5 Minutes (\(scope))", "Zezwól na 5 minut (\(scope))", lang: lang)) {
-                                onAllow(.fiveMinutes, false)
-                            }
-                            Button(L10n.tr("Allow for 1 Hour (\(scope))", "Zezwól na 1 godzinę (\(scope))", lang: lang)) {
-                                onAllow(.oneHour, false)
-                            }
-                            if actionState.canAllowAlways {
-                                Divider()
-                                Button(L10n.tr("Always Trust \(event.actor.processName) for \(localizedVault)", "Zawsze ufaj \(event.actor.processName) dla \(localizedVault)", lang: lang)) {
-                                    onAllow(.forever, false)
-                                }
-                                Button(L10n.tr("Always Trust \(event.actor.processName) for All Vaults", "Zawsze ufaj \(event.actor.processName) dla wszystkich sejfów", lang: lang)) {
-                                    onAllow(.forever, true)
-                                }
-                            }
-                        }
-                    }
+                    ApprovalMenuItems(event: event, lang: lang, actionState: actionState, onAllow: onAllow)
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "play.fill")

@@ -1325,7 +1325,8 @@ public final class ProtectionCoordinator: ObservableObject {
             }
         }
         let now = Date()
-        let isResumingFrozenPID = event.isProcessCurrentlyHeld || interceptor.currentlyHeldPIDs().contains(event.actor.pid)
+        // A historical PID can already belong to a different pending decision.
+        let isResumingFrozenPID = event.requiresLiveDecision
         let lookup = KeychainLookupScope(event.actor, isSessionBound: duration == .session)
 
         var resolvedWorkspaceScope: AgentWorkspaceScope? = nil
@@ -1432,8 +1433,8 @@ public final class ProtectionCoordinator: ObservableObject {
             return
         }
 
-        // Suppress duplicate APFS atime notification when the resumed process finishes reading the file
-        monitor.recordAllowedPathAccess(event.touchedPath)
+        // Future approvals must not suppress observations of the historical path.
+        if isResumingFrozenPID { monitor.recordAllowedPathAccess(event.touchedPath) }
 
         let pinnedPID: Int32? = (duration == .once && isResumingFrozenPID) ? event.actor.pid : nil
         let remainingUses: Int? = (duration == .once && !isResumingFrozenPID) ? 1 : nil
@@ -1497,6 +1498,13 @@ public final class ProtectionCoordinator: ObservableObject {
             }
         }
 
+        guard isResumingFrozenPID else {
+            if let index = accessLog.firstIndex(where: { $0.id == event.id }) {
+                accessLog[index].resolutionNote = "Allow rule added for future access"
+            }
+            return
+        }
+
         let coveredSamePIDEvents = pendingHeldEvents.filter { pending in
             guard pending.actor.pid == event.actor.pid else { return false }
             if pending.id == event.id || pending.vaultID == event.vaultID {
@@ -1509,7 +1517,7 @@ public final class ProtectionCoordinator: ObservableObject {
             $0.actor.pid == event.actor.pid && !coveredSamePIDVaultIDs.contains($0.vaultID)
         }
 
-        let shouldResumeFrozenPIDNow = isResumingFrozenPID && !hasRemainingHoldsOnSamePID
+        let shouldResumeFrozenPIDNow = !hasRemainingHoldsOnSamePID
         let resumeOutcome = shouldResumeFrozenPIDNow ? resumeApprovedProcess(pid: event.actor.pid) : nil
 
         // If this PID was our benign self-test probe and has no other pending holds, terminate it cleanly after resuming

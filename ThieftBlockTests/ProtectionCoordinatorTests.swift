@@ -2369,6 +2369,40 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertFalse(alertController.isPanelVisible)
     }
 
+    func testFutureApprovalPreservesHistoryAndMatchingHolds() throws {
+        for duration in [RuleDuration.once, .fiveMinutes, .forever] {
+            let coordinator = ProtectionCoordinator(homeDirectory: tempRoot.path,
+                storageDirectory: tempRoot.appendingPathComponent(UUID().uuidString), autoStartMonitoring: false)
+            let actor = ProcessInfoRecord(pid: 47001, executablePath: "/usr/bin/ssh", processName: "ssh",
+                codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, isApplePlatformBinary: true, cdHash: "ssh-hash"))
+            let past = AccessEvent(actor: actor, vaultID: "shell.ssh", vaultName: "SSH Keys",
+                                   vaultCategory: .shellCredential, touchedPath: "SSH_AUTH_SOCK",
+                                   verdict: .held, threatKind: .sshAgentAbuse, reason: "Test", intervention: .exited)
+            let actions = AlertActionState(event: past)
+            XCTAssertTrue(actions.canAllowRepeat)
+            XCTAssertFalse(actions.canResumeHeldPID)
+            coordinator.ingestDetectedEvent(past)
+            for pid in [actor.pid, actor.pid + 1] {
+                var held = past
+                held.id = UUID()
+                held.actor.pid = pid
+                held.isProcessCurrentlyHeld = true
+                held.intervention = .suspended
+                coordinator.ingestDetectedEvent(held)
+            }
+            coordinator.allowEvent(past, duration: duration)
+            XCTAssertEqual(coordinator.pendingHeldEvents.count, 2)
+            let recorded = try XCTUnwrap(coordinator.accessLog.first { $0.id == past.id })
+            XCTAssertEqual(recorded.intervention, .exited)
+            XCTAssertEqual(recorded.verdict, .held)
+            XCTAssertEqual(recorded.resolutionNote, "Allow rule added for future access")
+            let rule = try XCTUnwrap(coordinator.trustRules.first)
+            XCTAssertNil(rule.allowedPID)
+            XCTAssertEqual(rule.remainingUses, duration == .once ? 1 : nil)
+            XCTAssertEqual(rule.vaultID, "shell.ssh")
+        }
+    }
+
     func testHistoricalSSHBlockDoesNotResolveMatchingPendingHolds() throws {
         let coordinator = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: tempRoot,
                                                 autoStartMonitoring: false)

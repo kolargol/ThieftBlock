@@ -367,8 +367,8 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
         }
         switch intervention {
         case .exited:
-            return L10n.tr("The process exited before intervention. It may have accessed protected data.",
-                           "Proces zakończył się przed interwencją. Mógł uzyskać dostęp do chronionych danych.", lang: lang)
+            return L10n.tr("The process has exited. It may have accessed protected data.",
+                           "Proces zakończył się. Mógł uzyskać dostęp do chronionych danych.", lang: lang)
         case .recycled:
             return L10n.tr("The process ID was reused. The original process may have accessed protected data.",
                            "Identyfikator procesu został użyty ponownie. Poprzedni proces mógł uzyskać dostęp do chronionych danych.", lang: lang)
@@ -518,7 +518,7 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
         return "\(localizedVault) (\(last))"
     }
 
-    public func localizedAlertHeadline(lang: ResolvedLanguage = L10n.current) -> String {
+    public func localizedAlertHeadline(lang: ResolvedLanguage = L10n.current, includeStatus: Bool = true) -> String {
         if isSelfGuardRecovery {
             return L10n.tr("Protection was interrupted", "Przerwa w ochronie", lang: lang)
         }
@@ -530,7 +530,8 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
             return L10n.tr("\(caller) requested a Keychain lookup via security: \(service)",
                            "\(caller) żąda wyszukania w Pęku kluczy przez security: \(service)", lang: lang)
         }
-        return "\(backgroundServiceName(lang) ?? actor.effectiveDisplayName) · \(target) — \(statusLabel(lang))"
+        let subject = "\(backgroundServiceName(lang) ?? actor.effectiveDisplayName) · \(target)"
+        return includeStatus ? "\(subject) — \(statusLabel(lang))" : subject
     }
 
     var redactedCommandLine: String {

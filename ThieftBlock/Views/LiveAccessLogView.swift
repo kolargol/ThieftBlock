@@ -1525,6 +1525,25 @@ public struct LiveAccessLogView: View {
                 }
 
                 if event.canManageFutureAccess {
+                    if !event.requiresLiveDecision {
+                        let actions = AlertActionState(event: event, lang: lang)
+                        if actions.canAllowRepeat {
+                            Menu {
+                                ApprovalMenuItems(event: event, lang: lang, actionState: actions) { duration, allVaults in
+                                    guard let current = coordinator.accessLog.first(where: { $0.id == event.id }),
+                                          current.canManageFutureAccess, !current.requiresLiveDecision else { return }
+                                    coordinator.allowEvent(current, duration: duration, applyToAllVaults: allVaults)
+                                }
+                            } label: {
+                                Label(L10n.tr("Allow future access", "Zezwól na przyszły dostęp", lang: lang),
+                                      systemImage: "checkmark.shield")
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .help(actions.allowMenuTooltip ?? L10n.tr(
+                                "Applies to future requests. Pending decisions stay open.",
+                                "Dotyczy przyszłych żądań. Oczekujące decyzje pozostają otwarte.", lang: lang))
+                        }
+                    }
                     PermanentBlockButton(event: event, lang: lang, coordinator: coordinator)
                 }
 

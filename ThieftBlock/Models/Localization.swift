@@ -280,6 +280,8 @@ public enum L10n {
             return "Wyciszono regułą alertów"
         case "Permanently blocked — rule added":
             return "Zablokowano na stałe — dodano regułę"
+        case "Allow rule added for future access":
+            return "Dodano regułę zezwalającą na przyszły dostęp"
         case "Block rule added for future access":
             return "Dodano regułę blokującą przyszłe próby dostępu"
         default:
