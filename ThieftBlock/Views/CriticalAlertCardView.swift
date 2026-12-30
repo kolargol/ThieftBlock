@@ -202,20 +202,36 @@ public struct CriticalAlertCardView: View {
         self.onDismiss = onDismiss
     }
 
-    private var severityColor: Color {
-        event.verdict == .stopped ? TBTheme.critical : TBTheme.warning
-    }
-
-    private var severityLabel: String {
-        let lang = l10n.activeLanguage
-        return event.statusLabel(lang).uppercased()
-    }
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     public var body: some View {
-        if event.requiresLiveDecision {
-            accessDecision
+        Group {
+            if event.requiresLiveDecision {
+                accessDecision
+            } else {
+                reviewNotice
+            }
+        }
+        .padding(20)
+        .frame(width: 440, alignment: .leading)
+        .background { alertSurface }
+    }
+
+    @ViewBuilder
+    private var alertSurface: some View {
+        let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
+        if reduceTransparency {
+            shape.fill(Color(nsColor: .windowBackgroundColor))
         } else {
-            reviewNotice
+            #if compiler(>=6.2)
+            if #available(macOS 26.0, *) {
+                Color.clear.glassEffect(.regular, in: shape)
+            } else {
+                shape.fill(.regularMaterial)
+            }
+            #else
+            shape.fill(.regularMaterial)
+            #endif
         }
     }
 
@@ -230,10 +246,10 @@ public struct CriticalAlertCardView: View {
                 } else {
                     Label(event.statusLabel(lang), systemImage: event.intervention == .failed ? "exclamationmark.triangle.fill" : "info.circle")
                         .font(.headline)
-                        .foregroundStyle(event.intervention == .failed ? TBTheme.critical : TBTheme.warning)
+                        .foregroundStyle(event.intervention == .failed ? Color.red : Color.orange)
                 }
                 Spacer()
-                Text(Self.timeString(event.timestamp)).font(.caption.monospacedDigit())
+                Text(Self.timeString(event.timestamp)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
             }
             if event.isSelfGuardRecovery {
                 Text(event.localizedAlertHeadline(lang: lang)).font(.title3.bold())
@@ -267,58 +283,40 @@ public struct CriticalAlertCardView: View {
                     .buttonStyle(.borderedProminent)
             }
         }
-        .padding(20)
-        .frame(width: 440, alignment: .leading)
-        .background(TBTheme.canvas, in: RoundedRectangle(cornerRadius: 14))
     }
 
     private var accessDecision: some View {
         let lang = l10n.activeLanguage
-        return VStack(alignment: .leading, spacing: 0) {
-            // Top Header Bar (matches antitheft.pro .notif-head)
-            HStack(spacing: 10) {
-                Text("thieftblock")
-                    .font(.system(size: 14, weight: .bold, design: .rounded))
-                    .foregroundStyle(TBTheme.textPrimary)
-                    .lineLimit(1)
-
-                HStack(spacing: 6) {
-                    PulsingStatusDot(color: severityColor, size: 7)
-                    Text(severityLabel)
-                        .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                        .tracking(0.8)
-                        .foregroundStyle(severityColor)
-                        .lineLimit(1)
-                }
-                .fixedSize(horizontal: true, vertical: false)
-
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 8) {
+                Image(systemName: "shield.lefthalf.filled")
+                    .foregroundStyle(.orange)
+                    .accessibilityHidden(true)
+                Text("ThieftBlock").font(.headline)
+                Text(event.statusLabel(lang)).foregroundStyle(.secondary)
                 Spacer()
-
                 Text(Self.timeString(event.timestamp))
-                    .font(.system(size: 10.5, design: .monospaced))
-                    .foregroundStyle(TBTheme.textMuted)
-
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
                 Button(action: onDismiss) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(TBTheme.textSecondary)
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.title3)
+                        .symbolRenderingMode(.hierarchical)
+                        .foregroundStyle(.secondary)
                         .frame(width: 24, height: 24)
-                        .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(L10n.tr("Keep on hold", "Pozostaw wstrzymany", lang: lang))
                 .help(event.isProcessCurrentlyHeld
                       ? L10n.tr("Keep on hold and decide later in the menu bar or Activity",
                                 "Pozostaw wstrzymany i zdecyduj później na pasku menu lub w Aktywności", lang: lang)
                       : L10n.tr("Dismiss", "Zamknij", lang: lang))
             }
-            .padding(.horizontal, 18)
-            .padding(.top, 14)
 
-            // Main Body
-            VStack(alignment: .leading, spacing: 14) {
-                Text(event.resolutionNote.map { L10n.localizedResolutionNote($0, lang: lang) } ?? event.localizedAlertHeadline(lang: lang))
-                    .font(.system(size: 16.5, weight: .bold))
-                    .foregroundStyle(TBTheme.textPrimary)
+            VStack(alignment: .leading, spacing: 12) {
+                Text(event.resolutionNote.map { L10n.localizedResolutionNote($0, lang: lang) } ?? event.localizedAlertHeadline(lang: lang, includeStatus: false))
+                    .font(.title3.bold())
                     .lineLimit(3)
                     .truncationMode(.tail)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -327,123 +325,93 @@ public struct CriticalAlertCardView: View {
                 if recentLookupCount > 1 {
                     Text(L10n.tr("Same lookup from this caller in the last minute: \(recentLookupCount)",
                                  "Identyczne zapytania tego procesu w ostatniej minucie: \(recentLookupCount)", lang: lang))
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(TBTheme.warning)
+                        .font(.callout.weight(.medium))
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
-                // Actor Card
-                HStack(spacing: 12) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(severityColor.opacity(0.14))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .strokeBorder(severityColor.opacity(0.35), lineWidth: 1)
-                            )
-                        Image(systemName: event.actor.supplyChainManager != nil ? "shippingbox.fill" : "terminal.fill")
-                            .font(.system(size: 17, weight: .semibold))
-                            .foregroundStyle(severityColor)
-                    }
-                    .frame(width: 38, height: 38)
+                HStack(spacing: 10) {
+                    Image(systemName: event.actor.supplyChainManager != nil ? "shippingbox.fill" : "terminal.fill")
+                        .font(.title2)
+                        .foregroundStyle(.secondary)
 
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 6) {
                             Text(event.actor.displayChain)
-                                .font(.system(size: 13.5, weight: .semibold))
-                                .foregroundStyle(TBTheme.textPrimary)
+                                .font(.headline)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                             Text("PID \(event.actor.pid)")
-                                .font(.system(size: 10, weight: .medium, design: .monospaced))
-                                .foregroundStyle(TBTheme.textSecondary)
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
-                                .layoutPriority(1)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Color.secondary.opacity(0.08), in: Capsule())
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .fixedSize()
                         }
                         Text(event.actor.executablePath)
-                            .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundStyle(TBTheme.textSecondary)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                             .lineLimit(1)
                             .truncationMode(.middle)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
 
-                // Facts Table (TOUCHED / AGENT / EVIDENCE / SIGNING)
                 let localizedVault = event.localizedVaultDisplayName(lang: lang)
                 let attribution = event.agentAttribution
                 VStack(spacing: 0) {
-                    Divider().overlay(TBTheme.hairline)
+                    Divider()
                     factRow(
-                        label: L10n.tr("TARGET", "ZASÓB", lang: lang),
+                        label: L10n.tr("Target", "Zasób", lang: lang),
                         icon: event.vaultCategory.symbolName,
                         value: "\(localizedVault) · \(AccessEvent.shortTargetLabel(for: event.touchedPath))"
                     )
                     if let transfer = event.transferObservation {
-                        Divider().overlay(TBTheme.hairline)
+                        Divider()
                         factRow(
-                            label: L10n.tr("DEST", "CEL", lang: lang),
+                            label: L10n.tr("Destination", "Cel", lang: lang),
                             icon: transfer.destinationKind.symbolName,
                             value: "\(transfer.destinationLabel) · \(transfer.confidence.localizedBadge(lang: lang))"
                         )
                     }
                     if event.vaultCategory == .agentWorkspace || attribution.hasRoleSeparationContext {
-                        Divider().overlay(TBTheme.hairline)
+                        Divider()
                         factRow(
-                            label: L10n.tr("AGENT", "AGENT", lang: lang),
+                            label: L10n.tr("Agent", "Agent", lang: lang),
                             icon: "sparkles.rectangle.stack",
                             value: attribution.agentState.displaySummary(lang: lang)
                         )
                         if let host = attribution.pluginHost {
-                            Divider().overlay(TBTheme.hairline)
+                            Divider()
                             factRow(
-                                label: L10n.tr("HOST", "HOST", lang: lang),
+                                label: L10n.tr("Host", "Host", lang: lang),
                                 icon: "puzzlepiece.extension",
                                 value: host.summaryLabel(lang: lang)
                             )
                         }
                     }
-                    Divider().overlay(TBTheme.hairline)
+                    Divider()
                     factRow(
-                        label: L10n.tr("EVIDENCE", "OBSERWACJA", lang: lang),
+                        label: L10n.tr("Evidence", "Obserwacja", lang: lang),
                         icon: event.threatKind.symbolName,
                         value: event.evidenceLabel(lang)
                     )
-                    Divider().overlay(TBTheme.hairline)
+                    Divider()
                     factRow(
-                        label: L10n.tr("SIGNING", "PODPIS", lang: lang),
+                        label: L10n.tr("Signing", "Podpis", lang: lang),
                         icon: "checkmark.seal",
                         value: event.actor.codeSignature.localizedStatusBadge(lang: lang)
                     )
-                    Divider().overlay(TBTheme.hairline)
+                    Divider()
                 }
             }
-            .padding(.horizontal, 18)
-            .padding(.top, 12)
-            .padding(.bottom, 14)
 
-            // Action Buttons Row (uniform native .borderedButton style across every alert in ThieftBlock)
             let actionState = AlertActionState(event: event, lang: lang)
             HStack(spacing: 8) {
                 Menu {
                     ApprovalMenuItems(event: event, lang: lang, actionState: actionState, onAllow: onAllow)
                 } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "play.fill")
-                            .font(.system(size: 10))
-                        Text(L10n.tr("ALLOW", "ZEZWÓL", lang: lang))
-                            .font(.system(size: 11, weight: .bold, design: .monospaced))
-                            .lineLimit(1)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 8)
+                    Text(L10n.tr("Allow", "Zezwól", lang: lang))
+                        .frame(maxWidth: .infinity)
                 }
                 .menuStyle(.borderedButton)
-                .tint(TBTheme.accent)
                 .disabled(!actionState.hasAnyAllowAction)
                 .help(actionState.inlineNotice ?? actionState.allowMenuTooltip ?? "")
 
@@ -452,69 +420,37 @@ public struct CriticalAlertCardView: View {
                         onDenyKill()
                     }
                 } label: {
-                    Label(L10n.tr("DENY", "ODRZUĆ", lang: lang), systemImage: "hand.raised.fill")
-                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                    Text(L10n.tr("Deny", "Odrzuć", lang: lang))
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
                 }
                 .menuStyle(.borderedButton)
-                .tint(TBTheme.critical)
+                .tint(.red)
 
-                Button(action: onViewDetails) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "arrow.up.right")
-                            .font(.system(size: 10, weight: .bold))
-                        Text(L10n.tr("DETAILS", "SZCZEGÓŁY", lang: lang))
-                            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                            .lineLimit(1)
-                    }
-                    .fixedSize(horizontal: true, vertical: false)
-                    .foregroundStyle(TBTheme.textPrimary)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
-                    .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8)
-                            .strokeBorder(TBTheme.glassBorder, lineWidth: 1)
-                    )
-                }
-                .buttonStyle(.plain)
+                Button(L10n.tr("Details", "Szczegóły", lang: lang), action: onViewDetails)
+                    .buttonStyle(.bordered)
             }
-            .padding(.horizontal, 16)
-            .padding(.bottom, 15)
+            .controlSize(.regular)
         }
-        .frame(width: 440)
-        .background(TBTheme.canvas)
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(severityColor.opacity(0.45), lineWidth: 1.2)
-        )
     }
 
     private func factRow(label: String, icon: String, value: String) -> some View {
-        HStack(spacing: 10) {
-            Text(label)
-                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                .tracking(0.8)
-                .foregroundStyle(TBTheme.textMuted)
-                .lineLimit(1)
-                .frame(width: 68, alignment: .leading)
-
+        HStack(spacing: 8) {
             Image(systemName: icon)
-                .font(.system(size: 11))
-                .foregroundStyle(TBTheme.accent)
-                .frame(width: 14)
-
+                .foregroundStyle(.secondary)
+                .frame(width: 16)
+                .accessibilityHidden(true)
+            Text(label)
+                .foregroundStyle(.secondary)
+                .fixedSize()
+            Spacer(minLength: 4)
             Text(value)
-                .font(.system(size: 11, design: .monospaced))
-                .foregroundStyle(TBTheme.textPrimary)
                 .lineLimit(1)
-                .truncationMode(.tail)
-
-            Spacer(minLength: 0)
+                .truncationMode(.middle)
+                .help(value)
         }
+        .font(.callout)
         .padding(.vertical, 7)
+        .accessibilityElement(children: .combine)
     }
 
     private static func timeString(_ date: Date) -> String {
