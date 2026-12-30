@@ -1609,14 +1609,19 @@ public final class PolicyEngine: @unchecked Sendable {
         }
 
         if vault.id == "shell.tokens",
-           actor.processName == "com.docker.backend",
-           actor.executablePath == "/Applications/Docker.app/Contents/MacOS/com.docker.backend",
            actor.codeSignature.hasVerifiedDeveloperTeam,
            actor.codeSignature.teamID == "9BNSXJN65R",
-           actor.codeSignature.bundleID == "com.docker.docker",
            actor.supplyChainManager == nil,
            touchedPath == "\(homeDirectory)/.docker/config.json" {
-            return .authorizedOwner("Verified Docker Desktop backend accessing its own configuration.")
+            switch (actor.processName, actor.executablePath, actor.codeSignature.bundleID) {
+            case ("com.docker.backend", "/Applications/Docker.app/Contents/MacOS/com.docker.backend", "com.docker.docker"):
+                return .authorizedOwner("Verified Docker Desktop backend accessing its own configuration.")
+            case ("com.docker.build", "/Applications/Docker.app/Contents/MacOS/com.docker.build", "com.docker")
+                where directVNodeOpen && actor.uid == getuid() && homeDirectory.hasPrefix("/"):
+                return .authorizedOwner("Verified Docker Desktop build service accessing its own configuration.")
+            default:
+                break
+            }
         }
 
         // 4. Check CLI tool executable names (e.g. `ssh`, `aws`, `az`, `git`, `kubectl`, `docker`, `gpg`)

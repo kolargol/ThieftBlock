@@ -94,6 +94,33 @@ final class PolicyEngineTests: XCTestCase {
         XCTAssertEqual(decision?.verdict, .held)
     }
 
+    func testDockerBuildOwnsOnlyVerifiedDirectConfigOpens() {
+        let actor = ProcessInfoRecord(pid: 451, executablePath: "/Applications/Docker.app/Contents/MacOS/com.docker.build",
+            processName: "com.docker.build", codeSignature: CodeSignatureSummary(
+                isSigned: true, isValid: true, bundleID: "com.docker", teamID: "9BNSXJN65R"))
+        func verdict(_ process: ProcessInfoRecord, _ file: String = ".docker/config.json",
+                     layer: String = "VNode/libproc", rules: [TrustRule] = []) -> AccessVerdict? {
+            engine.evaluateFileAccess(actor: process, touchedPath: home + "/" + file, operation: "open file observed",
+                                      detectionLayer: layer, vaults: vaults, rules: rules, homeDirectory: home)?.verdict
+        }
+        XCTAssertEqual(verdict(actor), .allowed)
+        XCTAssertEqual(verdict(actor, ".netrc"), .held)
+        XCTAssertEqual(verdict(actor, layer: "CLI Guard"), .held)
+        let deny = TrustRule(executablePath: actor.executablePath, processName: actor.processName, vaultID: "shell.tokens", action: .deny)
+        XCTAssertEqual(verdict(actor, rules: [deny]), .stopped)
+        let changes: [(inout ProcessInfoRecord) -> Void] = [
+            { $0.codeSignature.teamID = "OTHERTEAM1" }, { $0.codeSignature.bundleID = "com.docker.docker" },
+            { $0.codeSignature.isAdHoc = true }, { $0.codeSignature.isValid = false },
+            { $0.executablePath = "/tmp/com.docker.build" }, { $0.supplyChainManager = "npm" },
+            { $0.suspiciousFlags = ["DYLD_INSERT_LIBRARIES"] }, { $0.uid += 1 }
+        ]
+        for change in changes {
+            var other = actor
+            change(&other)
+            XCTAssertEqual(verdict(other), .held)
+        }
+    }
+
     func testDockerDesktopBackendOwnsOnlyItsConfigWithVerifiedIdentity() {
         var backend = ProcessInfoRecord(
             pid: 89969, executablePath: "/Applications/Docker.app/Contents/MacOS/com.docker.backend",
