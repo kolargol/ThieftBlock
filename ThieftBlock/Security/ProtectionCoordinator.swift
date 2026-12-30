@@ -2763,6 +2763,7 @@ public final class ProtectionCoordinator: ObservableObject {
             return
         }
 
+        selfGuardStatus = .transitioning
         Task.detached(priority: .utility) { [selfGuardManager] in
             let response = selfGuardManager.registerActiveInstance()
             let unexpected = response?.lastUnexpectedExit
@@ -2904,16 +2905,7 @@ public final class ProtectionCoordinator: ObservableObject {
 
             let bundlePath = AutoUpdateManager.resolveUntranslocatedBundleURL(appBundleURL).standardizedFileURL.path
             let finalStatus = await Task.detached(priority: .userInitiated) { () -> SelfGuardDaemonStatus in
-                for _ in 0..<20 {
-                    if let resp = manager.registerActiveInstance(appBundlePath: bundlePath), resp.ok {
-                        return .active(
-                            monitoredPID: resp.monitoredPID > 1 ? resp.monitoredPID : getpid(),
-                            hasVerifiedBackup: resp.hasVerifiedBackup
-                        )
-                    }
-                    try? await Task.sleep(nanoseconds: 120_000_000)
-                }
-                return manager.queryDaemonStatus(selfGuardEnabled: true)
+                await manager.registerAndCheckHealth(appBundlePath: bundlePath)
             }.value
             selfGuardStatus = finalStatus
 
@@ -2954,16 +2946,7 @@ public final class ProtectionCoordinator: ObservableObject {
             refreshSecurityPosture()
             let bundlePath = AutoUpdateManager.resolveUntranslocatedBundleURL(appBundleURL).standardizedFileURL.path
             let status = await Task.detached(priority: .userInitiated) { () -> SelfGuardDaemonStatus in
-                for _ in 0..<20 {
-                    if let resp = manager.registerActiveInstance(appBundlePath: bundlePath), resp.ok {
-                        return .active(
-                            monitoredPID: resp.monitoredPID > 1 ? resp.monitoredPID : getpid(),
-                            hasVerifiedBackup: resp.hasVerifiedBackup
-                        )
-                    }
-                    try? await Task.sleep(nanoseconds: 120_000_000)
-                }
-                return manager.queryDaemonStatus(selfGuardEnabled: true)
+                await manager.registerAndCheckHealth(appBundlePath: bundlePath)
             }.value
             selfGuardStatus = status
         case .failure(.userCancelled):

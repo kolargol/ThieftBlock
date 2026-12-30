@@ -871,6 +871,44 @@ private final class SelfGuardDaemon {
 
     private var state: SelfGuardProtocol.PersistedDaemonState
     private var cachedBackupCDHash: String?
+    private var verifiedBackupEntries: [String: BackupEntry]?
+    private var backupRefreshFailed = false
+
+    private struct BackupEntry: Equatable {
+        let device: dev_t
+        let inode: ino_t
+        let seconds: Int
+        let nanoseconds: Int
+    }
+
+    /// Cache only the verified tree. Directory change times also cover new or removed entries.
+    private func backupEntries() -> [String: BackupEntry]? {
+        var entries = [String: BackupEntry]()
+        var pending = [paths.backupAppPath]
+        while let path = pending.popLast() {
+            var st = stat()
+            guard lstat(path, &st) == 0,
+                  paths.isTestMode || (st.st_uid == 0 && st.st_gid == 0 && st.st_mode & 0o022 == 0) else { return nil }
+            let kind = st.st_mode & S_IFMT
+            guard kind == S_IFREG || kind == S_IFDIR else { return nil }
+            entries[path] = BackupEntry(device: st.st_dev, inode: st.st_ino,
+                                        seconds: st.st_ctimespec.tv_sec, nanoseconds: st.st_ctimespec.tv_nsec)
+            if kind == S_IFDIR {
+                guard let names = try? FileManager.default.contentsOfDirectory(atPath: path) else { return nil }
+                pending.append(contentsOf: names.map { (path as NSString).appendingPathComponent($0) })
+            }
+        }
+        return entries
+    }
+
+    private func backupStillVerified() -> Bool {
+        guard let verifiedBackupEntries, backupEntries() == verifiedBackupEntries else {
+            self.verifiedBackupEntries = nil
+            cachedBackupCDHash = nil
+            return false
+        }
+        return true
+    }
     private var selfUpgradeExitScheduled = false
     private var helperUpgradeFailed = false
     private var listenFD: Int32 = -1
@@ -927,9 +965,14 @@ private final class SelfGuardDaemon {
             atPath: paths.backupAppPath,
             allowTestModeUnsigned: paths.isTestMode,
             pinnedDebugCDHash: state.pinnedDebugCDHash,
-            minimumVersion: nil
+            minimumVersion: state.minimumAllowedVersion
         )
-        guard backupCheck.valid else { return }
+        guard backupCheck.valid, let entries = backupEntries() else { return }
+        verifiedBackupEntries = entries
+        if !paths.isTestMode {
+            let helper = paths.backupAppPath + "/Contents/MacOS/" + SelfGuardProtocol.embeddedHelperExecutableName
+            helperUpgradeFailed = SecureFS.sha256Hex(forFileAt: helper) != SecureFS.sha256Hex(forFileAt: paths.helperBinaryPath)
+        }
         cachedBackupCDHash = backupCheck.cdHash
         if let backupVer = backupCheck.version {
             if let existingFloor = state.minimumAllowedVersion {
@@ -1272,7 +1315,10 @@ private final class SelfGuardDaemon {
             pinnedDebugCDHash: policy.pinned,
             minimumVersion: policy.floor
         )
-        guard staged.succeeded else { return }
+        guard staged.succeeded else {
+            queue.sync { self.backupRefreshFailed = true }
+            return
+        }
 
         let didUpgradeDaemonBinary: Bool
         do {
@@ -1285,6 +1331,8 @@ private final class SelfGuardDaemon {
         }
 
         queue.sync {
+            self.verifiedBackupEntries = self.backupEntries()
+            self.backupRefreshFailed = self.verifiedBackupEntries == nil
             self.cachedBackupCDHash = staged.cdHash
             if let newVer = staged.version {
                 if let existingFloor = self.state.minimumAllowedVersion {
@@ -1348,7 +1396,7 @@ private final class SelfGuardDaemon {
                 }
                 if verifiedBundlePath != paths.backupAppPath {
                     let pathChanged = (state.monitoredAppPath != verifiedBundlePath)
-                    let backupMissing = !FileManager.default.fileExists(atPath: paths.backupAppPath)
+                    let backupMissing = !backupStillVerified() || backupRefreshFailed
                     let cdHashChanged: Bool = {
                         guard let liveHash = verify.cdHash, !liveHash.isEmpty else { return true }
                         guard let backupHash = self.cachedBackupCDHash, !backupHash.isEmpty else { return true }
@@ -1633,7 +1681,7 @@ private final class SelfGuardDaemon {
     }
 
     private func currentStatusResponse(ok: Bool, error: String? = nil) -> SelfGuardProtocol.IPCResponse {
-        let hasBackup = FileManager.default.fileExists(atPath: paths.backupAppPath)
+        let hasBackup = backupStillVerified() && !backupRefreshFailed
         return SelfGuardProtocol.IPCResponse(
             ok: ok,
             error: error ?? (helperUpgradeFailed ? "helper_upgrade_failed" : nil),

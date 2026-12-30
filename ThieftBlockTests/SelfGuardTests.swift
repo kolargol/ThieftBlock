@@ -688,6 +688,25 @@ final class SelfGuardTests: XCTestCase {
 
     // MARK: - 5. Manual Finder Upgrade Backup Sync, Anti-Downgrade Floor (`CWE-494`), & Daemon Self-Upgrade
 
+    func testSelfGuardHealthRequiresThisProcessAndVerifiedBackup() {
+        var status = SelfGuardProtocol.IPCResponse(ok: true, monitoring: true, monitoredPID: 101, hasVerifiedBackup: true)
+        func health() -> SelfGuardDaemonStatus { SelfGuardManager.health(for: status, expectedPID: 101) }
+        XCTAssertTrue(health().isHealthyActive)
+        status.monitoring = false
+        XCTAssertFalse(health().isHealthyActive)
+        status.monitoring = true
+        status.monitoredPID = 102
+        XCTAssertFalse(health().isHealthyActive)
+        status.monitoredPID = 101
+        status.error = "helper_upgrade_failed"
+        XCTAssertFalse(health().isHealthyActive)
+        status.error = nil
+        status.hasVerifiedBackup = false
+        XCTAssertFalse(health().isHealthyActive)
+        status.pausedUntilNextLaunch = true
+        XCTAssertEqual(health(), .pausedUntilNextLaunch(hasVerifiedBackup: false))
+    }
+
     func testGuardBundleVersionComparisonAndCodecCWE494() throws {
         let v130 = try XCTUnwrap(SelfGuardProtocol.GuardBundleVersion(shortVersion: "1.3.0", buildString: "90"))
         let v170 = try XCTUnwrap(SelfGuardProtocol.GuardBundleVersion(shortVersion: "v1.7.0", buildString: "132"))
@@ -916,6 +935,12 @@ final class SelfGuardTests: XCTestCase {
             let attrs = try FileManager.default.attributesOfItem(atPath: backupBundleURL.appendingPathComponent(item).path)
             XCTAssertEqual(attrs[.posixPermissions] as? Int, expected)
         }
+
+        let beforeChange = try XCTUnwrap(client.sendIPCRequest(.init(command: .status)))
+        XCTAssertTrue(beforeChange.hasVerifiedBackup)
+        try Data("invalid".utf8).write(to: backupBundleURL.appendingPathComponent("Contents/Info.plist"))
+        let afterChange = try XCTUnwrap(client.sendIPCRequest(.init(command: .status)))
+        XCTAssertFalse(afterChange.hasVerifiedBackup, "An existing but modified backup is not verified")
 
         // ── Improvement 1: Manual Finder Replacement (`v1.7.1` -> `v1.7.2`, NO `prepare_update`!) ──
         // Replace `ThieftBlock.app` in-place with `v1.7.2` (same helper binary) and launch `v1.7.2` so it registers.

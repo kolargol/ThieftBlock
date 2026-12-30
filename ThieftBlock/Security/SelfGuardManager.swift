@@ -629,13 +629,40 @@ public final class SelfGuardManager: @unchecked Sendable {
                 )
             )
         }
-        if resp.pausedUntilNextLaunch {
+        return Self.health(for: resp, expectedPID: getpid(), lang: lang)
+    }
+
+    static func health(for resp: SelfGuardProtocol.IPCResponse, expectedPID: pid_t,
+                       lang: ResolvedLanguage = L10n.current) -> SelfGuardDaemonStatus {
+        if resp.pausedUntilNextLaunch && resp.ok {
             return .pausedUntilNextLaunch(hasVerifiedBackup: resp.hasVerifiedBackup)
         }
-        if resp.monitoring && resp.monitoredPID > 1 {
-            return .active(monitoredPID: resp.monitoredPID, hasVerifiedBackup: resp.hasVerifiedBackup)
+        guard resp.ok, resp.monitoring, expectedPID > 1, resp.monitoredPID == expectedPID else {
+            return .degraded(reason: L10n.tr(
+                "The watchdog is not monitoring this instance. Click Repair.",
+                "Strażnik nie monitoruje tej instancji. Kliknij Napraw.", lang: lang))
         }
-        return .active(monitoredPID: getpid(), hasVerifiedBackup: resp.hasVerifiedBackup)
+        guard resp.error == nil else {
+            return .degraded(reason: L10n.tr(
+                "The watchdog update failed. Click Repair.",
+                "Aktualizacja strażnika nie powiodła się. Kliknij Napraw.", lang: lang))
+        }
+        guard resp.hasVerifiedBackup else {
+            return .degraded(reason: L10n.tr(
+                "Self-Guard could not verify its backup. Click Repair.",
+                "Self-Guard nie może zweryfikować kopii zapasowej. Kliknij Napraw.", lang: lang))
+        }
+        return .active(monitoredPID: expectedPID, hasVerifiedBackup: true)
+    }
+
+    func registerAndCheckHealth(appBundlePath: String) async -> SelfGuardDaemonStatus {
+        for _ in 0..<20 {
+            if let resp = registerActiveInstance(appBundlePath: appBundlePath), resp.ok {
+                return Self.health(for: resp, expectedPID: getpid())
+            }
+            try? await Task.sleep(nanoseconds: 120_000_000)
+        }
+        return queryDaemonStatus(selfGuardEnabled: true)
     }
 
     public func sendIPCRequest(_ request: SelfGuardProtocol.IPCRequest) -> SelfGuardProtocol.IPCResponse? {
