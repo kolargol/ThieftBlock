@@ -3084,6 +3084,31 @@ public final class ProtectionCoordinator: ObservableObject {
         }
     }
 
+    // The sender PID is a hint. It can inform the message but never authorizes input.
+    static func blockedInputMessage(action: String, actor: ProcessInfoRecord, lang: ResolvedLanguage) -> String {
+        let sig = actor.codeSignature
+        if actor.executablePath == "/System/Library/CoreServices/RemoteManagement/ScreensharingAgent.bundle/Contents/MacOS/ScreensharingAgent",
+           actor.ppid == 1, sig.isSigned, sig.isValid, sig.isApplePlatformBinary, !sig.isAdHoc,
+           sig.bundleID == "com.apple.screensharing.agent", !actor.hasInjectionOrDebugAbuse,
+           actor.supplyChainManager == nil {
+            let localizedAction: String
+            switch action {
+            case "Reduce protection": localizedAction = L10n.tr(action, "Zmniejsz ochronę", lang: lang)
+            case "Disable Self-Guard": localizedAction = L10n.tr(action, "Wyłącz Self-Guard", lang: lang)
+            case "Quit ThieftBlock": localizedAction = L10n.tr(action, "Zakończ ThieftBlock", lang: lang)
+            default: localizedAction = action
+            }
+            return L10n.tr(
+                "Self-Guard blocked “\(localizedAction)”. The input appears to have come through macOS Screen Sharing. To continue, use the Mac’s local controls and authenticate.",
+                "Self-Guard zablokował akcję „\(localizedAction)”. Prawdopodobnym źródłem jest funkcja Udostępnianie ekranu w macOS. Wykonaj tę czynność lokalnie na Macu i potwierdź swoją tożsamość.",
+                lang: lang)
+        }
+        return L10n.tr(
+            "Self-Guard blocked non-hardware Accessibility or synthetic input attempting '\(action)'.",
+            "Self-Guard zablokował próbę wykonania akcji '\(action)' przez API Dostępności lub sztuczne zdarzenie wejścia.",
+            lang: lang)
+    }
+
     public func recordSelfGuardTamperEvent(_ kind: SelfGuardTamperKind, exitObservedAt: Date? = nil) {
         let appPath = Bundle.main.bundleURL.path
         let actor: ProcessInfoRecord
@@ -3139,10 +3164,7 @@ public final class ProtectionCoordinator: ObservableObject {
             operation = "synthetic UI (\(action))"
             verdict = .stopped
             intervention = .terminationBlocked
-            reason = L10n.tr(
-                "Self-Guard blocked non-hardware Accessibility or synthetic input attempting '\(action)'.",
-                "Self-Guard zablokował próbę wykonania akcji '\(action)' przez API Dostępności lub sztuczne zdarzenie wejścia."
-            )
+            reason = Self.blockedInputMessage(action: action, actor: actor, lang: L10n.current)
 
         case .unexpectedTerminationRecovery(let previousPID, _, let restoredFromBackup):
             actor = ProcessInfoRecord(pid: 0, executablePath: "",

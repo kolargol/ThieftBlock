@@ -145,6 +145,29 @@ final class SelfGuardTests: XCTestCase {
     }
 
     @MainActor
+    func testScreenSharingHintRequiresPlatformIdentityAndNeverChangesEnforcement() throws {
+        var actor = ProcessInfoRecord(pid: 17, ppid: 1,
+            executablePath: "/System/Library/CoreServices/RemoteManagement/ScreensharingAgent.bundle/Contents/MacOS/ScreensharingAgent",
+            processName: "ScreensharingAgent", codeSignature: CodeSignatureSummary(
+                isSigned: true, isValid: true, isApplePlatformBinary: true, bundleID: "com.apple.screensharing.agent"))
+        func message(_ lang: ResolvedLanguage) -> String {
+            ProtectionCoordinator.blockedInputMessage(action: "Reduce protection", actor: actor, lang: lang)
+        }
+        XCTAssertTrue(message(.english).contains("Screen Sharing"))
+        XCTAssertTrue(message(.polish).contains("Zmniejsz ochronę"))
+        actor.codeSignature.isValid = false
+        XCTAssertFalse(message(.english).contains("Screen Sharing"))
+        actor.codeSignature.isValid = true
+        actor.executablePath = "/tmp/ScreensharingAgent"
+        XCTAssertFalse(message(.english).contains("Screen Sharing"))
+        let coordinator = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: tempRoot, autoStartMonitoring: false)
+        coordinator.recordSelfGuardTamperEvent(.syntheticUIInteraction(action: "Reduce protection", senderPID: nil))
+        let event = try XCTUnwrap(coordinator.accessLog.first)
+        XCTAssertEqual(event.intervention, .terminationBlocked)
+        XCTAssertFalse(event.canManageFutureAccess)
+    }
+
+    @MainActor
     func testSelfGuardNoticesCannotChangePolicyOrBeMuted() throws {
         let coordinator = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: tempRoot,
                                                 autoStartMonitoring: false)
