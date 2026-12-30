@@ -1005,6 +1005,18 @@ public final class ProtectionCoordinator: ObservableObject {
                 }
             }
 
+            // Keep the observation in Activity. An atime change alone cannot identify a reader.
+            if isHeuristicAtimeOnly, !isKernelPreOpen, payloadMatch == nil, writableTransferPaths.isEmpty,
+               resolvedDecision.vault.id == "shell.gnupg", resolvedDecision.matchedRuleID == nil,
+               finalThreatKind == .unauthorizedVaultAccess, finalVerdict.isThreat,
+               !actor.hasInjectionOrDebugAbuse, actor.supplyChainManager == nil {
+                let root = snap.homeDirectory + "/.gnupg/"
+                if touchedPath.hasPrefix(root),
+                   touchedPath.dropFirst(root.count).wholeMatch(of: #/reader_[0-9]+\.status/#) != nil {
+                    finalVerdict = .watched
+                }
+            }
+
             var intervention: InterventionOutcome? = finalVerdict.isThreat ? .alertOnly : nil
             var holdEvidence: HoldEvidence?
             let isTrustedShell = finalVerdict.isThreat && !actor.hasInjectionOrDebugAbuse

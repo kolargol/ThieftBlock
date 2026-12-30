@@ -403,6 +403,43 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertFalse(scope.matches(restartedSessionLookup, callerInspector: { _, _, _, _ in vendorSig }))
     }
 
+    func testGPGReaderStatusOnlyQuietsStandaloneTimestampChanges() async throws {
+        let coordinator = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: tempRoot,
+                                                autoStartMonitoring: false)
+        let actor = ProcessInfoRecord(pid: 999_997, executablePath: "/tmp/reader", processName: "reader")
+        let detect = coordinator.makeDetectionCallback()
+        let root = tempRoot.appendingPathComponent(".gnupg").path
+        let status = root + "/reader_0.status"
+        var alerts = 0
+        coordinator.onCriticalAlert = { _ in alerts += 1 }
+        _ = detect(actor, status, "reads", "APFS Atime Sentinel", false, nil, false)
+        await Task.yield()
+        let observed = try XCTUnwrap(coordinator.accessLog.first)
+        XCTAssertEqual(observed.verdict, .watched)
+        XCTAssertTrue(observed.readerUnconfirmed)
+        XCTAssertFalse(observed.wasAlerted)
+        XCTAssertEqual(alerts, 0)
+        for file in ["reader_0.status.bak", "reader_X.status", "nested/reader_0.status", "private-keys-v1.d/key"] {
+            _ = detect(actor, root + "/" + file, "reads", "APFS Atime Sentinel", false, nil, false)
+            await Task.yield()
+            XCTAssertEqual(coordinator.accessLog.first?.verdict, .alertOnly)
+        }
+        _ = detect(actor, status, "open file observed", "VNode/libproc", false, nil, false)
+        await Task.yield()
+        XCTAssertEqual(coordinator.accessLog.first?.intervention, .exited)
+        var flagged = actor
+        flagged.suspiciousFlags = ["DYLD_INSERT_LIBRARIES"]
+        _ = detect(flagged, status, "reads", "APFS Atime Sentinel", false, nil, false)
+        await Task.yield()
+        XCTAssertEqual(coordinator.accessLog.first?.verdict, .alertOnly)
+        coordinator.trustRules = [TrustRule(executablePath: actor.executablePath, processName: actor.processName,
+                                            vaultID: "shell.gnupg", action: .deny)]
+        _ = detect(actor, status, "reads", "APFS Atime Sentinel", false, nil, false)
+        await Task.yield()
+        XCTAssertEqual(coordinator.accessLog.first?.verdict, .alertOnly)
+        XCTAssertEqual(alerts, 7)
+    }
+
     func testTimestampAlertsDoNotAuthorizeActionsOrReportSuspension() async throws {
         let coordinator = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: tempRoot.appendingPathComponent("settings"),
                                                 autoStartMonitoring: false)
