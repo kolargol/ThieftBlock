@@ -1557,6 +1557,14 @@ private final class SelfGuardDaemon {
             return
         }
 
+        // Keep the original observation across backoff and failed launch attempts.
+        state.lastUnexpectedExit = SelfGuardProtocol.UnexpectedExitRecord(
+            pid: exitedPID, timestamp: now, exitSummary: "Unexpected external termination or crash",
+            restoredFromBackup: false
+        )
+        state.lastUnexpectedExit?.exitObservedAt = now
+        saveState()
+
         recentCrashTimestamps.removeAll { now.timeIntervalSince($0) > 20.0 }
         recentCrashTimestamps.append(now)
 
@@ -1646,12 +1654,17 @@ private final class SelfGuardDaemon {
         }
 
         if let pid = exitedPID, pid > 0 {
+            let previous = state.lastUnexpectedExit
             state.lastUnexpectedExit = SelfGuardProtocol.UnexpectedExitRecord(
                 pid: pid,
                 timestamp: Date(),
                 exitSummary: reasonSummary,
                 restoredFromBackup: restoredBackup
             )
+            if previous?.pid == pid, previous?.exitSummary == reasonSummary {
+                state.lastUnexpectedExit?.exitObservedAt = previous?.exitObservedAt
+                state.lastUnexpectedExit?.restoredFromBackup = restoredBackup || previous?.restoredFromBackup == true
+            }
             saveState()
         }
 

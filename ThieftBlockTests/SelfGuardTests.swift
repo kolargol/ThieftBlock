@@ -183,6 +183,35 @@ final class SelfGuardTests: XCTestCase {
         }
     }
 
+    func testRecoveryTimingRequiresConfirmedMonitoringAndObservedExit() throws {
+        let now = Date()
+        var snapshot = MonitorSnapshot(enabled: true, processes: .running)
+        var report = SelfGuardRecovery(previousPID: 456, restoredFromBackup: false,
+                                       exitObservedAt: now.addingTimeInterval(-3), checkedAt: now,
+                                       monitoring: .init(snapshot, mode: .armedHold))
+        XCTAssertEqual(report.monitoring, .unconfirmed)
+        XCTAssertNil(report.secondsToConfirmation)
+        snapshot.lastScanInstant = .now
+        snapshot.processes = .unknown
+        XCTAssertEqual(SelfGuardRecovery.Monitoring(snapshot, mode: .armedHold), .unconfirmed)
+        snapshot.processes = .running
+        report.monitoring = .init(snapshot, mode: .armedHold)
+        XCTAssertEqual(report.secondsToConfirmation, 3)
+        XCTAssertEqual(try JSONDecoder().decode(SelfGuardRecovery.self, from: JSONEncoder().encode(report)), report)
+        XCTAssertEqual(SelfGuardRecovery.Monitoring(snapshot, mode: .disabled), .disabled)
+        XCTAssertEqual(SelfGuardRecovery.Monitoring(snapshot, mode: .watchOnly), .watchOnly)
+        report.exitObservedAt = now.addingTimeInterval(1)
+        XCTAssertNil(report.secondsToConfirmation)
+        report.exitObservedAt = nil
+        XCTAssertNil(report.secondsToConfirmation)
+        snapshot.unavailableWatchers = 1
+        XCTAssertEqual(SelfGuardRecovery.Monitoring(snapshot, mode: .strictStop), .degraded)
+        let legacy = SelfGuardProtocol.UnexpectedExitRecord(pid: 456, timestamp: now,
+                                                            exitSummary: "exit", restoredFromBackup: false)
+        XCTAssertNil(try JSONDecoder().decode(SelfGuardProtocol.UnexpectedExitRecord.self,
+                                               from: JSONEncoder().encode(legacy)).exitObservedAt)
+    }
+
     // MARK: - 2. Accessibility (`AXPress`) & Synthetic `CGEventPost` Shield + Touch ID Gate
 
     @MainActor
@@ -572,6 +601,8 @@ final class SelfGuardTests: XCTestCase {
         XCTAssertGreaterThan(relaunchedPID, 1, "thieftblock-guardd must restore deleted binary from Backup/ and relaunch after SIGKILL")
         XCTAssertNotEqual(relaunchedPID, initialPID)
         XCTAssertTrue(FileManager.default.isExecutableFile(atPath: targetBin.path), "Deleted binary must be restored from Backup/")
+        let record = try XCTUnwrap(unexpectedRecord)
+        XCTAssertLessThanOrEqual(try XCTUnwrap(record.exitObservedAt), record.timestamp)
         XCTAssertEqual(unexpectedRecord?.pid, initialPID)
         XCTAssertEqual(unexpectedRecord?.restoredFromBackup, true)
         XCTAssertTrue(client.acknowledgeUnexpectedExit())

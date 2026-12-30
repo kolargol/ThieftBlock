@@ -171,6 +171,54 @@ struct HoldEvidence: Codable, Equatable, Sendable {
 struct SelfGuardRecovery: Codable, Equatable, Sendable {
     let previousPID: Int32
     let restoredFromBackup: Bool
+    var exitObservedAt: Date?
+    var checkedAt: Date?
+    var monitoring: Monitoring?
+
+    enum Monitoring: String, Codable, Sendable {
+        case running, watchOnly, disabled, degraded, unconfirmed
+
+        init(_ snapshot: MonitorSnapshot, mode: VaultProtectionMode) {
+            let scanner = snapshot.scannerHealth()
+            if mode == .disabled {
+                self = .disabled
+            } else if scanner == .degraded || snapshot.processes == .degraded {
+                self = .degraded
+            } else if scanner == .running && snapshot.processes == .running {
+                self = mode == .watchOnly ? .watchOnly : .running
+            } else {
+                self = .unconfirmed
+            }
+        }
+    }
+
+    var secondsToConfirmation: TimeInterval? {
+        guard monitoring == .running || monitoring == .watchOnly,
+              let exitObservedAt, let checkedAt, checkedAt >= exitObservedAt else { return nil }
+        return checkedAt.timeIntervalSince(exitObservedAt)
+    }
+
+    private func status(_ lang: ResolvedLanguage) -> String {
+        switch monitoring {
+        case .disabled:
+            return L10n.tr("Monitoring was disabled.", "Monitorowanie było wyłączone.", lang: lang)
+        case .degraded:
+            return L10n.tr("Monitoring was degraded.", "Monitorowanie działało częściowo.", lang: lang)
+        case .unconfirmed, nil:
+            return L10n.tr("Monitoring could not be confirmed.", "Nie potwierdzono monitorowania.", lang: lang)
+        case .running, .watchOnly:
+            let mode = monitoring == .watchOnly
+                ? L10n.tr("Watch Only", "Tylko obserwacja", lang: lang)
+                : L10n.tr("Monitoring", "Monitorowanie", lang: lang)
+            guard let secondsToConfirmation else {
+                return L10n.tr("\(mode) confirmed. Recovery time unknown.",
+                               "\(mode) — potwierdzono. Czas przywracania nieznany.", lang: lang)
+            }
+            let seconds = secondsToConfirmation.formatted(.number.precision(.fractionLength(1)))
+            return L10n.tr("\(mode) confirmed about \(seconds) s after the observed exit.",
+                           "\(mode) — potwierdzono ok. \(seconds) s po wykryciu zakończenia procesu.", lang: lang)
+        }
+    }
 
     func description(_ lang: ResolvedLanguage) -> String {
         let restart = restoredFromBackup
@@ -181,6 +229,7 @@ struct SelfGuardRecovery: Codable, Equatable, Sendable {
         return restart + " " + L10n.tr(
             "The cause is unknown. File access while the app was down may have gone undetected.",
             "Przyczyna jest nieznana. Dostęp do plików podczas przerwy mógł pozostać niewykryty.", lang: lang)
+            + "\n\n" + status(lang)
     }
 }
 

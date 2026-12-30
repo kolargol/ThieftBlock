@@ -2766,7 +2766,7 @@ public final class ProtectionCoordinator: ObservableObject {
         }
 
         selfGuardStatus = .transitioning
-        Task.detached(priority: .utility) { [selfGuardManager] in
+        Task.detached(priority: .utility) { [weak self, selfGuardManager] in
             var response = selfGuardManager.registerActiveInstance()
             for _ in 0..<10 where response == nil {
                 try? await Task.sleep(nanoseconds: 300_000_000)
@@ -2774,12 +2774,16 @@ public final class ProtectionCoordinator: ObservableObject {
             }
             let unexpected = response?.lastUnexpectedExit
             let unfrozenStops = response?.unfrozenStopAttempts ?? 0
-            if unexpected != nil || unfrozenStops > 0 {
-                _ = selfGuardManager.acknowledgeUnexpectedExit()
-            }
             let status = selfGuardManager.queryDaemonStatus(selfGuardEnabled: true)
-            await MainActor.run { [weak self] in
-                guard let self, self.selfGuardEnabled else { return }
+            if unexpected != nil {
+                // Allow startup scans to finish without blocking the UI or ordinary launches.
+                for _ in 0..<20 {
+                    guard await self?.recoveryMonitoring == .unconfirmed else { break }
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                }
+            }
+            let recorded = await MainActor.run { [weak self] in
+                guard let self, self.selfGuardEnabled else { return false }
                 self.selfGuardStatus = status
                 if let unexpected {
                     self.recordSelfGuardTamperEvent(
@@ -2787,14 +2791,23 @@ public final class ProtectionCoordinator: ObservableObject {
                             previousPID: unexpected.pid,
                             summary: unexpected.exitSummary,
                             restoredFromBackup: unexpected.restoredFromBackup
-                        )
+                        ),
+                        exitObservedAt: unexpected.exitObservedAt
                     )
                 }
                 if unfrozenStops > 0 {
                     self.recordSelfGuardTamperEvent(.externalSigstopUnfrozen(count: unfrozenStops))
                 }
+                return unexpected != nil || unfrozenStops > 0
+            }
+            if recorded {
+                _ = selfGuardManager.acknowledgeUnexpectedExit()
             }
         }
+    }
+
+    private var recoveryMonitoring: SelfGuardRecovery.Monitoring {
+        .init(monitorSnapshot(), mode: globalMode)
     }
 
     private func syncSelfGuardPersistenceBaselineHash() {
@@ -2817,6 +2830,7 @@ public final class ProtectionCoordinator: ObservableObject {
         }
         if let resp = selfGuardManager.sendIPCRequest(SelfGuardProtocol.IPCRequest(command: .status)),
            resp.ok,
+           resp.lastUnexpectedExit == nil,
            resp.unfrozenStopAttempts > 0 {
             _ = selfGuardManager.acknowledgeUnexpectedExit()
             recordSelfGuardTamperEvent(.externalSigstopUnfrozen(count: resp.unfrozenStopAttempts))
@@ -3034,7 +3048,7 @@ public final class ProtectionCoordinator: ObservableObject {
         }
     }
 
-    public func recordSelfGuardTamperEvent(_ kind: SelfGuardTamperKind) {
+    public func recordSelfGuardTamperEvent(_ kind: SelfGuardTamperKind, exitObservedAt: Date? = nil) {
         let appPath = Bundle.main.bundleURL.path
         let actor: ProcessInfoRecord
         let operation: String
@@ -3100,7 +3114,10 @@ public final class ProtectionCoordinator: ObservableObject {
             operation = restoredFromBackup ? "restarted using verified backup" : "restarted after unexpected exit"
             verdict = .alertOnly
             intervention = .alertOnly
-            let report = SelfGuardRecovery(previousPID: previousPID, restoredFromBackup: restoredFromBackup)
+            let report = SelfGuardRecovery(
+                previousPID: previousPID, restoredFromBackup: restoredFromBackup,
+                exitObservedAt: exitObservedAt, checkedAt: Date(), monitoring: recoveryMonitoring
+            )
             recovery = report
             reason = report.description(L10n.current)
 

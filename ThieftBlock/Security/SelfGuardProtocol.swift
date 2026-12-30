@@ -114,6 +114,8 @@ public enum SelfGuardProtocol {
     public struct UnexpectedExitRecord: Codable, Equatable, Sendable {
         public var pid: Int32
         public var timestamp: Date
+        // Old daemons only timestamped the launch attempt.
+        public var exitObservedAt: Date?
         public var exitSummary: String
         public var restoredFromBackup: Bool
 
