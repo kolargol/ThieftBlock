@@ -4,7 +4,7 @@ ThieftBlock is a Swift and SwiftUI menu bar app for macOS 14+ (Apple silicon and
 
 [Latest release](https://github.com/kolargol/ThieftBlock/releases/latest) · [Security model and limitations](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [MIT license](LICENSE)
 
-This README describes the current source. The app runs as the logged-in user. Full Disk Access improves visibility into restricted folders.
+This README describes the current source. The menu bar app runs as the logged-in user. Full Disk Access improves visibility into restricted folders. Optional [Self-Guard](#self-guard) adds a privileged helper that can restart the app after an unexpected exit.
 
 **Monitoring is reactive.** ThieftBlock has no EndpointSecurity system extension. A process can read and close a file between scans or before a suspension takes effect. An alert alone does not mean access was blocked.
 
@@ -61,6 +61,30 @@ Expand a folder in **Activity** to inspect repeated accesses, including alert-on
 Related events are grouped by process identity, birth time and ancestry, with a maximum gap of 45 seconds and a total span of 180 seconds. A single medium- or high-confidence transfer to an unapproved destination can form an incident if the process is identified. Resolution records a review without changing policy or releasing a hold.
 
 Activity history, review timestamps and recovery progress are encrypted locally with AES-GCM. Restored holds are historical records, not live decisions. Redacted incident reports (text or schema-3 JSON) omit paths, raw arguments and drive identifiers but retain timestamps, PIDs and signing metadata. **The full Activity JSON export can contain sensitive data.**
+
+## Self-Guard
+
+Self-Guard helps keep ThieftBlock running if another process tries to stop it. It’s **off by default** in v1.7.1. Move the signed app to **Applications**, open **Settings → Self-Guard**, then approve the administrator prompt. This installs a root LaunchDaemon (`thieftblock-guardd`). The menu bar app continues to run as your user.
+
+**When will I need to authenticate?** Use Touch ID or your macOS password to quit, turn off Self-Guard, switch protection to **Off**, or move from **Armed** or **Strict** to **Watch Only**. Both the menu bar and Control Center apply these checks. Removing the helper also requires administrator approval.
+
+| Status in Settings | What it means | What to do |
+| --- | --- | --- |
+| **Active** | The helper is monitoring this instance and has verified its backup. | No action needed. Your global mode still controls file monitoring. |
+| **Paused** | You authorized a quit. | Reopen ThieftBlock to resume, or sign in again. |
+| **Degraded** | The app could not confirm monitoring, backup integrity or recovery. | Choose **Repair…** in Settings, approve the administrator prompt and check for **Active**. |
+
+<img src="docs/assets/term-block.png" width="440" alt="Self-Guard alert showing a blocked termination signal with an unknown sender">
+
+The alert shows `PID 0` when ThieftBlock cannot identify the sender.
+
+### Recovery and limits
+
+- ThieftBlock rejects external quit requests except verified macOS logout and shutdown events. It also checks for simulated clicks on sensitive controls.
+- If the app is suspended (`SIGSTOP`), the helper can resume it. After a crash or force quit (`SIGKILL`), it tries to relaunch the app and retries failed launches with increasing delays.
+- If the app is missing, modified or older than the accepted version at relaunch, the helper can restore a verified, root-owned backup or launch it directly. Automatic helper upgrades require a newer version and a matching digest in the signed app.
+
+**Monitoring can be interrupted during recovery.** A process with root privileges can unload the helper. To uninstall, turn off Self-Guard in Settings before deleting the app.
 
 ## System checks
 

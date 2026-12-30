@@ -108,7 +108,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
         self.processInspector = processInspector
         self.esBridge = esBridge
         self.lifecycleMonitor = lifecycleMonitor ?? ProcessLifecycleMonitor(processInspector: processInspector)
-        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
+        if AppRuntime.isXCTestHost {
             self.hasFullDiskAccess = false
         } else {
             self.hasFullDiskAccess = Self.probeFullDiskAccess()

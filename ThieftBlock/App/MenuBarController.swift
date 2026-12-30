@@ -48,7 +48,18 @@ public final class MenuBarController: NSObject {
         }
     }
 
-    public func requestQuit() {
+    private var verifiedContextMenuSession = false
+
+    public func requestQuit(fromVerifiedContextMenu: Bool = false) {
+        let triggerEvent = NSApp.currentEvent
+        if coordinator.selfGuardEnabled {
+            coordinator.beginInteractiveQuitFlow(
+                triggerEvent: triggerEvent,
+                allowVerifiedMenuSession: fromVerifiedContextMenu,
+                closePopover: { [weak self] in self?.closePopover() }
+            )
+            return
+        }
         closePopover()
         // Delegates through AppDelegate.applicationShouldTerminate(_:) for confirmation
         NSApplication.shared.terminate(nil)
@@ -182,13 +193,15 @@ public final class MenuBarController: NSObject {
         let quitItem = NSMenuItem(
             title: L10n.tr("Quit ThieftBlock…", "Zakończ ThieftBlock…", lang: lang),
             action: #selector(quitAction),
-            keyEquivalent: "q"
+            keyEquivalent: coordinator.selfGuardEnabled ? "" : "q"
         )
         quitItem.target = self
         menu.addItem(quitItem)
 
         statusItem.menu = menu
+        verifiedContextMenuSession = SelfGuardManager.recordVerifiedMenuOpenEvent(NSApp.currentEvent)
         button.performClick(nil)
+        verifiedContextMenuSession = false
         statusItem.menu = nil
     }
 
@@ -200,7 +213,7 @@ public final class MenuBarController: NSObject {
     }
 
     @objc private func quitAction() {
-        requestQuit()
+        requestQuit(fromVerifiedContextMenu: verifiedContextMenuSession)
     }
 
     public static func centeredWindowFrame(size: NSSize, in visibleFrame: NSRect) -> NSRect {

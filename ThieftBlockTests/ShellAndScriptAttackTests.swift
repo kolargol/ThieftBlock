@@ -56,7 +56,7 @@ final class ShellAndScriptAttackTests: XCTestCase {
             watchedPrefixes: watchedPrefixes,
             homeDirectory: home
         )
-        // 3. ~/.s3cfg & ~/.s3cfg-* profile protection: `s3cmd ls` (~170 KB Python script) and `cat .s3cfg` are HELD, while `gls` metadata listing is ignored
+        // 3. ~/.s3cfg & ~/.s3cfg-* profile protection: `s3cmd ls` (~170 KB Python script) and `cat .s3cfg` are HELD, including operands passed to third-party tools
         let vaults = VaultCatalog.defaultVaults()
         let fakeS3cmdScript = tempHome.appendingPathComponent("s3cmd")
         // Simulate Homebrew's 168 KB `/opt/homebrew/bin/s3cmd` where `.s3cfg` is referenced past 140 KB (line 3145)
@@ -110,14 +110,20 @@ final class ShellAndScriptAttackTests: XCTestCase {
             .held
         )
 
-        // Pure directory listing (`gls --color=auto -all .s3cfg .s3cfg-glacier`) must NOT trigger a secret-read block
+        // A package directory alone does not establish a tool's identity.
+        for name in ["gls", "gstat", "exa", "eza"] {
+            XCTAssertFalse(CommandPayloadAnalyzer.isTrustedMetadataListingTool(
+                executablePath: "/opt/homebrew/bin/" + name, processName: name))
+        }
+        XCTAssertTrue(CommandPayloadAnalyzer.isTrustedMetadataListingTool(executablePath: "/bin/ls", processName: "ls"))
+        XCTAssertTrue(CommandPayloadAnalyzer.isTrustedMetadataListingTool(executablePath: "/usr/bin/stat", processName: "stat"))
         let glsListing = ProcessInfoRecord(
             pid: 4005,
             executablePath: "/opt/homebrew/bin/gls",
             processName: "gls",
             arguments: ["gls", "--color=auto", "-all", ".s3cfg", ".s3cfg-glacier", ".s3cfg-linode"]
         )
-        XCTAssertTrue(
+        XCTAssertFalse(
             CommandPayloadAnalyzer.extractTargetedVaultPaths(
                 actor: glsListing,
                 cwd: home,
@@ -125,6 +131,18 @@ final class ShellAndScriptAttackTests: XCTestCase {
                 homeDirectory: home
             ).isEmpty
         )
+    }
+
+    func testScriptReaderAcceptsOnlyBoundedRegularFiles() throws {
+        let file = tempHome.appendingPathComponent("sample.sh")
+        let link = tempHome.appendingPathComponent("alias.sh")
+        try Data("echo test".utf8).write(to: file)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: file)
+        XCTAssertEqual(CommandPayloadAnalyzer.loadScriptFileHead(atPath: file.path), "echo test")
+        XCTAssertNil(CommandPayloadAnalyzer.loadScriptFileHead(atPath: link.path))
+        XCTAssertNil(CommandPayloadAnalyzer.loadScriptFileHead(atPath: tempHome.path))
+        try Data(count: 524_289).write(to: file)
+        XCTAssertNil(CommandPayloadAnalyzer.loadScriptFileHead(atPath: file.path))
     }
 
     func testInlineInterpreterOneLinersAndExternalScriptFileInspection() throws {

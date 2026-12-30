@@ -213,7 +213,7 @@ private final class SynchronizedSnapshotBox: @unchecked Sendable {
 public final class ProtectionCoordinator: ObservableObject {
     @Published public var selectedTab: ControlCenterTab = .accessLog
     @Published public var focusedEventID: UUID?
-    @Published public var globalMode: VaultProtectionMode {
+    @Published public private(set) var globalMode: VaultProtectionMode {
         didSet {
             syncSnapshot()
             persistConfiguration()
@@ -258,6 +258,9 @@ public final class ProtectionCoordinator: ObservableObject {
         didSet {
             LocalizationManager.shared.setPreference(appLanguage)
             syncLaunchAtLoginState()
+            if selfGuardEnabled {
+                selfGuardStatus = selfGuardManager.queryDaemonStatus(selfGuardEnabled: true, lang: L10n.current)
+            }
             if let lastErr = lastAutoUpdateError, case .error = autoUpdateStatus {
                 autoUpdateStatus = .error(message: lastErr.localizedMessage(lang: L10n.current))
             }
@@ -276,6 +279,11 @@ public final class ProtectionCoordinator: ObservableObject {
     @Published public private(set) var stagedUpdateManifest: UpdateManifest?
     @Published public private(set) var stagedUpdateAppURL: URL?
     @Published public private(set) var isRestartingForVerifiedUpdate: Bool = false
+    @Published public private(set) var isAuthorizedQuitApproved: Bool = false
+    @Published public private(set) var isSystemLogoutOrShutdownApproved: Bool = false
+    @Published public private(set) var selfGuardEnabled: Bool = false
+    @Published public private(set) var selfGuardStatus: SelfGuardDaemonStatus = .disabled
+    @Published public private(set) var lastSelfGuardError: SelfGuardError?
     @Published public private(set) var launchAtLoginEnabled: Bool = false
     @Published public private(set) var launchAtLoginStatusNote: String = ""
     private(set) var activityRevision: UInt64 = 0
@@ -364,6 +372,7 @@ public final class ProtectionCoordinator: ObservableObject {
     private let hardener: CredentialHardener
     private let autoStartManager: AutoStartManager
     private let autoUpdateManager: AutoUpdateManager
+    public let selfGuardManager: SelfGuardManager
     private let monitor: FileAccessMonitor
     private let snapshotBox: SynchronizedSnapshotBox
     private var persistenceBaselineHashes: [String: String] = [:]
@@ -399,6 +408,7 @@ public final class ProtectionCoordinator: ObservableObject {
         var persistenceBaselineHashes: [String: String]
         var baselineInitialized: Bool?
         var confirmBeforeQuit: Bool?
+        var selfGuardEnabled: Bool?
         var autoUpdateEnabled: Bool?
         var appLanguage: AppLanguage?
         var activityLogRetention: ActivityLogRetention?
@@ -413,6 +423,7 @@ public final class ProtectionCoordinator: ObservableObject {
         hardener: CredentialHardener = CredentialHardener(),
         autoStartManager: AutoStartManager = AutoStartManager(),
         autoUpdateManager: AutoUpdateManager = AutoUpdateManager(),
+        selfGuardManager: SelfGuardManager = SelfGuardManager(),
         monitor: FileAccessMonitor = FileAccessMonitor(),
         autoStartMonitoring: Bool = true
     ) {
@@ -425,9 +436,10 @@ public final class ProtectionCoordinator: ObservableObject {
         self.hardener = hardener
         self.autoStartManager = autoStartManager
         self.autoUpdateManager = autoUpdateManager
+        self.selfGuardManager = selfGuardManager
         self.monitor = monitor
         self.allowBackgroundUpdateSchedule = autoStartMonitoring
-            && ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil
+            && !AppRuntime.isXCTestHost
 
         let initialVaults = VaultCatalog.defaultVaults(configurationDirectory: self.storageDirectory.appendingPathComponent("Config").path)
         let initialTransferSnapshot = TransferDestinationSnapshot(destinations: [], homeDirectory: homeDirectory)
@@ -466,6 +478,7 @@ public final class ProtectionCoordinator: ObservableObject {
             }
         }
         syncLaunchAtLoginState()
+        configureSelfGuardCallbacksAndStartupState()
         syncCanaryState()
         syncSnapshot()
         if autoStartMonitoring {
@@ -1288,6 +1301,7 @@ public final class ProtectionCoordinator: ObservableObject {
         duration: RuleDuration,
         applyToAllVaults: Bool = false
     ) {
+        guard !event.isSelfGuardNotice else { return }
         guard !event.readerUnconfirmed else {
             NSLog("Cannot grant trust based on an access timestamp")
             return
@@ -1634,6 +1648,7 @@ public final class ProtectionCoordinator: ObservableObject {
         _ event: AccessEvent,
         createPermanentBlockRule: Bool = false
     ) {
+        guard !event.isSelfGuardNotice else { return }
         guard !event.readerUnconfirmed else {
             NSLog("Cannot deny a process based on an access timestamp")
             return
@@ -1751,12 +1766,57 @@ public final class ProtectionCoordinator: ObservableObject {
         monitor.updateVaults(vaults, homeDirectory: homeDirectory, onDetection: makeTransferAwareDetectionCallback())
     }
 
-    public func setGlobalProtectionMode(_ mode: VaultProtectionMode) {
+    #if DEBUG
+    /// Seed coordinator fixtures without starting filesystem monitors.
+    func seedTestMode(_ mode: VaultProtectionMode) {
+        precondition(!selfGuardEnabled)
+        globalMode = mode
+    }
+    #endif
+
+    private func setGlobalProtectionMode(_ mode: VaultProtectionMode) {
         globalMode = mode
         if mode == .disabled {
             pauseProtection()
         } else {
             startMonitoring()
+        }
+    }
+
+    /// Only the tray picker may reuse a recently verified menu interaction.
+    public func requestGlobalProtectionModeChange(
+        _ mode: VaultProtectionMode,
+        triggerEvent: NSEvent? = nil,
+        allowVerifiedMenuSession: Bool = false,
+        requirePhysicalHID: Bool = true
+    ) {
+        guard mode != globalMode else { return }
+        let stopsEnforcement = mode == .watchOnly && (globalMode == .armedHold || globalMode == .strictStop)
+        guard selfGuardEnabled && (mode == .disabled || stopsEnforcement) else {
+            setGlobalProtectionMode(mode)
+            return
+        }
+        if requirePhysicalHID {
+            let hid = SelfGuardManager.verifyPhysicalUserEvent(triggerEvent, allowVerifiedMenuSession: allowVerifiedMenuSession)
+            if !hid.authentic {
+                recordSelfGuardTamperEvent(.syntheticUIInteraction(action: "Reduce protection", senderPID: hid.syntheticSenderPID))
+                return
+            }
+        }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let reason = L10n.tr(
+                "Verify your identity to reduce ThieftBlock protection while Self-Guard is active.",
+                "Potwierdź tożsamość, aby ograniczyć ochronę ThieftBlock przy aktywnym Self-Guard."
+            )
+            switch await self.selfGuardManager.authenticateDeviceOwner(reason: reason) {
+            case .success:
+                self.setGlobalProtectionMode(mode)
+            case .failure(.userCancelled):
+                break
+            case .failure(let err):
+                self.lastSelfGuardError = err
+            }
         }
     }
 
@@ -1987,13 +2047,13 @@ public final class ProtectionCoordinator: ObservableObject {
     }
 
     public func isEventMuted(_ event: AccessEvent) -> Bool {
-        guard event.isAlertOnlyEvent else { return false }
+        guard event.canMuteAlert else { return false }
         return mutedAlerts.contains { $0.matchesAlertOnlyEvent(event, homeDirectory: homeDirectory) }
     }
 
     @discardableResult
     public func muteAlert(for event: AccessEvent, scope: MutedAlertScope) -> MutedAlertRule? {
-        guard event.isAlertOnlyEvent else { return nil }
+        guard event.canMuteAlert else { return nil }
         let normalizedPath = scope == .targetPath
             ? MutedAlertRule.normalizedTargetPath(event.touchedPath, homeDirectory: homeDirectory)
             : nil
@@ -2667,6 +2727,9 @@ public final class ProtectionCoordinator: ObservableObject {
                 )
                 message += "\n\nOstrzeżenie: \(heldCount) aktualnie \(heldPhrase) przy wyjściu."
             }
+            if selfGuardEnabled {
+                message += "\n\nSelf-Guard: wyjście wymaga potwierdzenia Touch ID lub hasła macOS. Strażnik root wstrzyma wznawianie do czasu ponownego otwarcia aplikacji lub kolejnego logowania."
+            }
             return (title, message)
         }
 
@@ -2676,7 +2739,419 @@ public final class ProtectionCoordinator: ObservableObject {
             let count = pendingHeldEvents.count
             message += "\n\nWarning: \(count) currently frozen process\(count == 1 ? "" : "es") awaiting your verdict will be resumed on exit."
         }
+        if selfGuardEnabled {
+            message += "\n\nSelf-Guard: quitting requires Touch ID or your macOS password. The root watchdog will pause until you reopen ThieftBlock or log in again."
+        }
         return (title, message)
+    }
+
+    // MARK: - Self-Guard Anti-Termination Lifecycle & Tamper Auditing
+
+    private func configureSelfGuardCallbacksAndStartupState() {
+        selfGuardManager.onTamperDetected = { [weak self] kind in
+            Task { @MainActor [weak self] in
+                self?.recordSelfGuardTamperEvent(kind)
+            }
+        }
+        guard selfGuardEnabled else {
+            selfGuardStatus = .disabled
+            return
+        }
+        selfGuardManager.activateInProcessShields()
+        syncSelfGuardPersistenceBaselineHash()
+
+        guard allowBackgroundUpdateSchedule else {
+            selfGuardStatus = selfGuardManager.queryDaemonStatus(selfGuardEnabled: true)
+            return
+        }
+
+        selfGuardStatus = .transitioning
+        Task.detached(priority: .utility) { [weak self, selfGuardManager] in
+            var response = selfGuardManager.registerActiveInstance()
+            for _ in 0..<10 where response == nil {
+                try? await Task.sleep(nanoseconds: 300_000_000)
+                response = selfGuardManager.registerActiveInstance()
+            }
+            let unexpected = response?.lastUnexpectedExit
+            let unfrozenStops = response?.unfrozenStopAttempts ?? 0
+            let status = selfGuardManager.queryDaemonStatus(selfGuardEnabled: true)
+            if unexpected != nil {
+                // Allow startup scans to finish without blocking the UI or ordinary launches.
+                for _ in 0..<20 {
+                    guard await self?.recoveryMonitoring == .unconfirmed else { break }
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                }
+            }
+            let recorded = await MainActor.run { [weak self] in
+                guard let self, self.selfGuardEnabled else { return false }
+                self.selfGuardStatus = status
+                if let unexpected {
+                    self.recordSelfGuardTamperEvent(
+                        .unexpectedTerminationRecovery(
+                            previousPID: unexpected.pid,
+                            summary: unexpected.exitSummary,
+                            restoredFromBackup: unexpected.restoredFromBackup
+                        ),
+                        exitObservedAt: unexpected.exitObservedAt
+                    )
+                }
+                if unfrozenStops > 0 {
+                    self.recordSelfGuardTamperEvent(.externalSigstopUnfrozen(count: unfrozenStops))
+                }
+                return unexpected != nil || unfrozenStops > 0
+            }
+            if recorded {
+                _ = selfGuardManager.acknowledgeUnexpectedExit()
+            }
+        }
+    }
+
+    private var recoveryMonitoring: SelfGuardRecovery.Monitoring {
+        .init(monitorSnapshot(), mode: globalMode)
+    }
+
+    private func syncSelfGuardPersistenceBaselineHash() {
+        let plistPath = SelfGuardProtocol.daemonPlistPath
+        if selfGuardEnabled, let hash = CodeSignatureInspector.sha256Hex(forFileAt: plistPath) {
+            if persistenceBaselineHashes[plistPath] != hash {
+                persistenceBaselineHashes[plistPath] = hash
+                persistConfiguration()
+            }
+        } else if !selfGuardEnabled, persistenceBaselineHashes[plistPath] != nil {
+            persistenceBaselineHashes.removeValue(forKey: plistPath)
+            persistConfiguration()
+        }
+    }
+
+    public func refreshSelfGuardStatus() {
+        guard selfGuardEnabled else {
+            selfGuardStatus = .disabled
+            return
+        }
+        if let resp = selfGuardManager.sendIPCRequest(SelfGuardProtocol.IPCRequest(command: .status)),
+           resp.ok,
+           resp.lastUnexpectedExit == nil,
+           resp.unfrozenStopAttempts > 0 {
+            _ = selfGuardManager.acknowledgeUnexpectedExit()
+            recordSelfGuardTamperEvent(.externalSigstopUnfrozen(count: resp.unfrozenStopAttempts))
+        }
+        selfGuardStatus = selfGuardManager.queryDaemonStatus(selfGuardEnabled: true)
+    }
+
+    public func approveSystemLogoutOrShutdown() {
+        isSystemLogoutOrShutdownApproved = true
+    }
+
+    public func setSelfGuardEnabled(
+        _ enabled: Bool,
+        triggerEvent: NSEvent? = nil,
+        requirePhysicalHID: Bool = true,
+        appBundleURL: URL = Bundle.main.bundleURL,
+        helperExecutableURL: URL? = nil
+    ) async {
+        guard enabled != selfGuardEnabled || (!enabled && selfGuardStatus != .disabled) else {
+            return
+        }
+        lastSelfGuardError = nil
+
+        if !enabled {
+            if requirePhysicalHID {
+                let hid = SelfGuardManager.verifyPhysicalUserEvent(triggerEvent)
+                if !hid.authentic {
+                    recordSelfGuardTamperEvent(
+                        .syntheticUIInteraction(action: "Disable Self-Guard", senderPID: hid.syntheticSenderPID)
+                    )
+                    return
+                }
+            }
+            let reason = L10n.tr(
+                "Verify your identity to disable ThieftBlock Self-Guard protection.",
+                "Potwierdź tożsamość, aby wyłączyć ochronę Self-Guard w ThieftBlock."
+            )
+            switch await selfGuardManager.authenticateDeviceOwner(reason: reason) {
+            case .success:
+                break
+            case .failure(.userCancelled):
+                return
+            case .failure(let err):
+                lastSelfGuardError = err
+                return
+            }
+
+            selfGuardStatus = .transitioning
+            let manager = selfGuardManager
+            let uninstallResult = await Task.detached(priority: .userInitiated) {
+                manager.uninstallPrivilegedDaemon(appBundleURL: appBundleURL, helperExecutableURL: helperExecutableURL)
+            }.value
+
+            switch uninstallResult {
+            case .success:
+                selfGuardManager.deactivateInProcessShields()
+                selfGuardEnabled = false
+                selfGuardStatus = .disabled
+                confirmBeforeQuit = true
+                syncSelfGuardPersistenceBaselineHash()
+                persistConfiguration()
+                refreshSecurityPosture()
+            case .failure(.userCancelled):
+                selfGuardStatus = selfGuardManager.queryDaemonStatus(selfGuardEnabled: selfGuardEnabled)
+            case .failure(let err):
+                lastSelfGuardError = err
+                selfGuardStatus = selfGuardManager.queryDaemonStatus(selfGuardEnabled: selfGuardEnabled)
+            }
+            return
+        }
+
+        // Enabling Self-Guard
+        selfGuardStatus = .transitioning
+        let manager = selfGuardManager
+        let uid = getuid()
+        let installResult = await Task.detached(priority: .userInitiated) {
+            manager.installPrivilegedDaemon(
+                appBundleURL: appBundleURL,
+                helperExecutableURL: helperExecutableURL,
+                consoleUID: uid
+            )
+        }.value
+
+        switch installResult {
+        case .success:
+            selfGuardEnabled = true
+            confirmBeforeQuit = true
+            selfGuardManager.activateInProcessShields()
+            syncSelfGuardPersistenceBaselineHash()
+            persistConfiguration()
+            refreshSecurityPosture()
+
+            let bundlePath = AutoUpdateManager.resolveUntranslocatedBundleURL(appBundleURL).standardizedFileURL.path
+            let finalStatus = await Task.detached(priority: .userInitiated) { () -> SelfGuardDaemonStatus in
+                await manager.registerAndCheckHealth(appBundlePath: bundlePath)
+            }.value
+            selfGuardStatus = finalStatus
+
+        case .failure(.userCancelled):
+            selfGuardStatus = selfGuardEnabled
+                ? selfGuardManager.queryDaemonStatus(selfGuardEnabled: true)
+                : .disabled
+        case .failure(let err):
+            lastSelfGuardError = err
+            selfGuardStatus = selfGuardEnabled
+                ? selfGuardManager.queryDaemonStatus(selfGuardEnabled: true)
+                : .disabled
+        }
+    }
+
+    public func repairSelfGuardDaemon(
+        appBundleURL: URL = Bundle.main.bundleURL,
+        helperExecutableURL: URL? = nil
+    ) async {
+        lastSelfGuardError = nil
+        selfGuardStatus = .transitioning
+        let manager = selfGuardManager
+        let uid = getuid()
+        let result = await Task.detached(priority: .userInitiated) {
+            manager.installPrivilegedDaemon(
+                appBundleURL: appBundleURL,
+                helperExecutableURL: helperExecutableURL,
+                consoleUID: uid
+            )
+        }.value
+
+        switch result {
+        case .success:
+            selfGuardEnabled = true
+            selfGuardManager.activateInProcessShields()
+            syncSelfGuardPersistenceBaselineHash()
+            persistConfiguration()
+            refreshSecurityPosture()
+            let bundlePath = AutoUpdateManager.resolveUntranslocatedBundleURL(appBundleURL).standardizedFileURL.path
+            let status = await Task.detached(priority: .userInitiated) { () -> SelfGuardDaemonStatus in
+                await manager.registerAndCheckHealth(appBundlePath: bundlePath)
+            }.value
+            selfGuardStatus = status
+        case .failure(.userCancelled):
+            selfGuardStatus = selfGuardManager.queryDaemonStatus(selfGuardEnabled: selfGuardEnabled)
+        case .failure(let err):
+            lastSelfGuardError = err
+            selfGuardStatus = selfGuardManager.queryDaemonStatus(selfGuardEnabled: selfGuardEnabled)
+        }
+    }
+
+    /// Executes the full Self-Guard Quit ceremony:
+    /// 1) Verifies physical HID event provenance (blocking `AXPress` & `CGEventPost`),
+    /// 2) Displays confirmation dialog explaining that the root watchdog will pause until reopen or next login,
+    /// 3) Requires SIP-protected macOS Touch ID / password (`LocalAuthentication`),
+    /// 4) Obtains an authenticated `prepare_quit` lease over `LOCAL_PEERTOKEN` from `thieftblock-guardd`,
+    /// 5) Sets `isAuthorizedQuitApproved = true` and terminates cleanly.
+    public func beginInteractiveQuitFlow(
+        triggerEvent: NSEvent?,
+        requirePhysicalHID: Bool = true,
+        allowVerifiedMenuSession: Bool = false,
+        closePopover: (() -> Void)? = nil,
+        confirmationPrompt: (() -> Bool)? = nil,
+        terminateHandler: (() -> Void)? = nil
+    ) {
+        if requirePhysicalHID {
+            let hid = SelfGuardManager.verifyPhysicalUserEvent(
+                triggerEvent,
+                allowVerifiedMenuSession: allowVerifiedMenuSession
+            )
+            if !hid.authentic {
+                recordSelfGuardTamperEvent(
+                    .syntheticUIInteraction(action: "Quit ThieftBlock", senderPID: hid.syntheticSenderPID)
+                )
+                return
+            }
+        }
+
+        closePopover?()
+        let confirmed: Bool = {
+            if let confirmationPrompt {
+                return confirmationPrompt()
+            }
+            NSApp.activate(ignoringOtherApps: true)
+            let details = quitConfirmationDetails()
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = details.title
+            alert.informativeText = details.message
+            alert.icon = NSApp.applicationIconImage
+                ?? NSImage(systemSymbolName: "exclamationmark.shield.fill", accessibilityDescription: "Quit ThieftBlock")
+            let keepButton = alert.addButton(withTitle: L10n.tr("Keep Protecting", "Kontynuuj ochronę"))
+            keepButton.keyEquivalent = "\r"
+            let quitButton = alert.addButton(withTitle: L10n.tr("Verify & Quit…", "Potwierdź i zakończ…"))
+            quitButton.hasDestructiveAction = true
+            return alert.runModal() == .alertSecondButtonReturn
+        }()
+        guard confirmed else { return }
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let authReason = L10n.tr(
+                "Verify your identity to quit ThieftBlock and pause Self-Guard until next launch.",
+                "Potwierdź tożsamość, aby zakończyć ThieftBlock i wstrzymać Self-Guard do kolejnego uruchomienia."
+            )
+            switch await self.selfGuardManager.authenticateDeviceOwner(reason: authReason) {
+            case .success:
+                _ = self.selfGuardManager.prepareAuthorizedQuit()
+                self.isAuthorizedQuitApproved = true
+                if let terminateHandler {
+                    terminateHandler()
+                } else {
+                    NSApplication.shared.terminate(nil)
+                }
+            case .failure(.userCancelled):
+                break
+            case .failure(let err):
+                self.lastSelfGuardError = err
+            }
+        }
+    }
+
+    public func recordSelfGuardTamperEvent(_ kind: SelfGuardTamperKind, exitObservedAt: Date? = nil) {
+        let appPath = Bundle.main.bundleURL.path
+        let actor: ProcessInfoRecord
+        let operation: String
+        let verdict: AccessVerdict
+        let intervention: InterventionOutcome
+        let reason: String
+        var recovery: SelfGuardRecovery?
+
+        switch kind {
+        case .posixSignal(let sigName):
+            actor = ProcessInfoRecord(
+                pid: 0,
+                executablePath: "",
+                processName: L10n.tr("External signal sender", "Zewnętrzny nadawca sygnału")
+            )
+            operation = "signals (\(sigName))"
+            verdict = .stopped
+            intervention = .terminationBlocked
+            reason = L10n.tr(
+                "Self-Guard intercepted and ignored external termination signal \(sigName).",
+                "Self-Guard przechwycił i zignorował zewnętrzny sygnał zakończenia \(sigName)."
+            )
+
+        case .externalAppleEventQuit(let senderPID):
+            if let pid = senderPID, pid > 0, let inspected = ProcessInspector.shared.inspectProcess(pid: pid) {
+                actor = inspected
+            } else {
+                actor = ProcessInfoRecord(
+                    pid: senderPID ?? 0,
+                    executablePath: "",
+                    processName: "AppleEvent caller"
+                )
+            }
+            operation = "quit AppleEvent"
+            verdict = .stopped
+            intervention = .terminationBlocked
+            reason = L10n.tr(
+                "\(actor.displayChain) attempted to terminate ThieftBlock via AppleEvent (kAEQuitApplication) — blocked by Self-Guard.",
+                "\(actor.displayChain) próbował zamknąć ThieftBlock przez AppleEvent (kAEQuitApplication) — zablokowano przez Self-Guard."
+            )
+
+        case .syntheticUIInteraction(let action, let senderPID):
+            if let pid = senderPID, pid > 0, let inspected = ProcessInspector.shared.inspectProcess(pid: pid) {
+                actor = inspected
+            } else {
+                actor = ProcessInfoRecord(
+                    pid: senderPID ?? 0,
+                    executablePath: "",
+                    processName: L10n.tr("Synthetic UI / Accessibility client", "Klient Dostępności / sztuczne kliknięcie")
+                )
+            }
+            operation = "synthetic UI (\(action))"
+            verdict = .stopped
+            intervention = .terminationBlocked
+            reason = L10n.tr(
+                "Self-Guard blocked non-hardware Accessibility or synthetic input attempting '\(action)'.",
+                "Self-Guard zablokował próbę wykonania akcji '\(action)' przez API Dostępności lub sztuczne zdarzenie wejścia."
+            )
+
+        case .unexpectedTerminationRecovery(let previousPID, _, let restoredFromBackup):
+            actor = ProcessInfoRecord(pid: 0, executablePath: "",
+                                      processName: L10n.tr("Unknown cause", "Nieznana przyczyna"))
+            operation = restoredFromBackup ? "restarted using verified backup" : "restarted after unexpected exit"
+            verdict = .alertOnly
+            intervention = .alertOnly
+            let report = SelfGuardRecovery(
+                previousPID: previousPID, restoredFromBackup: restoredFromBackup,
+                exitObservedAt: exitObservedAt, checkedAt: Date(), monitoring: recoveryMonitoring
+            )
+            recovery = report
+            reason = report.description(L10n.current)
+
+        case .externalSigstopUnfrozen(let count):
+            actor = ProcessInfoRecord(
+                pid: 0,
+                executablePath: "",
+                processName: L10n.tr("External SIGSTOP sender", "Zewnętrzny nadawca SIGSTOP")
+            )
+            operation = "unfrozen via SIGCONT"
+            verdict = .stopped
+            intervention = .terminationBlocked
+            reason = L10n.tr(
+                "Self-Guard root daemon detected \(count) external SIGSTOP suspension attempt(s) against ThieftBlock and immediately resumed protection via SIGCONT.",
+                "Demon root Self-Guard wykrył próbę zamrożenia ThieftBlock sygnałem SIGSTOP (\(count)×) i natychmiast wznowił ochronę sygnałem SIGCONT."
+            )
+        }
+
+        var event = AccessEvent(
+            actor: actor,
+            vaultID: "pm.thieftblock",
+            vaultName: "ThieftBlock",
+            vaultCategory: .passwordManager,
+            touchedPath: appPath,
+            operation: operation,
+            verdict: verdict,
+            threatKind: .hijackedOrTamperedApp,
+            reason: reason,
+            detectionLayer: "Self-Guard",
+            isProcessCurrentlyHeld: false,
+            intervention: intervention
+        )
+        event.selfGuardRecovery = recovery
+        ingestDetectedEvent(event)
     }
 
     // MARK: - Secure Periodic Auto-Update (`https://saturn.onefellow.com/d/thieftblock-latest.json`)
@@ -2828,7 +3303,7 @@ public final class ProtectionCoordinator: ObservableObject {
 
         // If a suspicious process is currently frozen via SIGSTOP, ask explicit confirmation before restarting
         if !pendingHeldEvents.isEmpty,
-           ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
+           !AppRuntime.isXCTestHost {
             NSApp.activate(ignoringOtherApps: true)
             let lang = L10n.current
             let count = pendingHeldEvents.count
@@ -2884,6 +3359,9 @@ public final class ProtectionCoordinator: ObservableObject {
                 targetAppURL: targetAppURL,
                 prepareForRelaunch: { [weak self] in
                     guard let self else { return }
+                    if self.selfGuardEnabled {
+                        _ = self.selfGuardManager.prepareVerifiedUpdate()
+                    }
                     self.isRestartingForVerifiedUpdate = true
                     self.stopMonitoring()
                     // The replacement can open the archive before this process terminates.
@@ -2990,7 +3468,7 @@ public final class ProtectionCoordinator: ObservableObject {
 
     private func loadKey() throws -> (key: SymmetricKey, created: Bool) {
         #if DEBUG
-        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil,
+        if AppRuntime.isXCTestHost,
            storageDirectory.path.hasPrefix(FileManager.default.temporaryDirectory.path + "/") {
             if let key = Self.temporaryTestKeys[storageDirectory.path] { return (key, false) }
             let key = SymmetricKey(size: .bits256)
@@ -3037,6 +3515,7 @@ public final class ProtectionCoordinator: ObservableObject {
             persistenceBaselineHashes: persistenceBaselineHashes,
             baselineInitialized: baselineInitialized,
             confirmBeforeQuit: confirmBeforeQuit,
+            selfGuardEnabled: selfGuardEnabled ? true : nil,
             autoUpdateEnabled: autoUpdateEnabled,
             appLanguage: appLanguage,
             activityLogRetention: activityLogRetention,
@@ -3111,6 +3590,10 @@ public final class ProtectionCoordinator: ObservableObject {
         self.persistenceBaselineHashes = decoded.persistenceBaselineHashes
         self.baselineInitialized = decoded.baselineInitialized ?? !decoded.persistenceBaselineHashes.isEmpty
         self.confirmBeforeQuit = decoded.confirmBeforeQuit ?? true
+        self.selfGuardEnabled = decoded.selfGuardEnabled ?? false
+        if self.selfGuardEnabled {
+            self.confirmBeforeQuit = true
+        }
         self.autoUpdateEnabled = decoded.autoUpdateEnabled ?? true
         self.appLanguage = decoded.appLanguage ?? .system
         self.activityLogRetention = decoded.activityLogRetention ?? .threeDays

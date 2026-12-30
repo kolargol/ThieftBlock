@@ -71,7 +71,7 @@ enum IncidentExposureAssessment: Int, Sendable {
 
     init(_ event: AccessEvent, category: IncidentInvestigation.TimelineStep.EvidenceCategory) {
         if event.isDecoyObservation { self = .decoy; return }
-        if event.intervention == .openDenied { self = .denied; return }
+        if event.intervention == .openDenied || event.intervention == .terminationBlocked { self = .denied; return }
         switch category {
         case .openObserved: self = .open
         case .socketObserved: self = .socket
@@ -410,7 +410,7 @@ public struct IncidentInvestigation: Equatable, Sendable {
 
             let isDecoy = event.isDecoyObservation
             let confirmedSusp = event.suspensionConfirmed
-            let preventedPreOpen = event.intervention == .openDenied
+            let preventedPreOpen = event.intervention == .openDenied || event.intervention == .terminationBlocked
             let unresolvedRead = event.hasUnresolvedReadExposure
 
             if event.isProcessCurrentlyHeld {
@@ -423,7 +423,7 @@ public struct IncidentInvestigation: Equatable, Sendable {
             }
 
             switch event.intervention {
-            case .openDenied:
+            case .openDenied, .terminationBlocked:
                 openDeniedCount += 1
             case .killSent:
                 killSentCount += 1

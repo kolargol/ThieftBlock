@@ -99,7 +99,7 @@ public struct HardeningAndIdentityView: View {
         return VStack(alignment: .leading, spacing: 12) {
             Picker(L10n.tr("Protection mode", "Tryb ochrony", lang: lang), selection: Binding(
                 get: { coordinator.globalMode },
-                set: { coordinator.setGlobalProtectionMode($0) }
+                set: { coordinator.requestGlobalProtectionModeChange($0, triggerEvent: NSApp.currentEvent) }
             )) {
                 ForEach(VaultProtectionMode.allCases) { mode in
                     Text(mode.localizedShortLabel(lang: lang)).tag(mode)

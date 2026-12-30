@@ -94,7 +94,7 @@ public enum ThreatKind: String, Codable, CaseIterable, Sendable {
 }
 
 public enum InterventionOutcome: String, Codable, Sendable {
-    case alertOnly, stopSent, suspended, killSent, exited, recycled, failed, resumeSent, openDenied, previousSession
+    case alertOnly, stopSent, suspended, killSent, exited, recycled, failed, resumeSent, openDenied, terminationBlocked, previousSession
 
     init(_ outcome: InterceptOutcome) {
         switch outcome {
@@ -118,6 +118,7 @@ public enum InterventionOutcome: String, Codable, Sendable {
         case .recycled: return L10n.tr("PID reused", "PID zmieniony", lang: lang)
         case .failed: return L10n.tr("Action failed", "Błąd działania", lang: lang)
         case .openDenied: return L10n.tr("Open denied", "Odmowa otwarcia", lang: lang)
+        case .terminationBlocked: return L10n.tr("Termination blocked", "Zablokowano zamknięcie", lang: lang)
         case .previousSession: return L10n.tr("Hold from a previous session", "Wstrzymanie z poprzedniej sesji", lang: lang)
         }
     }
@@ -167,6 +168,71 @@ struct HoldEvidence: Codable, Equatable, Sendable {
     }
 }
 
+struct SelfGuardRecovery: Codable, Equatable, Sendable {
+    let previousPID: Int32
+    let restoredFromBackup: Bool
+    var exitObservedAt: Date?
+    var checkedAt: Date?
+    var monitoring: Monitoring?
+
+    enum Monitoring: String, Codable, Sendable {
+        case running, watchOnly, disabled, degraded, unconfirmed
+
+        init(_ snapshot: MonitorSnapshot, mode: VaultProtectionMode) {
+            let scanner = snapshot.scannerHealth()
+            if mode == .disabled {
+                self = .disabled
+            } else if scanner == .degraded || snapshot.processes == .degraded {
+                self = .degraded
+            } else if scanner == .running && snapshot.processes == .running {
+                self = mode == .watchOnly ? .watchOnly : .running
+            } else {
+                self = .unconfirmed
+            }
+        }
+    }
+
+    var secondsToConfirmation: TimeInterval? {
+        guard monitoring == .running || monitoring == .watchOnly,
+              let exitObservedAt, let checkedAt, checkedAt >= exitObservedAt else { return nil }
+        return checkedAt.timeIntervalSince(exitObservedAt)
+    }
+
+    private func status(_ lang: ResolvedLanguage) -> String {
+        switch monitoring {
+        case .disabled:
+            return L10n.tr("Monitoring was disabled.", "Monitorowanie było wyłączone.", lang: lang)
+        case .degraded:
+            return L10n.tr("Monitoring was degraded.", "Monitorowanie działało częściowo.", lang: lang)
+        case .unconfirmed, nil:
+            return L10n.tr("Monitoring could not be confirmed.", "Nie potwierdzono monitorowania.", lang: lang)
+        case .running, .watchOnly:
+            let mode = monitoring == .watchOnly
+                ? L10n.tr("Watch Only", "Tylko obserwacja", lang: lang)
+                : L10n.tr("Monitoring", "Monitorowanie", lang: lang)
+            guard let secondsToConfirmation else {
+                return L10n.tr("\(mode) confirmed. Recovery time unknown.",
+                               "\(mode) — potwierdzono. Czas przywracania nieznany.", lang: lang)
+            }
+            let seconds = secondsToConfirmation.formatted(.number.precision(.fractionLength(1)))
+            return L10n.tr("\(mode) confirmed about \(seconds) s after the observed exit.",
+                           "\(mode) — potwierdzono ok. \(seconds) s po wykryciu zakończenia procesu.", lang: lang)
+        }
+    }
+
+    func description(_ lang: ResolvedLanguage) -> String {
+        let restart = restoredFromBackup
+            ? L10n.tr("Self-Guard used a verified backup to restart ThieftBlock.",
+                      "Self-Guard użył zweryfikowanej kopii zapasowej, aby ponownie uruchomić ThieftBlock.", lang: lang)
+            : L10n.tr("ThieftBlock restarted after an unexpected exit.",
+                      "ThieftBlock uruchomił się ponownie po nieoczekiwanym zakończeniu.", lang: lang)
+        return restart + " " + L10n.tr(
+            "The cause is unknown. File access while the app was down may have gone undetected.",
+            "Przyczyna jest nieznana. Dostęp do plików podczas przerwy mógł pozostać niewykryty.", lang: lang)
+            + "\n\n" + status(lang)
+    }
+}
+
 public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
     public var id: UUID
     public var timestamp: Date
@@ -190,6 +256,7 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
     public var isFirstWorkspaceAccess: Bool?
     public var transferObservation: TransferObservation?
     public var isMuted: Bool?
+    var selfGuardRecovery: SelfGuardRecovery?
 
     mutating func recordHoldObservation(_ evidence: HoldEvidence, outcome: InterceptOutcome) {
         holdEvidence = evidence
@@ -249,6 +316,18 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
     }
 
     var wasAlerted: Bool { isMuted != true && (initialVerdict ?? verdict).isThreat }
+    // A Self-Guard notification describes the app's state, never a pending file access decision.
+    var isSelfGuardNotice: Bool { detectionLayer == "Self-Guard" }
+    var isSelfGuardRecovery: Bool { isSelfGuardNotice && verdict == .alertOnly }
+    func selfGuardMessage(_ lang: ResolvedLanguage) -> String {
+        if let selfGuardRecovery { return selfGuardRecovery.description(lang) }
+        if isSelfGuardRecovery {
+            return L10n.tr("ThieftBlock restarted. The cause and duration of the interruption are unknown.",
+                           "ThieftBlock uruchomił się ponownie. Przyczyna i czas trwania przerwy są nieznane.", lang: lang)
+        }
+        return reason
+    }
+    var canMuteAlert: Bool { isAlertOnlyEvent && !isSelfGuardNotice }
     var readerUnconfirmed: Bool { detectionLayer == "APFS Atime Sentinel" }
     public var isAlertOnlyEvent: Bool {
         !isProcessCurrentlyHeld && (verdict == .alertOnly || intervention == .alertOnly || readerUnconfirmed)
@@ -313,7 +392,9 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
         threatKind == .canaryTripwire || vaultCategory == .canaryTrap || vaultID == "canary.honeypot"
     }
 
-    var hasUnresolvedReadExposure: Bool { !isDecoyObservation && intervention != .openDenied }
+    var hasUnresolvedReadExposure: Bool {
+        !isDecoyObservation && intervention != .openDenied && intervention != .terminationBlocked
+    }
     var suspensionConfirmed: Bool { intervention == .suspended || holdEvidence?.suspensionConfirmedAtMs != nil }
     var suspensionRequested: Bool { suspensionConfirmed || intervention == .stopSent || holdEvidence != nil }
 
@@ -321,6 +402,8 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
         switch intervention {
         case .openDenied:
             return L10n.tr("Open denied before descriptor return", "Odmowa otwarcia przed zwróceniem deskryptora", lang: lang)
+        case .terminationBlocked:
+            return L10n.tr("External termination attempt blocked by Self-Guard", "Próba zewnętrznego zamknięcia zablokowana przez Self-Guard", lang: lang)
         case .stopSent, .suspended:
             return suspensionConfirmed
                 ? L10n.tr("Suspension confirmed (SSTOP); prior read not ruled out", "Potwierdzono SSTOP; wcześniejszy odczyt niewykluczony", lang: lang)
@@ -374,6 +457,9 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
     }
 
     public func localizedAlertHeadline(lang: ResolvedLanguage = L10n.current) -> String {
+        if isSelfGuardRecovery {
+            return L10n.tr("Protection was interrupted", "Przerwa w ochronie", lang: lang)
+        }
         let target = localizedTargetSummary(lang: lang)
         if readerUnconfirmed { return "\(evidenceLabel(lang)): \(target)" }
         if actor.isKeychainPasswordLookup {
@@ -920,7 +1006,7 @@ public enum AccessLogGrouping {
     }
 
     public static func isGroupableAlertOnlyEvent(_ event: AccessEvent) -> Bool {
-        event.isAlertOnlyEvent && !event.isProcessCurrentlyHeld
+        event.canMuteAlert && !event.isProcessCurrentlyHeld
     }
 
     public static func isGroupableRoutineAllowedEvent(_ event: AccessEvent) -> Bool {

@@ -218,6 +218,19 @@ VERSION="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "${BUI
 BUILD_NUM="$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "${BUILT_APP}/Contents/Info.plist")"
 echo "    Version      : ${VERSION} (build ${BUILD_NUM})"
 
+# Release must never honor test-host startup exceptions.
+for executable in ThieftBlock thieftblock-guardd; do
+  binary="${BUILT_APP}/Contents/MacOS/${executable}"
+  if [[ ! -x "$binary" ]]; then
+    echo "Missing required Release executable: $executable" >&2
+    exit 1
+  fi
+  if LC_ALL=C /usr/bin/grep -aFq 'XCTestConfigurationFilePath' "$binary"; then
+    echo "Release executable contains the XCTest host switch: $executable" >&2
+    exit 1
+  fi
+done
+
 # 2. Prepare Distribution Directory
 mkdir -p "${DIST_DIR}"
 STAGE_APP="${DIST_DIR}/ThieftBlock.app"
@@ -234,6 +247,18 @@ else
 fi
 
 echo "==> Signing ThieftBlock.app (${SIGN_IDENTITY})..."
+if [[ -f "${STAGE_APP}/Contents/MacOS/thieftblock-guardd" ]]; then
+  HELPER_REQ_ARGS=(--identifier "pro.thieftblock.selfguard")
+  if [[ "${SIGN_MODE}" == "developer-id" && "${SIGN_IDENTITY}" != "-" ]]; then
+    HELPER_REQ_ARGS+=(--requirements "=designated => identifier \"pro.thieftblock.selfguard\" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = \"${TEAM_ID}\"")
+  fi
+  if ! /usr/bin/codesign "${CODESIGN_ARGS[@]}" "${HELPER_REQ_ARGS[@]}" "${STAGE_APP}/Contents/MacOS/thieftblock-guardd" 2>/dev/null; then
+    echo "    Warning: RFC-3161 timestamp server unreachable; retrying thieftblock-guardd without online timestamp..."
+    CODESIGN_ARGS=(--force --sign "${SIGN_IDENTITY}" --options runtime --timestamp=none)
+    /usr/bin/codesign "${CODESIGN_ARGS[@]}" "${HELPER_REQ_ARGS[@]}" "${STAGE_APP}/Contents/MacOS/thieftblock-guardd"
+  fi
+fi
+
 if [[ -d "${STAGE_APP}/Contents/Frameworks" ]]; then
   while IFS= read -r -d '' nested; do
     if ! /usr/bin/codesign "${CODESIGN_ARGS[@]}" "${nested}" 2>/dev/null; then
@@ -243,6 +268,11 @@ if [[ -d "${STAGE_APP}/Contents/Frameworks" ]]; then
     fi
   done < <(find "${STAGE_APP}/Contents/Frameworks" \( -name "*.dylib" -o -name "*.framework" \) -print0)
 fi
+
+# Bind the final signed helper bytes to the outer app signature.
+GUARD_SHA="$(/usr/bin/shasum -a 256 "${STAGE_APP}/Contents/MacOS/thieftblock-guardd" | /usr/bin/awk '{print $1}')"
+[[ "${#GUARD_SHA}" -eq 64 ]] || exit 1
+/usr/bin/plutil -replace ThieftBlockGuardSHA256 -string "$GUARD_SHA" "${STAGE_APP}/Contents/Info.plist"
 
 # Pin an explicit, canonical Designated Requirement on Developer ID builds so macOS `tccd`
 # preserves Full Disk Access (`SystemPolicyAllFiles`) across app updates and certificate renewals.
@@ -264,6 +294,9 @@ fi
 echo "==> Verifying code signature & Mach-O universal architectures..."
 /usr/bin/codesign --verify --deep --strict --verbose=2 "${STAGE_APP}"
 /usr/bin/lipo -info "${STAGE_APP}/Contents/MacOS/ThieftBlock"
+if [[ -f "${STAGE_APP}/Contents/MacOS/thieftblock-guardd" ]]; then
+  /usr/bin/lipo -info "${STAGE_APP}/Contents/MacOS/thieftblock-guardd"
+fi
 
 # 4. Package Distributable ZIP Archive (for GitHub Releases)
 ZIP_NAME="ThieftBlock-${VERSION}-macOS.zip"

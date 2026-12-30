@@ -84,6 +84,7 @@ public final class ProcessInspector: @unchecked Sendable {
     }()
 
     private static let securityRelevantEnvBytePrefixes: [[UInt8]] = ([
+        "BASH_ENV=",
         "SSH_AUTH_SOCK=",
         "NODE_OPTIONS=",
         electronNodeEnvPrefix
@@ -361,7 +362,7 @@ public final class ProcessInspector: @unchecked Sendable {
         }
 
         let isElectronExec = Self.isElectronBundleExecutable(tokenExecPath)
-        var suspicious = Self.detectSuspiciousEnvironmentFlags(in: envVars, isElectronExec: isElectronExec)
+        var suspicious = Self.detectSuspiciousEnvironmentFlags(in: envVars, isElectronExec: isElectronExec, executablePath: tokenExecPath)
         for arg in args {
             for needle in Self.dangerousArgSubstrings where arg.contains(needle) && !suspicious.contains(needle) {
                 suspicious.append(needle)
@@ -435,7 +436,7 @@ public final class ProcessInspector: @unchecked Sendable {
         }
 
         let isElectronExec = Self.isElectronBundleExecutable(execPath)
-        var suspicious = Self.detectSuspiciousEnvironmentFlags(in: envVars, isElectronExec: isElectronExec)
+        var suspicious = Self.detectSuspiciousEnvironmentFlags(in: envVars, isElectronExec: isElectronExec, executablePath: execPath)
         for arg in args {
             for needle in Self.dangerousArgSubstrings where arg.contains(needle) {
                 if !suspicious.contains(needle) {
@@ -622,7 +623,8 @@ public final class ProcessInspector: @unchecked Sendable {
     /// (`PYTHONPATH`, `NODE_OPTIONS --require`, `GIT_ASKPASS`, `SSH_ASKPASS`) pointing into untrusted `/tmp` or `~/Downloads` directories.
     public static func detectSuspiciousEnvironmentFlags(
         in envVars: [String],
-        isElectronExec: Bool
+        isElectronExec: Bool,
+        executablePath: String? = nil
     ) -> [String] {
         var suspicious: [String] = []
         func appendUnique(_ flag: String) {
@@ -632,6 +634,11 @@ public final class ProcessInspector: @unchecked Sendable {
         }
 
         for env in envVars {
+            // An inherited Bash startup hook is not a code-loading mechanism for unrelated apps.
+            if (executablePath == "/bin/bash" || executablePath == "/bin/sh"),
+               env.hasPrefix("BASH_ENV="), env != "BASH_ENV=" {
+                appendUnique("BASH_ENV")
+            }
             for prefix in dyldInjectionEnvPrefixes where env.hasPrefix(prefix) {
                 let val = String(env.dropFirst(prefix.count))
                 if !val.isEmpty {

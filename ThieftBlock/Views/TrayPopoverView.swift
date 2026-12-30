@@ -53,7 +53,7 @@ public struct TrayPopoverView: View {
                 Menu {
                     Picker(L10n.tr("Protection mode", "Tryb ochrony", lang: lang), selection: Binding(
                         get: { coordinator.globalMode },
-                        set: { coordinator.setGlobalProtectionMode($0) }
+                        set: { coordinator.requestGlobalProtectionModeChange($0, triggerEvent: NSApp.currentEvent, allowVerifiedMenuSession: true) }
                     )) {
                         ForEach(VaultProtectionMode.allCases) { mode in
                             Text(mode.localizedTitle(lang: lang)).tag(mode)
@@ -160,10 +160,16 @@ public struct TrayPopoverView: View {
                 Button(L10n.tr("Settings…", "Ustawienia…", lang: lang)) { onOpenControlCenter(.settings) }
                     .keyboardShortcut(",")
                 Spacer()
-                Button(L10n.tr("Quit", "Zakończ", lang: lang), role: .destructive, action: onQuit)
-                    .buttonStyle(.borderedProminent)
-                    .tint(TBTheme.critical)
-                    .keyboardShortcut("q")
+                if coordinator.selfGuardEnabled {
+                    Button(L10n.tr("Quit", "Zakończ", lang: lang), role: .destructive, action: onQuit)
+                        .buttonStyle(.borderedProminent)
+                        .tint(TBTheme.critical)
+                } else {
+                    Button(L10n.tr("Quit", "Zakończ", lang: lang), role: .destructive, action: onQuit)
+                        .buttonStyle(.borderedProminent)
+                        .tint(TBTheme.critical)
+                        .keyboardShortcut("q")
+                }
             }
         }
         .padding(16)

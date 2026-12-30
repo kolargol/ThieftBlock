@@ -3,6 +3,7 @@ import CoreServices
 import CryptoKit
 import Darwin
 import Foundation
+import os
 import Security
 
 // MARK: - Semantic Version & Signed Update Manifest
@@ -371,13 +372,77 @@ public enum AutoUpdateSecurityPolicy {
     }
 }
 
-// MARK: - Pinned HTTPS Redirect Guard
+// MARK: - Bounded update transfers
 
-private final class PinnedHTTPSRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+/// One task per session. URLSession serializes all delegate callbacks on its default
+/// delegate queue. Only the cancellation handler accesses the task from another queue.
+private final class UpdateTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     let allowedHosts: Set<String>
+    private let limit: Int64
+    private let file: FileHandle?
+    private let completion: CheckedContinuation<Data, Error>
+    private var received: Int64 = 0
+    private var manifest = Data()
+    private var failure: Error?
 
-    init(allowedHosts: Set<String>) {
-        self.allowedHosts = Set(allowedHosts.map { $0.lowercased() })
+    init(allowedHosts: Set<String>, limit: Int64, file: FileHandle?, completion: CheckedContinuation<Data, Error>) {
+        self.allowedHosts = allowedHosts
+        self.limit = limit
+        self.file = file
+        self.completion = completion
+    }
+
+    private func overflow(_ bytes: Int64) -> AutoUpdateError {
+        file == nil ? .invalidManifest("Manifest exceeds the 64 KiB limit.") : .downloadSizeExceeded(bytes)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+              let url = http.url, url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased(), allowedHosts.contains(host) else {
+            failure = AutoUpdateError.networkFailure("Invalid update response.")
+            completionHandler(.cancel)
+            return
+        }
+        guard response.expectedContentLength <= limit else {
+            failure = overflow(response.expectedContentLength)
+            completionHandler(.cancel)
+            return
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard failure == nil else { return }
+        // Count delivered bytes even for compressed, chunked or misreported responses.
+        guard Int64(data.count) <= limit - received else {
+            failure = overflow(received + Int64(data.count))
+            dataTask.cancel()
+            return
+        }
+        do {
+            if let file {
+                try file.write(contentsOf: data)
+            } else {
+                manifest.append(data)
+            }
+            received += Int64(data.count)
+        } catch {
+            failure = error
+            dataTask.cancel()
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        session.finishTasksAndInvalidate()
+        if let failure {
+            completion.resume(throwing: failure)
+        } else if let error {
+            completion.resume(throwing: AutoUpdateError.networkFailure(error.localizedDescription))
+        } else {
+            completion.resume(returning: manifest)
+        }
     }
 
     func urlSession(
@@ -406,8 +471,7 @@ public final class AutoUpdateManager: @unchecked Sendable {
     public let manifestURL: URL
     public let allowedHosts: Set<String>
     private let stagingRootDirectory: URL
-    private let urlSession: URLSession
-    private let redirectDelegate: PinnedHTTPSRedirectDelegate
+    private let configuration: URLSessionConfiguration
 
     public init(
         manifestURL: URL? = nil,
@@ -435,9 +499,6 @@ public final class AutoUpdateManager: @unchecked Sendable {
             .appendingPathComponent("ThieftBlock/Updates", isDirectory: true)
         self.stagingRootDirectory = stagingRootDirectory ?? defaultStaging
 
-        let delegate = PinnedHTTPSRedirectDelegate(allowedHosts: self.allowedHosts)
-        self.redirectDelegate = delegate
-
         let config = urlSessionConfiguration ?? {
             let cfg = URLSessionConfiguration.ephemeral
             cfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
@@ -449,7 +510,23 @@ public final class AutoUpdateManager: @unchecked Sendable {
             cfg.timeoutIntervalForResource = 300
             return cfg
         }()
-        self.urlSession = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        self.configuration = (config.copy() as? URLSessionConfiguration) ?? config
+        self.configuration.urlCache = nil
+    }
+
+    private func transfer(_ request: URLRequest, limit: Int64, to file: FileHandle? = nil) async throws -> Data {
+        let current = OSAllocatedUnfairLock<URLSessionDataTask?>(initialState: nil)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { completion in
+                let delegate = UpdateTransfer(allowedHosts: allowedHosts, limit: limit, file: file, completion: completion)
+                let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+                let task = session.dataTask(with: request)
+                current.withLock { $0 = task }
+                if Task.isCancelled { task.cancel() } else { task.resume() }
+            }
+        } onCancel: {
+            current.withLock { $0 }?.cancel()
+        }
     }
 
     // MARK: - 1. Manifest Validation & Version Comparison
@@ -564,23 +641,7 @@ public final class AutoUpdateManager: @unchecked Sendable {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("ThieftBlock/\(currentVersion) (macOS)", forHTTPHeaderField: "User-Agent")
 
-        let data: Data
-        let response: URLResponse
-        do {
-            (data, response) = try await urlSession.data(for: request)
-        } catch {
-            throw AutoUpdateError.networkFailure(error.localizedDescription)
-        }
-
-        if let http = response as? HTTPURLResponse {
-            if let finalURL = http.url {
-                try validateEndpointURL(finalURL)
-            }
-            guard (200...299).contains(http.statusCode) else {
-                throw AutoUpdateError.networkFailure("HTTP \(http.statusCode) fetching update manifest.")
-            }
-        }
-
+        let data = try await transfer(request, limit: Int64(AutoUpdateSecurityPolicy.maxManifestBytes))
         return try parseAndValidateManifest(
             data: data,
             currentVersion: currentVersion,
@@ -759,23 +820,19 @@ public final class AutoUpdateManager: @unchecked Sendable {
 
             var request = URLRequest(url: downloadURL)
             request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-            let (tempDownloadedURL, response) = try await urlSession.download(for: request)
-
-            if let http = response as? HTTPURLResponse {
-                if let finalURL = http.url {
-                    try validateEndpointURL(finalURL)
-                }
-                guard (200...299).contains(http.statusCode) else {
-                    throw AutoUpdateError.networkFailure("HTTP \(http.statusCode) downloading DMG.")
-                }
-            }
-
             let fm = FileManager.default
-            if fm.fileExists(atPath: dmgURL.path) {
-                try fm.removeItem(at: dmgURL)
+            let limit = min(manifest.sizeBytes ?? AutoUpdateSecurityPolicy.maxDMGBytes, AutoUpdateSecurityPolicy.maxDMGBytes)
+            guard limit > 0 else { throw AutoUpdateError.invalidManifest("Invalid archive size.") }
+            let fd = open(dmgURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            guard fd >= 0 else { throw AutoUpdateError.stagingDirectoryInsecure("Cannot create update archive.") }
+            let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            do {
+                _ = try await transfer(request, limit: limit, to: file)
+                try file.close()
+            } catch {
+                try? file.close()
+                throw error
             }
-            try fm.moveItem(at: tempDownloadedURL, to: dmgURL)
-            _ = chmod(dmgURL.path, 0o600)
 
             // Gate 1: Verify exact SHA-256 & byte size BEFORE touching hdiutil
             onPhaseChange?(.verifyingSignature(version: manifest.version))

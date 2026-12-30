@@ -37,6 +37,11 @@
 		BE1C00257FE0412BA4C01505 /* IncidentReportExporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = BE1C00267FE0412BA4C01506 /* IncidentReportExporter.swift */; };
 		BE1C00357FE0412BA4C01601 /* AgentProtection.swift in Sources */ = {isa = PBXBuildFile; fileRef = BE1C00367FE0412BA4C01602 /* AgentProtection.swift */; };
 		BE1C00457FE0412BA4C01701 /* TransferAudit.swift in Sources */ = {isa = PBXBuildFile; fileRef = BE1C00467FE0412BA4C01702 /* TransferAudit.swift */; };
+		SG1000017FE0412BA4C01801 /* SelfGuardProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = SG1000027FE0412BA4C01802 /* SelfGuardProtocol.swift */; };
+		SG1000037FE0412BA4C01803 /* SelfGuardProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = SG1000027FE0412BA4C01802 /* SelfGuardProtocol.swift */; };
+		SG1000047FE0412BA4C01804 /* SelfGuardManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = SG1000057FE0412BA4C01805 /* SelfGuardManager.swift */; };
+		SG1000067FE0412BA4C01806 /* main.swift in Sources */ = {isa = PBXBuildFile; fileRef = SG1000077FE0412BA4C01807 /* main.swift */; };
+		SG1000117FE0412BA4C01811 /* thieftblock-guardd in Embed Helper Executables */ = {isa = PBXBuildFile; fileRef = SG1000107FE0412BA4C01810 /* thieftblock-guardd */; settings = {ATTRIBUTES = (CodeSignOnCopy, ); }; };
 		BE1C00077FE0412BA4C01507 /* IncidentInvestigationView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BE1C00087FE0412BA4C01508 /* IncidentInvestigationView.swift */; };
 		3440B5F329C36B00AEC12474 /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 76F2FA898F305D1CE11F1324 /* Theme.swift */; };
 		E400B019B0E30AA1F00F9EBE /* CriticalAlertCardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49C7172A5CD647673F16748E /* CriticalAlertCardView.swift */; };
@@ -60,6 +65,7 @@
 		BE1C00097FE0412BA4C01509 /* IncidentResponseTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BE1C000A7FE0412BA4C0150A /* IncidentResponseTests.swift */; };
 		BE1C00377FE0412BA4C01603 /* AgentProtectionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BE1C00387FE0412BA4C01604 /* AgentProtectionTests.swift */; };
 		BE1C00477FE0412BA4C01703 /* TransferAuditTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BE1C00487FE0412BA4C01704 /* TransferAuditTests.swift */; };
+		SG1000087FE0412BA4C01808 /* SelfGuardTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = SG1000097FE0412BA4C01809 /* SelfGuardTests.swift */; };
 		1C74BC850C34132B952A2185 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = E14A4D720F54FCEFB64D25F8 /* Assets.xcassets */; };
 /* End PBXBuildFile section */
 
@@ -71,7 +77,28 @@
 			remoteGlobalIDString = 4368976E39625BFA084914BA;
 			remoteInfo = ThieftBlock;
 		};
+		SG1000167FE0412BA4C01816 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 0C57031FC4366DD4032279B3 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = SG1000137FE0412BA4C01813;
+			remoteInfo = "thieftblock-guardd";
+		};
 /* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		SG1000127FE0412BA4C01812 /* Embed Helper Executables */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 6;
+			files = (
+				SG1000117FE0412BA4C01811 /* thieftblock-guardd in Embed Helper Executables */,
+			);
+			name = "Embed Helper Executables";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
 		2AAE4A9E4A5CB741357DD258 /* ThieftBlockApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ThieftBlockApp.swift"; path = "ThieftBlock/App/ThieftBlockApp.swift"; sourceTree = "<group>"; };
@@ -104,6 +131,9 @@
 		BE1C00267FE0412BA4C01506 /* IncidentReportExporter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "IncidentReportExporter.swift"; path = "ThieftBlock/Security/IncidentReportExporter.swift"; sourceTree = "<group>"; };
 		BE1C00367FE0412BA4C01602 /* AgentProtection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "AgentProtection.swift"; path = "ThieftBlock/Security/AgentProtection.swift"; sourceTree = "<group>"; };
 		BE1C00467FE0412BA4C01702 /* TransferAudit.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "TransferAudit.swift"; path = "ThieftBlock/Security/TransferAudit.swift"; sourceTree = "<group>"; };
+		SG1000027FE0412BA4C01802 /* SelfGuardProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "SelfGuardProtocol.swift"; path = "ThieftBlock/Security/SelfGuardProtocol.swift"; sourceTree = "<group>"; };
+		SG1000057FE0412BA4C01805 /* SelfGuardManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "SelfGuardManager.swift"; path = "ThieftBlock/Security/SelfGuardManager.swift"; sourceTree = "<group>"; };
+		SG1000077FE0412BA4C01807 /* main.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "main.swift"; path = "ThieftBlockGuardDaemon/main.swift"; sourceTree = "<group>"; };
 		BE1C00087FE0412BA4C01508 /* IncidentInvestigationView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "IncidentInvestigationView.swift"; path = "ThieftBlock/Views/IncidentInvestigationView.swift"; sourceTree = "<group>"; };
 		76F2FA898F305D1CE11F1324 /* Theme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "Theme.swift"; path = "ThieftBlock/Views/Theme.swift"; sourceTree = "<group>"; };
 		49C7172A5CD647673F16748E /* CriticalAlertCardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CriticalAlertCardView.swift"; path = "ThieftBlock/Views/CriticalAlertCardView.swift"; sourceTree = "<group>"; };
@@ -127,10 +157,12 @@
 		BE1C000A7FE0412BA4C0150A /* IncidentResponseTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "IncidentResponseTests.swift"; path = "ThieftBlockTests/IncidentResponseTests.swift"; sourceTree = "<group>"; };
 		BE1C00387FE0412BA4C01604 /* AgentProtectionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "AgentProtectionTests.swift"; path = "ThieftBlockTests/AgentProtectionTests.swift"; sourceTree = "<group>"; };
 		BE1C00487FE0412BA4C01704 /* TransferAuditTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "TransferAuditTests.swift"; path = "ThieftBlockTests/TransferAuditTests.swift"; sourceTree = "<group>"; };
+		SG1000097FE0412BA4C01809 /* SelfGuardTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "SelfGuardTests.swift"; path = "ThieftBlockTests/SelfGuardTests.swift"; sourceTree = "<group>"; };
 		2551A99615A5A3FC8F5A7AF0 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; name = "Info.plist"; path = "ThieftBlock/Info.plist"; sourceTree = "<group>"; };
 		1786AE143CDC2C9522BC88DE /* ThieftBlock.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; name = "ThieftBlock.entitlements"; path = "ThieftBlock/ThieftBlock.entitlements"; sourceTree = "<group>"; };
 		E14A4D720F54FCEFB64D25F8 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; name = "Assets.xcassets"; path = "ThieftBlock/Assets.xcassets"; sourceTree = "<group>"; };
 		BD8E56B062C17F680CCB9288 /* ThieftBlock.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ThieftBlock.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		SG1000107FE0412BA4C01810 /* thieftblock-guardd */ = {isa = PBXFileReference; explicitFileType = "compiled.mach-o.executable"; includeInIndex = 0; path = "thieftblock-guardd"; sourceTree = BUILT_PRODUCTS_DIR; };
 		6C67110C9F17FE338FA68B1C /* ThieftBlockTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = ThieftBlockTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
@@ -149,6 +181,13 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		SG1000157FE0412BA4C01815 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -156,6 +195,7 @@
 			isa = PBXGroup;
 			children = (
 				D4BFB9C8C97D54BC405DEE02 /* ThieftBlock */,
+				SG1000187FE0412BA4C01818 /* ThieftBlockGuardDaemon */,
 				1124CC491AC5EBEC45D12F44 /* ThieftBlockTests */,
 				5151B46607EBC8890D8DFCC2 /* Products */,
 			);
@@ -194,6 +234,8 @@
 				BE1C00267FE0412BA4C01506 /* IncidentReportExporter.swift */,
 				BE1C00367FE0412BA4C01602 /* AgentProtection.swift */,
 				BE1C00467FE0412BA4C01702 /* TransferAudit.swift */,
+				SG1000027FE0412BA4C01802 /* SelfGuardProtocol.swift */,
+				SG1000057FE0412BA4C01805 /* SelfGuardManager.swift */,
 				BE1C00087FE0412BA4C01508 /* IncidentInvestigationView.swift */,
 				76F2FA898F305D1CE11F1324 /* Theme.swift */,
 				49C7172A5CD647673F16748E /* CriticalAlertCardView.swift */,
@@ -227,14 +269,24 @@
 				BE1C000A7FE0412BA4C0150A /* IncidentResponseTests.swift */,
 				BE1C00387FE0412BA4C01604 /* AgentProtectionTests.swift */,
 				BE1C00487FE0412BA4C01704 /* TransferAuditTests.swift */,
+				SG1000097FE0412BA4C01809 /* SelfGuardTests.swift */,
 			);
 			name = ThieftBlockTests;
+			sourceTree = "<group>";
+		};
+		SG1000187FE0412BA4C01818 /* ThieftBlockGuardDaemon */ = {
+			isa = PBXGroup;
+			children = (
+				SG1000077FE0412BA4C01807 /* main.swift */,
+			);
+			name = ThieftBlockGuardDaemon;
 			sourceTree = "<group>";
 		};
 		5151B46607EBC8890D8DFCC2 /* Products */ = {
 			isa = PBXGroup;
 			children = (
 				BD8E56B062C17F680CCB9288 /* ThieftBlock.app */,
+				SG1000107FE0412BA4C01810 /* thieftblock-guardd */,
 				6C67110C9F17FE338FA68B1C /* ThieftBlockTests.xctest */,
 			);
 			name = Products;
@@ -250,15 +302,33 @@
 				3BE21AA1A7F68E6B16CFBBAF /* Sources */,
 				68B3F04EC88505CC96D0FA1A /* Frameworks */,
 				D8BB450E2BB40DA2C9762689 /* Resources */,
+				SG1000127FE0412BA4C01812 /* Embed Helper Executables */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				SG1000177FE0412BA4C01817 /* PBXTargetDependency */,
 			);
 			name = ThieftBlock;
 			productName = ThieftBlock;
 			productReference = BD8E56B062C17F680CCB9288 /* ThieftBlock.app */;
 			productType = "com.apple.product-type.application";
+		};
+		SG1000137FE0412BA4C01813 /* thieftblock-guardd */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = SG1000217FE0412BA4C01821 /* Build configuration list for PBXNativeTarget "thieftblock-guardd" */;
+			buildPhases = (
+				SG1000147FE0412BA4C01814 /* Sources */,
+				SG1000157FE0412BA4C01815 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = "thieftblock-guardd";
+			productName = "thieftblock-guardd";
+			productReference = SG1000107FE0412BA4C01810 /* thieftblock-guardd */;
+			productType = "com.apple.product-type.tool";
 		};
 		7C01AB6E7C19974775B04F19 /* ThieftBlockTests */ = {
 			isa = PBXNativeTarget;
@@ -291,6 +361,9 @@
 					4368976E39625BFA084914BA = {
 						CreatedOnToolsVersion = 16.0;
 					};
+					SG1000137FE0412BA4C01813 = {
+						CreatedOnToolsVersion = 16.0;
+					};
 					7C01AB6E7C19974775B04F19 = {
 						CreatedOnToolsVersion = 16.0;
 						TestTargetID = 4368976E39625BFA084914BA;
@@ -312,6 +385,7 @@
 			projectRoot = "";
 			targets = (
 				4368976E39625BFA084914BA /* ThieftBlock */,
+				SG1000137FE0412BA4C01813 /* thieftblock-guardd */,
 				7C01AB6E7C19974775B04F19 /* ThieftBlockTests */,
 			);
 		};
@@ -370,6 +444,8 @@
 				BE1C00257FE0412BA4C01505 /* IncidentReportExporter.swift in Sources */,
 				BE1C00357FE0412BA4C01601 /* AgentProtection.swift in Sources */,
 				BE1C00457FE0412BA4C01701 /* TransferAudit.swift in Sources */,
+				SG1000017FE0412BA4C01801 /* SelfGuardProtocol.swift in Sources */,
+				SG1000047FE0412BA4C01804 /* SelfGuardManager.swift in Sources */,
 				BE1C00077FE0412BA4C01507 /* IncidentInvestigationView.swift in Sources */,
 				3440B5F329C36B00AEC12474 /* Theme.swift in Sources */,
 				E400B019B0E30AA1F00F9EBE /* CriticalAlertCardView.swift in Sources */,
@@ -400,6 +476,16 @@
 				BE1C00097FE0412BA4C01509 /* IncidentResponseTests.swift in Sources */,
 				BE1C00377FE0412BA4C01603 /* AgentProtectionTests.swift in Sources */,
 				BE1C00477FE0412BA4C01703 /* TransferAuditTests.swift in Sources */,
+				SG1000087FE0412BA4C01808 /* SelfGuardTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		SG1000147FE0412BA4C01814 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				SG1000037FE0412BA4C01803 /* SelfGuardProtocol.swift in Sources */,
+				SG1000067FE0412BA4C01806 /* main.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -410,6 +496,11 @@
 			isa = PBXTargetDependency;
 			target = 4368976E39625BFA084914BA /* ThieftBlock */;
 			targetProxy = CD3B21FD2837272301B9318B /* PBXContainerItemProxy */;
+		};
+		SG1000177FE0412BA4C01817 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = SG1000137FE0412BA4C01813 /* thieftblock-guardd */;
+			targetProxy = SG1000167FE0412BA4C01816 /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -469,7 +560,7 @@
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Manual;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 132;
+				CURRENT_PROJECT_VERSION = 146;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_HARDENED_RUNTIME = NO;
 				INFOPLIST_FILE = ThieftBlock/Info.plist;
@@ -477,7 +568,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 1.7.0;
+				MARKETING_VERSION = 1.7.1;
 				OTHER_LDFLAGS = (
 					"$(inherited)",
 					"-lEndpointSecurity",
@@ -496,7 +587,7 @@
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Manual;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 132;
+				CURRENT_PROJECT_VERSION = 146;
 				DEVELOPMENT_TEAM = 74K56878JF;
 				ENABLE_HARDENED_RUNTIME = YES;
 				INFOPLIST_FILE = ThieftBlock/Info.plist;
@@ -504,7 +595,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 1.7.0;
+				MARKETING_VERSION = 1.7.1;
 				OTHER_LDFLAGS = (
 					"$(inherited)",
 					"-lEndpointSecurity",
@@ -521,11 +612,11 @@
 				BUNDLE_LOADER = "$(TEST_HOST)";
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 132;
+				CURRENT_PROJECT_VERSION = 146;
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = YES;
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
-				MARKETING_VERSION = 1.7.0;
+				MARKETING_VERSION = 1.7.1;
 				PRODUCT_BUNDLE_IDENTIFIER = pro.thieftblock.macos.tests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				PROVISIONING_PROFILE_SPECIFIER = "";
@@ -539,15 +630,49 @@
 				BUNDLE_LOADER = "$(TEST_HOST)";
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 132;
+				CURRENT_PROJECT_VERSION = 146;
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = YES;
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
-				MARKETING_VERSION = 1.7.0;
+				MARKETING_VERSION = 1.7.1;
 				PRODUCT_BUNDLE_IDENTIFIER = pro.thieftblock.macos.tests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				PROVISIONING_PROFILE_SPECIFIER = "";
 				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/ThieftBlock.app/Contents/MacOS/ThieftBlock";
+			};
+			name = Release;
+		};
+		SG1000197FE0412BA4C01819 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				CURRENT_PROJECT_VERSION = 146;
+				DEVELOPMENT_TEAM = "";
+				ENABLE_HARDENED_RUNTIME = NO;
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				MARKETING_VERSION = 1.7.1;
+				CREATE_INFOPLIST_SECTION_IN_BINARY = YES;
+				INFOPLIST_FILE = ThieftBlockGuardDaemon/Info.plist;
+				PRODUCT_BUNDLE_IDENTIFIER = pro.thieftblock.selfguard;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Debug;
+		};
+		SG1000207FE0412BA4C01820 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				CURRENT_PROJECT_VERSION = 146;
+				DEVELOPMENT_TEAM = 74K56878JF;
+				ENABLE_HARDENED_RUNTIME = YES;
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				MARKETING_VERSION = 1.7.1;
+				CREATE_INFOPLIST_SECTION_IN_BINARY = YES;
+				INFOPLIST_FILE = ThieftBlockGuardDaemon/Info.plist;
+				PRODUCT_BUNDLE_IDENTIFIER = pro.thieftblock.selfguard;
+				PRODUCT_NAME = "$(TARGET_NAME)";
 			};
 			name = Release;
 		};
@@ -577,6 +702,15 @@
 			buildConfigurations = (
 				6C53241BCD78F3466473C2A8 /* Debug */,
 				B60BFB2DBD26BA9E09146772 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		SG1000217FE0412BA4C01821 /* Build configuration list for PBXNativeTarget "thieftblock-guardd" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				SG1000197FE0412BA4C01819 /* Debug */,
+				SG1000207FE0412BA4C01820 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;

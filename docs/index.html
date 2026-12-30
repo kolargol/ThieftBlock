@@ -35,7 +35,7 @@
         <h1 data-i18n="hero.title">Which apps open your files?</h1>
         <p class="lead" data-i18n="hero.subtitle">ThieftBlock watches SSH keys, browser profiles and local mail files from the menu bar. In Armed mode, it can try to pause a process while you check what launched it.</p>
         <div class="actions">
-          <a class="button primary" href="https://saturn.onefellow.com/d/ThieftBlock-1.7.0-macOS.dmg" download>
+          <a class="button primary" href="https://saturn.onefellow.com/d/ThieftBlock-1.7.1-macOS.dmg" download>
             <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>
             <span data-i18n="hero.downloadCta">Download for macOS</span>
           </a>
@@ -73,6 +73,7 @@
             <button aria-controls="activity" aria-pressed="true" data-i18n="shots.logTitle">Activity</button>
             <button aria-controls="investigation" aria-pressed="false" data-i18n="shots.reviewTitle">Investigation</button>
             <button aria-controls="menu" aria-pressed="false" data-i18n="shots.menuTitle">Menu bar</button>
+            <button aria-controls="selfguard" aria-pressed="false" data-i18n="shots.guardTitle">Self-Guard</button>
           </div>
         </div>
         <div class="examples" aria-live="polite">
@@ -87,6 +88,10 @@
           <figure id="menu">
             <a class="preview" href="assets/menu-alert.png"><img src="assets/menu-alert.png" width="836" height="1022" loading="lazy" alt="Menu bar panel with a pending decision and recent events" data-alt="menu"></a>
             <figcaption data-i18n="shots.menuDesc">The shield in the menu bar shows recent activity and pending decisions. Choose Details to inspect the command before you act.</figcaption>
+          </figure>
+          <figure id="selfguard">
+            <a class="preview" href="assets/term-block.png"><img src="assets/term-block.png" width="904" height="646" loading="lazy" alt="Self-Guard alert after blocking an external termination signal sent to ThieftBlock.app" data-alt="selfguard"></a>
+            <figcaption><span data-i18n="shots.guardDesc">Self-Guard blocked a request to stop ThieftBlock. PID 0 means the sender was unknown.</span> <a class="text-link" href="#self-guard" data-i18n="selfguard.link">How Self-Guard works</a></figcaption>
           </figure>
         </div>
         <div class="notes">
@@ -151,18 +156,45 @@
       </div>
     </section>
 
+    <section class="paper" id="self-guard" aria-labelledby="guard-heading">
+      <div class="wrap section split">
+        <div>
+          <p class="kicker" data-i18n="selfguard.label">Optional · Off by default</p>
+          <h2 id="guard-heading">Self-Guard</h2>
+          <p data-i18n="selfguard.body">Self-Guard blocks unwanted quit requests. If ThieftBlock freezes after a stop signal or exits unexpectedly, a helper tries to resume or restart it. If the app is missing, the helper can restore a verified backup.</p>
+          <p data-i18n="selfguard.setup">Turn on Self-Guard in Settings. macOS asks for administrator approval to install the helper, which runs as root.</p>
+          <p class="fine" data-i18n="selfguard.limits">Monitoring can pause during recovery. A process with root privileges can stop the helper.</p>
+        </div>
+        <div class="guard-status">
+          <h3 data-i18n="selfguard.status">Check the status in Settings</h3>
+          <dl>
+            <dt data-i18n="selfguard.active">Active</dt>
+            <dd data-i18n="selfguard.activeDesc">The helper is watching this app and has verified its backup. Your protection mode still controls file monitoring.</dd>
+            <dt data-i18n="selfguard.paused">Paused</dt>
+            <dd data-i18n="selfguard.pausedDesc">You approved a quit. Reopen ThieftBlock to resume, or sign in again.</dd>
+            <dt data-i18n="selfguard.degraded">Degraded</dt>
+            <dd data-i18n="selfguard.degradedDesc">Choose Repair… in Settings, approve the administrator prompt and check that the status returns to Active.</dd>
+          </dl>
+          <details>
+            <summary data-i18n="selfguard.auth">When will I need Touch ID or my password?</summary>
+            <p data-i18n="selfguard.authDesc">Confirm your identity to quit, disable Self-Guard, turn protection Off or switch from Armed or Strict to Watch Only. Turn off Self-Guard before uninstalling ThieftBlock.</p>
+          </details>
+        </div>
+      </div>
+    </section>
+
     <section class="wrap section split" id="opensource">
       <div>
-        <p class="kicker" data-i18n="cta.version">v1.7.0 · macOS 14+</p>
+        <p class="kicker" data-i18n="cta.version">v1.7.1 · macOS 14+</p>
         <h2 data-i18n="cta.title">Install ThieftBlock</h2>
         <p data-i18n="cta.source">The examples show the current source. Your build may have different controls or fewer features.</p>
-        <a class="button primary" href="https://saturn.onefellow.com/d/ThieftBlock-1.7.0-macOS.dmg" download data-i18n="cta.downloadBtn">Download ThieftBlock-1.7.0-macOS.dmg</a>
+        <a class="button primary" href="https://saturn.onefellow.com/d/ThieftBlock-1.7.1-macOS.dmg" download data-i18n="cta.downloadBtn">Download ThieftBlock-1.7.1-macOS.dmg</a>
       </div>
       <ol>
         <li data-i18n="setup.install">Open the disk image and drag ThieftBlock into Applications. Launch it and click the shield in the menu bar.</li>
         <li data-i18n="setup.files">Choose what to watch in Vaults. To monitor more folders, grant Full Disk Access in System Settings → Privacy &amp; Security.</li>
         <li data-i18n="setup.test">To try an alert without using a real key, run Self-Test in Protection with the decoy in Armed or Strict mode. The decoy stays enabled after the test.</li>
-        <li data-i18n="setup.settings">In Settings, choose whether to launch at login and download signed updates automatically. Installation requires your approval.</li>
+        <li><span data-i18n="setup.settings">In Settings, choose whether to launch at login and download signed updates automatically. You approve each installation.</span> <a class="text-link" href="#self-guard" data-i18n="setup.guard">Set up Self-Guard</a></li>
       </ol>
     </section>
   </main>

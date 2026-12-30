@@ -1230,7 +1230,7 @@ public struct LiveAccessLogView: View {
                     let rowActorTitle = (event.readerUnconfirmed && event.actor.processName == "Unknown reader")
                         ? L10n.tr("Unknown reader", "Nieznany czytelnik", lang: l10n.activeLanguage)
                         : (event.backgroundServiceName(l10n.activeLanguage) ?? event.actor.displayChain)
-                    Text(rowActorTitle)
+                    Text(event.isSelfGuardRecovery ? event.localizedAlertHeadline(lang: l10n.activeLanguage) : rowActorTitle)
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(TBTheme.textPrimary)
                         .lineLimit(1)
@@ -1239,7 +1239,7 @@ public struct LiveAccessLogView: View {
                             ? L10n.tr("Muted by alert rule", "Wyciszono regułą alertów", lang: l10n.activeLanguage)
                             : L10n.tr("Reader exited before identification", "Proces zakończony przed identyfikacją", lang: l10n.activeLanguage))
                         : "pid \(event.actor.pid) · \(event.actor.codeSignature.localizedStatusBadge(lang: l10n.activeLanguage))"
-                    Text(rowActorSubtitle)
+                    Text(event.isSelfGuardNotice && event.actor.pid == 0 ? "Self-Guard" : rowActorSubtitle)
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundStyle(TBTheme.textMuted)
                         .lineLimit(1)
@@ -1291,7 +1291,36 @@ public struct LiveAccessLogView: View {
         .transition(.move(edge: .top).combined(with: .opacity))
     }
 
+    @ViewBuilder
     private func forensicInspector(for event: AccessEvent, incident: BehavioralIncident? = nil) -> some View {
+        if event.isSelfGuardRecovery {
+            let lang = l10n.activeLanguage
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    Label("Self-Guard", systemImage: "shield.lefthalf.filled").font(.headline)
+                    Text(event.localizedAlertHeadline(lang: lang)).font(.title3.bold())
+                    Text(event.timestamp.formatted(date: .long, time: .standard)).foregroundStyle(.secondary)
+                    Text(event.selfGuardMessage(lang))
+                    if let report = event.selfGuardRecovery {
+                        inspectorField(L10n.tr("PREVIOUS APP PID", "POPRZEDNI PID APLIKACJI", lang: lang),
+                                       String(report.previousPID))
+                    }
+                    if let json = event.singleEventJSONString() {
+                        Button(L10n.tr("Copy Event JSON", "Kopiuj JSON zdarzenia", lang: lang)) {
+                            copyToPasteboard(json, feedback: L10n.tr("Copied!", "Skopiowano!", lang: lang))
+                        }
+                    }
+                }
+                .textSelection(.enabled)
+                .padding(16)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        } else {
+            accessInspector(for: event, incident: incident)
+        }
+    }
+
+    private func accessInspector(for event: AccessEvent, incident: BehavioralIncident?) -> some View {
         let lang = l10n.activeLanguage
         return ScrollView {
             VStack(alignment: .leading, spacing: 14) {
@@ -1458,7 +1487,7 @@ public struct LiveAccessLogView: View {
                         .buttonStyle(.borderedProminent)
                         .tint(TBTheme.critical)
                     }
-                } else if event.isAlertOnlyEvent {
+                } else if event.canMuteAlert {
                     let localizedVault = event.localizedVaultDisplayName(lang: lang)
                     let shortTarget = AccessEvent.shortTargetLabel(for: event.touchedPath)
                     let hasDistinctTarget = !shortTarget.isEmpty && shortTarget != event.vaultName && shortTarget != localizedVault
