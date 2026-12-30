@@ -91,7 +91,7 @@
           </figure>
           <figure id="selfguard">
             <a class="preview" href="assets/term-block.png"><img src="assets/term-block.png" width="904" height="646" loading="lazy" alt="Self-Guard alert after blocking an external termination signal sent to ThieftBlock.app" data-alt="selfguard"></a>
-            <figcaption data-i18n="shots.guardDesc">With Self-Guard enabled, ThieftBlock intercepted an external termination signal and stayed running. Standard POSIX signals don’t expose the sender’s PID, so the caller appears as PID 0.</figcaption>
+            <figcaption><span data-i18n="shots.guardDesc">Self-Guard blocked a request to stop ThieftBlock. PID 0 means the sender was unknown.</span> <a class="text-link" href="#self-guard" data-i18n="selfguard.link">How Self-Guard works</a></figcaption>
           </figure>
         </div>
         <div class="notes">
@@ -110,7 +110,6 @@
         <a class="text-link" href="https://github.com/kolargol/ThieftBlock/blob/main/SECURITY.md"><span data-i18n="footer.security">Security and limits</span> ↗</a>
       </div>
       <div class="checks">
-        <details open><summary data-i18n="selfguard.title">Self-Guard (recommended)</summary><p data-i18n="selfguard.body">Off by default in Settings, and strongly recommended once you finish initial setup. Because ThieftBlock runs under your user account, any local script could otherwise stop it with kill or AppleScript before reading protected files. Enabling Self-Guard installs a minimal root watchdog, blocks external termination signals, AppleScript quit events and synthetic Accessibility clicks, and requires Touch ID or your macOS password to quit or disarm.</p><p data-i18n="selfguard.limits">If ThieftBlock is killed with SIGKILL, frozen with SIGSTOP or removed from Applications, the watchdog resumes or relaunches it from a root-verified backup. A process that already has root privileges can still unload the LaunchDaemon.</p></details>
         <details open><summary data-i18n="mail.title">Mail clients</summary><p data-i18n="mail.body">ThieftBlock automatically detects local data for Apple Mail, Proton Mail, Thunderbird, Microsoft Outlook, Spark Mail, Superhuman and MailMate. Each built-in mail vault starts in Armed mode. Your global mode also applies.</p><p data-i18n="mail.review">Filter Activity by Mail Clients to see which processes opened mail files. If an incident involves mail, the recovery checklist covers account sessions, forwarding rules and recent verification messages.</p></details>
         <details><summary data-i18n="mute.title">Repeated alerts</summary><p data-i18n="mute.body">Expand a group in Activity to inspect individual events, including those with an unknown reader. Mute alert-only popups for a file or vault without losing the activity history. Holds and blocks still trigger alerts. Manage mutes in Rules.</p></details>
         <details open><summary data-i18n="files.title">Files, credentials and rules</summary><p data-i18n="files.body">Watch SSH keys, AWS credentials, browser cookies, Keychain activity and local password manager files. Add a project’s .env file as a custom vault. Use Rules to review temporary approvals and remove exceptions.</p></details>
@@ -157,6 +156,33 @@
       </div>
     </section>
 
+    <section class="paper" id="self-guard" aria-labelledby="guard-heading">
+      <div class="wrap section split">
+        <div>
+          <p class="kicker" data-i18n="selfguard.label">Optional · Off by default</p>
+          <h2 id="guard-heading">Self-Guard</h2>
+          <p data-i18n="selfguard.body">Self-Guard blocks unwanted quit requests. If ThieftBlock freezes after a stop signal or exits unexpectedly, a helper tries to resume or restart it. If the app is missing, the helper can restore a verified backup.</p>
+          <p data-i18n="selfguard.setup">Turn on Self-Guard in Settings. macOS asks for administrator approval to install the helper, which runs as root.</p>
+          <p class="fine" data-i18n="selfguard.limits">Monitoring can pause during recovery. A process with root privileges can stop the helper.</p>
+        </div>
+        <div class="guard-status">
+          <h3 data-i18n="selfguard.status">Check the status in Settings</h3>
+          <dl>
+            <dt data-i18n="selfguard.active">Active</dt>
+            <dd data-i18n="selfguard.activeDesc">The helper is watching this app and has verified its backup. Your protection mode still controls file monitoring.</dd>
+            <dt data-i18n="selfguard.paused">Paused</dt>
+            <dd data-i18n="selfguard.pausedDesc">You approved a quit. Reopen ThieftBlock to resume, or sign in again.</dd>
+            <dt data-i18n="selfguard.degraded">Degraded</dt>
+            <dd data-i18n="selfguard.degradedDesc">Choose Repair… in Settings, approve the administrator prompt and check that the status returns to Active.</dd>
+          </dl>
+          <details>
+            <summary data-i18n="selfguard.auth">When will I need Touch ID or my password?</summary>
+            <p data-i18n="selfguard.authDesc">Confirm your identity to quit, disable Self-Guard, turn protection Off or switch from Armed or Strict to Watch Only. Turn off Self-Guard before uninstalling ThieftBlock.</p>
+          </details>
+        </div>
+      </div>
+    </section>
+
     <section class="wrap section split" id="opensource">
       <div>
         <p class="kicker" data-i18n="cta.version">v1.7.1 · macOS 14+</p>
@@ -168,7 +194,7 @@
         <li data-i18n="setup.install">Open the disk image and drag ThieftBlock into Applications. Launch it and click the shield in the menu bar.</li>
         <li data-i18n="setup.files">Choose what to watch in Vaults. To monitor more folders, grant Full Disk Access in System Settings → Privacy &amp; Security.</li>
         <li data-i18n="setup.test">To try an alert without using a real key, run Self-Test in Protection with the decoy in Armed or Strict mode. The decoy stays enabled after the test.</li>
-        <li data-i18n="setup.settings">In Settings, enable Self-Guard (off by default, strongly recommended) so local scripts cannot kill or quit ThieftBlock, and choose whether to launch at login and download signed updates automatically. Update installation requires your approval.</li>
+        <li><span data-i18n="setup.settings">In Settings, choose whether to launch at login and download signed updates automatically. You approve each installation.</span> <a class="text-link" href="#self-guard" data-i18n="setup.guard">Set up Self-Guard</a></li>
       </ol>
     </section>
   </main>

@@ -111,6 +111,10 @@ dt { font-weight: 650; }
 .mono { margin: 1rem 0; border-block: 1px solid var(--line); padding-block: .9rem; }
 #demoActions, #demoResult { margin-top: 1.5rem; gap: .5rem; }
 #demoResultText { margin-bottom: .6rem; }
+.guard-status dl { margin-block: 1.3rem; }
+.guard-status dt { color: var(--blue); }
+.guard-status details { border-top: 1px solid var(--line); }
+.guard-status summary { font-size: 1rem; }
 #opensource .button { max-width: 100%; }
 ol { padding-left: 1.25rem; }
 li { padding-left: .65rem; }
@@ -150,6 +154,8 @@ dialog button { background: #e5edfa; }
   .examples .preview { aspect-ratio: auto; padding: 2rem .5rem; }
   .examples img { max-height: 80vw; }
   .examples figcaption { text-align: left; }
+  .guard-status dl { grid-template-columns: 1fr; gap: .25rem; }
+  .guard-status dd + dt { margin-top: .8rem; }
   footer .brand { width: 100%; }
   dialog strong { width: 100%; }
   .viewport, .viewport img { max-height: 70dvh; }
