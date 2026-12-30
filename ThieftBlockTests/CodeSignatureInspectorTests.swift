@@ -148,7 +148,7 @@ final class CodeSignatureInspectorTests: XCTestCase {
         defer { try? fm.removeItem(at: tempDir) }
 
         // Build an ad-hoc signed running binary at `execURL` by copying `/bin/sleep` and stripping/re-signing ad-hoc
-        let execURL = tempDir.appendingPathComponent("ssh")
+        let execURL = tempDir.appendingPathComponent("identity-probe")
         try fm.copyItem(at: URL(fileURLWithPath: "/bin/sleep"), to: execURL)
         let resign = Process()
         resign.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
