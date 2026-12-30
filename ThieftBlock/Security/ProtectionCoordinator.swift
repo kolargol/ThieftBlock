@@ -439,7 +439,7 @@ public final class ProtectionCoordinator: ObservableObject {
         self.selfGuardManager = selfGuardManager
         self.monitor = monitor
         self.allowBackgroundUpdateSchedule = autoStartMonitoring
-            && ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil
+            && !AppRuntime.isXCTestHost
 
         let initialVaults = VaultCatalog.defaultVaults(configurationDirectory: self.storageDirectory.appendingPathComponent("Config").path)
         let initialTransferSnapshot = TransferDestinationSnapshot(destinations: [], homeDirectory: homeDirectory)
@@ -3306,7 +3306,7 @@ public final class ProtectionCoordinator: ObservableObject {
 
         // If a suspicious process is currently frozen via SIGSTOP, ask explicit confirmation before restarting
         if !pendingHeldEvents.isEmpty,
-           ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
+           !AppRuntime.isXCTestHost {
             NSApp.activate(ignoringOtherApps: true)
             let lang = L10n.current
             let count = pendingHeldEvents.count
@@ -3471,7 +3471,7 @@ public final class ProtectionCoordinator: ObservableObject {
 
     private func loadKey() throws -> (key: SymmetricKey, created: Bool) {
         #if DEBUG
-        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil,
+        if AppRuntime.isXCTestHost,
            storageDirectory.path.hasPrefix(FileManager.default.temporaryDirectory.path + "/") {
             if let key = Self.temporaryTestKeys[storageDirectory.path] { return (key, false) }
             let key = SymmetricKey(size: .bits256)

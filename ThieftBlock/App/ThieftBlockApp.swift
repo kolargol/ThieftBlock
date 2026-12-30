@@ -1,13 +1,21 @@
 import AppKit
 import SwiftUI
 
+enum AppRuntime {
+    #if DEBUG
+    static let isXCTestHost = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+    #else
+    static let isXCTestHost = false
+    #endif
+}
+
 public final class AppDelegate: NSObject, NSApplicationDelegate {
     private static let keyErrorNumberCode: AEKeyword = 0x6572_726E // 'errn'
     private var coordinator: ProtectionCoordinator?
     private var menuBarController: MenuBarController?
 
     public func applicationWillFinishLaunching(_ notification: Notification) {
-        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
+        if AppRuntime.isXCTestHost {
             return
         }
         NSAppleEventManager.shared().setEventHandler(
@@ -23,7 +31,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.accessory)
 
         // Skip live background scanners when loaded as XCTest host bundle
-        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
+        if AppRuntime.isXCTestHost {
             return
         }
 
@@ -55,7 +63,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
+        if AppRuntime.isXCTestHost {
             return .terminateNow
         }
         if coordinator?.isRestartingForVerifiedUpdate == true || coordinator?.isSystemLogoutOrShutdownApproved == true {

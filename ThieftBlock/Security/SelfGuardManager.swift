@@ -271,7 +271,7 @@ public final class SelfGuardManager: @unchecked Sendable {
     }
 
     private static func ensureLocalHIDMonitorInstalledOnMainIfAvailable() {
-        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
+        guard !AppRuntime.isXCTestHost else { return }
         let installBlock = {
             hidTrackerLock.lock()
             let alreadyInstalled = (localEventMonitorToken != nil)
@@ -481,7 +481,7 @@ public final class SelfGuardManager: @unchecked Sendable {
     private func applyDenyAttachIfAppropriateLocked() {
         guard !didApplyDenyAttach else { return }
         // Never invoke PT_DENY_ATTACH inside XCTest or when an Xcode development debugger is already attached
-        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil,
+        guard !AppRuntime.isXCTestHost,
               !Self.isProcessCurrentlyTraced() else {
             return
         }

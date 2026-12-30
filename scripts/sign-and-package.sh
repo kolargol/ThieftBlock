@@ -218,6 +218,19 @@ VERSION="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "${BUI
 BUILD_NUM="$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "${BUILT_APP}/Contents/Info.plist")"
 echo "    Version      : ${VERSION} (build ${BUILD_NUM})"
 
+# Release must never honor test-host startup exceptions.
+for executable in ThieftBlock thieftblock-guardd; do
+  binary="${BUILT_APP}/Contents/MacOS/${executable}"
+  if [[ ! -x "$binary" ]]; then
+    echo "Missing required Release executable: $executable" >&2
+    exit 1
+  fi
+  if LC_ALL=C /usr/bin/grep -aFq 'XCTestConfigurationFilePath' "$binary"; then
+    echo "Release executable contains the XCTest host switch: $executable" >&2
+    exit 1
+  fi
+done
+
 # 2. Prepare Distribution Directory
 mkdir -p "${DIST_DIR}"
 STAGE_APP="${DIST_DIR}/ThieftBlock.app"
