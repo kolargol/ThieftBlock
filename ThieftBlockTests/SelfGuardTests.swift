@@ -500,7 +500,23 @@ final class SelfGuardTests: XCTestCase {
         // Attack 2: Delete `dummy_target` binary from disk AND kill -9 (`SIGKILL`) the monitored process!
         try FileManager.default.removeItem(at: targetBin)
         XCTAssertFalse(FileManager.default.fileExists(atPath: targetBin.path))
+        // Simulate transient loss of the recovery volume. Wait for a recorded failure
+        // before restoring it, so success requires a second recovery attempt.
+        let backup = daemonRoot.appendingPathComponent("Backup/TargetBin")
+        let unavailable = daemonRoot.appendingPathComponent("unavailable")
+        try FileManager.default.moveItem(at: backup, to: unavailable)
         XCTAssertEqual(kill(initialPID, SIGKILL), 0)
+        var sawRecoveryFailure = false
+        for _ in 0..<60 {
+            if let status = client.sendIPCRequest(.init(command: .status)),
+               status.error == "backup_unavailable" && !status.monitoring {
+                sawRecoveryFailure = true
+                break
+            }
+            try await Task.sleep(nanoseconds: 40_000_000)
+        }
+        XCTAssertTrue(sawRecoveryFailure)
+        try FileManager.default.moveItem(at: unavailable, to: backup)
 
         var relaunchedPID: Int32 = 0
         var unexpectedRecord: SelfGuardProtocol.UnexpectedExitRecord?

@@ -642,6 +642,11 @@ public final class SelfGuardManager: @unchecked Sendable {
                 "The watchdog is not monitoring this instance. Click Repair.",
                 "Strażnik nie monitoruje tej instancji. Kliknij Napraw.", lang: lang))
         }
+        if let failure = resp.error, failure != "helper_upgrade_failed" {
+            return .degraded(reason: L10n.tr(
+                "Watchdog recovery is incomplete. Click Repair.",
+                "Odzyskiwanie ochrony nie zostało zakończone. Kliknij Napraw.", lang: lang))
+        }
         guard resp.error == nil else {
             return .degraded(reason: L10n.tr(
                 "The watchdog update failed. Click Repair.",

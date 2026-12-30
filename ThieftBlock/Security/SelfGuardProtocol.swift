@@ -178,6 +178,7 @@ public enum SelfGuardProtocol {
         public var minimumAllowedVersion: GuardBundleVersion?
         public var lastUnexpectedExit: UnexpectedExitRecord?
         public var unfrozenStopAttempts: Int?
+        public var lastRecoveryFailure: String?
 
         public init(
             monitoredAppPath: String,

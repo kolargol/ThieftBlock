@@ -2765,7 +2765,11 @@ public final class ProtectionCoordinator: ObservableObject {
 
         selfGuardStatus = .transitioning
         Task.detached(priority: .utility) { [selfGuardManager] in
-            let response = selfGuardManager.registerActiveInstance()
+            var response = selfGuardManager.registerActiveInstance()
+            for _ in 0..<10 where response == nil {
+                try? await Task.sleep(nanoseconds: 300_000_000)
+                response = selfGuardManager.registerActiveInstance()
+            }
             let unexpected = response?.lastUnexpectedExit
             let unfrozenStops = response?.unfrozenStopAttempts ?? 0
             if unexpected != nil || unfrozenStops > 0 {

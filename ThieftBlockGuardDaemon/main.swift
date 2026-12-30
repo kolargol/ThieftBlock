@@ -926,6 +926,8 @@ private final class SelfGuardDaemon {
     private var updateLeaseDeadline: Date = .distantPast
     private var pendingUpdateRecoveryWork: DispatchWorkItem?
     private var pendingRelaunchWork: DispatchWorkItem?
+    private var launchGeneration = UUID()
+    private var recoveryAttempts = 0
     private var recentCrashTimestamps: [Date] = []
     private var sawConsoleLogoutWhilePaused = false
 
@@ -1150,6 +1152,7 @@ private final class SelfGuardDaemon {
                 saveState()
             }
             if !state.pausedUntilNextLaunch && monitoredPID <= 1 {
+                recoveryAttempts = 0
                 scheduleRelaunch(delayMilliseconds: 600)
             }
         }
@@ -1409,6 +1412,7 @@ private final class SelfGuardDaemon {
                 }
             }
 
+            state.lastRecoveryFailure = nil
             pendingUpdateRecoveryWork?.cancel()
             pendingUpdateRecoveryWork = nil
             pendingRelaunchWork?.cancel()
@@ -1497,6 +1501,10 @@ private final class SelfGuardDaemon {
     private func attachProcessMonitor(token: audit_token_t) {
         let pid = Int32(bitPattern: token.val.5)
         let pidVersion = token.val.7
+        launchGeneration = UUID()
+        recoveryAttempts = 0
+        pendingRelaunchWork?.cancel()
+        pendingRelaunchWork = nil
         if monitoredPID == pid && monitoredPIDVersion == pidVersion && processSource != nil { return }
         monitoredToken = token
         processSource?.cancel()
@@ -1564,7 +1572,22 @@ private final class SelfGuardDaemon {
         scheduleRelaunch(delayMilliseconds: delayMs, unexpectedExitPID: exitedPID)
     }
 
-    private func scheduleRelaunch(delayMilliseconds: Int, unexpectedExitPID: Int32? = nil) {
+    private func retryRecovery(reason: String, exitedPID: Int32?, summary: String) {
+        guard monitoredPID == 0, !state.pausedUntilNextLaunch, isTargetUserOnConsole() else { return }
+        state.lastRecoveryFailure = reason
+        saveState()
+        guard recoveryAttempts < 5 else {
+            NSLog("[thieftblock-guardd] Recovery retries exhausted: %@", reason)
+            return
+        }
+        let delay = (paths.isTestMode ? 150 : 1000) << recoveryAttempts
+        recoveryAttempts += 1
+        NSLog("[thieftblock-guardd] Recovery failed (%@), retry %d in %d ms", reason, recoveryAttempts, delay)
+        scheduleRelaunch(delayMilliseconds: delay, unexpectedExitPID: exitedPID, summary: summary)
+    }
+
+    private func scheduleRelaunch(delayMilliseconds: Int, unexpectedExitPID: Int32? = nil,
+                                  summary: String = "Unexpected external termination or crash") {
         pendingRelaunchWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.monitoredPID == 0, !self.state.pausedUntilNextLaunch else { return }
@@ -1574,7 +1597,7 @@ private final class SelfGuardDaemon {
             }
             self.relaunchProtectedApplication(
                 exitedPID: unexpectedExitPID,
-                reasonSummary: "Unexpected external termination or crash"
+                reasonSummary: summary
             )
         }
         pendingRelaunchWork = work
@@ -1583,6 +1606,8 @@ private final class SelfGuardDaemon {
 
     private func relaunchProtectedApplication(exitedPID: Int32?, reasonSummary: String) {
         guard isTargetUserOnConsole() else { return }
+        let generation = UUID()
+        launchGeneration = generation
 
         var restoredBackup = false
         var effectiveLaunchPath = state.monitoredAppPath
@@ -1615,7 +1640,7 @@ private final class SelfGuardDaemon {
                 effectiveLaunchPath = paths.backupAppPath
                 restoredBackup = true
             } else {
-                NSLog("[thieftblock-guardd] Cannot relaunch: verified backup unavailable")
+                retryRecovery(reason: "backup_unavailable", exitedPID: exitedPID, summary: reasonSummary)
                 return
             }
         }
@@ -1646,7 +1671,7 @@ private final class SelfGuardDaemon {
                     attachProcessMonitor(token: token)
                 }
             } catch {
-                NSLog("[thieftblock-guardd] Test relaunch failed: %@", error.localizedDescription)
+                retryRecovery(reason: "launch_failed", exitedPID: exitedPID, summary: reasonSummary)
             }
             return
         }
@@ -1656,19 +1681,20 @@ private final class SelfGuardDaemon {
         let helperBin = paths.helperBinaryPath
         let targetToOpen = effectiveLaunchPath
         let openOptions = restoredBackup ? ["--new-instance"] : []
-        DispatchQueue.global(qos: .userInitiated).async {
-            _ = PrivilegeDrop.runProcessWithTimeout(
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let status = PrivilegeDrop.runProcessWithTimeout(
                 executable: "/bin/launchctl",
                 arguments: ["asuser", uidStr, helperBin, "--exec-open-as-user", uidStr, targetToOpen] + openOptions,
                 environment: ["PATH": "/usr/bin:/bin"],
                 timeoutSeconds: 6.0
             )
-        }
-
-        queue.asyncAfter(deadline: .now() + .seconds(3)) { [weak self] in
-            guard let self, self.monitoredPID == 0, !self.state.pausedUntilNextLaunch else { return }
-            if let pid = self.findAlreadyRunningVerifiedInstance() {
-                self.attachProcessMonitor(token: pid)
+            // Registration invalidates this generation. Late completions must not start another app.
+            let grace = status == 0 ? 3 : 0
+            self?.queue.asyncAfter(deadline: .now() + .seconds(grace)) { [weak self] in
+                guard let self, self.launchGeneration == generation, self.monitoredPID == 0,
+                      !self.state.pausedUntilNextLaunch, self.isTargetUserOnConsole() else { return }
+                let reason = status == 0 ? "registration_timeout" : "launcher_status_\(status)"
+                self.retryRecovery(reason: reason, exitedPID: exitedPID, summary: reasonSummary)
             }
         }
     }
@@ -1684,7 +1710,7 @@ private final class SelfGuardDaemon {
         let hasBackup = backupStillVerified() && !backupRefreshFailed
         return SelfGuardProtocol.IPCResponse(
             ok: ok,
-            error: error ?? (helperUpgradeFailed ? "helper_upgrade_failed" : nil),
+            error: error ?? state.lastRecoveryFailure ?? (helperUpgradeFailed ? "helper_upgrade_failed" : nil),
             monitoring: monitoredPID > 1 && !state.pausedUntilNextLaunch,
             pausedUntilNextLaunch: state.pausedUntilNextLaunch,
             monitoredPID: monitoredPID,
