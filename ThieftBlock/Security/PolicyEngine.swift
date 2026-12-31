@@ -1238,8 +1238,8 @@ public final class PolicyEngine: @unchecked Sendable {
         }
 
         // G. Git Credential Helper Token Extraction (`git credential fill` or direct `git-credential-osxkeychain get` outside `git`)
-        let isGitCredentialFill = (name == "git" && lowerArgs.contains("credential") && lowerArgs.contains("fill"))
-            || (isInlineShell && (lowerArgs.contains("git credential fill") || lowerArgs.contains("git-credential-osxkeychain get")))
+        let isGitCredentialFill = (name == "git" && Self.isGitCredentialFillInvocation(arguments: actor.arguments))
+            || (isInlineShell && Self.hasInlineGitCredentialExtraction(in: actor.arguments))
         let isUnparentedKeychainHelper: Bool = {
             guard name == "git-credential-osxkeychain" && actor.arguments.contains("get") else {
                 return false
@@ -1350,6 +1350,64 @@ public final class PolicyEngine: @unchecked Sendable {
         }
 
         return nil
+    }
+
+    /// Parses `git [global-options] <subcommand> [args...]` and returns `true` strictly when the invoked subcommand is
+    /// `git credential fill` or `git credential-osxkeychain get` (never matching `git commit -m "Fix credential fill"`).
+    public static func isGitCredentialFillInvocation(arguments: [String]) -> Bool {
+        guard arguments.count >= 2 else { return false }
+        let globalValueFlags: Set<String> = [
+            "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"
+        ]
+        var idx = 1
+        var subcommand: String?
+        var subIdx = 0
+
+        while idx < arguments.count {
+            let tok = arguments[idx]
+            if tok == "--" {
+                idx += 1
+                break
+            }
+            if tok.hasPrefix("-") {
+                if globalValueFlags.contains(tok) {
+                    idx += 2
+                    continue
+                }
+                idx += 1
+                continue
+            }
+            subcommand = tok.lowercased()
+            subIdx = idx + 1
+            break
+        }
+
+        guard let sub = subcommand else { return false }
+        if sub == "credential" {
+            for arg in arguments[subIdx...] where !arg.hasPrefix("-") {
+                return arg.lowercased() == "fill"
+            }
+            return false
+        }
+        if sub == "credential-osxkeychain" {
+            for arg in arguments[subIdx...] where !arg.hasPrefix("-") {
+                return arg.lowercased() == "get"
+            }
+            return false
+        }
+        return false
+    }
+
+    private static func hasInlineGitCredentialExtraction(in arguments: [String]) -> Bool {
+        let joined = arguments.dropFirst().joined(separator: " ")
+        let lower = joined.lowercased()
+        guard lower.contains("git credential fill") || lower.contains("git-credential-osxkeychain get") else {
+            return false
+        }
+        if CommandPayloadAnalyzer.isPureLiteralGitCommitCommand(joined) {
+            return false
+        }
+        return true
     }
 
     private static func evaluateCLITrustRules(

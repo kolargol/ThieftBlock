@@ -32,9 +32,15 @@ public enum CommandPayloadAnalyzer {
 
     private static let optionPrefixes: [String] = [
         "if=", "of=", "--file=", "--in=", "--input=", "--key=",
-        "--identity=", "--config=", "--database=", "--user-data-dir=", "--data=", "--data-binary=",
-        "--data-raw=", "--data-urlencode=", "--upload-file=", "--unix-socket=",
+        "--identity=", "--config=", "--database=", "--user-data-dir=",
+        "--upload-file=", "--unix-socket=",
         "unix-connect:", "unix-client:", "unix:", "file://"
+    ]
+
+    private static let explicitFileOperandUtilities: Set<String> = [
+        "cat", "head", "tail", "less", "more", "cp", "mv", "dd", "shred", "rm", "truncate", "tee",
+        "base64", "xxd", "hexdump", "od", "strings", "sqlite3", "plutil", "openssl", "shasum", "md5",
+        "gls", "gstat", "exa", "eza"
     ]
 
     /// Relative vault markers used to detect embedded vault paths and SDK credential loaders inside inline code (`python3 -c`, `bash -c`) and script files (`s3cmd`, `steal.py`).
@@ -128,17 +134,56 @@ public enum CommandPayloadAnalyzer {
         guard !isTrustedMetadataListingTool(executablePath: executablePath, processName: processName) else {
             return nil
         }
-        for operand in arguments.dropFirst() where !operand.isEmpty && !operand.hasPrefix("-") {
+        let lowerProc = processName.lowercased()
+        let countFlags: Set<String> = (lowerProc == "head" || lowerProc == "tail")
+            ? ["-n", "-c"]
+            : ((lowerProc == "grep" || lowerProc == "rg" || lowerProc == "sed") ? ["-e"] : [])
+        var afterDoubleDash = false
+        var skipNextOptionValue = false
+
+        for operand in arguments.dropFirst() where !operand.isEmpty {
+            if skipNextOptionValue {
+                skipNextOptionValue = false
+                continue
+            }
+            if !afterDoubleDash && operand == "--" {
+                afterDoubleDash = true
+                continue
+            }
+            if !afterDoubleDash && operand.hasPrefix("-") {
+                if countFlags.contains(operand) {
+                    skipNextOptionValue = true
+                }
+                continue
+            }
             let path: String
             if operand.hasPrefix("/") || operand.hasPrefix("~/") {
                 path = operand
-            } else if let cwd {
+            } else if let cwd, !cwd.isEmpty {
                 path = cwd + "/" + operand
             } else {
                 continue
             }
-            let normalized = PolicyEngine.normalizePath(standardizePosixPathLexically(path), homeDirectory: homeDirectory)
-            if matchesAnyPrefix(normalized, prefixes: watchedPrefixes) { return normalized }
+            let lexicalStd = standardizePosixPathLexically(path)
+            let normalized = PolicyEngine.normalizePath(lexicalStd, homeDirectory: homeDirectory)
+            if matchesAnyPrefix(normalized, prefixes: watchedPrefixes) {
+                if !operand.hasPrefix("/") && !operand.hasPrefix("~/"),
+                   let cwd, !cwd.isEmpty {
+                    let normCwd = PolicyEngine.normalizePath(standardizePosixPathLexically(cwd), homeDirectory: homeDirectory)
+                    let crossesIntoNewVault = watchedPrefixes.contains { prefix in
+                        PolicyEngine.pathMatchesVaultPrefix(normalized, vaultPrefix: prefix)
+                            && !PolicyEngine.pathMatchesVaultPrefix(normCwd, vaultPrefix: prefix)
+                    }
+                    if !crossesIntoNewVault && !explicitFileOperandUtilities.contains(lowerProc) {
+                        var st = stat()
+                        if operand != "." && operand != ".." && !operand.hasPrefix("./") && !operand.hasPrefix("../"),
+                           lstat(lexicalStd, &st) != 0 {
+                            continue
+                        }
+                    }
+                }
+                return normalized
+            }
         }
         return nil
     }
@@ -175,7 +220,12 @@ public enum CommandPayloadAnalyzer {
         }
 
         let normHome = PolicyEngine.normalizePath(homeDirectory, homeDirectory: homeDirectory)
+        let normCwd: String? = {
+            guard let cwd, !cwd.isEmpty else { return nil }
+            return PolicyEngine.normalizePath(standardizePosixPathLexically(cwd), homeDirectory: normHome)
+        }()
         let lowerProc = processName.lowercased()
+        let isOsascript = (lowerProc == "osascript")
         let isInterpreter = scriptInterpreters.contains(lowerProc)
             || ProcessInfoRecord.isScriptRunner(executablePath: executablePath ?? processName, processName: processName)
         var results: [PayloadTargetMatch] = []
@@ -189,21 +239,28 @@ public enum CommandPayloadAnalyzer {
 
         let tailArgs = Array(arguments.dropFirst())
         let isSFTP = (lowerProc == "sftp")
+        let isSCP = (lowerProc == "scp")
         let isPlainSSH = (lowerProc == "ssh")
         let isSecurityCLI = (lowerProc == "security")
-        let isSSHFamily = (lowerProc == "ssh" || lowerProc == "sftp" || lowerProc == "scp")
+        let isSSHFamily = (isPlainSSH || isSFTP || isSCP)
         let isGitCLI = (lowerProc == "git")
+        let isCurl = (lowerProc == "curl")
         let isAwk = (lowerProc == "awk" || lowerProc == "gawk" || lowerProc == "nawk")
         let isShellFamily = ["sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh"].contains(lowerProc)
         let isPerlOrRuby = lowerProc.hasPrefix("perl") || lowerProc.hasPrefix("ruby")
+        let isPHPFamily = lowerProc.hasPrefix("php")
         let isNodeFamily = (lowerProc == "node" || lowerProc == "nodejs" || lowerProc == "bun")
         let isPythonFamily = lowerProc.hasPrefix("python") || lowerProc == "pypy"
 
         func isInlineCodeEvalOption(_ tok: String) -> Bool {
+            guard isInterpreter || isOsascript else { return false }
             if tok == "-c" || tok == "-e" || tok == "--eval" {
                 return true
             }
             if isNodeFamily && (tok == "-p" || tok == "--print") {
+                return true
+            }
+            if isPHPFamily && tok == "-r" {
                 return true
             }
             if tok.hasPrefix("-"), !tok.hasPrefix("--"), tok.count > 2,
@@ -214,12 +271,48 @@ public enum CommandPayloadAnalyzer {
             return false
         }
 
+        func attachedInlineCodePayload(_ tok: String) -> String? {
+            guard isInterpreter || isOsascript else { return nil }
+            if (isShellFamily || isPythonFamily), tok.hasPrefix("-c"), !tok.hasPrefix("--"), tok.count > 2 {
+                return String(tok.dropFirst(2))
+            }
+            if (isNodeFamily || isPerlOrRuby || isOsascript), tok.hasPrefix("-e"), !tok.hasPrefix("--"), tok.count > 2 {
+                return String(tok.dropFirst(2))
+            }
+            if isPHPFamily, tok.hasPrefix("-r"), !tok.hasPrefix("--"), tok.count > 2 {
+                return String(tok.dropFirst(2))
+            }
+            if (isNodeFamily || isPerlOrRuby), tok.hasPrefix("--eval=") {
+                return String(tok.dropFirst("--eval=".count))
+            }
+            if isNodeFamily, tok.hasPrefix("--print=") {
+                return String(tok.dropFirst("--print=".count))
+            }
+            return nil
+        }
+
         let preloadScriptFlags: Set<String> = isSFTP
             ? ["-b"]
-            : ["-f", "--file", "-r", "--require", "--import"]
+            : (isPHPFamily ? ["-f", "--file"] : ["-f", "--file", "-r", "--require", "--import"])
         let sshValueFlags: Set<String> = [
             "-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L",
             "-l", "-m", "-O", "-o", "-p", "-Q", "-R", "-S", "-W", "-w"
+        ]
+        let sshNonFileValueFlags: Set<String> = [
+            "-c", "-D", "-e", "-J", "-L", "-l", "-m", "-O", "-p", "-Q", "-R", "-W", "-w"
+        ]
+        let scpNonFileValueFlags: Set<String> = [
+            "-c", "-D", "-J", "-l", "-P"
+        ]
+        let sftpNonFileValueFlags: Set<String> = [
+            "-B", "-c", "-D", "-J", "-l", "-P", "-R", "-s"
+        ]
+        let curlAtOnlyDataFlags: Set<String> = [
+            "-d", "--data", "--data-binary", "--data-ascii", "--data-urlencode"
+        ]
+        let curlNonFileValueFlags: Set<String> = [
+            "--data-raw", "-X", "--request", "-H", "--header", "-A", "--user-agent",
+            "-e", "--referer", "-u", "--user", "-w", "--write-out", "-m", "--max-time", "--connect-timeout"
         ]
         let securityAttributeFlags: Set<String> = [
             "-s", "-a", "-wa", "-aw", "-l", "-c", "-C", "-D", "-j", "-t", "-G", "-r", "-p", "-P", "-M"
@@ -233,40 +326,123 @@ public enum CommandPayloadAnalyzer {
         let gitBareSubcommands: Set<String> = [
             "status", "diff", "log", "show", "branch", "checkout", "switch", "fetch",
             "pull", "push", "remote", "rev-parse", "for-each-ref", "var", "maintenance",
-            "config", "tag", "stash", "rebase", "merge", "commit", "add", "reset", "blame"
+            "config", "tag", "stash", "rebase", "merge", "commit", "add", "reset", "blame",
+            "clone", "init", "mv", "rm", "restore", "bisect", "grep", "clean", "describe",
+            "shortlog", "cherry-pick", "revert", "notes", "worktree", "submodule", "lfs",
+            "reflog", "gc", "fsck", "prune", "help", "version", "ls-files", "ls-tree",
+            "cat-file", "rev-list", "symbolic-ref", "update-ref", "check-ignore", "check-attr",
+            "credential", "credential-osxkeychain", "am", "apply", "format-patch", "archive", "bundle"
+        ]
+        let gitGlobalDirValueFlags: Set<String> = [
+            "-C", "--git-dir", "--work-tree", "--namespace", "--super-prefix"
+        ]
+        let gitNonFileValueFlags: Set<String> = [
+            "-m", "--message", "-c", "--config-env", "--author", "--date", "--pretty", "--format",
+            "-U", "-n", "--max-count", "--grep", "-S", "-G", "-k", "-u", "--local-user"
+        ]
+        let awkNonFileValueFlags: Set<String> = [
+            "-F", "-v"
         ]
 
+        var afterDoubleDash = false
         var inspectedPrimaryScriptOperand = false
         var sawInlineCodeFlag = false
+        var sawAwkScriptFileFlag = false
+        var consumedAwkProgramLiteral = false
+        var sawGitSubcommand = false
         var previousFlagIsInlineEval = false
         var previousFlagIsPythonModule = false
         var previousFlagAllowsScriptFile = false
         var previousFlagIsSecurityAttr = false
         var previousFlagTakesSSHValue = false
+        var previousFlagTakesSSHNonFileValue = false
+        var previousFlagIsSSHOption = false
+        var previousFlagIsCurlAtData = false
+        var previousFlagIsCurlNonFile = false
+        var previousFlagIsGitNonFile = false
+        var previousFlagIsGitDirValue = false
+        var previousFlagIsAwkNonFile = false
         var sawSSHDestination = false
 
         for rawArg in tailArgs {
             let trimmed = rawArg.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { continue }
 
+            if !afterDoubleDash && trimmed == "--" {
+                afterDoubleDash = true
+                previousFlagIsInlineEval = false
+                previousFlagIsPythonModule = false
+                previousFlagAllowsScriptFile = false
+                previousFlagIsSecurityAttr = false
+                previousFlagTakesSSHValue = false
+                previousFlagTakesSSHNonFileValue = false
+                previousFlagIsSSHOption = false
+                previousFlagIsCurlAtData = false
+                previousFlagIsCurlNonFile = false
+                previousFlagIsGitNonFile = false
+                previousFlagIsGitDirValue = false
+                previousFlagIsAwkNonFile = false
+                continue
+            }
+
+            let wasPrecededByInlineEval = previousFlagIsInlineEval
+            let attachedEvalCode = !afterDoubleDash ? attachedInlineCodePayload(trimmed) : nil
+            if attachedEvalCode != nil {
+                sawInlineCodeFlag = true
+            }
+            if isAwk && !afterDoubleDash && (trimmed == "-f" || trimmed == "--file" || (trimmed.hasPrefix("-f") && trimmed.count > 2) || trimmed.hasPrefix("--file=")) {
+                sawAwkScriptFileFlag = true
+            }
+
             let isCurrentPythonModuleName = isPythonFamily && previousFlagIsPythonModule
             let isCurrentSSHDestinationOrRemoteCmd: Bool = {
                 guard isPlainSSH else { return false }
                 if sawSSHDestination { return true }
-                if !previousFlagTakesSSHValue && !trimmed.hasPrefix("-") {
+                if !previousFlagTakesSSHValue && (afterDoubleDash || !trimmed.hasPrefix("-")) {
                     sawSSHDestination = true
                     return true
                 }
                 return false
             }()
 
-            let skipDirectPathResolution: Bool = {
-                if isCurrentSSHDestinationOrRemoteCmd || isCurrentPythonModuleName {
+            let isCurrentAwkProgramLiteral: Bool = {
+                guard isAwk, !sawAwkScriptFileFlag, !consumedAwkProgramLiteral,
+                      !previousFlagIsAwkNonFile, !previousFlagAllowsScriptFile else {
+                    return false
+                }
+                if afterDoubleDash || !trimmed.hasPrefix("-") {
+                    consumedAwkProgramLiteral = true
                     return true
                 }
-                if isInterpreter && previousFlagIsInlineEval {
+                return false
+            }()
+
+            let isFirstGitSubcommand: Bool = {
+                guard isGitCLI, !afterDoubleDash, !sawGitSubcommand,
+                      !previousFlagIsGitNonFile, !previousFlagIsGitDirValue,
+                      !trimmed.hasPrefix("-") else {
+                    return false
+                }
+                sawGitSubcommand = true
+                return gitBareSubcommands.contains(trimmed.lowercased())
+            }()
+
+            let skipDirectPathResolution: Bool = {
+                if isCurrentSSHDestinationOrRemoteCmd || isCurrentPythonModuleName || isCurrentAwkProgramLiteral {
+                    return true
+                }
+                if (isInterpreter || isOsascript) && (wasPrecededByInlineEval || attachedEvalCode != nil) {
                     // Inline `-c` / `-e` script text is scanned by `scanCodeTextForVaultTargets` below, never as a CWD filename.
                     return true
+                }
+                if isAwk && previousFlagIsAwkNonFile {
+                    return true
+                }
+                if isCurl {
+                    if previousFlagIsCurlNonFile { return true }
+                    if previousFlagIsCurlAtData && !trimmed.hasPrefix("@") && !trimmed.contains("=@") {
+                        return true
+                    }
                 }
                 if isSecurityCLI {
                     if previousFlagIsSecurityAttr { return true }
@@ -274,28 +450,44 @@ public enum CommandPayloadAnalyzer {
                         if securitySubcommandNames.contains(trimmed.lowercased()) { return true }
                     }
                 }
-                if isSSHFamily && !trimmed.contains("/") && !trimmed.contains("~") && trimmed.contains("@") {
-                    // Remote SSH `user@host` target (e.g. `ssh git@github.com`), not a CWD file.
-                    return true
-                }
-                if isGitCLI && !trimmed.contains("/") && !trimmed.contains("~") && gitBareSubcommands.contains(trimmed.lowercased()) {
-                    var st = stat()
-                    let probe = (cwd ?? "").isEmpty ? trimmed : "\((cwd ?? ""))/\(trimmed)"
-                    if lstat(probe, &st) != 0 {
+                if isSSHFamily {
+                    if previousFlagTakesSSHNonFileValue { return true }
+                    if previousFlagIsSSHOption && !trimmed.contains("/") && !trimmed.contains("~") {
                         return true
+                    }
+                    if !trimmed.contains("/") && !trimmed.contains("~") && trimmed.contains("@") {
+                        // Remote SSH `user@host` target (e.g. `ssh git@github.com`), not a CWD file.
+                        return true
+                    }
+                }
+                if isGitCLI {
+                    if previousFlagIsGitNonFile { return true }
+                    if isFirstGitSubcommand { return true }
+                    if !afterDoubleDash && !trimmed.contains("/") && !trimmed.contains("~") && gitBareSubcommands.contains(trimmed.lowercased()) {
+                        var st = stat()
+                        let probe = (cwd ?? "").isEmpty ? trimmed : "\((cwd ?? ""))/\(trimmed)"
+                        if lstat(probe, &st) != 0 {
+                            return true
+                        }
                     }
                 }
                 return false
             }()
 
-            let currentIsPreloadShortAttached = ((trimmed.hasPrefix("-f") || trimmed.hasPrefix("-r")) && trimmed.count > 2)
+            let currentIsPreloadShortAttached = !afterDoubleDash && (
+                ((trimmed.hasPrefix("-f") || (!isPHPFamily && trimmed.hasPrefix("-r"))) && trimmed.count > 2)
                 || (isSFTP && trimmed.hasPrefix("-b") && trimmed.count > 2)
+            )
             let canInspectAsInterpreterScriptFile: Bool = {
                 if isSFTP {
-                    return previousFlagAllowsScriptFile || (trimmed.hasPrefix("-b") && trimmed.count > 2)
+                    return previousFlagAllowsScriptFile || (!afterDoubleDash && trimmed.hasPrefix("-b") && trimmed.count > 2)
+                }
+                if isOsascript {
+                    return !sawInlineCodeFlag && !inspectedPrimaryScriptOperand
                 }
                 guard isInterpreter else { return false }
-                if previousFlagAllowsScriptFile || currentIsPreloadShortAttached || trimmed.hasPrefix("--file=") || trimmed.hasPrefix("--require=") {
+                if previousFlagAllowsScriptFile || currentIsPreloadShortAttached
+                    || (!afterDoubleDash && (trimmed.hasPrefix("--file=") || trimmed.hasPrefix("--require="))) {
                     return true
                 }
                 if isAwk || sawInlineCodeFlag || inspectedPrimaryScriptOperand {
@@ -305,16 +497,19 @@ public enum CommandPayloadAnalyzer {
             }()
 
             // 1. Check direct, flag-attached, cwd-relative, and symlinked path arguments
-            var directArgMatchedVault = false
             if !skipDirectPathResolution {
-                for candidateToken in candidatePathTokens(from: trimmed) {
+                for candidateToken in candidatePathTokens(from: trimmed, isCurl: isCurl) {
                     if let resolved = resolveCandidatePath(
                         token: candidateToken,
                         cwd: cwd,
                         homeDirectory: normHome
                     ) {
-                        if matchesAnyPrefix(resolved.canonicalPath, prefixes: watchedPrefixes) {
-                            directArgMatchedVault = true
+                        if matchesVaultPrefixForOperand(
+                            resolved,
+                            lowerProc: lowerProc,
+                            normCwd: normCwd,
+                            watchedPrefixes: watchedPrefixes
+                        ) {
                             record(
                                 PayloadTargetMatch(
                                     matchedPath: resolved.canonicalPath,
@@ -358,40 +553,50 @@ public enum CommandPayloadAnalyzer {
             if isCurrentPythonModuleName {
                 inspectedPrimaryScriptOperand = true
             }
-            let currentIsInlineEval = isInlineCodeEvalOption(trimmed)
+            let isOptionToken = !afterDoubleDash && trimmed.hasPrefix("-")
+            let currentIsInlineEval = isOptionToken && isInlineCodeEvalOption(trimmed)
             if currentIsInlineEval {
                 sawInlineCodeFlag = true
             }
             previousFlagIsInlineEval = currentIsInlineEval
-            previousFlagIsPythonModule = isPythonFamily && (trimmed == "-m")
-            previousFlagAllowsScriptFile = preloadScriptFlags.contains(trimmed)
-            previousFlagIsSecurityAttr = isSecurityCLI && securityAttributeFlags.contains(trimmed)
-            previousFlagTakesSSHValue = isPlainSSH && sshValueFlags.contains(trimmed)
+            previousFlagIsPythonModule = isOptionToken && isPythonFamily && (trimmed == "-m")
+            previousFlagAllowsScriptFile = isOptionToken && preloadScriptFlags.contains(trimmed)
+            previousFlagIsSecurityAttr = isOptionToken && isSecurityCLI && securityAttributeFlags.contains(trimmed)
+            previousFlagTakesSSHValue = isOptionToken && isPlainSSH && sshValueFlags.contains(trimmed)
+            previousFlagTakesSSHNonFileValue = isOptionToken && (
+                (isPlainSSH && sshNonFileValueFlags.contains(trimmed))
+                || (isSCP && scpNonFileValueFlags.contains(trimmed))
+                || (isSFTP && sftpNonFileValueFlags.contains(trimmed))
+            )
+            previousFlagIsSSHOption = isOptionToken && isSSHFamily && (trimmed == "-o")
+            previousFlagIsCurlAtData = isOptionToken && isCurl && curlAtOnlyDataFlags.contains(trimmed)
+            previousFlagIsCurlNonFile = isOptionToken && isCurl && curlNonFileValueFlags.contains(trimmed)
+            previousFlagIsGitNonFile = isOptionToken && isGitCLI && gitNonFileValueFlags.contains(trimmed)
+            previousFlagIsGitDirValue = isOptionToken && isGitCLI && gitGlobalDirValueFlags.contains(trimmed)
+            previousFlagIsAwkNonFile = isOptionToken && isAwk && awkNonFileValueFlags.contains(trimmed)
 
-            // 3. Check inline script payloads (`bash -c "cat ~/.ssh/id_rsa"`, `python3 -c "open('~/.ssh/key')"`, `node -e ...`)
-            //    Skip redundant whitespace-delimited code scanning when a non-interpreter argument was already resolved as a single
-            //    plain path or `--flag=/path` (preventing spaces in subpaths like `Code Cache` or `Envelope Index` from being split).
-            let hasInlineScriptSyntax = trimmed.contains(";") || trimmed.contains("|") || trimmed.contains("&")
-                || trimmed.contains("(") || trimmed.contains("<") || trimmed.contains(">")
-                || trimmed.contains("`") || trimmed.contains("\n") || trimmed.contains("\r")
-                || trimmed.contains("\"") || trimmed.contains("'")
-            if !(directArgMatchedVault && !isInterpreter && !hasInlineScriptSyntax),
-               (isInterpreter || trimmed.contains("/") || trimmed.contains("~") || trimmed.contains("$HOME")) {
-                if trimmed.count >= 4 && (trimmed.contains(" ") || trimmed.contains("(") || trimmed.contains("$HOME") || trimmed.contains("<") || trimmed.contains(";")) {
-                    for inlineHit in scanCodeTextForVaultTargets(
-                        trimmed,
-                        watchedPrefixes: watchedPrefixes,
-                        homeDirectory: normHome
-                    ) {
-                        record(
-                            PayloadTargetMatch(
-                                matchedPath: inlineHit,
-                                rawArgument: rawArg,
-                                isSymlinkAlias: false,
-                                isScriptBodyMatch: true
-                            )
+            // 3. Check inline script payloads strictly for interpreter / osascript inline-eval invocations
+            //    (`bash -c "cat ~/.ssh/id_rsa"`, `python3 -c "open('~/.ssh/key')"`, `node -e ...`, `php -r ...`, `osascript -e ...`).
+            //    Non-interpreters (`git commit -m`, `rg`, `gh`, `curl`) and non-eval trailing arguments are never parsed as script code.
+            let inlineCodeToScan: String? = {
+                guard isInterpreter || isOsascript else { return nil }
+                if wasPrecededByInlineEval { return trimmed }
+                return attachedEvalCode
+            }()
+            if let inlineCode = inlineCodeToScan, inlineCode.count >= 4 {
+                for inlineHit in scanCodeTextForVaultTargets(
+                    inlineCode,
+                    watchedPrefixes: watchedPrefixes,
+                    homeDirectory: normHome
+                ) {
+                    record(
+                        PayloadTargetMatch(
+                            matchedPath: inlineHit,
+                            rawArgument: rawArg,
+                            isSymlinkAlias: false,
+                            isScriptBodyMatch: true
                         )
-                    }
+                    )
                 }
             }
         }
@@ -401,11 +606,67 @@ public enum CommandPayloadAnalyzer {
 
     // MARK: - Helpers
 
-    private static func candidatePathTokens(from arg: String) -> [String] {
+    private struct ResolvedCandidatePath {
+        let canonicalPath: String
+        let filePath: String
+        let traversedSymlinkIntoVault: Bool
+        let isCwdRelative: Bool
+        let hasExplicitRelativePrefix: Bool
+        let existsOnDisk: Bool
+    }
+
+    private static func matchesVaultPrefixForOperand(
+        _ resolved: ResolvedCandidatePath,
+        lowerProc: String,
+        normCwd: String?,
+        watchedPrefixes: [String]
+    ) -> Bool {
+        guard matchesAnyPrefix(resolved.canonicalPath, prefixes: watchedPrefixes) else {
+            return false
+        }
+        if !resolved.isCwdRelative
+            || resolved.traversedSymlinkIntoVault
+            || resolved.existsOnDisk
+            || resolved.hasExplicitRelativePrefix
+            || explicitFileOperandUtilities.contains(lowerProc) {
+            return true
+        }
+        // For non-existent CWD-relative words on non-file CLIs (e.g. `gh api repos/...`, `npm run test` inside a watched workspace),
+        // only match if joining `cwd + "/" + token` actively crossed from an unwatched CWD into a watched vault prefix.
+        guard let normCwd else { return false }
+        return watchedPrefixes.contains { prefix in
+            PolicyEngine.pathMatchesVaultPrefix(resolved.canonicalPath, vaultPrefix: prefix)
+                && !PolicyEngine.pathMatchesVaultPrefix(normCwd, vaultPrefix: prefix)
+        }
+    }
+
+    private static func candidatePathTokens(from arg: String, isCurl: Bool = false) -> [String] {
         var tokens: [String] = []
         var stripped = arg
 
         let lowerStripped = stripped.lowercased()
+        if lowerStripped.hasPrefix("--data-raw=") {
+            return []
+        }
+        for dataPrefix in ["--data=", "--data-binary=", "--data-ascii=", "--data-urlencode="]
+        where lowerStripped.hasPrefix(dataPrefix) {
+            let rhs = String(stripped.dropFirst(dataPrefix.count))
+            if rhs.hasPrefix("@") && rhs.count > 1 {
+                return [String(rhs.dropFirst())]
+            }
+            if let eqAtRange = rhs.range(of: "=@") {
+                return [String(rhs[eqAtRange.upperBound...])]
+            }
+            return []
+        }
+        if isCurl && stripped.hasPrefix("-d") && !stripped.hasPrefix("--") && stripped.count > 2 {
+            let rhs = String(stripped.dropFirst(2))
+            if rhs.hasPrefix("@") && rhs.count > 1 {
+                return [String(rhs.dropFirst())]
+            }
+            return []
+        }
+
         var strippedOptionPrefix = false
         for prefix in optionPrefixes where lowerStripped.hasPrefix(prefix) {
             stripped = String(stripped.dropFirst(prefix.count))
@@ -454,7 +715,7 @@ public enum CommandPayloadAnalyzer {
         token: String,
         cwd: String?,
         homeDirectory: String
-    ) -> (canonicalPath: String, filePath: String, traversedSymlinkIntoVault: Bool)? {
+    ) -> ResolvedCandidatePath? {
         var cleaned = token.trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
         guard !cleaned.isEmpty else { return nil }
 
@@ -465,6 +726,9 @@ public enum CommandPayloadAnalyzer {
            colonIdx < slashIdx {
             return nil
         }
+
+        var isCwdRelative = false
+        var hasExplicitRelativePrefix = false
 
         if cleaned == "~" {
             cleaned = homeDirectory
@@ -485,6 +749,11 @@ public enum CommandPayloadAnalyzer {
             guard let baseDir = cwd, !baseDir.isEmpty else {
                 return nil
             }
+            isCwdRelative = true
+            hasExplicitRelativePrefix = cleaned == "."
+                || cleaned == ".."
+                || cleaned.hasPrefix("./")
+                || cleaned.hasPrefix("../")
             if baseDir == "/" {
                 cleaned = "/" + cleaned
             } else {
@@ -501,9 +770,28 @@ public enum CommandPayloadAnalyzer {
         if Darwin.realpath(lexicalStd, &realBuf) != nil {
             let filePath = String(cString: realBuf)
             let canonical = PolicyEngine.normalizePath(filePath, homeDirectory: homeDirectory)
-            return (canonical, filePath, lexicalNorm != canonical)
+            return ResolvedCandidatePath(
+                canonicalPath: canonical,
+                filePath: filePath,
+                traversedSymlinkIntoVault: lexicalNorm != canonical,
+                isCwdRelative: isCwdRelative,
+                hasExplicitRelativePrefix: hasExplicitRelativePrefix,
+                existsOnDisk: true
+            )
         }
-        return (lexicalNorm, lexicalStd, false)
+        var existsOnDisk = false
+        if isCwdRelative {
+            var st = stat()
+            existsOnDisk = (lstat(lexicalStd, &st) == 0)
+        }
+        return ResolvedCandidatePath(
+            canonicalPath: lexicalNorm,
+            filePath: lexicalStd,
+            traversedSymlinkIntoVault: false,
+            isCwdRelative: isCwdRelative,
+            hasExplicitRelativePrefix: hasExplicitRelativePrefix,
+            existsOnDisk: existsOnDisk
+        )
     }
 
     /// Pure in-memory POSIX lexical path normalizer (resolves `.` and `..` segments without filesystem syscalls).
@@ -531,6 +819,53 @@ public enum CommandPayloadAnalyzer {
         return isAbs ? "/" + joined : joined
     }
 
+    /// Returns `true` when a shell `-c` payload is a single `git commit -m ...` command with zero command substitutions,
+    /// pipelines, chaining operators, or redirections.
+    static func isPureLiteralGitCommitCommand(_ code: String) -> Bool {
+        let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let forbiddenMetachars = ["\n", "\r", ";", "|", "&", "<", ">", "`", "$("]
+        if forbiddenMetachars.contains(where: { trimmed.contains($0) }) {
+            return false
+        }
+        let lower = trimmed.lowercased()
+        let startsWithGitCommit = lower.hasPrefix("git commit ")
+            || lower.hasPrefix("/usr/bin/git commit ")
+            || lower.hasPrefix("/opt/homebrew/bin/git commit ")
+            || lower.hasPrefix("/usr/local/bin/git commit ")
+        guard startsWithGitCommit else { return false }
+        return lower.contains(" -m ") || lower.contains(" --message=") || lower.contains(" --message ")
+    }
+
+    private static func markerHasRequiredAccessContext(
+        needle: String,
+        in activeBody: String,
+        homeDirectory: String
+    ) -> Bool {
+        switch needle {
+        case "import boto3", "from boto3", "import botocore", "from botocore":
+            let awsCredCalls = [
+                ".client(", ".resource(", "Session(", "botocore.session",
+                "get_credentials", "SharedCredential", "load_credentials", ".aws"
+            ]
+            return awsCredCalls.contains(where: { activeBody.contains($0) })
+        case "import paramiko", "from paramiko":
+            let sshCalls = [
+                "SSHClient", ".connect(", "load_system_host_keys", "SSHConfig",
+                "Agent(", "from_private_key_file", "look_for_keys", ".ssh"
+            ]
+            return sshCalls.contains(where: { activeBody.contains($0) })
+        case ".npmrc", ".netrc":
+            let homeOrShellIndicators = [
+                homeDirectory, "~", "HOME", "homedir", "expanduser", "Path.home",
+                "cat .n", "cp .n", "scp .n", "curl ", "base64 ", "< .n", "<.n"
+            ]
+            return homeOrShellIndicators.contains(where: { activeBody.contains($0) })
+        default:
+            return true
+        }
+    }
+
     private static func scanCodeTextForVaultTargets(
         _ code: String,
         watchedPrefixes: [String],
@@ -545,7 +880,7 @@ public enum CommandPayloadAnalyzer {
             return !t.isEmpty && !t.hasPrefix("#") && !t.hasPrefix("//")
         }
         var activeBody = activeLines.joined(separator: "\n")
-        guard !activeBody.isEmpty else { return [] }
+        guard !activeBody.isEmpty, !isPureLiteralGitCommitCommand(activeBody) else { return [] }
 
         // De-obfuscate any embedded Base64 literals (`b64decode('...')`, `echo ... | base64 -d`, `Buffer.from(..., 'base64')`)
         // so Base64-encoded vault paths like `L1VzZXJzL2FsaWNlLy5zc2gvaWRfZWQyNTUxOQ==` are caught before execution!
@@ -575,6 +910,13 @@ public enum CommandPayloadAnalyzer {
 
         // 2. Relative / `$HOME` / `~/` / `expanduser("~/.ssh/...")` marker match
         for marker in embeddedVaultMarkers where activeBody.contains(marker.needle) {
+            guard markerHasRequiredAccessContext(
+                needle: marker.needle,
+                in: activeBody,
+                homeDirectory: homeDirectory
+            ) else {
+                continue
+            }
             // Try extracting specific subfile after marker (e.g. `.ssh/id_ed25519` or `Application Support/Proton Mail/Crashpad`)
             var resolvedCandidate = (homeDirectory as NSString).appendingPathComponent(marker.relativeExpanded)
             if let range = activeBody.range(of: marker.needle) {
