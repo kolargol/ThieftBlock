@@ -7,17 +7,29 @@ public struct AncestorProcess: Codable, Equatable, Sendable, Identifiable {
     public var scriptPath: String?
     public var startTimeMicroseconds: UInt64?
     public var isInteractiveShell: Bool?
+    public var bundleID: String?
 
     public var id: String { "\(pid):\(name)" }
 
     public init(pid: Int32, name: String, executablePath: String, scriptPath: String? = nil,
-                startTimeMicroseconds: UInt64? = nil, isInteractiveShell: Bool? = nil) {
+                startTimeMicroseconds: UInt64? = nil, isInteractiveShell: Bool? = nil,
+                bundleID: String? = nil) {
         self.pid = pid
         self.name = name
         self.executablePath = executablePath
         self.scriptPath = scriptPath
         self.startTimeMicroseconds = startTimeMicroseconds
         self.isInteractiveShell = isInteractiveShell
+        self.bundleID = bundleID
+    }
+
+    public static func == (lhs: AncestorProcess, rhs: AncestorProcess) -> Bool {
+        lhs.pid == rhs.pid
+            && lhs.name == rhs.name
+            && lhs.executablePath == rhs.executablePath
+            && lhs.scriptPath == rhs.scriptPath
+            && lhs.startTimeMicroseconds == rhs.startTimeMicroseconds
+            && lhs.isInteractiveShell == rhs.isInteractiveShell
     }
 }
 
@@ -261,6 +273,11 @@ public struct ProcessInfoRecord: Codable, Equatable, Sendable {
         guard rawEntry.hasPrefix("/") || rawEntry.hasPrefix("~/") else {
             return nil
         }
+        let entryBase = ProcessInspector.fastLastPathComponent(rawEntry).lowercased()
+        let dynamicPackageRunners: Set<String> = ["npx", "npx-cli.js", "pnpx", "bunx", "uvx"]
+        if dynamicPackageRunners.contains(entryBase) {
+            return nil
+        }
         let expanded = rawEntry.hasPrefix("~/")
             ? homeDirectory + String(rawEntry.dropFirst(1))
             : rawEntry
@@ -283,9 +300,14 @@ public struct ProcessInfoRecord: Codable, Equatable, Sendable {
     public var effectiveDisplayName: String {
         if isScriptRunner, arguments.count >= 2 {
             if let entry = ProcessInspector.extractInterpreterEntrypoint(from: arguments) {
-                let label = entry.hasPrefix("module:")
-                    ? String(entry.dropFirst("module:".count))
-                    : ProcessInspector.fastLastPathComponent(entry)
+                let label: String
+                if entry.hasPrefix("module:") {
+                    label = String(entry.dropFirst("module:".count))
+                } else if entry.hasPrefix("pkg:") {
+                    label = String(entry.dropFirst("pkg:".count))
+                } else {
+                    label = ProcessInspector.fastLastPathComponent(entry)
+                }
                 if !label.isEmpty && label.lowercased() != processName.lowercased() {
                     return "\(processName) (\(label))"
                 }

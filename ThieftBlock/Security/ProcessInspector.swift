@@ -1108,7 +1108,7 @@ public final class ProcessInspector: @unchecked Sendable {
         var chain: [AncestorProcess] = []
         var current = startPPID
         var visited = Set<Int32>()
-        while current > 1 && chain.count < 6 && !visited.contains(current) {
+        while current > 1 && chain.count < 12 && !visited.contains(current) {
             visited.insert(current)
             var bsd = proc_bsdinfo()
             let sz = proc_pidinfo(current, PROC_PIDTBSDINFO, 0, &bsd, Int32(MemoryLayout<proc_bsdinfo>.size))
@@ -1136,14 +1136,108 @@ public final class ProcessInspector: @unchecked Sendable {
             } else if ProcessInfoRecord.isScriptRunner(executablePath: path, processName: name) {
                 let ancArgs = argumentsOnly(for: current)
                 resolvedScript = extractInterpreterEntrypoint(from: ancArgs)
+            } else if ["npx", "pnpx", "bunx", "uvx", "uv"].contains(lowerName) {
+                let ancArgs = argumentsOnly(for: current)
+                resolvedScript = extractPackageRunnerTarget(executableName: lowerName, arguments: ancArgs)
             }
+            let bundleID = CodeSignatureInspector.shared.cachedOrBundlePlistIdentifier(forExecutablePath: path)
             let start = bsd.pbi_start_tvsec * 1_000_000 + bsd.pbi_start_tvusec
             chain.insert(AncestorProcess(pid: current, name: name, executablePath: path, scriptPath: resolvedScript,
                                          startTimeMicroseconds: start > 0 ? start : nil,
-                                         isInteractiveShell: interactiveShell), at: 0)
+                                         isInteractiveShell: interactiveShell,
+                                         bundleID: bundleID), at: 0)
             current = Int32(bsd.pbi_ppid)
         }
         return chain
+    }
+
+    /// Extracts `<pkg>` (returned as `"pkg:<package>"`) from dynamic package-runner CLIs (`npx -y <pkg>`, `bunx <pkg>`,
+    /// `uvx <pkg>`, `uv tool run <pkg>`, `pnpm dlx <pkg>`) so MCP servers and CLI agents keep their true package identity.
+    public static func extractPackageRunnerTarget(executableName: String, arguments: [String]) -> String? {
+        guard arguments.count >= 2 else { return nil }
+        let lowerExec = executableName.lowercased()
+        var startIdx = 1
+
+        if lowerExec == "uv" {
+            // `uv tool run [flags] <pkg>` or `uvx [flags] <pkg>`
+            guard arguments.count >= 4, arguments[1] == "tool", arguments[2] == "run" else { return nil }
+            startIdx = 3
+        } else if lowerExec == "pnpm" || lowerExec == "yarn" {
+            guard arguments.count >= 3, arguments[1] == "dlx" else { return nil }
+            startIdx = 2
+        } else if lowerExec == "bun" {
+            guard arguments.count >= 3, arguments[1] == "x" else { return nil }
+            startIdx = 2
+        }
+
+        let valueFlags: Set<String> = [
+            "-p", "--package", "-c", "--call", "--from", "--python", "--with", "--index-url", "--extra-index-url"
+        ]
+        var explicitPackageFlagValue: String?
+        var idx = startIdx
+        while idx < arguments.count {
+            let tok = arguments[idx]
+            if tok == "--" {
+                idx += 1
+                break
+            }
+            if tok == "-c" || tok == "--call" || tok.hasPrefix("--call=") {
+                return nil
+            }
+            if valueFlags.contains(tok) {
+                if (tok == "-p" || tok == "--package" || tok == "--from"), idx + 1 < arguments.count {
+                    let val = arguments[idx + 1]
+                    if !val.isEmpty, !val.hasPrefix("-") {
+                        explicitPackageFlagValue = val
+                    }
+                }
+                idx += 2
+                continue
+            }
+            if tok.hasPrefix("--package=") || tok.hasPrefix("--from=") {
+                let eq = tok.firstIndex(of: "=")!
+                let val = String(tok[tok.index(after: eq)...])
+                if !val.isEmpty {
+                    explicitPackageFlagValue = val
+                }
+                idx += 1
+                continue
+            }
+            if tok.hasPrefix("-") {
+                idx += 1
+                continue
+            }
+            return normalizePackageRunnerSpec(tok)
+        }
+        if idx < arguments.count {
+            return normalizePackageRunnerSpec(arguments[idx])
+        }
+        if let pkg = explicitPackageFlagValue {
+            return normalizePackageRunnerSpec(pkg)
+        }
+        return nil
+    }
+
+    private static func normalizePackageRunnerSpec(_ rawSpec: String) -> String? {
+        let trimmed = rawSpec.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.hasPrefix("-"), !trimmed.contains(" "), !trimmed.contains("\n") else {
+            return nil
+        }
+        // Strip trailing `@<version>` while preserving scoped `@org/pkg` leading `@`
+        let withoutVersion: String = {
+            if trimmed.hasPrefix("@"), let slashIdx = trimmed.firstIndex(of: "/") {
+                let afterSlash = trimmed[trimmed.index(after: slashIdx)...]
+                if let verAt = afterSlash.firstIndex(of: "@") {
+                    return String(trimmed[..<verAt])
+                }
+                return trimmed
+            }
+            if !trimmed.hasPrefix("@"), let verAt = trimmed.firstIndex(of: "@") {
+                return String(trimmed[..<verAt])
+            }
+            return trimmed
+        }()
+        return withoutVersion.isEmpty ? nil : "pkg:\(withoutVersion)"
     }
 
     /// Extracts a non-inline script path or `-m <module>` entrypoint for interpreter ancestors (`node`, `python3`, `bun`, `deno`, `ruby`)
@@ -1151,6 +1245,10 @@ public final class ProcessInspector: @unchecked Sendable {
     /// without storing inline `-e` / `-c` evaluation payloads.
     public static func extractInterpreterEntrypoint(from arguments: [String]) -> String? {
         guard arguments.count >= 2 else { return nil }
+        let execBase = fastLastPathComponent(arguments[0]).lowercased()
+        if execBase == "bun" && arguments.count >= 3 && arguments[1] == "x" {
+            return extractPackageRunnerTarget(executableName: "bun", arguments: arguments)
+        }
         let inlineEvalFlags: Set<String> = ["-c", "-e", "--eval", "-p", "--print"]
 
         let optionsTakingValue: Set<String> = [
@@ -1200,6 +1298,16 @@ public final class ProcessInspector: @unchecked Sendable {
                 || arg.hasSuffix(".phar")
                 || arg.hasSuffix(".lua")
             )) {
+                let scriptBase = fastLastPathComponent(arg).lowercased()
+                if ["npx", "npx-cli.js", "pnpx", "bunx", "uvx"].contains(scriptBase) {
+                    let subArgs = Array(arguments[idx...])
+                    return extractPackageRunnerTarget(executableName: "npx", arguments: subArgs)
+                }
+                if (scriptBase == "pnpm" || scriptBase == "pnpm.cjs" || scriptBase == "yarn" || scriptBase == "yarn.js"),
+                   idx + 1 < arguments.count, arguments[idx + 1] == "dlx" {
+                    let subArgs = Array(arguments[idx...])
+                    return extractPackageRunnerTarget(executableName: "pnpm", arguments: subArgs)
+                }
                 return arg
             }
             return nil

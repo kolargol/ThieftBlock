@@ -184,23 +184,263 @@ public final class ProcessInterceptor: @unchecked Sendable {
             host = launcher
         }
         let signature = host.codeSignature
-        switch host.executablePath {
+        let path = host.executablePath
+
+        // 1. Sealed Apple Terminal & root-owned OpenSSH session daemons
+        switch path {
         case "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal":
             return signature.isApplePlatformBinary && signature.bundleID == "com.apple.Terminal"
         case "/usr/sbin/sshd", "/usr/libexec/sshd-session":
             return signature.isApplePlatformBinary && host.uid == 0
-        case "/Applications/iTerm.app/Contents/MacOS/iTerm2":
-            return signature.teamID == "H7V7XYVQ7D" && signature.bundleID == "com.googlecode.iterm2"
-        case "/Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper.app/Contents/MacOS/Code Helper":
-            // Exclude extension hosts and standalone invocations of the helper.
-            guard signature.teamID == "UBF8T346G9", signature.bundleID == "com.microsoft.VSCode.helper",
-                  let editor = verified(host.ppid) else { return false }
-            return editor.executablePath == "/Applications/Visual Studio Code.app/Contents/MacOS/Code"
-                && editor.codeSignature.teamID == "UBF8T346G9"
-                && editor.codeSignature.bundleID == "com.microsoft.VSCode"
         default:
+            break
+        }
+
+        // Parse `/Applications/<App>.app/Contents/<tail>` or `/Users/<user>/Applications/<App>.app/Contents/<tail>`
+        guard let parsedApp = parseInstalledAppExecutablePath(path) else {
             return false
         }
+        let appFolder = parsedApp.appFolder
+        let innerPath = parsedApp.contentsRelativePath
+        let bundleRoot = parsedApp.bundleRoot
+
+        // 2. Standalone verified macOS terminal emulators
+        if appFolder == "iTerm.app",
+           ["MacOS/iTerm2", "MacOS/iTermServer", "MacOS/ShellLauncher"].contains(innerPath) {
+            return signature.teamID == "H7V7XYVQ7D"
+                && (signature.bundleID == "com.googlecode.iterm2"
+                    || signature.bundleID?.hasPrefix("com.googlecode.iterm2.") == true
+                    || signature.bundleID == "iTermServer"
+                    || signature.bundleID == "ShellLauncher")
+        }
+        if (appFolder == "Warp.app" || appFolder == "WarpPreview.app"),
+           ["MacOS/stable", "MacOS/preview", "MacOS/warp"].contains(innerPath) {
+            return signature.teamID == "2BBY89MBSN"
+                && signature.bundleID?.hasPrefix("dev.warp.Warp") == true
+        }
+        if appFolder == "Ghostty.app", innerPath == "MacOS/ghostty" {
+            return signature.teamID == "24VZTF6M5V" && signature.bundleID == "com.mitchellh.ghostty"
+        }
+        if appFolder.caseInsensitiveCompare("kitty.app") == .orderedSame, innerPath == "MacOS/kitty" {
+            return signature.hasVerifiedDeveloperTeam && signature.bundleID == "net.kovidgoyal.kitty"
+        }
+        if appFolder == "Alacritty.app", innerPath == "MacOS/alacritty" {
+            return signature.hasVerifiedDeveloperTeam && signature.bundleID == "org.alacritty"
+        }
+        if appFolder == "WezTerm.app",
+           (innerPath == "MacOS/wezterm-gui" || innerPath == "MacOS/wezterm") {
+            return signature.hasVerifiedDeveloperTeam && signature.bundleID == "com.github.wez.wezterm"
+        }
+
+        // 3. Verified native IDEs spawning integrated PTY shells directly
+        if (appFolder == "Zed.app" || appFolder == "Zed Preview.app"), innerPath == "MacOS/zed" {
+            return signature.teamID == "MQ55VZLNZQ"
+                && (signature.bundleID == "dev.zed.Zed" || signature.bundleID == "dev.zed.Zed-Preview")
+        }
+        if appFolder.hasPrefix("Xcode") && appFolder.hasSuffix(".app"),
+           bundleRoot.hasPrefix("/Applications/"),
+           innerPath == "MacOS/Xcode" {
+            return (signature.isApplePlatformBinary || signature.teamID == "59GAB85EFG")
+                && signature.bundleID == "com.apple.dt.Xcode"
+        }
+        if innerPath.hasPrefix("MacOS/"),
+           !innerPath.dropFirst("MacOS/".count).contains("/"),
+           signature.teamID == "2ZEFAR8TH3",
+           signature.bundleID?.hasPrefix("com.jetbrains.") == true {
+            return true
+        }
+        if appFolder == "Antigravity.app" {
+            if innerPath == "MacOS/Antigravity" {
+                return signature.teamID == "EQHXZ8M8AV" && signature.bundleID == "com.google.antigravity"
+            }
+            if innerPath == "Resources/bin/language_server" {
+                guard signature.teamID == "EQHXZ8M8AV", let editor = verified(host.ppid) else { return false }
+                return editor.executablePath == "\(bundleRoot)/Contents/MacOS/Antigravity"
+                    && editor.codeSignature.teamID == "EQHXZ8M8AV"
+                    && editor.codeSignature.bundleID == "com.google.antigravity"
+            }
+        }
+        if appFolder == "Cursor.app", innerPath == "MacOS/Cursor" {
+            return signature.teamID == "VDXQ22DGB9" && signature.bundleID == "com.todesktop.230313mzl4w4u92"
+        }
+        if appFolder == "Windsurf.app",
+           (innerPath == "MacOS/Electron" || innerPath == "MacOS/Windsurf") {
+            return signature.teamID == "83Z2LHX6XW" && signature.bundleID?.hasPrefix("com.exafunction.windsurf") == true
+        }
+
+        // 4. Electron IDE PTY helpers (excluding `Helper (Plugin).app` extension hosts & standalone invocations)
+        if (appFolder == "Visual Studio Code.app" || appFolder == "Visual Studio Code - Insiders.app"),
+           (innerPath == "Frameworks/Code Helper.app/Contents/MacOS/Code Helper"
+            || innerPath == "Frameworks/Code - Insiders Helper.app/Contents/MacOS/Code - Insiders Helper") {
+            guard signature.teamID == "UBF8T346G9",
+                  (signature.bundleID == "com.microsoft.VSCode.helper"
+                   || signature.bundleID == "com.microsoft.VSCodeInsiders.helper"),
+                  let editor = verified(host.ppid) else { return false }
+            let validMainPaths: Set<String> = [
+                "\(bundleRoot)/Contents/MacOS/Code",
+                "\(bundleRoot)/Contents/MacOS/Code - Insiders",
+                "\(bundleRoot)/Contents/MacOS/Electron"
+            ]
+            return validMainPaths.contains(editor.executablePath)
+                && editor.codeSignature.teamID == "UBF8T346G9"
+                && (editor.codeSignature.bundleID == "com.microsoft.VSCode"
+                    || editor.codeSignature.bundleID == "com.microsoft.VSCodeInsiders")
+        }
+        if appFolder == "Antigravity IDE.app",
+           innerPath == "Frameworks/Antigravity IDE Helper.app/Contents/MacOS/Antigravity IDE Helper" {
+            guard signature.teamID == "EQHXZ8M8AV",
+                  signature.bundleID == "com.google.antigravity-ide.helper",
+                  let editor = verified(host.ppid) else { return false }
+            let validMainPaths: Set<String> = [
+                "\(bundleRoot)/Contents/MacOS/Electron",
+                "\(bundleRoot)/Contents/MacOS/Antigravity IDE"
+            ]
+            return validMainPaths.contains(editor.executablePath)
+                && editor.codeSignature.teamID == "EQHXZ8M8AV"
+                && editor.codeSignature.bundleID == "com.google.antigravity-ide"
+        }
+        if appFolder == "Cursor.app",
+           innerPath == "Frameworks/Cursor Helper.app/Contents/MacOS/Cursor Helper" {
+            guard signature.teamID == "VDXQ22DGB9",
+                  signature.bundleID?.hasPrefix("com.todesktop.230313mzl4w4u92") == true,
+                  let editor = verified(host.ppid) else { return false }
+            return editor.executablePath == "\(bundleRoot)/Contents/MacOS/Cursor"
+                && editor.codeSignature.teamID == "VDXQ22DGB9"
+                && editor.codeSignature.bundleID == "com.todesktop.230313mzl4w4u92"
+        }
+        if appFolder == "Windsurf.app",
+           innerPath == "Frameworks/Windsurf Helper.app/Contents/MacOS/Windsurf Helper" {
+            guard signature.teamID == "83Z2LHX6XW",
+                  signature.bundleID?.hasPrefix("com.exafunction.windsurf") == true,
+                  let editor = verified(host.ppid) else { return false }
+            let validMainPaths: Set<String> = [
+                "\(bundleRoot)/Contents/MacOS/Electron",
+                "\(bundleRoot)/Contents/MacOS/Windsurf"
+            ]
+            return validMainPaths.contains(editor.executablePath)
+                && editor.codeSignature.teamID == "83Z2LHX6XW"
+                && editor.codeSignature.bundleID?.hasPrefix("com.exafunction.windsurf") == true
+        }
+
+        return false
+    }
+
+    private static func parseInstalledAppExecutablePath(
+        _ path: String
+    ) -> (bundleRoot: String, appFolder: String, contentsRelativePath: String)? {
+        guard !path.contains("/../"), !path.hasSuffix("/..") else { return nil }
+        let appsDirEnd: String.Index
+        if path.hasPrefix("/Applications/") {
+            appsDirEnd = path.index(path.startIndex, offsetBy: "/Applications/".count)
+        } else if path.hasPrefix("/Users/") {
+            let afterUsers = path.dropFirst("/Users/".count)
+            guard let userSlash = afterUsers.firstIndex(of: "/") else { return nil }
+            let userName = afterUsers[..<userSlash]
+            guard !userName.isEmpty, userName != "Shared" else { return nil }
+            let tail = afterUsers[userSlash...]
+            let expected = "/Applications/"
+            guard tail.hasPrefix(expected) else { return nil }
+            appsDirEnd = path.index(userSlash, offsetBy: expected.count)
+        } else {
+            return nil
+        }
+
+        let afterApps = path[appsDirEnd...]
+        guard let contentsRange = afterApps.range(of: "/Contents/") else { return nil }
+        let appFolder = String(afterApps[..<contentsRange.lowerBound])
+        guard appFolder.hasSuffix(".app"), !appFolder.contains("/") else { return nil }
+        let bundleRoot = String(path[..<contentsRange.lowerBound])
+        let innerPath = String(afterApps[contentsRange.upperBound...])
+        guard !innerPath.isEmpty else { return nil }
+        return (bundleRoot, appFolder, innerPath)
+    }
+
+    private static func isTrustedMultiplexerExecutablePath(_ execPath: String) -> String? {
+        if execPath == "/usr/bin/screen" || execPath == "/opt/local/bin/screen"
+            || execPath == "/opt/homebrew/bin/screen" || execPath == "/usr/local/bin/screen"
+            || (execPath.hasPrefix("/opt/homebrew/Cellar/screen/") && execPath.hasSuffix("/bin/screen"))
+            || (execPath.hasPrefix("/usr/local/Cellar/screen/") && execPath.hasSuffix("/bin/screen")) {
+            return "screen"
+        }
+        if execPath == "/opt/local/bin/tmux"
+            || execPath == "/opt/homebrew/bin/tmux" || execPath == "/usr/local/bin/tmux"
+            || (execPath.hasPrefix("/opt/homebrew/Cellar/tmux/") && execPath.hasSuffix("/bin/tmux"))
+            || (execPath.hasPrefix("/usr/local/Cellar/tmux/") && execPath.hasSuffix("/bin/tmux")) {
+            return "tmux"
+        }
+        return nil
+    }
+
+    /// Authorizes interactive `shell.history` access (never `SIGSTOP` immunity, `CWE-863`) when a shell runs either directly
+    /// under a verified terminal host OR inside a `tmux`/`screen` pane while the user has an active TTY-attached `tmux`/`screen`
+    /// client running inside a verified terminal host.
+    static func hasTrustedTerminalOrAttachedMultiplexerHost(
+        pid: Int32,
+        listPIDs: () -> [Int32] = { ProcessInspector.listUserPIDs() },
+        hasTTY: (Int32) -> Bool = hasInteractiveTerminal(pid:),
+        inspect: (Int32) -> ProcessInfoRecord? = { ProcessInspector.shared.inspectProcess(pid: $0) }
+    ) -> Bool {
+        var shell = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard pid > 1, proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &shell, size) == size,
+              shell.pbi_ppid > 1 else { return false }
+        let parentPID = Int32(shell.pbi_ppid)
+        if isTrustedTerminalHost(parentPID: parentPID, inspect: inspect) {
+            var current = proc_bsdinfo()
+            return proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &current, size) == size
+                && current.pbi_ppid == shell.pbi_ppid
+                && current.pbi_start_tvsec == shell.pbi_start_tvsec
+                && current.pbi_start_tvusec == shell.pbi_start_tvusec
+        }
+        return isVerifiedAttachedMultiplexerServer(
+            serverPID: parentPID,
+            listPIDs: listPIDs,
+            hasTTY: hasTTY,
+            inspect: inspect
+        )
+    }
+
+    static func isVerifiedAttachedMultiplexerServer(
+        serverPID: Int32,
+        listPIDs: () -> [Int32] = { ProcessInspector.listUserPIDs() },
+        hasTTY: (Int32) -> Bool = hasInteractiveTerminal(pid:),
+        inspect: (Int32) -> ProcessInfoRecord?
+    ) -> Bool {
+        guard serverPID > 1,
+              let server = inspect(serverPID),
+              server.pid == serverPID,
+              let muxKind = isTrustedMultiplexerExecutablePath(server.executablePath),
+              server.codeSignature.isSigned,
+              server.codeSignature.isValid,
+              !server.hasInjectionOrDebugAbuse,
+              server.supplyChainManager == nil else {
+            return false
+        }
+        if server.ppid > 1 && isTrustedTerminalHost(parentPID: server.ppid, inspect: inspect) {
+            return true
+        }
+        // Daemonized `tmux` / `screen` server (`ppid == 1`): require at least one live TTY-attached client of the same
+        // multiplexer running inside a shell/launcher parented by a verified GUI terminal host.
+        for candidatePID in listPIDs() where candidatePID > 1 && candidatePID != serverPID {
+            guard hasTTY(candidatePID),
+                  let client = inspect(candidatePID),
+                  isTrustedMultiplexerExecutablePath(client.executablePath) == muxKind,
+                  client.codeSignature.isSigned,
+                  client.codeSignature.isValid,
+                  !client.hasInjectionOrDebugAbuse else {
+                continue
+            }
+            if isTrustedTerminalHost(parentPID: client.ppid, inspect: inspect) {
+                return true
+            }
+            if client.ppid > 1,
+               let clientParent = inspect(client.ppid),
+               isKnownLoginShellPath(clientParent.executablePath),
+               isTrustedTerminalHost(parentPID: clientParent.ppid, inspect: inspect) {
+                return true
+            }
+        }
+        return false
     }
 
     static func isTrustedInteractiveShell(

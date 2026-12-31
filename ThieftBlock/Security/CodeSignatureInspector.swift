@@ -54,6 +54,41 @@ public final class CodeSignatureInspector: @unchecked Sendable {
     private let lock = NSLock()
     private var cache: [String: (stamp: InodeStamp, summary: CodeSignatureSummary)] = [:]
     private var fileDigestCache: [String: (stamp: StatStamp, sha256: String)] = [:]
+    private var bundlePlistIDCache: [String: String] = [:]
+
+    /// Fast, non-blocking `CFBundleIdentifier` lookup for ancestry attribution (`< 1 µs` on cache hit, zero `SecStaticCode` calls).
+    public func cachedOrBundlePlistIdentifier(forExecutablePath executablePath: String) -> String? {
+        guard executablePath.hasPrefix("/") else { return nil }
+        lock.lock()
+        if let sigID = cache[executablePath]?.summary.bundleID, !sigID.isEmpty {
+            lock.unlock()
+            return sigID
+        }
+        if let cachedPlistID = bundlePlistIDCache[executablePath] {
+            lock.unlock()
+            return cachedPlistID.isEmpty ? nil : cachedPlistID
+        }
+        lock.unlock()
+
+        guard let appRange = executablePath.range(of: ".app/Contents/", options: .backwards) else {
+            return nil
+        }
+        let infoPlistPath = String(executablePath[..<appRange.upperBound]) + "Info.plist"
+        var resolvedID = ""
+        if let data = try? Data(contentsOf: URL(fileURLWithPath: infoPlistPath), options: [.mappedIfSafe]),
+           let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+           let rawID = plist["CFBundleIdentifier"] as? String {
+            resolvedID = rawID.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        lock.lock()
+        if bundlePlistIDCache.count >= 512 {
+            bundlePlistIDCache.removeAll(keepingCapacity: true)
+        }
+        bundlePlistIDCache[executablePath] = resolvedID
+        lock.unlock()
+        return resolvedID.isEmpty ? nil : resolvedID
+    }
 
     // SecCodeSignatureFlags / <sys/codesign.h> bitmask & csops constants
     private static let csOpsStatus: UInt32 = 0

@@ -347,9 +347,14 @@ public enum IncidentCorrelator {
 
     private static let multiTenantIDEHostNames: Set<String> = [
         "xcode", "code", "code helper", "code helper (plugin)", "code helper (renderer)",
+        "code - insiders", "code - insiders helper", "code - insiders helper (plugin)",
         "cursor", "cursor helper", "cursor helper (plugin)", "cursor helper (renderer)",
+        "antigravity", "antigravity ide", "antigravity helper", "antigravity helper (plugin)",
+        "antigravity ide helper", "antigravity ide helper (plugin)", "antigravity ide helper (renderer)",
+        "windsurf", "windsurf helper", "windsurf helper (plugin)", "windsurf helper (renderer)",
         "zed", "idea", "pycharm", "webstorm", "goland", "clion", "rubymine",
-        "phpstorm", "rider", "fleet", "sublime text", "textmate", "bbedit", "nova"
+        "phpstorm", "rider", "datagrip", "rustrover", "studio", "fleet",
+        "sublime text", "textmate", "bbedit", "nova"
     ]
 
     private static let shellNames: Set<String> = [

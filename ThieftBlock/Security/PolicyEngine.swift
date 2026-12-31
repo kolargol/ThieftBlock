@@ -2869,7 +2869,7 @@ public final class PolicyEngine: @unchecked Sendable {
             return false
         }
 
-        guard ProcessInterceptor.hasTrustedTerminalHost(pid: actor.pid) else { return false }
+        guard ProcessInterceptor.hasTrustedTerminalOrAttachedMultiplexerHost(pid: actor.pid) else { return false }
         if ProcessInterceptor.hasInteractiveTerminal(pid: actor.pid) { return true }
         // Terminal can close a login shell's stdin before its final history flush.
         return actor.arguments.first?.hasPrefix("-") == true
