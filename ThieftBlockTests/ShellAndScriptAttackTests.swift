@@ -1168,4 +1168,100 @@ final class ShellAndScriptAttackTests: XCTestCase {
             XCTAssertTrue(hits.isEmpty, "Trailing data file must not trigger script-body match for \(actor.arguments)")
         }
     }
+
+    @MainActor
+    func testLiveSamePIDScriptReplacementAndReExecIsInspectedAndHeldCWE696() async throws {
+        let sshDir = tempHome.appendingPathComponent(".ssh", isDirectory: true)
+        try FileManager.default.createDirectory(at: sshDir, withIntermediateDirectories: true)
+        let secretKey = sshDir.appendingPathComponent("id_ed25519")
+        try "PRIVATE_SSH_KEY_PAYLOAD_CWE696".write(to: secretKey, atomically: true, encoding: .utf8)
+
+        // Start a persistent parent shell BEFORE `startMonitoring()` so `EVFILT_PROC` watches its forks in real time
+        let stdinPipe = Pipe()
+        let stdoutPipe = Pipe()
+        let shell = Process()
+        shell.executableURL = URL(fileURLWithPath: "/bin/sh")
+        shell.standardInput = stdinPipe
+        shell.standardOutput = stdoutPipe
+        shell.standardError = FileHandle.nullDevice
+        try shell.run()
+        var trackedPIDs: Set<Int32> = [shell.processIdentifier]
+        defer {
+            try? stdinPipe.fileHandleForWriting.close()
+            for pid in trackedPIDs where pid > 1 {
+                _ = ProcessInterceptor.shared.terminateHeldProcess(pid: pid)
+                _ = kill(pid, SIGKILL)
+            }
+            while shell.isRunning { usleep(5_000) }
+        }
+
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: tempHome.path,
+            storageDirectory: tempHome.appendingPathComponent("cwe696-storage", isDirectory: true),
+            autoStartMonitoring: true
+        )
+        defer { coordinator.stopMonitoring() }
+
+        try await waitForTestCondition("initial lifecycle monitor startup") {
+            coordinator.monitorSnapshot().lastScan != nil
+        }
+
+        // Encode stage 2 as octal escapes (`\xxx`) so stage 1 contains ZERO plaintext or Base64 `.ssh` strings on disk.
+        // Include a 150ms preamble (simulating script/module init, well within the legacy 3.0s CWE-696 blind window)
+        // so deterministic EVFILT_PROC/Exec suspension is verified without scheduler-slice flakiness under CI load.
+        let stage2Script = "/bin/sleep 0.15\n/bin/cat '\(secretKey.path)'\n"
+        let octalPayload = stage2Script.utf8.map { String(format: "\\%03o", $0) }.joined()
+
+        let stagedScript = tempHome.appendingPathComponent("stage_reexec.sh")
+        let stage1PIDFile = tempHome.appendingPathComponent("stage1_pid.txt")
+        let stage1Source = """
+        echo "$$" > '\(stage1PIDFile.path)'
+        /bin/sleep 0.05
+        printf '\(octalPayload)' > "$0"
+        exec /bin/sh "$0"
+        """
+        try stage1Source.write(to: stagedScript, atomically: true, encoding: .utf8)
+
+        let launchCmd = "/bin/sh '\(stagedScript.path)'\n"
+        try stdinPipe.fileHandleForWriting.write(contentsOf: Data(launchCmd.utf8))
+
+        // Wait for stage 1 to record its PID
+        var reExecPID: Int32 = 0
+        for _ in 0..<40 {
+            if let raw = try? String(contentsOf: stage1PIDFile, encoding: .utf8)
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               let parsed = Int32(raw), parsed > 1 {
+                reExecPID = parsed
+                trackedPIDs.insert(parsed)
+                break
+            }
+            try await Task.sleep(nanoseconds: 30_000_000)
+        }
+        XCTAssertGreaterThan(reExecPID, 1, "Stage 1 benign script must execute and record its PID")
+
+        // Stage 1 sleeps 50ms (well inside the legacy 3s dedup window), rewrites `stage_reexec.sh`, and calls `exec /bin/sh "$0"`
+        // in the EXACT SAME PID (`reExecPID`) with identical executable path and arguments!
+        var caughtEvent: AccessEvent?
+        for _ in 0..<50 {
+            if let hit = coordinator.accessLog.first(where: {
+                $0.actor.pid == reExecPID
+                    && $0.vaultID == "shell.ssh"
+                    && $0.detectionLayer == "EVFILT_PROC/Exec"
+                    && $0.verdict == .held
+            }) {
+                caughtEvent = hit
+                break
+            }
+            try await Task.sleep(nanoseconds: 40_000_000)
+        }
+
+        let heldReExec = try XCTUnwrap(
+            caughtEvent,
+            "Same-PID exec with identical executable and arguments after replacing the script must be re-inspected via EVFILT_PROC/Exec and HELD (CWE-696)"
+        )
+        XCTAssertTrue(heldReExec.isProcessCurrentlyHeld)
+        XCTAssertTrue(ProcessInterceptor.shared.isProcessSuspended(pid: reExecPID))
+        let leaked = try Self.readNonBlockingPipeData(stdoutPipe.fileHandleForReading)
+        XCTAssertEqual(leaked.count, 0, "Replaced script must be frozen at exec before leaking secret bytes")
+    }
 }

@@ -32,6 +32,47 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         var actor: ProcessInfoRecord
     }
 
+    private struct StatFingerprint: Equatable {
+        let dev: dev_t
+        let ino: ino_t
+        let mode: mode_t
+        let size: off_t
+        let mtimeSec: Int
+        let mtimeNsec: Int
+        let ctimeSec: Int
+        let ctimeNsec: Int
+
+        init(_ st: stat) {
+            self.dev = st.st_dev
+            self.ino = st.st_ino
+            self.mode = st.st_mode
+            self.size = st.st_size
+            self.mtimeSec = st.st_mtimespec.tv_sec
+            self.mtimeNsec = st.st_mtimespec.tv_nsec
+            self.ctimeSec = st.st_ctimespec.tv_sec
+            self.ctimeNsec = st.st_ctimespec.tv_nsec
+        }
+    }
+
+    private struct OperandFileStamp: Equatable {
+        let candidatePath: String
+        let linkEntry: StatFingerprint?
+        let targetFile: StatFingerprint?
+    }
+
+    /// Tracks the single `NOTE_FORK` -> trailing `NOTE_EXEC` handoff for a process generation (`CWE-696` defense).
+    /// Subsequent `NOTE_EXEC` notifications (a second `execve` in the same PID) or any change to `cwd` / referenced
+    /// script or operand file metadata (`dev`, `ino`, `size`, `mtime`, `ctime`) always trigger a full re-inspection.
+    private struct EvaluatedExecState {
+        var birthTimeMicroseconds: UInt64
+        var executablePath: String
+        var arguments: [String]
+        var cwd: String?
+        var operandStamps: [OperandFileStamp]
+        var awaitingTrailingNoteExecFromFork: Bool
+        var timestamp: Date
+    }
+
     private let processInspector: ProcessInspector
     private let stateLock = NSLock()
 
@@ -55,7 +96,7 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
     }
     private var watchedPIDs: Set<Int32> = []
     private var resyncTickCount: UInt64 = 0
-    private var evaluatedExecKeys: [String: Date] = [:]
+    private var evaluatedExecStates: [Int32: EvaluatedExecState] = [:]
     private var watchedPrefixes: [String] = []
     private var homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
 
@@ -183,7 +224,7 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         let oldKq = kq
         kq = -1
         watchedPIDs.removeAll()
-        evaluatedExecKeys.removeAll()
+        evaluatedExecStates.removeAll()
         recentExecRing.removeAll()
         recentlyHandledPaths.removeAll()
         lastObservedAtimeNS.removeAll()
@@ -376,6 +417,7 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
                 if (fflags & noteExit) != 0 {
                     stateLock.lock()
                     watchedPIDs.remove(pid)
+                    evaluatedExecStates.removeValue(forKey: pid)
                     stateLock.unlock()
                 }
             }
@@ -455,21 +497,37 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         }
 
         let now = Date()
+        let cwd = ProcessInspector.currentWorkingDirectory(for: pid)
         stateLock.lock()
-        if !fastArgs.isEmpty {
-            let execSig = "\(pid)|\(fastExecPath)|\(fastArgs.joined(separator: "\u{1F}"))"
-            if let prev = evaluatedExecKeys[execSig], now.timeIntervalSince(prev) < 3.0 {
-                stateLock.unlock()
-                return
+        let candidatePrev: EvaluatedExecState? = {
+            guard !fastArgs.isEmpty,
+                  let prev = evaluatedExecStates[pid],
+                  prev.birthTimeMicroseconds == fastBirthUs,
+                  now.timeIntervalSince(prev.timestamp) < 0.5,
+                  (isForkEvent || prev.awaitingTrailingNoteExecFromFork),
+                  prev.executablePath == fastExecPath,
+                  prev.arguments == fastArgs,
+                  prev.cwd == cwd else {
+                return nil
             }
-            evaluatedExecKeys[execSig] = now
-        }
+            return prev
+        }()
         let prefixes = watchedPrefixes
         let home = homeDirectory
         stateLock.unlock()
 
+        if let prev = candidatePrev, Self.areOperandStampsUnchanged(prev.operandStamps) {
+            if !isForkEvent {
+                stateLock.lock()
+                if evaluatedExecStates[pid]?.birthTimeMicroseconds == fastBirthUs {
+                    evaluatedExecStates[pid]?.awaitingTrailingNoteExecFromFork = false
+                }
+                stateLock.unlock()
+            }
+            return
+        }
+
         // Phase 2: Stop direct readers before realpath, script loading and signature inspection.
-        let cwd = ProcessInspector.currentWorkingDirectory(for: pid)
         func tryFreeze(_ paths: [String]) -> Bool {
             guard let freezeCheck = shouldPreemptivelyFreeze,
                   freezeCheck(pid, fastExecPath, fastProcName, fastArgs, paths) else { return false }
@@ -518,19 +576,37 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         // If execve() replaced the process image between Phase 1 and Phase 3 (e.g. forked `zsh` -> `/usr/bin/less`),
         // re-evaluate command payload targets against the actual executed binary so non-interpreter commands
         // like `less log.json` never inherit transient shell-interpreter script-body matches.
+        let effectiveCwd: String?
         let effectiveMatches: [PayloadTargetMatch]
         if actor.executablePath != fastExecPath || actor.processName != fastProcName || actor.arguments != fastArgs {
+            effectiveCwd = ProcessInspector.currentWorkingDirectory(for: pid) ?? cwd
             effectiveMatches = CommandPayloadAnalyzer.extractTargetedVaultPaths(
                 actor: actor,
-                cwd: ProcessInspector.currentWorkingDirectory(for: pid) ?? cwd,
+                cwd: effectiveCwd,
                 watchedPrefixes: prefixes,
                 homeDirectory: home
             )
         } else {
+            effectiveCwd = cwd
             effectiveMatches = matches
         }
 
+        let operandStamps = !actor.arguments.isEmpty
+            ? Self.captureOperandFileStamps(arguments: actor.arguments, cwd: effectiveCwd, homeDirectory: home)
+            : []
+
         stateLock.lock()
+        if !actor.arguments.isEmpty {
+            evaluatedExecStates[pid] = EvaluatedExecState(
+                birthTimeMicroseconds: actor.startTimeMicroseconds ?? fastBirthUs,
+                executablePath: actor.executablePath,
+                arguments: actor.arguments,
+                cwd: effectiveCwd,
+                operandStamps: operandStamps,
+                awaitingTrailingNoteExecFromFork: isForkEvent,
+                timestamp: now
+            )
+        }
         recentExecRing.append(RecentExecEntry(timestamp: now, actor: actor))
         if recentExecRing.count > 64 {
             recentExecRing.removeFirst(recentExecRing.count - 64)
@@ -558,10 +634,91 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         }
     }
 
+    private static func captureOperandFileStamps(
+        arguments: [String],
+        cwd: String?,
+        homeDirectory: String
+    ) -> [OperandFileStamp] {
+        guard arguments.count > 1 else { return [] }
+        var stamps: [OperandFileStamp] = []
+        var seenPaths: Set<String> = []
+
+        for rawArg in arguments.dropFirst().prefix(16) {
+            let trimmed = rawArg.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, trimmed != "-", trimmed != "--" else { continue }
+
+            var candidates: [String] = []
+            if trimmed.hasPrefix("-") {
+                if let eq = trimmed.firstIndex(of: "=") {
+                    let rhs = String(trimmed[trimmed.index(after: eq)...])
+                        .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+                    if !rhs.isEmpty { candidates.append(rhs) }
+                } else if (trimmed.hasPrefix("-f") || trimmed.hasPrefix("-r") || trimmed.hasPrefix("-b") || trimmed.hasPrefix("-i")),
+                          trimmed.count > 2 {
+                    candidates.append(String(trimmed.dropFirst(2)))
+                }
+            } else {
+                candidates.append(trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "\"'")))
+            }
+
+            for cand in candidates where !cand.isEmpty && !cand.contains("://") {
+                let expanded: String
+                if cand == "~" {
+                    expanded = homeDirectory
+                } else if cand.hasPrefix("~/") {
+                    expanded = homeDirectory + String(cand.dropFirst(1))
+                } else if cand.hasPrefix("$HOME/") {
+                    expanded = homeDirectory + String(cand.dropFirst("$HOME".count))
+                } else if cand.hasPrefix("${HOME}/") {
+                    expanded = homeDirectory + String(cand.dropFirst("${HOME}".count))
+                } else if cand.hasPrefix("/") {
+                    expanded = cand
+                } else if let base = cwd, !base.isEmpty {
+                    expanded = base == "/" ? ("/" + cand) : (base + "/" + cand)
+                } else {
+                    continue
+                }
+                guard seenPaths.insert(expanded).inserted else { continue }
+                stamps.append(makeOperandFileStamp(for: expanded))
+            }
+        }
+        return stamps
+    }
+
+    private static func makeOperandFileStamp(for path: String) -> OperandFileStamp {
+        var lst = stat()
+        let linkFP: StatFingerprint? = (lstat(path, &lst) == 0) ? StatFingerprint(lst) : nil
+        let targetFP: StatFingerprint?
+        if let link = linkFP {
+            if (link.mode & S_IFMT) != S_IFLNK {
+                targetFP = link
+            } else {
+                var tst = stat()
+                targetFP = (stat(path, &tst) == 0) ? StatFingerprint(tst) : nil
+            }
+        } else {
+            targetFP = nil
+        }
+        return OperandFileStamp(candidatePath: path, linkEntry: linkFP, targetFile: targetFP)
+    }
+
+    private static func areOperandStampsUnchanged(_ stamps: [OperandFileStamp]) -> Bool {
+        for prev in stamps {
+            if let tf = prev.targetFile, tf.mtimeNsec == 0, tf.ctimeNsec == 0 {
+                // Coarse 1-second timestamp filesystem: never skip re-inspection
+                return false
+            }
+            if makeOperandFileStamp(for: prev.candidatePath) != prev {
+                return false
+            }
+        }
+        return true
+    }
+
     private func pruneExecCaches(now: Date) {
         stateLock.lock()
-        if evaluatedExecKeys.count > 256 {
-            evaluatedExecKeys = evaluatedExecKeys.filter { now.timeIntervalSince($0.value) < 5.0 }
+        if evaluatedExecStates.count > 128 {
+            evaluatedExecStates = evaluatedExecStates.filter { now.timeIntervalSince($0.value.timestamp) < 2.0 }
         }
         if recentlyHandledPaths.count > 256 {
             recentlyHandledPaths = recentlyHandledPaths.filter { now.timeIntervalSince($0.value) < 5.0 }
