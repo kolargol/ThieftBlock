@@ -294,11 +294,11 @@ public final class PolicyEngine: @unchecked Sendable {
             )
         }
 
-        if readOnlyDirectory, vault.id == "browser.firefox",
-           Self.isXProtectDirectoryInspection(actor, path: touchedPath, home: homeDirectory) {
+        if readOnlyDirectory,
+           Self.isXProtectDirectoryInspection(actor, vault: vault, path: touchedPath, home: homeDirectory) {
             return PolicyDecision(vault: vault, touchedPath: touchedPath, operation: operation,
                                   verdict: .allowed, threatKind: .ownerAccess,
-                                  reason: "Verified XProtect opened a Firefox directory read-only.")
+                                  reason: "Verified XProtect inspected a \(vault.name) directory read-only.")
         }
 
         // 4. Verify Genuine Vault Owner Identity
@@ -2758,21 +2758,84 @@ public final class PolicyEngine: @unchecked Sendable {
         return "temporary_candidate"
     }
 
-    private static func isXProtectDirectoryInspection(_ actor: ProcessInfoRecord, path: String, home: String) -> Bool {
+    private static let xProtectDiscreteCredentialFileExtensions: Set<String> = [
+        "sqlite", "sqlite3", "db", "wal", "shm", "json",
+        "keychain", "keychain-db", "binarycookies",
+        "pem", "key", "p12", "pfx", "dmp"
+    ]
+
+    private static let xProtectDiscreteCredentialFileNames: Set<String> = [
+        "login data", "web data", "logins.json", "key4.db", "key3.db", "cert9.db"
+    ]
+
+    /// Authorizes read-only directory traversal (`O_RDONLY` on `S_IFDIR`, verified by `FileAccessMonitor`) performed by
+    /// Apple's SIP-protected `XProtectRemediator*` malware/adware plugins inside built-in `~/Library/` application vaults.
+    /// Regular file opens (`open file observed`), shell/SSH keys, canaries, workspaces, custom vaults, direct invocations
+    /// outside `XProtectPluginService`, and non-UUID CLI arguments remain strictly subject to vault holds.
+    private static func isXProtectDirectoryInspection(
+        _ actor: ProcessInfoRecord,
+        vault: ProtectedVault,
+        path: String,
+        home: String
+    ) -> Bool {
+        guard !vault.isOwnerlessCustomVault,
+              vault.id != "pm.thieftblock",
+              (vault.category == .browser
+                || vault.category == .mailClient
+                || vault.category == .passwordManager) else {
+            return false
+        }
+
         let root = "/Library/Apple/System/Library/CoreServices/XProtect.app/Contents/"
+        let execPrefix = root + "MacOS/XProtectRemediator"
         let sig = actor.codeSignature
-        guard actor.executablePath == root + "MacOS/XProtectRemediatorPirrit",
+        guard actor.executablePath.hasPrefix(execPrefix) else { return false }
+        let pluginName = String(actor.executablePath.dropFirst(execPrefix.count))
+        guard !pluginName.isEmpty,
+              pluginName.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }),
+              actor.processName == "XProtectRemediator" + pluginName,
               sig.isSigned, sig.isValid, sig.isApplePlatformBinary, !sig.isAdHoc,
-              sig.bundleID == "com.apple.XProtectFramework.plugins.Pirrit",
-              actor.uid == getuid(), actor.supplyChainManager == nil,
+              sig.bundleID == "com.apple.XProtectFramework.plugins." + pluginName,
+              actor.uid == getuid(), actor.supplyChainManager == nil, !actor.hasInjectionOrDebugAbuse,
               actor.ppid > 1, let parent = actor.ancestry.last, parent.pid == actor.ppid,
-              parent.executablePath == root + "XPCServices/XProtectPluginService.xpc/Contents/MacOS/XProtectPluginService",
-              home.hasPrefix("/") else { return false }
-        let profiles = home + "/Library/Application Support/Firefox/Profiles/"
-        guard path.hasPrefix(profiles) else { return false }
-        let parts = path.dropFirst(profiles.count).split(separator: "/", omittingEmptySubsequences: false)
-        guard let profile = parts.first, !profile.isEmpty, profile != ".", profile != ".." else { return false }
-        return parts.count == 1 || (parts.count == 3 && parts[1] == "weave" && parts[2] == "logs")
+              parent.executablePath == root + "XPCServices/XProtectPluginService.xpc/Contents/MacOS/XProtectPluginService" else {
+            return false
+        }
+        if let parentStart = parent.startTimeMicroseconds, parentStart > 0,
+           let childStart = actor.startTimeMicroseconds, childStart > 0,
+           parentStart > childStart {
+            return false
+        }
+        if !actor.arguments.isEmpty {
+            guard actor.arguments.count <= 2,
+                  actor.arguments[0] == actor.executablePath else {
+                return false
+            }
+            if actor.arguments.count == 2, UUID(uuidString: actor.arguments[1]) == nil {
+                return false
+            }
+        }
+
+        guard home.hasPrefix("/") else { return false }
+        let normalizedHome = home.count > 1 && home.hasSuffix("/") ? String(home.dropLast()) : home
+        let libraryPrefix = normalizedHome + "/Library/"
+        guard path.hasPrefix(libraryPrefix) else { return false }
+
+        let relative = path.dropFirst(libraryPrefix.count)
+        let parts = relative.split(separator: "/", omittingEmptySubsequences: false)
+        guard !parts.isEmpty,
+              parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else {
+            return false
+        }
+        let leafLower = parts.last!.lowercased()
+        if xProtectDiscreteCredentialFileNames.contains(leafLower) {
+            return false
+        }
+        let ext = (leafLower as NSString).pathExtension
+        if !ext.isEmpty && xProtectDiscreteCredentialFileExtensions.contains(ext) {
+            return false
+        }
+        return true
     }
 
     private static let safariHelperID = "com.apple.SafariPlatformSupport.Helper"

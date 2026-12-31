@@ -152,35 +152,97 @@ final class PolicyEngineTests: XCTestCase {
 
     func testXProtectExceptionRequiresReadOnlyDirectoryAndExactService() {
         let root = "/Library/Apple/System/Library/CoreServices/XProtect.app/Contents/"
-        let parent = AncestorProcess(pid: 51, name: "XProtectPluginService",
-            executablePath: root + "XPCServices/XProtectPluginService.xpc/Contents/MacOS/XProtectPluginService")
-        var actor = ProcessInfoRecord(pid: 52, ppid: 51, executablePath: root + "MacOS/XProtectRemediatorPirrit",
-            processName: "XProtectRemediatorPirrit", ancestry: [parent],
-            codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, isApplePlatformBinary: true,
-                                               bundleID: "com.apple.XProtectFramework.plugins.Pirrit"))
+        let parent = AncestorProcess(
+            pid: 51,
+            name: "XProtectPluginService",
+            executablePath: root + "XPCServices/XProtectPluginService.xpc/Contents/MacOS/XProtectPluginService",
+            startTimeMicroseconds: 1_000_000
+        )
+        func makeRemediator(_ plugin: String, args: [String]? = nil) -> ProcessInfoRecord {
+            let exec = root + "MacOS/XProtectRemediator" + plugin
+            return ProcessInfoRecord(
+                pid: 52,
+                ppid: 51,
+                executablePath: exec,
+                processName: "XProtectRemediator" + plugin,
+                arguments: args ?? [exec, "D45853B4-EA22-47E3-BB32-DC9FBCB62599"],
+                ancestry: [parent],
+                codeSignature: CodeSignatureSummary(
+                    isSigned: true,
+                    isValid: true,
+                    isApplePlatformBinary: true,
+                    bundleID: "com.apple.XProtectFramework.plugins." + plugin
+                ),
+                startTimeMicroseconds: 1_050_000
+            )
+        }
+
+        var actor = makeRemediator("Pirrit")
         let profile = home + "/Library/Application Support/Firefox/Profiles/test.default-release"
-        func verdict(_ suffix: String, operation: String = FileAccessMonitor.directoryOperation,
+        func verdict(_ fullPath: String, for candidate: ProcessInfoRecord = actor,
+                     operation: String = FileAccessMonitor.directoryOperation,
                      rules: [TrustRule] = []) -> AccessVerdict? {
-            engine.evaluateFileAccess(actor: actor, touchedPath: profile + suffix, operation: operation,
+            engine.evaluateFileAccess(actor: candidate, touchedPath: fullPath, operation: operation,
                                       detectionLayer: "VNode/libproc", vaults: vaults, rules: rules, homeDirectory: home)?.verdict
         }
-        XCTAssertEqual(verdict(""), .allowed)
-        XCTAssertEqual(verdict("/weave/logs"), .allowed)
-        XCTAssertEqual(verdict("", operation: "open file observed"), .held)
-        for file in ["/logins.json", "/cookies.sqlite", "/key4.db", "/weave/logs/foo"] {
-            XCTAssertEqual(verdict(file), .held)
-            XCTAssertEqual(verdict(file, operation: "open file observed"), .held)
+
+        // 1. Verified read-only directory inspections across built-in ~/Library app vaults (Firefox, Proton Mail, Chrome, Proton Pass, Safari)
+        let allowedLibraryDirs = [
+            profile,
+            profile + "/weave/logs",
+            home + "/Library/Application Support/Proton Mail/Partitions/app/Cache/Cache_Data",
+            home + "/Library/Application Support/Google/Chrome/Default/Extensions",
+            home + "/Library/Application Support/Proton Pass/Local Storage",
+            home + "/Library/Cookies"
+        ]
+        for dir in allowedLibraryDirs {
+            XCTAssertEqual(verdict(dir), .allowed, "Expected verified XProtect read-only dir scan allowed for \(dir)")
+            // Direct regular file opens (`open file observed`) on the exact same paths MUST remain held!
+            XCTAssertEqual(verdict(dir, operation: "open file observed"), .held, "File content open must remain held for \(dir)")
         }
+
+        // Other official Apple XProtectRemediator* plugins (Adload, KeySteal, MRTv3) follow the same 1-to-1 plugin identity rule
+        for plugin in ["Adload", "KeySteal", "MRTv3"] {
+            let remediator = makeRemediator(plugin)
+            XCTAssertEqual(
+                verdict(home + "/Library/Application Support/Proton Mail/Partitions/app/Cache/Cache_Data", for: remediator),
+                .allowed
+            )
+        }
+
+        // 2. Credential file paths and non-~/Library vaults (SSH, AWS, Canary) remain held even if directoryOperation is passed
+        for file in ["/logins.json", "/cookies.sqlite", "/key4.db", "/Login Data", "/Cookies.binarycookies"] {
+            XCTAssertEqual(verdict(profile + file), .held, file)
+            XCTAssertEqual(verdict(profile + file, operation: "open file observed"), .held, file)
+        }
+        XCTAssertEqual(verdict(home + "/.ssh"), .held)
+        XCTAssertEqual(verdict(home + "/.aws"), .held)
+        XCTAssertEqual(verdict(home + "/.thieftblock-canary"), .held)
+
+        // 3. Explicit user Deny rule still overrides
         let deny = TrustRule(executablePath: actor.executablePath, processName: actor.processName, vaultID: "browser.firefox", action: .deny)
-        XCTAssertEqual(verdict("", rules: [deny]), .stopped)
+        XCTAssertEqual(verdict(profile, rules: [deny]), .stopped)
+
+        // 4. Anti-spoofing / LOLBin / CWE-345 checks: injection flags, mismatched plugin bundleID, non-UUID path argv, wrong ppid, PID-wrap timestamp, non-platform sig
+        var mismatchedBundle = actor
+        mismatchedBundle.codeSignature.bundleID = "com.apple.XProtectFramework.plugins.Adload"
+        XCTAssertEqual(verdict(profile, for: mismatchedBundle), .held)
+
+        let pathArgAttempt = makeRemediator("Pirrit", args: [actor.executablePath, profile])
+        XCTAssertEqual(verdict(profile, for: pathArgAttempt), .held)
+
+        var recycledParent = actor
+        recycledParent.startTimeMicroseconds = 900_000 // older than parent (1_000_000) -> impossible without PID wrap
+        XCTAssertEqual(verdict(profile, for: recycledParent), .held)
+
         actor.suspiciousFlags = ["DYLD_INSERT_LIBRARIES"]
-        XCTAssertEqual(verdict(""), .held)
+        XCTAssertEqual(verdict(profile), .held)
         actor.suspiciousFlags = []
         actor.ppid = 123
-        XCTAssertEqual(verdict(""), .held)
+        XCTAssertEqual(verdict(profile), .held)
         actor.ppid = 51
         actor.codeSignature.isApplePlatformBinary = false
-        XCTAssertEqual(verdict(""), .held)
+        XCTAssertEqual(verdict(profile), .held)
     }
 
     func testAWSPlaintextRequestsRequireApprovalAcrossDetectionPaths() {
