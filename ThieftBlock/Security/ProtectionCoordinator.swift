@@ -1318,6 +1318,43 @@ public final class ProtectionCoordinator: ObservableObject {
         return workspaceSessionCoordinator(for: event, attribution: attribution)
     }
 
+    static func approvalReason(_ event: AccessEvent, duration: RuleDuration, allVaults: Bool,
+                               session: AncestorProcess?, lang: ResolvedLanguage) -> String {
+        // Process and service names are untrusted. Keep the system prompt on one
+        // line and never include the command line, account name or query values.
+        func label(_ value: String) -> String {
+            let text = value.unicodeScalars.prefix(64).map { scalar -> String in
+                switch scalar.properties.generalCategory {
+                case .control, .format, .lineSeparator, .paragraphSeparator, .initialPunctuation, .finalPunctuation:
+                    return "�"
+                default: return String(scalar)
+                }
+            }.joined()
+            return text + (value.unicodeScalars.dropFirst(64).isEmpty ? "" : "…")
+        }
+        let period = duration.localizedTitle(lang: lang).lowercased()
+        if !allVaults, let caller = event.actor.keychainCaller {
+            let name = label(ProcessInspector.fastLastPathComponent(caller.executablePath))
+            let query = PolicyEngine.parseSecurityPasswordQuery(event.actor.arguments)
+            let service = query.flatMap { $0.hasExtraOperands ? nil : $0.service }
+            let target = service.map { " “\(label($0))”" } ?? ""
+            let limit: String
+            if duration == .session, let session {
+                let owner = label(ProcessInspector.fastLastPathComponent(session.executablePath))
+                limit = L10n.tr("until \(owner) exits", "do zakończenia procesu \(owner)", lang: lang)
+            } else {
+                limit = period
+            }
+            return L10n.tr("approve a Keychain lookup\(target) by “\(name)” (\(limit))",
+                           "zatwierdzić zapytanie do Pęku kluczy\(target) z programu „\(name)” (\(limit))", lang: lang)
+        }
+        let scope = allVaults ? L10n.tr("all vaults", "wszystkich sejfów", lang: lang)
+            : label(event.localizedVaultDisplayName(lang: lang))
+        let name = label(event.actor.processName)
+        return L10n.tr("allow “\(name)” to access \(scope) (\(period))",
+                       "zezwolić aplikacji „\(name)” na dostęp do \(scope) (\(period))", lang: lang)
+    }
+
     public func allowEvent(
         _ event: AccessEvent,
         duration: RuleDuration,
@@ -1330,11 +1367,9 @@ public final class ProtectionCoordinator: ObservableObject {
             applyApproval(event, duration: duration, applyToAllVaults: applyToAllVaults, expectedSession: expectedSession)
             return
         }
-        let scope = applyToAllVaults ? L10n.tr("all vaults", "wszystkich sejfów") : event.vaultName
-        let period = duration.localizedTitle(lang: L10n.current)
-        performGuardedAction("Approve access", triggerEvent: triggerEvent, reason: L10n.tr(
-            "Allow \(event.actor.processName) to access \(scope) (\(period)).",
-            "Zezwól aplikacji \(event.actor.processName) na dostęp do \(scope) (\(period))."),
+        let reason = Self.approvalReason(event, duration: duration, allVaults: applyToAllVaults,
+                                         session: expectedSession, lang: L10n.current)
+        performGuardedAction("Approve access", triggerEvent: triggerEvent, reason: reason,
             requireOwner: duration != .once || applyToAllVaults) { coordinator in
             // The original hold may have expired or been resolved during authentication.
             guard let current = coordinator.accessLog.first(where: { $0.id == event.id }),

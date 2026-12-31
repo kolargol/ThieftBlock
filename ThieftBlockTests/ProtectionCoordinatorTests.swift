@@ -229,6 +229,30 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertTrue(coordinator.trustRules.isEmpty)
     }
 
+    func testApprovalReasonNamesKeychainCallerAndServiceWithoutAccountOrControlCharacters() {
+        let gh = AncestorProcess(pid: 30, name: "gh", executablePath: "/opt/homebrew/bin/gh", startTimeMicroseconds: 1)
+        let actor = ProcessInfoRecord(pid: 31, ppid: gh.pid, executablePath: "/usr/bin/security",
+            arguments: ["security", "find-generic-password", "-s", "gh:github.com", "-wa", "private-account"],
+            ancestry: [gh])
+        var event = AccessEvent(actor: actor, vaultID: "pm.keychain", vaultName: "Keychain",
+                                vaultCategory: .passwordManager, touchedPath: "query", verdict: .held,
+                                threatKind: .keychainCLIDump, reason: "Test", detectionLayer: "CLI Guard")
+        func reason(_ lang: ResolvedLanguage, _ duration: RuleDuration) -> String {
+            ProtectionCoordinator.approvalReason(event, duration: duration, allVaults: false, session: gh, lang: lang)
+        }
+        let prompt = reason(.english, .fiveMinutes)
+        XCTAssertTrue(prompt.contains("gh:github.com"))
+        XCTAssertTrue(prompt.contains("by “gh” (5 minutes)"))
+        XCTAssertFalse(prompt.contains("private-account"))
+        XCTAssertFalse(prompt.hasSuffix("."))
+        XCTAssertTrue(reason(.polish, .session).contains("do zakończenia procesu gh"))
+        event.actor.arguments[3] = "test\n\u{202e}" + String(repeating: "a", count: 300)
+        let suspicious = reason(.english, .session)
+        XCTAssertFalse(suspicious.contains("\n"))
+        XCTAssertFalse(suspicious.contains("\u{202e}"))
+        XCTAssertLessThan(suspicious.count, 180)
+    }
+
     func testGitHubSessionRequiresSameAgentBinaryAndExactKeychainLookup() throws {
         let agent = AncestorProcess(pid: 40, name: "codex", executablePath: "/tools/codex", startTimeMicroseconds: 101)
         let shell = AncestorProcess(pid: 41, name: "zsh", executablePath: "/bin/zsh",
