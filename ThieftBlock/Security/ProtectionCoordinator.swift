@@ -1322,11 +1322,12 @@ public final class ProtectionCoordinator: ObservableObject {
         _ event: AccessEvent,
         duration: RuleDuration,
         applyToAllVaults: Bool = false,
-        triggerEvent: NSEvent? = nil
+        triggerEvent: NSEvent? = nil,
+        expectedSession: AncestorProcess? = nil
     ) {
         guard !event.isSelfGuardNotice, !event.readerUnconfirmed else { return }
         guard selfGuardEnabled else {
-            applyApproval(event, duration: duration, applyToAllVaults: applyToAllVaults)
+            applyApproval(event, duration: duration, applyToAllVaults: applyToAllVaults, expectedSession: expectedSession)
             return
         }
         let scope = applyToAllVaults ? L10n.tr("all vaults", "wszystkich sejfów") : event.vaultName
@@ -1347,11 +1348,12 @@ public final class ProtectionCoordinator: ObservableObject {
             } else {
                 guard current.canManageFutureAccess else { return }
             }
-            coordinator.applyApproval(current, duration: duration, applyToAllVaults: applyToAllVaults)
+            coordinator.applyApproval(current, duration: duration, applyToAllVaults: applyToAllVaults, expectedSession: expectedSession)
         }
     }
 
-    private func applyApproval(_ event: AccessEvent, duration: RuleDuration, applyToAllVaults: Bool) {
+    private func applyApproval(_ event: AccessEvent, duration: RuleDuration, applyToAllVaults: Bool,
+                               expectedSession: AncestorProcess?) {
         guard !event.isSelfGuardNotice else { return }
         guard !event.readerUnconfirmed else {
             NSLog("Cannot grant trust based on an access timestamp")
@@ -1374,6 +1376,11 @@ public final class ProtectionCoordinator: ObservableObject {
         // A historical PID can already belong to a different pending decision.
         let isResumingFrozenPID = event.requiresLiveDecision
         let lookup = KeychainLookupScope(event.actor, isSessionBound: duration == .session)
+        if let expectedSession {
+            guard duration == .session, lookup?.watchedSessionCaller == expectedSession,
+                  let start = expectedSession.startTimeMicroseconds,
+                  ProcessInspector.birthTimestampMicroseconds(for: expectedSession.pid) == start else { return }
+        }
 
         var resolvedWorkspaceScope: AgentWorkspaceScope? = nil
         var workspaceSessionTarget: AncestorProcess? = nil

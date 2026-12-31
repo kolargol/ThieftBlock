@@ -350,6 +350,7 @@ public struct LiveAccessLogView: View {
     @State private var searchQuery = ""
     @State private var filter: LogFilterKind = .all
     @State private var selectedEventID: UUID?
+    @State private var sessionPreview: KeychainSessionPreview?
     @State private var expandedFolderIDs: Set<String> = []
     @State private var expandedIncidentIDs: Set<String> = []
     @AppStorage("activity.groupAllowedFolders") private var groupAllowedFolders = true
@@ -1322,6 +1323,7 @@ public struct LiveAccessLogView: View {
 
     private func accessInspector(for event: AccessEvent, incident: BehavioralIncident?) -> some View {
         let lang = l10n.activeLanguage
+        let session = sessionPreview?.eventID == event.id ? sessionPreview?.caller : nil
         return ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 HStack(spacing: 8) {
@@ -1448,10 +1450,9 @@ public struct LiveAccessLogView: View {
                             .buttonStyle(.bordered)
                             .disabled(!canTimedWorkspace)
                         } else if event.hasRepeatApprovalIdentity {
-                            if let caller = event.actor.keychainCaller, event.detectionLayer == "CLI Guard" {
-                                let session = KeychainLookupScope.gitHubSessionCandidate(event.actor) ?? caller
+                            if let session {
                                 Button {
-                                    coordinator.allowEvent(event, duration: .session, triggerEvent: NSApp.currentEvent)
+                                    coordinator.allowEvent(event, duration: .session, triggerEvent: NSApp.currentEvent, expectedSession: session)
                                 } label: {
                                     Label(L10n.tr("Allow for This Session (\(session.name))", "Zezwól na tę sesję (\(session.name))", lang: lang),
                                           systemImage: "clock")
@@ -1529,7 +1530,13 @@ public struct LiveAccessLogView: View {
                         let actions = AlertActionState(event: event, lang: lang)
                         if actions.canAllowRepeat {
                             Menu {
-                                ApprovalMenuItems(event: event, lang: lang, actionState: actions) { duration, allVaults in
+                                ApprovalMenuItems(event: event, lang: lang, actionState: actions, session: session,
+                                                  onSession: { expected in
+                                    guard let current = coordinator.accessLog.first(where: { $0.id == event.id }),
+                                          current.canManageFutureAccess, !current.requiresLiveDecision else { return }
+                                    coordinator.allowEvent(current, duration: .session, triggerEvent: NSApp.currentEvent,
+                                                           expectedSession: expected)
+                                }) { duration, allVaults in
                                     guard let current = coordinator.accessLog.first(where: { $0.id == event.id }),
                                           current.canManageFutureAccess, !current.requiresLiveDecision else { return }
                                     coordinator.allowEvent(current, duration: duration, applyToAllVaults: allVaults, triggerEvent: NSApp.currentEvent)
@@ -1615,6 +1622,10 @@ public struct LiveAccessLogView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .clipped()
+        .task(id: event.id) {
+            let preview = await KeychainSessionPreview.resolve(event)
+            if !Task.isCancelled { sessionPreview = preview }
+        }
     }
 
     private func exportReport(_ incident: BehavioralIncident, _ format: InvestigationExport) {

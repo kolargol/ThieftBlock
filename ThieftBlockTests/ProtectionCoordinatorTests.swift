@@ -204,10 +204,14 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertEqual(coordinator.recentLookupCount(for: event, now: now), 2)
         var unknown = event
         unknown.actor.ancestry = []
+        let preview = await KeychainSessionPreview.resolve(event)
+        XCTAssertEqual(preview?.caller, parent)
+        coordinator.allowEvent(event, duration: .session, expectedSession: restarted.actor.ancestry[0])
+        XCTAssertTrue(coordinator.trustRules.isEmpty)
         coordinator.allowEvent(unknown, duration: .session)
         coordinator.allowEvent(event, duration: .session, applyToAllVaults: true)
         XCTAssertTrue(coordinator.trustRules.isEmpty)
-        coordinator.allowEvent(event, duration: .session)
+        coordinator.allowEvent(event, duration: .session, expectedSession: preview?.caller)
         let rule = try XCTUnwrap(coordinator.trustRules.first)
         XCTAssertTrue(rule.matches(actor: request(999_996).actor, targetVaultID: event.vaultID,
                                    now: now.addingTimeInterval(7200)))

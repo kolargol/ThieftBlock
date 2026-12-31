@@ -107,10 +107,30 @@ struct AlertActionState: Equatable {
     }
 }
 
+// Inspect only a visible lookup, off the UI thread. A preview is never a grant.
+struct KeychainSessionPreview {
+    let eventID: UUID
+    let caller: AncestorProcess
+
+    static func resolve(_ event: AccessEvent) async -> Self? {
+        guard event.detectionLayer == "CLI Guard", event.actor.keychainCaller != nil,
+              event.hasRepeatApprovalIdentity else { return nil }
+        return await Task.detached(priority: .userInitiated) {
+            guard let scope = KeychainLookupScope(event.actor, isSessionBound: true) else { return nil }
+            let anchor = scope.watchedSessionCaller
+            guard let start = anchor.startTimeMicroseconds,
+                  ProcessInspector.birthTimestampMicroseconds(for: anchor.pid) == start else { return nil }
+            return Self(eventID: event.id, caller: anchor)
+        }.value
+    }
+}
+
 struct ApprovalMenuItems: View {
     let event: AccessEvent
     let lang: ResolvedLanguage
     let actionState: AlertActionState
+    let session: AncestorProcess?
+    let onSession: (AncestorProcess) -> Void
     let onAllow: (RuleDuration, Bool) -> Void
 
     var body: some View {
@@ -147,11 +167,10 @@ struct ApprovalMenuItems: View {
                     onAllow(.oneHour, false)
                 }
             } else {
-                if actionState.canAllowKeychainSession, let caller = event.actor.keychainCaller {
-                    let session = KeychainLookupScope.gitHubSessionCandidate(event.actor) ?? caller
+                if actionState.canAllowKeychainSession, let session {
                     Button(L10n.tr("Allow for This Session (until \(session.name) exits)",
                                    "Zezwól na tę sesję (do zakończenia procesu \(session.name))", lang: lang)) {
-                        onAllow(.session, false)
+                        onSession(session)
                     }
                 }
                 Button(L10n.tr("Allow for 5 Minutes (\(scope))", "Zezwól na 5 minut (\(scope))", lang: lang)) {
@@ -178,6 +197,8 @@ public struct CriticalAlertCardView: View {
     public let event: AccessEvent
     private let recentLookupCount: Int
     private let approvalNotice: String?
+    @State private var sessionPreview: KeychainSessionPreview?
+    private let onKeychainSession: ((AncestorProcess) -> Void)?
     public let onAllow: (RuleDuration, Bool) -> Void
     public let onDenyKill: () -> Void
     public let onMute: (MutedAlertScope) -> Void
@@ -189,6 +210,7 @@ public struct CriticalAlertCardView: View {
         event: AccessEvent,
         recentLookupCount: Int = 0,
         approvalNotice: String? = nil,
+        onKeychainSession: ((AncestorProcess) -> Void)? = nil,
         onAllow: @escaping (RuleDuration, Bool) -> Void,
         onDenyKill: @escaping () -> Void,
         onMute: @escaping (MutedAlertScope) -> Void = { _ in },
@@ -198,6 +220,7 @@ public struct CriticalAlertCardView: View {
         self.event = event
         self.recentLookupCount = recentLookupCount
         self.approvalNotice = approvalNotice
+        self.onKeychainSession = onKeychainSession
         self.onAllow = onAllow
         self.onDenyKill = onDenyKill
         self.onMute = onMute
@@ -218,6 +241,10 @@ public struct CriticalAlertCardView: View {
         .padding(20)
         .frame(width: 440, alignment: .leading)
         .background { alertSurface }
+        .task(id: event.id) {
+            let preview = await KeychainSessionPreview.resolve(event)
+            if !Task.isCancelled { sessionPreview = preview }
+        }
     }
 
     @ViewBuilder
@@ -415,7 +442,9 @@ public struct CriticalAlertCardView: View {
             let actionState = AlertActionState(event: event, lang: lang)
             HStack(spacing: 8) {
                 Menu {
-                    ApprovalMenuItems(event: event, lang: lang, actionState: actionState, onAllow: onAllow)
+                    ApprovalMenuItems(event: event, lang: lang, actionState: actionState,
+                                      session: sessionPreview?.eventID == event.id ? sessionPreview?.caller : nil,
+                                      onSession: onKeychainSession ?? { _ in onAllow(.session, false) }, onAllow: onAllow)
                 } label: {
                     Text(L10n.tr("Allow", "Zezwól", lang: lang))
                         .frame(maxWidth: .infinity)
