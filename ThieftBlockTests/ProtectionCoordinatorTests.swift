@@ -278,7 +278,16 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertFalse(matches(first))
         command = ["gh", "api", "repos/example/project"]
         XCTAssertTrue(matches(next))
-        for unsupported in [[], ["gh", "auth", "token"], ["gh", "custom", "view"],
+        for query in [["gh", "release", "view"],
+                      ["gh", "release", "view", "v1.7.2", "--json", "tagName,assets", "--jq", ".tagName"],
+                      ["gh", "release", "list", "--exclude-drafts", "-L", "5"]] {
+            command = query
+            XCTAssertTrue(matches(next))
+        }
+        for unsupported in [["gh", "release", "create"], ["gh", "release", "delete", "v1"],
+                            ["gh", "release", "view", "--web"], ["gh", "release", "view", "--json"],
+                            ["gh", "release", "list", "v1"], ["gh", "release", "view", "v1", "extra"],
+                            ["gh", "release", "list", "--limit", "-1"], [], ["gh", "auth", "token"], ["gh", "custom", "view"],
                             ["gh", "api", "graphql"], ["gh", "api", "user", "-X", "PATCH"]] {
             command = unsupported
             XCTAssertFalse(matches(next))

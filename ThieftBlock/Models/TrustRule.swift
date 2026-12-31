@@ -315,9 +315,37 @@ struct KeychainLookupScope: Codable, Equatable, Sendable {
             return args.count == 3 && !args[2].hasPrefix("-") && args[2] != "graphql"
         case "pr": return ["list", "view", "checks", "diff", "status"].contains(args[2])
         case "run", "issue": return ["list", "view"].contains(args[2])
+        case "release": return supportedReleaseQuery(args)
         case "repo": return args[2] == "view"
         default: return false
         }
+    }
+
+    // Only read-only release queries. In particular, do not allow aliases,
+    // shell extensions, browser launches or arbitrary output templates.
+    private static func supportedReleaseQuery(_ args: [String]) -> Bool {
+        let list = args[2] == "list"
+        guard list || args[2] == "view" else { return false }
+        var index = 3
+        var sawTag = false
+        while index < args.count {
+            let token = args[index]
+            index += 1
+            switch token {
+            case "--exclude-drafts", "--exclude-pre-releases":
+                guard list else { return false }
+            case "--json", "--jq", "-q", "--repo", "-R", "--limit", "-L":
+                guard index < args.count, !args[index].isEmpty, !args[index].hasPrefix("-") else { return false }
+                if token == "--limit" || token == "-L" {
+                    guard list, let count = Int(args[index]), count > 0 else { return false }
+                }
+                index += 1
+            default:
+                guard !list, !sawTag, token.wholeMatch(of: #/[a-zA-Z0-9_][a-zA-Z0-9._\/+-]*/#) != nil else { return false }
+                sawTag = true
+            }
+        }
+        return true
     }
 
     private static func outerAppBundlePath(of execPath: String) -> String? {
