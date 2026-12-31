@@ -285,6 +285,17 @@ struct KeychainLookupScope: Codable, Equatable, Sendable {
         return Self.computeArgumentsDigest(actor.arguments) == argumentsDigest
     }
 
+    static func gitHubAccountStatus(_ actor: ProcessInfoRecord, lang: ResolvedLanguage) -> String? {
+        guard actor.keychainCaller?.executablePath.hasSuffix("/gh") == true,
+              actor.arguments.count == 6, actor.arguments[1] == "find-generic-password",
+              actor.arguments[2] == "-s", actor.arguments[3].hasPrefix("gh:"), actor.arguments[4] == "-wa" else {
+            return nil
+        }
+        return actor.arguments[5].isEmpty
+            ? L10n.tr("GitHub lookup without an account name", "Zapytanie GitHub bez nazwy konta", lang: lang)
+            : L10n.tr("GitHub lookup for a named account", "Zapytanie GitHub dla wskazanego konta", lang: lang)
+    }
+
     // Used for the prompt too. Live code identities are checked at approval and on each reuse.
     static func gitHubSessionCandidate(_ actor: ProcessInfoRecord) -> AncestorProcess? {
         let args = actor.arguments

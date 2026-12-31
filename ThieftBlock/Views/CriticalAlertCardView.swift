@@ -358,6 +358,10 @@ public struct CriticalAlertCardView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
+                if let account = KeychainLookupScope.gitHubAccountStatus(event.actor, lang: lang) {
+                    Text(account).font(.callout).foregroundStyle(.secondary)
+                }
+
                 if recentLookupCount > 1 {
                     Text(L10n.tr("Same lookup from this caller in the last minute: \(recentLookupCount)",
                                  "Identyczne zapytania tego procesu w ostatniej minucie: \(recentLookupCount)", lang: lang))

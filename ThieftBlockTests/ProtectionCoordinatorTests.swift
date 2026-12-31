@@ -300,6 +300,22 @@ final class ProtectionCoordinatorTests: XCTestCase {
             change(&changed)
             XCTAssertFalse(matches(changed))
         }
+        // gh can retry a named account with an explicitly empty one. Neither
+        // direction may inherit the other lookup's approval.
+        var empty = next
+        empty.arguments[5] = ""
+        XCTAssertFalse(matches(empty))
+        let emptyScope = try grant(empty)
+        XCTAssertEqual(emptyScope.watchedSessionCaller, agent)
+        XCTAssertFalse(emptyScope.matches(next, readArguments: { _ in command }, callerInspector: inspect))
+        XCTAssertTrue(emptyScope.matches(empty, readArguments: { _ in command }, callerInspector: inspect))
+        var missing = empty
+        missing.arguments.removeLast()
+        XCTAssertFalse(emptyScope.matches(missing, readArguments: { _ in command }, callerInspector: inspect))
+        let missingScope = try grant(missing)
+        XCTAssertEqual(missingScope.watchedSessionCaller, agent)
+        XCTAssertFalse(missingScope.matches(empty, readArguments: { _ in command }, callerInspector: inspect))
+        XCTAssertFalse(missingScope.matches(next, readArguments: { _ in command }, callerInspector: inspect))
         first.ancestry[1].isInteractiveShell = true
         XCTAssertFalse(matches(first))
         first.ancestry[1].executablePath = "/bin/bash"
