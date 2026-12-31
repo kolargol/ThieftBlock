@@ -1508,7 +1508,17 @@ public final class ProtectionCoordinator: ObservableObject {
         let now = Date()
         // A historical PID can already belong to a different pending decision.
         let isResumingFrozenPID = event.requiresLiveDecision
-        let lookup = KeychainLookupScope(event.actor, isSessionBound: duration == .session)
+        let isTimedMultiProcessApproval = (duration != .once || !isResumingFrozenPID)
+        let isSingleNextRunApproval = (duration == .once && !isResumingFrozenPID)
+        let lookup = KeychainLookupScope(
+            event.actor,
+            isSessionBound: duration == .session,
+            allowsTimedCallerRespawn: duration != .session && isTimedMultiProcessApproval,
+            allowsSingleNextRunRespawn: isSingleNextRunApproval,
+            exitedCallerDiskInspector: isResumingFrozenPID ? nil : { path in
+                CodeSignatureInspector.shared.inspect(executableOrBundlePath: path)
+            }
+        )
         if let expectedSession {
             guard duration == .session, lookup?.watchedSessionCaller == expectedSession,
                   let start = expectedSession.startTimeMicroseconds,

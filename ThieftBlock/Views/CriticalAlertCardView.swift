@@ -101,8 +101,8 @@ struct AlertActionState: Equatable {
                 )
             } else if lookup {
                 self.allowMenuTooltip = L10n.tr(
-                    "Scoped to this caller and lookup; a restarted caller requires new approval.",
-                    "Zgoda obejmuje ten proces i zapytanie; po restarcie procesu wymagana jest nowa zgoda.",
+                    "Scoped to this caller binary, active parent session, and exact lookup.",
+                    "Zgoda obejmuje ten program wywołujący, aktywną sesję nadrzędną i dokładne zapytanie.",
                     lang: lang
                 )
             } else if event.actor.isScriptRunner {

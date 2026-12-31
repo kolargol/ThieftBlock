@@ -3231,4 +3231,319 @@ final class ProtectionCoordinatorTests: XCTestCase {
         coordinator.allowEvent(ingestedCanary, duration: .forever, applyToAllVaults: false)
         XCTAssertEqual(coordinator.trustRules.count, beforeRules)
     }
+
+    func testTimedKeychainCLIApprovalsMatchNewCallerPIDsInSameSessionAndPinCDHash() throws {
+        let ghSig = CodeSignatureSummary(
+            isSigned: true,
+            isValid: true,
+            isAdHoc: false,
+            bundleID: "gh",
+            teamID: "VEKTX9H2N7",
+            cdHash: "gh-2-103-3-cdhash"
+        )
+        let zshTabA = AncestorProcess(
+            pid: 944,
+            name: "zsh",
+            executablePath: "/bin/zsh",
+            startTimeMicroseconds: 5_000_000,
+            isInteractiveShell: true
+        )
+        let zshTabB = AncestorProcess(
+            pid: 988,
+            name: "zsh",
+            executablePath: "/bin/zsh",
+            startTimeMicroseconds: 6_000_000,
+            isInteractiveShell: true
+        )
+        let ghRun1 = AncestorProcess(
+            pid: 42_001,
+            name: "gh",
+            executablePath: "/opt/homebrew/bin/gh",
+            startTimeMicroseconds: 5_010_000
+        )
+        let ghRun2 = AncestorProcess(
+            pid: 42_099,
+            name: "gh",
+            executablePath: "/opt/homebrew/bin/gh",
+            startTimeMicroseconds: 5_020_000
+        )
+        let appleSecSig = CodeSignatureSummary(
+            isSigned: true,
+            isValid: true,
+            isApplePlatformBinary: true,
+            bundleID: "com.apple.security"
+        )
+
+        // 1. Timed 5-minute approval in an interactive terminal tab matches new `gh` PIDs in the SAME tab only
+        let lookup1 = ProcessInfoRecord(
+            pid: 42_002,
+            ppid: ghRun1.pid,
+            executablePath: "/usr/bin/security",
+            arguments: ["/usr/bin/security", "find-generic-password", "-s", "gh:github.com", "-wa", "zbyszek"],
+            ancestry: [zshTabA, ghRun1],
+            codeSignature: appleSecSig
+        )
+        var currentGHSig = ghSig
+        let timedScope = try XCTUnwrap(
+            KeychainLookupScope(
+                lookup1,
+                isSessionBound: false,
+                allowsTimedCallerRespawn: true,
+                callerInspector: { _, _, _, _ in currentGHSig }
+            )
+        )
+        XCTAssertEqual(timedScope.sessionAnchor, zshTabA)
+        XCTAssertEqual(timedScope.directCallerCDHash, "gh-2-103-3-cdhash")
+        XCTAssertNil(timedScope.approvedService, "Standalone gh CLI must keep separate approvals per account")
+
+        var lookup2SameTab = lookup1
+        lookup2SameTab.pid = 42_100
+        lookup2SameTab.ppid = ghRun2.pid
+        lookup2SameTab.ancestry = [zshTabA, ghRun2]
+        XCTAssertTrue(timedScope.matches(lookup2SameTab, callerInspector: { _, _, _, _ in currentGHSig }))
+
+        // Different terminal tab (`zshTabB`) MUST NOT match
+        var lookupOtherTab = lookup2SameTab
+        lookupOtherTab.ancestry = [zshTabB, ghRun2]
+        XCTAssertFalse(timedScope.matches(lookupOtherTab, callerInspector: { _, _, _, _ in currentGHSig }))
+
+        // Different account on `-s gh:github.com` MUST NOT match even when `gh` is vendor-signed (`VEKTX9H2N7`)
+        var lookupOtherAccount = lookup2SameTab
+        lookupOtherAccount.arguments[5] = "other-user"
+        XCTAssertFalse(timedScope.matches(lookupOtherAccount, callerInspector: { _, _, _, _ in currentGHSig }))
+
+        // Tampered `gh` binary (`cdHash` changed) MUST NOT match
+        currentGHSig.cdHash = "tampered-gh-hash"
+        XCTAssertFalse(timedScope.matches(lookup2SameTab, callerInspector: { _, _, _, _ in currentGHSig }))
+        currentGHSig = ghSig
+
+        // 2. Single-use 30s "Allow Next Run Once" on an already-exited top-level CLI (`ancestry == [caller]`)
+        //    uses disk signature capture at approval time and verifies live `cdHash` on the next run
+        let exitedTopCaller = AncestorProcess(
+            pid: 888_777,
+            name: "my-cli",
+            executablePath: "/opt/homebrew/bin/my-cli",
+            startTimeMicroseconds: 123_456
+        )
+        let exitedTopLookup = ProcessInfoRecord(
+            pid: 888_778,
+            ppid: exitedTopCaller.pid,
+            executablePath: "/usr/bin/security",
+            arguments: ["/usr/bin/security", "find-generic-password", "-s", "my-api-token", "-w"],
+            ancestry: [exitedTopCaller],
+            codeSignature: appleSecSig
+        )
+        let cliDiskSig = CodeSignatureSummary(isSigned: true, isValid: true, isAdHoc: true, cdHash: "my-cli-hash-v1")
+        let nextRunScope = try XCTUnwrap(
+            KeychainLookupScope(
+                exitedTopLookup,
+                isSessionBound: false,
+                allowsTimedCallerRespawn: true,
+                allowsSingleNextRunRespawn: true,
+                callerInspector: { _, _, _, _ in CodeSignatureSummary() },
+                exitedCallerDiskInspector: { _ in cliDiskSig }
+            )
+        )
+        XCTAssertEqual(nextRunScope.allowsSingleNextRunRespawn, true)
+        XCTAssertEqual(nextRunScope.directCallerCDHash, "my-cli-hash-v1")
+
+        let respawnedTopCaller = AncestorProcess(
+            pid: 888_900,
+            name: "my-cli",
+            executablePath: "/opt/homebrew/bin/my-cli",
+            startTimeMicroseconds: 223_456
+        )
+        var nextTopLookup = exitedTopLookup
+        nextTopLookup.pid = 888_901
+        nextTopLookup.ppid = respawnedTopCaller.pid
+        nextTopLookup.ancestry = [respawnedTopCaller]
+        XCTAssertTrue(nextRunScope.matches(nextTopLookup, callerInspector: { _, _, _, _ in cliDiskSig }))
+        var wrongHashSig = cliDiskSig
+        wrongHashSig.cdHash = "different-hash"
+        XCTAssertFalse(nextRunScope.matches(nextTopLookup, callerInspector: { _, _, _, _ in wrongHashSig }))
+
+        // 3. Session-bound Antigravity (`language_server -> language_server -> gh-2.103.3 api ... --paginate --jq ...`)
+        //    and Homebrew ad-hoc `codex -> gh`
+        let agyRootLS = AncestorProcess(
+            pid: 60_330,
+            name: "language_server",
+            executablePath: "/Applications/Antigravity.app/Contents/Resources/bin/language_server",
+            startTimeMicroseconds: 9_000_000
+        )
+        let agyWorkerLS = AncestorProcess(
+            pid: 60_335,
+            name: "language_server",
+            executablePath: "/Applications/Antigravity.app/Contents/Resources/bin/language_server",
+            startTimeMicroseconds: 9_001_000
+        )
+        let agyGH1 = AncestorProcess(
+            pid: 60_440,
+            name: "gh-2.103.3",
+            executablePath: "/Users/tester/.gemini/antigravity/plugin_data/github/bin/gh-2.103.3",
+            startTimeMicroseconds: 9_002_000
+        )
+        let agyLookup1 = ProcessInfoRecord(
+            pid: 60_441,
+            ppid: agyGH1.pid,
+            executablePath: "/usr/bin/security",
+            arguments: ["/usr/bin/security", "find-generic-password", "-s", "gh:github.com", "-wa", "kolargol"],
+            ancestry: [agyRootLS, agyWorkerLS, agyGH1],
+            codeSignature: appleSecSig
+        )
+        let googleLSSig = CodeSignatureSummary(
+            isSigned: true,
+            isValid: true,
+            bundleID: "language_server",
+            teamID: "EQHXZ8M8AV",
+            cdHash: "google-ls-cdhash"
+        )
+        let agyInspect: (Int32, UInt64, UInt64, String) -> CodeSignatureSummary = { pid, _, _, _ in
+            (pid == agyRootLS.pid || pid == agyWorkerLS.pid) ? googleLSSig : ghSig
+        }
+        let paginatedAPICmd = [
+            "gh-2.103.3", "api",
+            "repos/kolargol/ThieftBlock/code-scanning/alerts?state=open&per_page=100",
+            "--paginate", "--jq", ".[]"
+        ]
+        let agySessionScope = try XCTUnwrap(
+            KeychainLookupScope(
+                agyLookup1,
+                isSessionBound: true,
+                readArguments: { _ in paginatedAPICmd },
+                callerInspector: agyInspect
+            )
+        )
+        XCTAssertEqual(agySessionScope.watchedSessionCaller, agyRootLS, "Must climb past worker fork to outermost language_server")
+
+        var agyGH2 = agyGH1
+        agyGH2.pid = 60_550
+        agyGH2.startTimeMicroseconds = 9_050_000
+        var agyLookup2 = agyLookup1
+        agyLookup2.pid = 60_551
+        agyLookup2.ppid = agyGH2.pid
+        agyLookup2.ancestry = [agyRootLS, agyGH2]
+        XCTAssertTrue(
+            agySessionScope.matches(
+                agyLookup2,
+                readArguments: { _ in paginatedAPICmd },
+                callerInspector: agyInspect
+            )
+        )
+        // Mutating API call (`-f title=x`) must still be rejected
+        XCTAssertFalse(
+            agySessionScope.matches(
+                agyLookup2,
+                readArguments: { _ in ["gh-2.103.3", "api", "repos/a/b/issues", "-f", "title=x"] },
+                callerInspector: agyInspect
+            )
+        )
+
+        // Homebrew ad-hoc `codex` (`/opt/homebrew/Cellar/codex/.../bin/codex`) is also accepted with cdHash pinning
+        let brewCodex = AncestorProcess(
+            pid: 70_100,
+            name: "codex",
+            executablePath: "/opt/homebrew/Cellar/codex/0.9.0/bin/codex",
+            startTimeMicroseconds: 8_000_000
+        )
+        let brewCodexSig = CodeSignatureSummary(isSigned: true, isValid: true, isAdHoc: true, bundleID: "codex", cdHash: "brew-codex-hash")
+        var brewCodexLookup = lookup1
+        brewCodexLookup.ancestry = [brewCodex, ghRun1]
+        let brewCodexScope = try XCTUnwrap(
+            KeychainLookupScope(
+                brewCodexLookup,
+                isSessionBound: true,
+                readArguments: { _ in ["gh", "pr", "list"] },
+                callerInspector: { pid, _, _, _ in pid == brewCodex.pid ? brewCodexSig : ghSig }
+            )
+        )
+        XCTAssertEqual(brewCodexScope.watchedSessionCaller, brewCodex)
+
+        // 4. End-to-end ProtectionCoordinator + PolicyEngine integration with live parent & real system caller binary
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: tempRoot.path,
+            storageDirectory: tempRoot.appendingPathComponent("timed-kc-settings"),
+            autoStartMonitoring: false
+        )
+        let liveSession = Process()
+        liveSession.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        liveSession.arguments = ["30"]
+        try liveSession.run()
+        defer {
+            if liveSession.isRunning { liveSession.terminate() }
+            coordinator.stopMonitoring()
+        }
+        let sessionPID = liveSession.processIdentifier
+        let sessionStamp = try XCTUnwrap(ProcessInspector.queryActivityStamp(for: sessionPID))
+        let sessionAnc = AncestorProcess(
+            pid: sessionPID,
+            name: "zsh",
+            executablePath: "/bin/sleep",
+            startTimeMicroseconds: sessionStamp.startSec * 1_000_000 + sessionStamp.startUsec,
+            isInteractiveShell: true
+        )
+        let exitedShortCLI = AncestorProcess(
+            pid: 999_810,
+            name: "sleep",
+            executablePath: "/bin/sleep",
+            startTimeMicroseconds: 77_001
+        )
+        let exitedEvent = AccessEvent(
+            actor: ProcessInfoRecord(
+                pid: 999_811,
+                ppid: exitedShortCLI.pid,
+                executablePath: "/usr/bin/security",
+                arguments: ["/usr/bin/security", "find-generic-password", "-s", "cli-token", "-w"],
+                ancestry: [sessionAnc, exitedShortCLI],
+                codeSignature: appleSecSig
+            ),
+            vaultID: "pm.keychain",
+            vaultName: "macOS Keychain",
+            vaultCategory: .passwordManager,
+            touchedPath: "Keychain query",
+            verdict: .held,
+            threatKind: .keychainCLIDump,
+            reason: "Test",
+            detectionLayer: "CLI Guard",
+            isProcessCurrentlyHeld: false,
+            intervention: .exited
+        )
+        coordinator.ingestDetectedEvent(exitedEvent)
+        coordinator.allowEvent(exitedEvent, duration: .fiveMinutes)
+        XCTAssertEqual(coordinator.trustRules.count, 1)
+
+        // Spawn a real live `/bin/sleep` child representing a brand-new PID of the same caller binary
+        let nextCallerProc = Process()
+        nextCallerProc.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        nextCallerProc.arguments = ["30"]
+        try nextCallerProc.run()
+        defer {
+            if nextCallerProc.isRunning { nextCallerProc.terminate() }
+        }
+        let nextCallerPID = nextCallerProc.processIdentifier
+        let nextCallerStamp = try XCTUnwrap(ProcessInspector.queryActivityStamp(for: nextCallerPID))
+        let newCallerAnc = AncestorProcess(
+            pid: nextCallerPID,
+            name: "sleep",
+            executablePath: "/bin/sleep",
+            startTimeMicroseconds: nextCallerStamp.startSec * 1_000_000 + nextCallerStamp.startUsec
+        )
+        let nextSecurityActor = ProcessInfoRecord(
+            pid: 999_856,
+            ppid: newCallerAnc.pid,
+            executablePath: "/usr/bin/security",
+            arguments: ["/usr/bin/security", "find-generic-password", "-s", "cli-token", "-w"],
+            ancestry: [sessionAnc, newCallerAnc],
+            codeSignature: appleSecSig
+        )
+        let engine = PolicyEngine()
+        XCTAssertEqual(
+            engine.evaluateCommandLineThreat(
+                actor: nextSecurityActor,
+                vaults: coordinator.vaults,
+                rules: coordinator.trustRules
+            )?.verdict,
+            .allowed,
+            "5-minute approval on an exited short-lived CLI must authorize subsequent PIDs of the same verified binary in the same session"
+        )
+    }
 }
