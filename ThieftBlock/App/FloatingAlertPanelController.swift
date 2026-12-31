@@ -93,10 +93,17 @@ public final class FloatingAlertPanelController {
     private func display(_ event: AccessEvent, coordinator: ProtectionCoordinator, notice: String?, playSound: Bool) {
         currentDisplayedEvent = event
         approvalNotice = notice
+        let nextLookup = coordinator.nextRelatedLookup(for: event)
         let card = CriticalAlertCardView(
             event: event,
             recentLookupCount: coordinator.recentLookupCount(for: event),
             approvalNotice: notice,
+            onNextLookup: nextLookup.map { id in
+                { [weak self, weak coordinator] in
+                    guard let next = coordinator?.pendingHeldEvents.first(where: { $0.id == id }) else { return }
+                    self?.presentAlert(for: next, playSound: false)
+                }
+            },
             onKeychainSession: { [weak coordinator] session in
                 guard let pending = coordinator?.pendingHeldEvents.first(where: { $0.id == event.id }) else { return }
                 coordinator?.allowEvent(pending, duration: .session, triggerEvent: NSApp.currentEvent,

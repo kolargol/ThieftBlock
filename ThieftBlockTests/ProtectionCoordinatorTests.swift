@@ -253,6 +253,40 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertLessThan(suspicious.count, 180)
     }
 
+    func testGitHubAlertGroupingDoesNotMergePendingDecisions() {
+        let coordinator = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: tempRoot,
+                                                autoStartMonitoring: false)
+        let now = Date()
+        func request(_ pid: Int32, _ age: Double, agentStart: UInt64 = 10,
+                     service: String = "gh:github.com", account: String = "user") -> AccessEvent {
+            let agent = AncestorProcess(pid: 40, name: "codex", executablePath: "/tools/codex",
+                                        startTimeMicroseconds: agentStart)
+            let gh = AncestorProcess(pid: pid - 1, name: "gh", executablePath: "/opt/homebrew/Cellar/gh/2.1/bin/gh",
+                                     startTimeMicroseconds: UInt64(pid))
+            let actor = ProcessInfoRecord(pid: pid, ppid: gh.pid, executablePath: "/usr/bin/security",
+                arguments: ["/usr/bin/security", "find-generic-password", "-s", service, "-wa", account],
+                ancestry: [agent, gh], codeSignature: CodeSignatureSummary(
+                    isSigned: true, isValid: true, isApplePlatformBinary: true))
+            return AccessEvent(timestamp: now.addingTimeInterval(-age), actor: actor, vaultID: "pm.keychain",
+                vaultName: "Keychain", vaultCategory: .passwordManager, touchedPath: "query", verdict: .held,
+                threatKind: .keychainCLIDump, reason: "Test", detectionLayer: "CLI Guard", isProcessCurrentlyHeld: true)
+        }
+        let retry = request(970030, 0, account: "")
+        let events = [request(970010, 79), request(970020, 60), retry, request(970040, 120),
+                      request(970050, 30, agentStart: 11), request(970060, 5, service: "gh:other.example")]
+        for event in events { coordinator.ingestDetectedEvent(event) }
+        XCTAssertEqual(coordinator.recentLookupCount(for: retry, now: now), 3)
+        XCTAssertEqual(coordinator.pendingHeldEvents.count, events.count)
+        XCTAssertEqual(coordinator.nextRelatedLookup(for: retry), events[1].id)
+        XCTAssertEqual(coordinator.nextRelatedLookup(for: events[0]), events[3].id)
+        XCTAssertEqual(coordinator.nextRelatedLookup(for: events[3]), retry.id)
+        XCTAssertNil(coordinator.nextRelatedLookup(for: events[4]))
+        XCTAssertNil(coordinator.nextRelatedLookup(for: events[5]))
+        XCTAssertTrue(coordinator.trustRules.isEmpty)
+        XCTAssertEqual(KeychainLookupScope.gitHubQuery(retry.actor)?.named, false)
+        XCTAssertEqual(KeychainLookupScope.gitHubQuery(events[0].actor)?.named, true)
+    }
+
     func testGitHubSessionRequiresSameAgentBinaryAndExactKeychainLookup() throws {
         let agent = AncestorProcess(pid: 40, name: "codex", executablePath: "/tools/codex", startTimeMicroseconds: 101)
         let shell = AncestorProcess(pid: 41, name: "zsh", executablePath: "/bin/zsh",

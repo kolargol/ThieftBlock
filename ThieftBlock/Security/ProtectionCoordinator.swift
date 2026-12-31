@@ -1232,15 +1232,72 @@ public final class ProtectionCoordinator: ObservableObject {
 
     // MARK: - Alert & Held Process Resolution
 
+    // A group links alerts for review only. It deliberately omits the account
+    // and must never be used in place of KeychainLookupScope.matches.
+    private struct GitHubAlertGroup {
+        let agent: AncestorProcess
+        let callerPath: String
+        let service: String
+        let vaultID: String
+
+        init?(_ event: AccessEvent) {
+            guard event.detectionLayer == "CLI Guard",
+                  let query = KeychainLookupScope.gitHubQuery(event.actor),
+                  let caller = event.actor.keychainCaller,
+                  let candidate = KeychainLookupScope.gitHubSessionCandidate(event.actor) else { return nil }
+            agent = candidate
+            callerPath = caller.executablePath
+            service = query.service
+            vaultID = event.vaultID
+        }
+
+        // The reference caller path was already validated above. Compare
+        // directly rather than running the Homebrew path regex for each row.
+        func contains(_ entry: AccessEvent) -> Bool {
+            let actor = entry.actor
+            return entry.vaultID == vaultID && entry.detectionLayer == "CLI Guard"
+                && actor.ancestry.last?.executablePath == callerPath && actor.ancestry.last?.scriptPath == nil
+                && actor.suspiciousFlags.isEmpty && actor.supplyChainManager == nil
+                && actor.codeSignature.isValid && actor.codeSignature.isApplePlatformBinary
+                && KeychainLookupScope.gitHubQuery(actor)?.service == service
+                && KeychainLookupScope.gitHubAgent(actor) == agent
+        }
+    }
+
+    func nextRelatedLookup(for event: AccessEvent) -> UUID? {
+        guard pendingHeldEvents.count > 1, event.requiresLiveDecision,
+              let group = GitHubAlertGroup(event) else { return nil }
+        var first: UUID?
+        var found = false
+        for pending in pendingHeldEvents {
+            if pending.id == event.id { found = true; continue }
+            guard pending.requiresLiveDecision, group.contains(pending) else { continue }
+            if found { return pending.id }
+            if first == nil { first = pending.id }
+        }
+        return found ? first : nil
+    }
+
+    // Display only. Never inspect a live process or use this group to authorize
+    // a request. The log is newest first, so stop at the edge of the window.
     func recentLookupCount(for event: AccessEvent, now: Date = Date()) -> Int {
-        guard let lookup = KeychainLookupScope(event.actor) else { return 0 }
-        let cutoff = now.addingTimeInterval(-60)
-        return accessLog.reduce(into: 0) { count, entry in
-            guard !restoredEventIDs.contains(entry.id), entry.timestamp > cutoff, entry.timestamp <= now,
-                  entry.vaultID == event.vaultID, entry.detectionLayer == "CLI Guard",
-                  entry.actor.ppid == event.actor.ppid, KeychainLookupScope(entry.actor) == lookup else { return }
+        let actor = event.actor
+        guard event.detectionLayer == "CLI Guard", let caller = actor.keychainCaller else { return 0 }
+        let group = GitHubAlertGroup(event)
+        let cutoff = now.addingTimeInterval(group == nil ? -60 : -120)
+        var count = 0
+        for entry in accessLog {
+            if entry.timestamp <= cutoff { break }
+            guard entry.timestamp <= now, entry.vaultID == event.vaultID, entry.detectionLayer == "CLI Guard",
+                  !restoredEventIDs.contains(entry.id) else { continue }
+            if let group {
+                guard group.contains(entry) else { continue }
+            } else {
+                guard entry.actor.keychainCaller == caller, entry.actor.arguments == actor.arguments else { continue }
+            }
             count += 1
         }
+        return count
     }
 
     private func watchSessionExit(ruleID: UUID, caller: AncestorProcess) {

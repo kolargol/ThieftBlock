@@ -197,6 +197,7 @@ public struct CriticalAlertCardView: View {
     public let event: AccessEvent
     private let recentLookupCount: Int
     private let approvalNotice: String?
+    private let onNextLookup: (() -> Void)?
     @State private var sessionPreview: KeychainSessionPreview?
     private let onKeychainSession: ((AncestorProcess) -> Void)?
     public let onAllow: (RuleDuration, Bool) -> Void
@@ -210,6 +211,7 @@ public struct CriticalAlertCardView: View {
         event: AccessEvent,
         recentLookupCount: Int = 0,
         approvalNotice: String? = nil,
+        onNextLookup: (() -> Void)? = nil,
         onKeychainSession: ((AncestorProcess) -> Void)? = nil,
         onAllow: @escaping (RuleDuration, Bool) -> Void,
         onDenyKill: @escaping () -> Void,
@@ -220,6 +222,7 @@ public struct CriticalAlertCardView: View {
         self.event = event
         self.recentLookupCount = recentLookupCount
         self.approvalNotice = approvalNotice
+        self.onNextLookup = onNextLookup
         self.onKeychainSession = onKeychainSession
         self.onAllow = onAllow
         self.onDenyKill = onDenyKill
@@ -358,11 +361,25 @@ public struct CriticalAlertCardView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
-                if let account = KeychainLookupScope.gitHubAccountStatus(event.actor, lang: lang) {
-                    Text(account).font(.callout).foregroundStyle(.secondary)
-                }
-
-                if recentLookupCount > 1 {
+                if let query = KeychainLookupScope.gitHubQuery(event.actor) {
+                    let account = query.named
+                        ? L10n.tr("Named account", "Wskazane konto", lang: lang)
+                        : L10n.tr("No account specified", "Nie wskazano konta", lang: lang)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(account).font(.callout.weight(.medium))
+                        if let onNextLookup {
+                            Button(L10n.tr("Review next related hold", "Pokaż kolejne powiązane wstrzymanie", lang: lang),
+                                   action: onNextLookup)
+                                .buttonStyle(.link)
+                        }
+                        if recentLookupCount > 1, KeychainLookupScope.gitHubSessionCandidate(event.actor) != nil {
+                            Text(L10n.tr("\(recentLookupCount) related GitHub lookups in 2 minutes. Approvals stay separate by account.",
+                                         "Powiązane zapytania GitHub w ciągu 2 minut: \(recentLookupCount). Każde konto wymaga osobnej zgody.", lang: lang))
+                                .font(.callout)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                } else if recentLookupCount > 1 {
                     Text(L10n.tr("Same lookup from this caller in the last minute: \(recentLookupCount)",
                                  "Identyczne zapytania tego procesu w ostatniej minucie: \(recentLookupCount)", lang: lang))
                         .font(.callout.weight(.medium))

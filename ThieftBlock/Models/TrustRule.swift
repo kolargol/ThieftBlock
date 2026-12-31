@@ -285,27 +285,29 @@ struct KeychainLookupScope: Codable, Equatable, Sendable {
         return Self.computeArgumentsDigest(actor.arguments) == argumentsDigest
     }
 
-    static func gitHubAccountStatus(_ actor: ProcessInfoRecord, lang: ResolvedLanguage) -> String? {
-        guard actor.keychainCaller?.executablePath.hasSuffix("/gh") == true,
-              actor.arguments.count == 6, actor.arguments[1] == "find-generic-password",
-              actor.arguments[2] == "-s", actor.arguments[3].hasPrefix("gh:"), actor.arguments[4] == "-wa" else {
-            return nil
-        }
-        return actor.arguments[5].isEmpty
-            ? L10n.tr("GitHub lookup without an account name", "Zapytanie GitHub bez nazwy konta", lang: lang)
-            : L10n.tr("GitHub lookup for a named account", "Zapytanie GitHub dla wskazanego konta", lang: lang)
+    static func gitHubQuery(_ actor: ProcessInfoRecord) -> (service: String, named: Bool)? {
+        let args = actor.arguments
+        // Preserve the five-argument Copilot form. The exact argv digest
+        // distinguishes omitted, explicitly empty and named account arguments.
+        guard (5...6).contains(args.count), args[0] == "/usr/bin/security",
+              args[1] == "find-generic-password", args[2] == "-s",
+              args[3].hasPrefix("gh:"), args[3].count > 3, args[4] == "-wa",
+              actor.keychainCaller?.executablePath.hasSuffix("/gh") == true else { return nil }
+        return (args[3], args.count == 6 && !args[5].isEmpty)
     }
 
-    // Used for the prompt too. Live code identities are checked at approval and on each reuse.
+    // Structural evidence for grouping only. Grant creation and reuse also
+    // require live identities and an eligible command.
     static func gitHubSessionCandidate(_ actor: ProcessInfoRecord) -> AncestorProcess? {
-        let args = actor.arguments
-        guard actor.codeSignature.isValid, actor.codeSignature.isApplePlatformBinary,
+        guard gitHubQuery(actor) != nil,
+              actor.codeSignature.isValid, actor.codeSignature.isApplePlatformBinary,
               actor.suspiciousFlags.isEmpty, actor.supplyChainManager == nil,
               let gh = actor.keychainCaller, gh.scriptPath == nil,
-              gh.executablePath.wholeMatch(of: #/\/(opt\/homebrew|usr\/local)\/Cellar\/gh\/[0-9][0-9._]*\/bin\/gh/#) != nil,
-              (5...6).contains(args.count), args[0] == "/usr/bin/security",
-              args[1] == "find-generic-password", args[2] == "-s",
-              args[3].hasPrefix("gh:"), args[3].count > 3, args[4] == "-wa" else { return nil }
+              gh.executablePath.wholeMatch(of: #/\/(opt\/homebrew|usr\/local)\/Cellar\/gh\/[0-9][0-9._]*\/bin\/gh/#) != nil else { return nil }
+        return gitHubAgent(actor)
+    }
+
+    static func gitHubAgent(_ actor: ProcessInfoRecord) -> AncestorProcess? {
         var parents = actor.ancestry.dropLast()
         if let shell = parents.last, shell.executablePath == "/bin/zsh" {
             guard shell.isInteractiveShell == false, shell.scriptPath == nil else { return nil }
