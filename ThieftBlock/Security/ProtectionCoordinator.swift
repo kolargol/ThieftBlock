@@ -1582,6 +1582,12 @@ public final class ProtectionCoordinator: ObservableObject {
         if isResumingFrozenPID { monitor.recordAllowedPathAccess(event.touchedPath) }
 
         let pinnedPID: Int32? = (duration == .once && isResumingFrozenPID) ? event.actor.pid : nil
+        let pinnedPIDStartUs: UInt64? = pinnedPID.flatMap { pid in
+            if let recorded = event.actor.startTimeMicroseconds, recorded > 0 {
+                return recorded
+            }
+            return ProcessInspector.birthTimestampMicroseconds(for: pid)
+        }
         let remainingUses: Int? = (duration == .once && !isResumingFrozenPID) ? 1 : nil
         let expiresAt: Date? = (duration == .once)
             ? (isResumingFrozenPID ? nil : now.addingTimeInterval(30))
@@ -1621,6 +1627,7 @@ public final class ProtectionCoordinator: ObservableObject {
             expiresAt: expiresAt,
             remainingUses: remainingUses,
             allowedPID: pinnedPID,
+            allowedPIDStartTimeMicroseconds: pinnedPIDStartUs,
             allowedSuspiciousFlags: approvedFlags,
             note: isWorkspaceEvent
                 ? "Workspace task approved (\(duration.rawValue))"
@@ -1755,6 +1762,10 @@ public final class ProtectionCoordinator: ObservableObject {
         guard var rules = deferredResumeRules.removeValue(forKey: pid) else {
             return interceptor.resumeProcess(pid: pid)
         }
+        let liveStart = ProcessInspector.birthTimestampMicroseconds(for: pid)
+        for index in rules.indices where rules[index].allowedPIDStartTimeMicroseconds == nil {
+            rules[index].allowedPIDStartTimeMicroseconds = liveStart
+        }
         // Publish together before SIGCONT so even the first open sees every approved vault.
         let deadline = Date().addingTimeInterval(15)
         for index in rules.indices { rules[index].expiresAt = deadline }
@@ -1765,14 +1776,35 @@ public final class ProtectionCoordinator: ObservableObject {
             trustRules.removeAll { ids.contains($0.id) }
             if case .permissionDenied = outcome { deferredResumeRules[pid] = rules }
         } else {
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 1_500_000_000)
-                if kill(pid, 0) != 0 && errno == ESRCH {
-                    self?.trustRules.removeAll { ids.contains($0.id) }
-                }
-            }
+            let expectedStart = rules.compactMap(\.allowedPIDStartTimeMicroseconds).first { $0 > 0 }
+            watchResumedProcessExit(pid: pid, expectedStartMicroseconds: expectedStart, ruleIDs: ids)
         }
         return outcome
+    }
+
+    private func watchResumedProcessExit(pid: Int32, expectedStartMicroseconds: UInt64?, ruleIDs: Set<UUID>) {
+        guard let anchorID = ruleIDs.first else { return }
+        guard let expectedStart = expectedStartMicroseconds, expectedStart > 0 else {
+            trustRules.removeAll { ruleIDs.contains($0.id) }
+            return
+        }
+        let source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: .main)
+        source.setEventHandler { [weak self] in
+            self?.trustRules.removeAll { ruleIDs.contains($0.id) }
+        }
+        source.setRegistrationHandler { [weak self] in
+            guard ProcessInspector.birthTimestampMicroseconds(for: pid) == expectedStart else {
+                self?.trustRules.removeAll { ruleIDs.contains($0.id) }
+                return
+            }
+        }
+        sessionExitSources[anchorID] = source
+        source.resume()
+
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 15_250_000_000)
+            self?.trustRules.removeAll { ruleIDs.contains($0.id) }
+        }
     }
 
     private func pendingEventMatchesRule(

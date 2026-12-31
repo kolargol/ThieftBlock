@@ -2813,4 +2813,117 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertEqual(mutedFolder.filesPreviewText, "vault.sqlite")
         XCTAssertEqual(safariFolder.events.count, 2)
     }
+
+    @MainActor
+    func testAllowOnceHeldProcessRulePinsBirthTimeBlocksPIDReuseAndRevokesOnLateExitCWE863() async throws {
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: tempRoot.path,
+            storageDirectory: tempRoot.appendingPathComponent("cwe863-allow-once"),
+            autoStartMonitoring: false
+        )
+        let sshDir = tempRoot.appendingPathComponent(".ssh", isDirectory: true)
+        try FileManager.default.createDirectory(at: sshDir, withIntermediateDirectories: true)
+        let sshKey = sshDir.appendingPathComponent("id_ed25519")
+        try Data("SECRET".utf8).write(to: sshKey)
+
+        // 1. Fail-closed check: a PID-pinned Allow rule without `allowedPIDStartTimeMicroseconds` never authorizes access
+        let unpinnedPIDRule = TrustRule(
+            executablePath: "/bin/bash",
+            processName: "bash",
+            vaultID: "shell.ssh",
+            action: .allow,
+            expiresAt: Date().addingTimeInterval(15),
+            allowedPID: 42_424
+        )
+        let candidateActor = ProcessInfoRecord(
+            pid: 42_424,
+            executablePath: "/bin/bash",
+            processName: "bash",
+            startTimeMicroseconds: 1_700_000_000_000_000
+        )
+        XCTAssertFalse(unpinnedPIDRule.matches(actor: candidateActor, targetVaultID: "shell.ssh"))
+
+        // 2. Spawn a real process, hold it, and grant `Allow Once`
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/bin/bash")
+        child.arguments = ["--noprofile", "--norc", "-s"]
+        let stdinPipe = Pipe()
+        child.standardInput = stdinPipe
+        child.standardOutput = FileHandle.nullDevice
+        child.standardError = FileHandle.nullDevice
+        try child.run()
+        let pid = child.processIdentifier
+        defer {
+            if child.isRunning { _ = kill(pid, SIGKILL) }
+            while child.isRunning { usleep(5_000) }
+        }
+
+        let birthUs = try XCTUnwrap(ProcessInspector.birthTimestampMicroseconds(for: pid))
+        XCTAssertEqual(
+            ProcessInterceptor.shared.holdProcess(
+                pid: pid,
+                processName: "bash",
+                executablePath: "/bin/bash",
+                expectedStartTimeMicroseconds: birthUs
+            ),
+            .held
+        )
+
+        let originalActor = ProcessInfoRecord(
+            pid: pid,
+            executablePath: "/bin/bash",
+            processName: "bash",
+            codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, isApplePlatformBinary: true, cdHash: "bash-cdhash"),
+            startTimeMicroseconds: birthUs
+        )
+        let heldEvent = AccessEvent(
+            actor: originalActor,
+            vaultID: "shell.ssh",
+            vaultName: "SSH Keys (.ssh)",
+            vaultCategory: .shellCredential,
+            touchedPath: sshKey.path,
+            verdict: .held,
+            threatKind: .shellOrScriptSecretAccess,
+            reason: "Held bash session",
+            isProcessCurrentlyHeld: true
+        )
+        coordinator.ingestDetectedEvent(heldEvent)
+        coordinator.allowEvent(heldEvent, duration: .once)
+
+        let activeRule = try XCTUnwrap(coordinator.trustRules.first { $0.allowedPID == pid })
+        XCTAssertEqual(activeRule.allowedPIDStartTimeMicroseconds, birthUs)
+        XCTAssertTrue(activeRule.matches(actor: originalActor, targetVaultID: "shell.ssh"))
+
+        // 3. Simulated PID reuse within the 15s window by another invocation of the SAME executable (`/bin/bash`)
+        var recycledSameExecActor = originalActor
+        recycledSameExecActor.startTimeMicroseconds = birthUs + 250_000
+        XCTAssertFalse(
+            activeRule.matches(actor: recycledSameExecActor, targetVaultID: "shell.ssh"),
+            "Recycled PID with newer birth time must not inherit Allow-Once approval"
+        )
+        let engine = PolicyEngine()
+        let recycledDecision = engine.evaluateFileAccess(
+            actor: recycledSameExecActor,
+            touchedPath: sshKey.path,
+            vaults: coordinator.vaults,
+            rules: coordinator.trustRules,
+            homeDirectory: tempRoot.path
+        )
+        XCTAssertEqual(recycledDecision?.verdict, .held)
+
+        // 4. Wait past the legacy 1.5s timer (e.g. 1.7s), verify the rule is still active while the process lives,
+        //    then terminate the process and verify EVFILT_PROC `.exit` immediately revokes the rule well before 15s!
+        try await Task.sleep(nanoseconds: 1_700_000_000)
+        XCTAssertTrue(coordinator.trustRules.contains { $0.id == activeRule.id })
+
+        try? stdinPipe.fileHandleForWriting.close()
+        _ = kill(pid, SIGKILL)
+        for _ in 0..<40 where coordinator.trustRules.contains(where: { $0.id == activeRule.id }) {
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertFalse(
+            coordinator.trustRules.contains { $0.id == activeRule.id },
+            "EVFILT_PROC exit watcher must immediately revoke the Allow-Once rule even when the process exits after >1.5s"
+        )
+    }
 }

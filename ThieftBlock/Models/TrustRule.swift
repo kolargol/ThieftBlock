@@ -418,6 +418,9 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
     public var remainingUses: Int?
     /// Optional PID pin used when resuming a single frozen process ("Allow Once") so subsequent invocations by new PIDs remain protected.
     public var allowedPID: Int32?
+    /// Kernel birth timestamp (`pbi_start_tvsec * 1_000_000 + pbi_start_tvusec`) bound to `allowedPID` so PID reuse
+    /// during the resume grace window can never transfer a single-process approval to a new invocation (`CWE-863`).
+    public var allowedPIDStartTimeMicroseconds: UInt64?
     /// Runtime flags (e.g. `ELECTRON_RUN_AS_NODE`, `--headless`) explicitly approved by the user when creating this rule,
     /// while still blocking any newly introduced unapproved injection flags (such as `DYLD_INSERT_LIBRARIES`).
     public var allowedSuspiciousFlags: Set<String>
@@ -441,6 +444,7 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
         case expiresAt
         case remainingUses
         case allowedPID
+        case allowedPIDStartTimeMicroseconds
         case allowedSuspiciousFlags
         case note
         case executableCDHash
@@ -461,6 +465,7 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
         expiresAt: Date? = nil,
         remainingUses: Int? = nil,
         allowedPID: Int32? = nil,
+        allowedPIDStartTimeMicroseconds: UInt64? = nil,
         allowedSuspiciousFlags: Set<String> = [],
         note: String? = nil,
         executableCDHash: String? = nil,
@@ -478,6 +483,7 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
         self.expiresAt = expiresAt
         self.remainingUses = remainingUses
         self.allowedPID = allowedPID
+        self.allowedPIDStartTimeMicroseconds = allowedPIDStartTimeMicroseconds
         self.allowedSuspiciousFlags = allowedSuspiciousFlags
         self.note = note
         self.executableCDHash = executableCDHash
@@ -498,6 +504,7 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
         self.expiresAt = try c.decodeIfPresent(Date.self, forKey: .expiresAt)
         self.remainingUses = try c.decodeIfPresent(Int.self, forKey: .remainingUses)
         self.allowedPID = try c.decodeIfPresent(Int32.self, forKey: .allowedPID)
+        self.allowedPIDStartTimeMicroseconds = try c.decodeIfPresent(UInt64.self, forKey: .allowedPIDStartTimeMicroseconds)
         self.allowedSuspiciousFlags = try c.decodeIfPresent(Set<String>.self, forKey: .allowedSuspiciousFlags) ?? []
         self.note = try c.decodeIfPresent(String.self, forKey: .note)
         self.executableCDHash = try c.decodeIfPresent(String.self, forKey: .executableCDHash)
@@ -550,8 +557,17 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
         actor: ProcessInfoRecord, targetVaultID: String, canonicalTarget: String?, now: Date
     ) -> Bool {
         guard !isExpired(at: now) else { return false }
-        if let pinnedPID = allowedPID, actor.pid != pinnedPID {
-            return false
+        if let pinnedPID = allowedPID {
+            guard actor.pid == pinnedPID else { return false }
+            if action == .allow {
+                guard let expectedStart = allowedPIDStartTimeMicroseconds, expectedStart > 0 else {
+                    return false
+                }
+                let actualStart = actor.startTimeMicroseconds ?? ProcessInspector.birthTimestampMicroseconds(for: actor.pid)
+                guard actualStart == expectedStart else {
+                    return false
+                }
+            }
         }
         if let scopedVault = vaultID, scopedVault != targetVaultID {
             return false
