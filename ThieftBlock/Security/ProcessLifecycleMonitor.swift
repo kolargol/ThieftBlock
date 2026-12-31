@@ -27,6 +27,11 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         _ touchedPath: String
     ) -> Void
 
+    public typealias AuthorizedAtimeReaderCheck = @Sendable (
+        _ actor: ProcessInfoRecord,
+        _ touchedPath: String
+    ) -> Bool
+
     private struct RecentExecEntry {
         var timestamp: Date
         var actor: ProcessInfoRecord
@@ -98,6 +103,7 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
     private var resyncTickCount: UInt64 = 0
     private var evaluatedExecStates: [Int32: EvaluatedExecState] = [:]
     private var watchedPrefixes: [String] = []
+    private var activeVaults: [ProtectedVault] = []
     private var homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
 
     // APFS nanosecond access-time tracking for discrete shell/canary/custom secret files
@@ -119,6 +125,7 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         vaults: [ProtectedVault],
         homeDirectory: String,
         shouldPreemptivelyFreeze: PreExecFreezeCheck? = nil,
+        isAuthorizedAtimeReader: AuthorizedAtimeReaderCheck? = nil,
         onExecOrPayload: @escaping ExecPayloadCallback,
         onAtimeSecretRead: @escaping AtimeReadCallback
     ) {
@@ -180,7 +187,10 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
                 if activeKq >= 0 {
                     self.pruneExecCaches(now: Date())
                 }
-                self.pollSecretFileAtimes(onAtimeSecretRead: onAtimeSecretRead)
+                self.pollSecretFileAtimes(
+                    isAuthorizedAtimeReader: isAuthorizedAtimeReader,
+                    onAtimeSecretRead: onAtimeSecretRead
+                )
             }
         }
         self.atimeTimer = timer
@@ -230,6 +240,7 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         lastObservedAtimeNS.removeAll()
         trackedAtimeFiles.removeAll()
         customAtimeFiles.removeAll()
+        activeVaults.removeAll()
         stateLock.unlock()
 
         atimeTimer?.cancel()
@@ -570,6 +581,26 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
             if didPreFreeze {
                 _ = ProcessInterceptor.shared.resumeProcess(pid: pid)
             }
+            // If an ultra-fast immutable SSV or root-protected binary (`/usr/bin/ssh`, `/usr/local/MacGPG2/bin/gpg`)
+            // exited between Phase 1 and Phase 3, record its verified immutable identity in `recentExecRing` so
+            // `APFS Atime Sentinel` still recognizes the authorized owner read.
+            if !fastExecPath.isEmpty,
+               (PolicyEngine.isAppleSystemBinaryPath(fastExecPath) || PolicyEngine.isRootProtectedExecutablePath(fastExecPath)) {
+                let immutableSig = CodeSignatureInspector.shared.inspect(executableOrBundlePath: fastExecPath, computeHash: false)
+                if immutableSig.isSigned && immutableSig.isValid && !immutableSig.isAdHoc {
+                    let exitedOwnerRecord = ProcessInfoRecord(
+                        pid: pid,
+                        executablePath: fastExecPath,
+                        processName: fastProcName,
+                        arguments: fastArgs,
+                        codeSignature: immutableSig,
+                        startTimeMicroseconds: fastBirthUs
+                    )
+                    stateLock.lock()
+                    recentExecRing.append(RecentExecEntry(timestamp: now, actor: exitedOwnerRecord))
+                    stateLock.unlock()
+                }
+            }
             return
         }
 
@@ -808,6 +839,7 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         }
 
         watchedPrefixes = prefixes
+        activeVaults = vaults
         trackedAtimeFiles = discreteFiles
 
         // Seed baseline atime without triggering false alerts on existing timestamps
@@ -818,16 +850,22 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         }
     }
 
-    private func pollSecretFileAtimes(onAtimeSecretRead: @escaping AtimeReadCallback) {
+    private func pollSecretFileAtimes(
+        isAuthorizedAtimeReader: AuthorizedAtimeReaderCheck? = nil,
+        onAtimeSecretRead: @escaping AtimeReadCallback
+    ) {
         stateLock.lock()
         guard isRunning else {
             stateLock.unlock()
             return
         }
         let files = trackedAtimeFiles
+        let vaultsSnapshot = activeVaults
+        let home = homeDirectory
         stateLock.unlock()
 
         let now = Date()
+        let fallbackEngine = PolicyEngine()
 
         for file in files {
             guard let currentNS = Self.readFileAtimeNanoseconds(file) else { continue }
@@ -842,31 +880,55 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
             }
 
             // Skip if NOTE_EXEC, libproc FD scanner, or user Allow resume already handled this path recently
-            if let handledAt = recentlyHandledPaths[file], now.timeIntervalSince(handledAt) < 3.0 {
+            if let handledAt = recentlyHandledPaths[file], now.timeIntervalSince(handledAt) < 3.2 {
                 stateLock.unlock()
                 continue
             }
             recentlyHandledPaths[file] = now
-            // A GUI reader may have been running for hours. A recent shell is not evidence of its identity.
-            if customAtimeFiles.contains(file) {
-                stateLock.unlock()
-                onAtimeSecretRead(ProcessInfoRecord(pid: 0, executablePath: "", processName: "Unknown reader"), file)
-                continue
-            }
-            let candidates = recentExecRing.filter { now.timeIntervalSince($0.timestamp) <= 2.0 }
+            let isCustomFile = customAtimeFiles.contains(file)
+            // Cover the 1.2s sampling period plus scheduling jitter so fast sub-millisecond owner reads (`ssh`, `gpg`, `gh`, `aws`)
+            // are recognized even when prompt helpers (`starship`, `git`, `direnv`) execute immediately afterward.
+            let candidates = recentExecRing
+                .filter { now.timeIntervalSince($0.timestamp) <= 3.2 }
+                .map(\.actor)
             stateLock.unlock()
 
-            // Attribute to the most recent short-lived user command that could plausibly have read `file`
-            // (never blame unrelated POSIX utilities like `cat -- /var/folders/.../p10k-instant-prompt-output-*`
-            // whose explicit file operands point exclusively to non-vault temp files), or active interactive shell session.
-            if let plausible = Self.findPlausibleAtimeCandidate(
-                forSecretFile: file,
-                in: candidates.map(\.actor),
-                homeDirectory: homeDirectory
-            ) {
-                onAtimeSecretRead(plausible, file)
-            } else if let activeShell = findActiveInteractiveShellActor() {
-                onAtimeSecretRead(activeShell, file)
+            // 1. Suppress unconfirmed atime alerts when a verified vault owner (or non-finite user Allow rule)
+            //    executed during the sampling interval.
+            let explainedByAuthorizedOwner = candidates.contains { candidate in
+                if let check = isAuthorizedAtimeReader {
+                    return check(candidate, file)
+                }
+                return fallbackEngine.evaluateFileAccess(
+                    actor: candidate,
+                    touchedPath: file,
+                    operation: "reads",
+                    detectionLayer: "APFS Atime Sentinel",
+                    vaults: vaultsSnapshot,
+                    rules: [],
+                    globalMode: .armedHold,
+                    homeDirectory: home
+                )?.verdict == .allowed
+            }
+            if explainedByAuthorizedOwner {
+                continue
+            }
+
+            // 2. A GUI or background reader may have been running for hours, and prompt tools (`starship`, `git`, `zsh`)
+            //    executing nearby are not causal evidence of reading `file`. Only attribute when a recent command's
+            //    explicit arguments/payload targeted `file`; otherwise emit an honest `Unknown reader` `.alertOnly` event.
+            if !isCustomFile,
+               let explicitTargetActor = Self.findPlausibleAtimeCandidate(
+                   forSecretFile: file,
+                   in: candidates,
+                   homeDirectory: home
+               ) {
+                onAtimeSecretRead(explicitTargetActor, file)
+            } else {
+                onAtimeSecretRead(
+                    ProcessInfoRecord(pid: 0, executablePath: "", processName: "Unknown reader"),
+                    file
+                )
             }
         }
     }
@@ -877,99 +939,87 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         "wc", "sort", "uniq", "tr", "cut", "tee"
     ]
 
-    private static let nonFileSystemStatusUtilities: Set<String> = [
-        "pmset", "sw_vers", "uname", "hostname", "whoami", "id", "date", "uptime", "arch", "sysctl", "scutil"
-    ]
-
-    /// Selects the most recent executed actor that could plausibly have read `secretFile`, skipping standard file
-    /// utilities (`cat`, `touch`, `mkdir`, `rm`, etc.) when they were invoked with explicit non-flag path operands
-    /// that all resolve outside `secretFile` (e.g. Powerlevel10k `cat -- /var/folders/.../p10k-instant-prompt-output-*`),
-    /// as well as pure OS power/kernel status queries (`pmset -g batt`).
+    /// Selects the most recent executed actor ONLY when its explicit command-line operands or inline script payload
+    /// directly targeted `secretFile` (or its symlink destination / enclosing directory). Never guesses or blames
+    /// bystander prompt commands (`starship`, `git status`, `direnv`, `pmset`) or idle interactive shells.
     public static func findPlausibleAtimeCandidate(
         forSecretFile secretFile: String,
         in candidates: [ProcessInfoRecord],
         homeDirectory: String
     ) -> ProcessInfoRecord? {
-        let normSecret = PolicyEngine.normalizePath(secretFile, homeDirectory: homeDirectory)
+        let normHome = PolicyEngine.normalizePath(homeDirectory, homeDirectory: homeDirectory)
+        let normSecret = PolicyEngine.normalizePath(secretFile, homeDirectory: normHome)
         let resolvedSecret = (try? FileManager.default.destinationOfSymbolicLink(atPath: normSecret))
-            .map { PolicyEngine.normalizePath($0, homeDirectory: homeDirectory) } ?? normSecret
+            .map { PolicyEngine.normalizePath($0, homeDirectory: normHome) } ?? normSecret
+        let targetPrefixes = resolvedSecret == normSecret ? [normSecret] : [normSecret, resolvedSecret]
+        let secretBasename = ProcessInspector.fastLastPathComponent(normSecret)
 
         for actor in candidates.reversed() {
-            let lowerName = actor.processName.lowercased()
-            if nonFileSystemStatusUtilities.contains(lowerName),
-               !actor.arguments.dropFirst().contains(where: { $0.contains("/") || $0.contains("~") }) {
-                continue
-            }
-            if explicitOperandFileUtilities.contains(lowerName) {
-                var operands: [String] = []
-                var afterDoubleDash = false
-                for arg in actor.arguments.dropFirst() {
-                    if !afterDoubleDash && arg == "--" {
-                        afterDoubleDash = true
-                        continue
-                    }
-                    if !afterDoubleDash && arg.hasPrefix("-") {
-                        continue
-                    }
-                    if !arg.isEmpty {
-                        operands.append(arg)
-                    }
-                }
-                if !operands.isEmpty {
-                    let touchesTarget = operands.contains { raw in
-                        let expanded = PolicyEngine.normalizePath(raw, homeDirectory: homeDirectory)
-                        if expanded == normSecret || expanded == resolvedSecret {
-                            return true
-                        }
-                        if normSecret.hasPrefix(expanded + "/") || expanded.hasPrefix(normSecret + "/") {
-                            return true
-                        }
-                        if expanded.hasPrefix("/"),
-                           let symDest = try? FileManager.default.destinationOfSymbolicLink(atPath: expanded) {
-                            let normDest = PolicyEngine.normalizePath(symDest, homeDirectory: homeDirectory)
-                            if normDest == normSecret || normDest == resolvedSecret {
-                                return true
-                            }
-                        }
-                        // Relative operand without leading `/` (could match basename when CWD was already gone)
-                        if !raw.hasPrefix("/") && !raw.hasPrefix("~") {
-                            let base = ProcessInspector.fastLastPathComponent(normSecret)
-                            if raw == base || raw.hasSuffix("/" + base) {
-                                return true
-                            }
-                        }
-                        return false
-                    }
-                    if !touchesTarget {
-                        continue
-                    }
-                }
-            }
-            return actor
-        }
-        return nil
-    }
+            guard actor.arguments.count >= 2 else { continue }
 
-    private func findActiveInteractiveShellActor() -> ProcessInfoRecord? {
-        let shellNames: Set<String> = ["zsh", "bash", "fish", "sh"]
-        for pid in ProcessInspector.listUserPIDs() {
-            if let execPath = ProcessInspector.executablePath(for: pid) {
-                let name = ProcessInspector.fastLastPathComponent(execPath)
-                if shellNames.contains(name),
-                   let record = processInspector.inspectProcess(pid: pid) {
-                    return record
+            // 1. Check CommandPayloadAnalyzer against `secretFile` directly
+            let directHits = CommandPayloadAnalyzer.extractTargetedVaultPaths(
+                actor: actor,
+                cwd: nil,
+                watchedPrefixes: targetPrefixes,
+                homeDirectory: normHome
+            )
+            if !directHits.isEmpty {
+                return actor
+            }
+
+            // 2. Check explicit relative basename or enclosing directory operands (`cat id_ed25519`, `tar -cf out.tar ~/.ssh`)
+            var afterDoubleDash = false
+            let matchedOperand = actor.arguments.dropFirst().contains { raw in
+                if !afterDoubleDash && raw == "--" {
+                    afterDoubleDash = true
+                    return false
                 }
+                if !afterDoubleDash && raw.hasPrefix("-") {
+                    return false
+                }
+                guard !raw.isEmpty else { return false }
+                if raw.hasPrefix("/") || raw.hasPrefix("~/") {
+                    let expanded = PolicyEngine.normalizePath(raw, homeDirectory: normHome)
+                    if expanded == normSecret || expanded == resolvedSecret {
+                        return true
+                    }
+                    if expanded != "/" && expanded != normHome && normSecret.hasPrefix(expanded + "/") {
+                        return true
+                    }
+                    if expanded.hasPrefix("/"),
+                       let symDest = try? FileManager.default.destinationOfSymbolicLink(atPath: expanded) {
+                        let normDest = PolicyEngine.normalizePath(symDest, homeDirectory: normHome)
+                        if normDest == normSecret || normDest == resolvedSecret || normSecret.hasPrefix(normDest + "/") {
+                            return true
+                        }
+                    }
+                    return false
+                }
+                return !secretBasename.isEmpty && (raw == secretBasename || raw.hasSuffix("/" + secretBasename))
+            }
+            if matchedOperand {
+                return actor
             }
         }
         return nil
     }
 
-    private static func isTrackableSecretFile(_ path: String) -> Bool {
+    static func isTrackableSecretFile(_ path: String) -> Bool {
         if path.contains("/.zsh_sessions/") || path.contains("/.bash_sessions/") {
             return false
         }
         let name = ProcessInspector.fastLastPathComponent(path)
-        if name == ".DS_Store" || name == ".metadata_never_index" || name == "known_hosts" || name == "known_hosts.old" {
+        let nonSecretMetadataNames: Set<String> = [
+            ".DS_Store", ".metadata_never_index", "known_hosts", "known_hosts.old",
+            "pubring.kbx", "pubring.kbx~", "pubring.gpg", "pubring.gpg~",
+            "trustdb.gpg", "tofu.db", ".gpg-v21-migrated",
+            "reader_0.status", "reader_1.status"
+        ]
+        if nonSecretMetadataNames.contains(name)
+            || name.hasPrefix(".#lk")
+            || name.hasPrefix("S.gpg-agent")
+            || name.hasSuffix(".lock") {
             return false
         }
         if name.hasSuffix(".pub")
@@ -985,8 +1035,8 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
 
     private static func readFileAtimeNanoseconds(_ path: String) -> Int64? {
         var st = stat()
-        // lstat() reads inode metadata without updating st_atimespec itself
-        guard lstat(path, &st) == 0 else { return nil }
+        // lstat() reads inode metadata without updating st_atimespec itself; track strictly regular files
+        guard lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return nil }
         return Int64(st.st_atimespec.tv_sec) * 1_000_000_000 + Int64(st.st_atimespec.tv_nsec)
     }
 }

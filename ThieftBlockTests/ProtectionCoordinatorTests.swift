@@ -3546,4 +3546,123 @@ final class ProtectionCoordinatorTests: XCTestCase {
             "5-minute approval on an exited short-lived CLI must authorize subsequent PIDs of the same verified binary in the same session"
         )
     }
+
+    func testAtimeSentinelSuppressesFastOwnerReadsNeverBlamesIdleShellOrPromptBystandersAndExcludesPublicKeyrings() async throws {
+        // 1. Public PGP keyrings, trust caches, and GnuPG lockfiles are excluded from atime tracking,
+        //    while private keys and shell credentials remain tracked.
+        for excluded in [
+            "/Users/alice/.gnupg/pubring.kbx",
+            "/Users/alice/.gnupg/pubring.kbx~",
+            "/Users/alice/.gnupg/trustdb.gpg",
+            "/Users/alice/.gnupg/tofu.db",
+            "/Users/alice/.gnupg/.#lk0x0000600001.host.1234",
+            "/Users/alice/.gnupg/S.gpg-agent.ssh",
+            "/Users/alice/.ssh/known_hosts",
+            "/Users/alice/.ssh/id_ed25519.pub"
+        ] {
+            XCTAssertFalse(ProcessLifecycleMonitor.isTrackableSecretFile(excluded), "Expected \(excluded) to be excluded")
+        }
+        for tracked in [
+            "/Users/alice/.gnupg/private-keys-v1.d/ABCDEF123456.key",
+            "/Users/alice/.ssh/id_ed25519",
+            "/Users/alice/.aws/credentials",
+            "/Users/alice/.npmrc"
+        ] {
+            XCTAssertTrue(ProcessLifecycleMonitor.isTrackableSecretFile(tracked), "Expected \(tracked) to be tracked")
+        }
+
+        // 2. Bystander prompt helpers (`starship`, `git status`, `direnv`) and idle `-zsh` never match `findPlausibleAtimeCandidate`
+        let home = PolicyEngine.normalizePath(tempRoot.path, homeDirectory: tempRoot.path)
+        let bystanders: [ProcessInfoRecord] = [
+            ProcessInfoRecord(pid: 801, executablePath: "/opt/homebrew/bin/starship", processName: "starship", arguments: ["starship", "prompt", "--status=0"]),
+            ProcessInfoRecord(pid: 802, executablePath: "/usr/bin/git", processName: "git", arguments: ["git", "status", "--porcelain"]),
+            ProcessInfoRecord(pid: 803, executablePath: "/opt/homebrew/bin/direnv", processName: "direnv", arguments: ["direnv", "export", "zsh"]),
+            ProcessInfoRecord(pid: 804, executablePath: "/bin/zsh", processName: "zsh", arguments: ["-zsh"])
+        ]
+        XCTAssertNil(
+            ProcessLifecycleMonitor.findPlausibleAtimeCandidate(
+                forSecretFile: "\(home)/.ssh/id_ed25519",
+                in: bystanders,
+                homeDirectory: home
+            ),
+            "Prompt bystanders and idle shells must never be accused of reading ~/.ssh/id_ed25519"
+        )
+
+        // 3. Live end-to-end check: unattributed `.ssh/id_ed25519` atime change emits `Unknown reader` (PID 0) `.alertOnly`
+        //    (never blaming a live running `zsh` tab), and fast `/usr/bin/ssh -V` owner execution suppresses atime alerts on `.ssh/config`!
+        let sshDir = tempRoot.appendingPathComponent(".ssh", isDirectory: true)
+        try FileManager.default.createDirectory(at: sshDir, withIntermediateDirectories: true)
+        let sshKey = sshDir.appendingPathComponent("id_ed25519")
+        let sshConfig = sshDir.appendingPathComponent("config")
+        try Data("PRIVATE KEY".utf8).write(to: sshKey)
+        try Data("Host github.com\n".utf8).write(to: sshConfig)
+
+        // Start a watched parent shell before `startMonitoring()` (since `ProcessLifecycleMonitor` skips `getpid()`).
+        let shellIn = Pipe()
+        let shell = Process()
+        shell.executableURL = URL(fileURLWithPath: "/bin/sh")
+        shell.standardInput = shellIn
+        shell.standardOutput = FileHandle.nullDevice
+        shell.standardError = FileHandle.nullDevice
+        try shell.run()
+        defer {
+            try? shellIn.fileHandleForWriting.close()
+            if shell.isRunning {
+                _ = kill(shell.processIdentifier, SIGKILL)
+                shell.waitUntilExit()
+            }
+        }
+
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: tempRoot.path,
+            storageDirectory: tempRoot.appendingPathComponent("atime-honest-settings"),
+            autoStartMonitoring: true
+        )
+        defer { coordinator.stopMonitoring() }
+
+        for _ in 0..<40 where coordinator.monitorSnapshot().lastScan == nil {
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        XCTAssertNotNil(coordinator.monitorSnapshot().lastScan)
+
+        let normKey = PolicyEngine.normalizePath(sshKey.path, homeDirectory: home)
+        let normConfig = PolicyEngine.normalizePath(sshConfig.path, homeDirectory: home)
+
+        // 3a. Unattributed atime bump on `.ssh/id_ed25519` -> must log `Unknown reader` (`pid == 0`), NEVER a running `zsh` PID!
+        var keyTimes = [timeval(tv_sec: time(nil) + 10, tv_usec: 0), timeval(tv_sec: time(nil), tv_usec: 0)]
+        XCTAssertEqual(utimes(sshKey.path, &keyTimes), 0)
+        for _ in 0..<35 where !coordinator.accessLog.contains(where: { $0.touchedPath == normKey && $0.detectionLayer == "APFS Atime Sentinel" }) {
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        let unattributedKeyEvent = try XCTUnwrap(
+            coordinator.accessLog.first { $0.touchedPath == normKey && $0.detectionLayer == "APFS Atime Sentinel" }
+        )
+        XCTAssertEqual(unattributedKeyEvent.actor.pid, 0, "Unattributed atime bump must emit Unknown reader (PID 0), never an idle zsh tab")
+        XCTAssertEqual(unattributedKeyEvent.actor.processName, "Unknown reader")
+        XCTAssertEqual(unattributedKeyEvent.verdict, .alertOnly)
+        XCTAssertTrue(unattributedKeyEvent.canMuteAlert)
+
+        // 3b. Spawn real `/usr/bin/ssh -V` from the watched shell (verified Apple owner of `shell.ssh`, observed by `EVFILT_PROC`
+        //     into `recentExecRing` without naming `.ssh/config` in `argv`) alongside a bystander `/usr/bin/true` command,
+        //     then bump `.ssh/config` atime -> must suppress false atime alerts!
+        let markerURL = tempRoot.appendingPathComponent("ssh_done.txt")
+        let shellCmd = "/usr/bin/ssh -V >/dev/null 2>&1; /usr/bin/true > '\(markerURL.path)'\n"
+        try shellIn.fileHandleForWriting.write(contentsOf: Data(shellCmd.utf8))
+        for _ in 0..<40 where !FileManager.default.fileExists(atPath: markerURL.path) {
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: markerURL.path))
+
+        var cfgTimes = [timeval(tv_sec: time(nil) + 20, tv_usec: 0), timeval(tv_sec: time(nil), tv_usec: 0)]
+        XCTAssertEqual(utimes(sshConfig.path, &cfgTimes), 0)
+        try await Task.sleep(nanoseconds: 1_600_000_000)
+
+        let falseConfigAtimeAlert = coordinator.accessLog.first {
+            $0.touchedPath == normConfig && $0.detectionLayer == "APFS Atime Sentinel"
+        }
+        XCTAssertNil(
+            falseConfigAtimeAlert,
+            "Verified /usr/bin/ssh execution during the sampling window must suppress unconfirmed atime alerts on ~/.ssh/config"
+        )
+    }
 }

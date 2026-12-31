@@ -131,6 +131,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
         homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path,
         transferDestinationCPrefixes: [[UInt8]] = [],
         shouldPreemptivelyFreeze: ProcessLifecycleMonitor.PreExecFreezeCheck? = nil,
+        isAuthorizedAtimeReader: ProcessLifecycleMonitor.AuthorizedAtimeReaderCheck? = nil,
         allowUnidentifiedProtectedOpen: (@Sendable (String) -> Bool)? = nil,
         onWatchedTopologyChanged: (@Sendable () -> Void)? = nil,
         onDetection: @escaping DetectionCallback
@@ -169,6 +170,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
                     vaults: vaults,
                     homeDirectory: homeDirectory,
                     shouldPreemptivelyFreeze: shouldPreemptivelyFreeze,
+                    isAuthorizedAtimeReader: isAuthorizedAtimeReader,
                     onExecOrPayload: { [weak self] actor, payloadMatch in
                         if let match = payloadMatch {
                             return onDetection(

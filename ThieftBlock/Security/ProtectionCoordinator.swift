@@ -553,6 +553,20 @@ public final class ProtectionCoordinator: ObservableObject {
             homeDirectory: homeDirectory,
             transferDestinationCPrefixes: transferDestinationSnapshot.cPrefixes,
             shouldPreemptivelyFreeze: preFreeze,
+            isAuthorizedAtimeReader: { actor, touchedPath in
+                let snap = box.read()
+                let nonFiniteRules = snap.rules.filter { $0.remainingUses == nil }
+                return engine.evaluateFileAccess(
+                    actor: actor,
+                    touchedPath: touchedPath,
+                    operation: "reads",
+                    detectionLayer: "APFS Atime Sentinel",
+                    vaults: snap.vaults,
+                    rules: nonFiniteRules,
+                    globalMode: .armedHold,
+                    homeDirectory: snap.homeDirectory
+                )?.verdict == .allowed
+            },
             allowUnidentifiedProtectedOpen: { path in
                 let snap = box.read()
                 return engine.allowsUnidentifiedOpen(
