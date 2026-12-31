@@ -289,10 +289,13 @@ public final class CodeSignatureInspector: @unchecked Sendable {
         return bsd.pbi_start_tvsec == startSec && bsd.pbi_start_tvusec == startUsec
     }
 
+    static let maxInspectedVMRegions = 2048
+
     private static func verifyLiveMappedExecutable(
         pid: Int32,
         executablePath: String,
-        precomputedTarget: StatStamp? = nil
+        precomputedTarget: StatStamp? = nil,
+        maxRegions: Int = maxInspectedVMRegions
     ) -> VMMappingMatch {
         guard pid > 0, !executablePath.isEmpty, executablePath.hasPrefix("/") else {
             return .unavailable
@@ -320,7 +323,7 @@ public final class CodeSignatureInspector: @unchecked Sendable {
         var address: UInt64 = 0
         var sawAnyRegion = false
 
-        for _ in 0..<32 {
+        for _ in 0..<max(1, maxRegions) {
             var reg = proc_regionwithpathinfo()
             let ret = proc_pidinfo(pid, PROC_PIDREGIONPATHINFO, address, &reg, regionSize)
             guard ret == regionSize else {
@@ -331,14 +334,68 @@ public final class CodeSignatureInspector: @unchecked Sendable {
             if vstat.vst_ino != 0 && vstat.vst_dev == expectedDev && vstat.vst_ino == expectedIno {
                 return .matched
             }
-            let nextAddr = reg.prp_prinfo.pri_address &+ reg.prp_prinfo.pri_size
-            if nextAddr <= address {
+            let (nextAddr, overflowed) = reg.prp_prinfo.pri_address.addingReportingOverflow(reg.prp_prinfo.pri_size)
+            if overflowed || nextAddr <= address {
                 break
             }
             address = nextAddr
         }
 
         return sawAnyRegion ? .mismatched : .unavailable
+    }
+
+    /// Walks live VM mappings past `__PAGEZERO` and anonymous regions to extract `<dev>:<ino>:<mtime>:<mtimensec>`
+    /// for the process's mapped executable image when `csops(CS_OPS_CDHASH)` is unavailable (e.g. unsigned Mach-O binaries).
+    static func queryLiveMappedExecutableVnodeToken(
+        pid: Int32,
+        executablePath: String,
+        maxRegions: Int = maxInspectedVMRegions
+    ) -> String? {
+        guard pid > 0 else { return nil }
+        let resolvedExec = !executablePath.isEmpty ? resolveMainExecutable(for: executablePath) : ""
+        var expectedDev: UInt32 = 0
+        var expectedIno: ino_t = 0
+        var hasExpectedInode = false
+        if !resolvedExec.isEmpty, resolvedExec.hasPrefix("/") {
+            var st = stat()
+            if stat(resolvedExec, &st) == 0 {
+                expectedDev = UInt32(bitPattern: st.st_dev)
+                expectedIno = st.st_ino
+                hasExpectedInode = st.st_ino != 0
+            }
+        }
+
+        let regionSize = Int32(MemoryLayout<proc_regionwithpathinfo>.size)
+        var address: UInt64 = 0
+        var firstExecutableFallback: String?
+
+        for _ in 0..<max(1, maxRegions) {
+            var reg = proc_regionwithpathinfo()
+            let ret = proc_pidinfo(pid, PROC_PIDREGIONPATHINFO, address, &reg, regionSize)
+            guard ret == regionSize else {
+                break
+            }
+            let vstat = reg.prp_vip.vip_vi.vi_stat
+            if vstat.vst_ino != 0 {
+                let token = "\(vstat.vst_dev):\(vstat.vst_ino):\(vstat.vst_mtime):\(vstat.vst_mtimensec)"
+                if hasExpectedInode && vstat.vst_dev == expectedDev && vstat.vst_ino == expectedIno {
+                    return token
+                }
+                if firstExecutableFallback == nil,
+                   (reg.prp_prinfo.pri_protection & UInt32(VM_PROT_EXECUTE)) != 0 {
+                    firstExecutableFallback = token
+                    if !hasExpectedInode {
+                        return token
+                    }
+                }
+            }
+            let (nextAddr, overflowed) = reg.prp_prinfo.pri_address.addingReportingOverflow(reg.prp_prinfo.pri_size)
+            if overflowed || nextAddr <= address {
+                break
+            }
+            address = nextAddr
+        }
+        return firstExecutableFallback
     }
 
     public func inspect(executableOrBundlePath path: String, computeHash: Bool = false) -> CodeSignatureSummary {
@@ -426,6 +483,15 @@ public final class CodeSignatureInspector: @unchecked Sendable {
             if lstat(plistPath, &plistStat) == 0 {
                 bundleInfoPlist = StatStamp(plistStat)
             }
+        } else {
+            let parentDir = (resolvedExec as NSString).deletingLastPathComponent
+            if parentDir.hasSuffix(".app") || parentDir.hasSuffix("/WrappedBundle") {
+                let plistPath = (parentDir as NSString).appendingPathComponent("Info.plist")
+                var plistStat = stat()
+                if lstat(plistPath, &plistStat) == 0 {
+                    bundleInfoPlist = StatStamp(plistStat)
+                }
+            }
         }
 
         return InodeStamp(
@@ -435,13 +501,22 @@ public final class CodeSignatureInspector: @unchecked Sendable {
         )
     }
 
-    // Never use a claimed Team ID as an authorization principal without verifying
-    // both the certificate chain and the leaf's organizational unit on this guest.
-    static func teamRequirement(_ team: String, developerIDOnly: Bool) -> SecRequirement? {
+    /// Constructs the Apple `SecRequirement` string verifying a third-party distribution certificate chain:
+    /// - Developer ID (`1.2.840.113635.100.6.1.13` under intermediate `.2.6`) binds the vendor Team ID in `certificate leaf[subject.OU]`.
+    /// - Mac App Store (`.1.9`), iOS-on-Mac App Store (`.1.3`), and TestFlight (`.1.25.1`) are signed by Apple's App Store HSM
+    ///   leaf certificate (whose `subject.OU` is Apple's, while the vendor Team ID is cryptographically authenticated inside
+    ///   the Apple-CMS-signed `CS_CodeDirectory` header returned via `kSecCodeInfoTeamIdentifier`).
+    /// Callers matching a specific `team` on App Store binaries must also verify `kSecCodeInfoTeamIdentifier == team` (as `buildSummary` does).
+    static func requirementString(forTeam team: String, developerIDOnly: Bool) -> String? {
         guard team.wholeMatch(of: #/[A-Z0-9]{10}/#) != nil else { return nil }
-        let developerID = "(certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists)"
-        let distribution = developerIDOnly ? developerID : "(\(developerID) or certificate leaf[field.1.2.840.113635.100.6.1.9] exists)"
-        let expression = "anchor apple generic and certificate leaf[subject.OU] = \"\(team)\" and \(distribution)"
+        let developerID = "(certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"\(team)\")"
+        let appStore = "(certificate leaf[field.1.2.840.113635.100.6.1.9] exists or certificate leaf[field.1.2.840.113635.100.6.1.3] exists or certificate leaf[field.1.2.840.113635.100.6.1.25.1] exists)"
+        let distribution = developerIDOnly ? developerID : "(\(developerID) or \(appStore))"
+        return "anchor apple generic and \(distribution)"
+    }
+
+    static func teamRequirement(_ team: String, developerIDOnly: Bool) -> SecRequirement? {
+        guard let expression = requirementString(forTeam: team, developerIDOnly: developerIDOnly) else { return nil }
         var requirement: SecRequirement?
         guard SecRequirementCreateWithString(expression as CFString, [], &requirement) == errSecSuccess else { return nil }
         return requirement
@@ -502,8 +577,52 @@ public final class CodeSignatureInspector: @unchecked Sendable {
         lock.unlock()
     }
 
+    private static func validBundleExecutableName(fromPlistAt plistPath: String) -> String? {
+        var st = stat()
+        guard stat(plistPath, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_size > 0,
+              st.st_size <= 1_048_576,
+              let data = try? Data(contentsOf: URL(fileURLWithPath: plistPath)),
+              let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+              let execName = plist["CFBundleExecutable"] as? String,
+              !execName.isEmpty,
+              !execName.utf8.contains(0),
+              !execName.contains("/"),
+              execName != ".",
+              execName != ".." else {
+            return nil
+        }
+        return execName
+    }
+
     public static func resolveMainExecutable(for path: String) -> String {
-        if path.hasSuffix(".app"), let bundle = Bundle(path: path), let exec = bundle.executablePath {
+        guard path.hasSuffix(".app") else { return path }
+
+        // Read Info.plist directly from disk so in-place bundle replacements never hit stale NSBundle caches,
+        // supporting both macOS (`Contents/MacOS/<Exec>`) and iOS-on-Mac (`WrappedBundle/<Exec>`) layouts.
+        let macPlist = (path as NSString).appendingPathComponent("Contents/Info.plist")
+        if let execName = validBundleExecutableName(fromPlistAt: macPlist) {
+            let candidate = ((path as NSString).appendingPathComponent("Contents/MacOS") as NSString)
+                .appendingPathComponent(execName)
+            var st = stat()
+            if stat(candidate, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG {
+                return candidate
+            }
+        }
+
+        for iosBundleDir in [(path as NSString).appendingPathComponent("WrappedBundle"), path] {
+            let iosPlist = (iosBundleDir as NSString).appendingPathComponent("Info.plist")
+            if let execName = validBundleExecutableName(fromPlistAt: iosPlist) {
+                let candidate = (iosBundleDir as NSString).appendingPathComponent(execName)
+                var st = stat()
+                if stat(candidate, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG {
+                    return candidate
+                }
+            }
+        }
+
+        if let bundle = Bundle(path: path), let exec = bundle.executablePath {
             return exec
         }
         return path

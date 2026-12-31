@@ -6,6 +6,7 @@ final class CodeSignatureInspectorTests: XCTestCase {
     func testTeamRequirementRejectsMalformedClaimsAndUnrelatedSignatures() throws {
         for claim in ["", "ABCDEFGHI", "1234567890\"", "123456789\n", "a234567890"] {
             XCTAssertNil(CodeSignatureInspector.teamRequirement(claim, developerIDOnly: false))
+            XCTAssertNil(CodeSignatureInspector.requirementString(forTeam: claim, developerIDOnly: false))
         }
         var code: SecStaticCode?
         XCTAssertEqual(SecStaticCodeCreateWithPath(URL(fileURLWithPath: "/bin/zsh") as CFURL, [], &code), errSecSuccess)
@@ -15,6 +16,208 @@ final class CodeSignatureInspectorTests: XCTestCase {
                 AutoUpdateSecurityPolicy.expectedTeamID, developerIDOnly: pinned))
             XCTAssertNotEqual(SecStaticCodeCheckValidity(systemCode, [], requirement), errSecSuccess)
         }
+
+        // Verify `subject.OU` is scoped strictly inside the Developer ID branch (`1.2.840.113635.100.6.1.13`)
+        // so Apple HSM-signed Mac App Store (`.1.9`) and iOS-on-Mac App Store (`.1.3`) certificates are accepted
+        // when `developerIDOnly == false`, while `developerIDOnly == true` omits App Store OIDs altogether.
+        let devOnlyExpr = try XCTUnwrap(CodeSignatureInspector.requirementString(
+            forTeam: "2SB5Z68H26", developerIDOnly: true))
+        XCTAssertTrue(devOnlyExpr.contains("1.2.840.113635.100.6.1.13"))
+        XCTAssertTrue(devOnlyExpr.contains("certificate leaf[subject.OU] = \"2SB5Z68H26\""))
+        XCTAssertFalse(devOnlyExpr.contains("1.2.840.113635.100.6.1.9"))
+        XCTAssertFalse(devOnlyExpr.contains("1.2.840.113635.100.6.1.3"))
+
+        let storeAllowedExpr = try XCTUnwrap(CodeSignatureInspector.requirementString(
+            forTeam: "2SB5Z68H26", developerIDOnly: false))
+        XCTAssertTrue(storeAllowedExpr.contains(
+            "(certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"2SB5Z68H26\")"
+        ))
+        XCTAssertTrue(storeAllowedExpr.contains("1.2.840.113635.100.6.1.9"))
+        XCTAssertTrue(storeAllowedExpr.contains("1.2.840.113635.100.6.1.3"))
+        XCTAssertFalse(storeAllowedExpr.hasPrefix("anchor apple generic and certificate leaf[subject.OU]"))
+    }
+
+    func testMacAppStoreAndIOSOnMacInstalledAppsPreserveVerifiedTeamID() throws {
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(atPath: "/Applications") else { return }
+        let inspector = CodeSignatureInspector()
+
+        for entry in entries.sorted() where entry.hasSuffix(".app") {
+            let appPath = "/Applications/" + entry
+            var staticCode: SecStaticCode?
+            guard SecStaticCodeCreateWithPath(URL(fileURLWithPath: appPath) as CFURL, [], &staticCode) == errSecSuccess,
+                  let code = staticCode else { continue }
+            var infoRef: CFDictionary?
+            guard SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &infoRef) == errSecSuccess,
+                  let dict = infoRef as? [String: Any],
+                  let expectedTeam = dict[kSecCodeInfoTeamIdentifier as String] as? String,
+                  expectedTeam.wholeMatch(of: #/[A-Z0-9]{10}/#) != nil,
+                  let certs = dict[kSecCodeInfoCertificates as String] as? [SecCertificate],
+                  let leaf = certs.first else { continue }
+            var cnRef: CFString?
+            guard SecCertificateCopyCommonName(leaf, &cnRef) == errSecSuccess,
+                  let cn = cnRef as String?,
+                  (cn == "Apple Mac OS Application Signing" || cn == "Apple iPhone OS Application Signing") else {
+                continue
+            }
+            guard SecStaticCodeCheckValidity(code, SecCSFlags(rawValue: kSecCSDoNotValidateResources), nil) == errSecSuccess else {
+                continue
+            }
+
+            let summary = inspector.inspect(executableOrBundlePath: appPath, computeHash: false)
+            XCTAssertTrue(summary.isSigned, "Expected signed summary for App Store app \(appPath)")
+            XCTAssertTrue(summary.isValid, "Expected valid signature for App Store app \(appPath)")
+            XCTAssertFalse(summary.isApplePlatformBinary, "Third-party/App Store cert \(appPath) must not report anchor apple platform binary")
+            XCTAssertEqual(summary.teamID, expectedTeam, "App Store app \(appPath) (\(cn)) must preserve verified Team ID \(expectedTeam)")
+            XCTAssertTrue(summary.hasVerifiedDeveloperTeam, "App Store app \(appPath) must report hasVerifiedDeveloperTeam == true")
+
+            // `developerIDOnly: true` (used for ThieftBlock self-update pinning) must reject App Store certificates
+            let devIDOnlyReq = try XCTUnwrap(CodeSignatureInspector.teamRequirement(expectedTeam, developerIDOnly: true))
+            XCTAssertNotEqual(
+                SecStaticCodeCheckValidity(code, SecCSFlags(rawValue: kSecCSDoNotValidateResources), devIDOnlyReq),
+                errSecSuccess
+            )
+        }
+    }
+
+    func testUncachedBundleExecutableResolutionAndLiveVnodeTokenSkipPageZero() throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("tb-bundle-resolve-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        // 1. Standard macOS `.app` bundle: verify uncached on-disk Info.plist edits immediately update `resolveMainExecutable`
+        //    and traversal `CFBundleExecutable` values (`../evil`) are rejected.
+        let macApp = tempDir.appendingPathComponent("Sample.app", isDirectory: true)
+        let macOSDir = macApp.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        try fm.createDirectory(at: macOSDir, withIntermediateDirectories: true)
+        let binA = macOSDir.appendingPathComponent("RunnerA")
+        let binB = macOSDir.appendingPathComponent("RunnerB")
+        try fm.copyItem(at: URL(fileURLWithPath: "/usr/bin/true"), to: binA)
+        try fm.copyItem(at: URL(fileURLWithPath: "/usr/bin/false"), to: binB)
+
+        let plistURL = macApp.appendingPathComponent("Contents/Info.plist")
+        let writePlist: (String) throws -> Void = { execName in
+            let dict: [String: Any] = [
+                "CFBundleIdentifier": "com.example.sample",
+                "CFBundleExecutable": execName
+            ]
+            let data = try PropertyListSerialization.data(fromPropertyList: dict, format: .xml, options: 0)
+            try data.write(to: plistURL, options: .atomic)
+        }
+
+        try writePlist("RunnerA")
+        // Prime NSBundle cache intentionally to prove `resolveMainExecutable` does not get stuck on cached Info.plist
+        _ = Bundle(path: macApp.path)?.executablePath
+        XCTAssertEqual(CodeSignatureInspector.resolveMainExecutable(for: macApp.path), binA.path)
+
+        try writePlist("RunnerB")
+        XCTAssertEqual(CodeSignatureInspector.resolveMainExecutable(for: macApp.path), binB.path)
+
+        let outsideBin = tempDir.appendingPathComponent("evil")
+        try fm.copyItem(at: URL(fileURLWithPath: "/usr/bin/true"), to: outsideBin)
+        try writePlist("../../evil")
+        XCTAssertNotEqual(CodeSignatureInspector.resolveMainExecutable(for: macApp.path), outsideBin.path)
+
+        // 2. iOS-on-Mac `WrappedBundle -> Wrapper/Inner.app` layout
+        let iosWrapperApp = tempDir.appendingPathComponent("IOSWrapped.app", isDirectory: true)
+        let innerApp = iosWrapperApp.appendingPathComponent("Wrapper/Inner.app", isDirectory: true)
+        try fm.createDirectory(at: innerApp, withIntermediateDirectories: true)
+        let innerExec = innerApp.appendingPathComponent("InnerExec")
+        try fm.copyItem(at: URL(fileURLWithPath: "/usr/bin/true"), to: innerExec)
+        let innerPlistData = try PropertyListSerialization.data(
+            fromPropertyList: ["CFBundleIdentifier": "com.example.ios", "CFBundleExecutable": "InnerExec"],
+            format: .xml,
+            options: 0
+        )
+        try innerPlistData.write(to: innerApp.appendingPathComponent("Info.plist"))
+        try fm.createSymbolicLink(
+            atPath: iosWrapperApp.appendingPathComponent("WrappedBundle").path,
+            withDestinationPath: "Wrapper/Inner.app"
+        )
+        XCTAssertEqual(
+             URL(fileURLWithPath: CodeSignatureInspector.resolveMainExecutable(for: iosWrapperApp.path)).resolvingSymlinksInPath().path,
+            innerExec.resolvingSymlinksInPath().path
+        )
+
+        // 3. Verify `queryLiveMappedExecutableVnodeToken` & `FileAccessMonitor.liveExecutableImageToken` skip `__PAGEZERO` (`0:0:0:0`)
+        let vnodeToken = try XCTUnwrap(
+            CodeSignatureInspector.queryLiveMappedExecutableVnodeToken(
+                pid: getpid(),
+                executablePath: ProcessInspector.executablePath(for: getpid()) ?? ""
+            )
+        )
+        XCTAssertFalse(vnodeToken.hasPrefix("0:0:"), "Expected real mapped executable vnode stat instead of __PAGEZERO (got \(vnodeToken))")
+        let fullToken = FileAccessMonitor.liveExecutableImageToken(for: getpid())
+        XCTAssertFalse(fullToken.hasSuffix("#0:0:0:0"))
+    }
+
+    func testLiveProcessInspectionHandlesMoreThan32LowVMRegionsWithoutLosingSignature() throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("tb-many-vm-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        // Compile a tiny C helper that fragments >64 distinct uncoalesced VM regions (alternating PROT_READ / PROT_NONE)
+        // at low hint addresses below/around image mappings, then sleeps while inspected.
+        let cSource = tempDir.appendingPathComponent("many_regions.c")
+        let binURL = tempDir.appendingPathComponent("many_regions")
+        try """
+        #include <sys/mman.h>
+        #include <unistd.h>
+        #include <stdint.h>
+        int main(void) {
+            const size_t page = (size_t)getpagesize();
+            uintptr_t hint = 0x100000000ULL;
+            for (int i = 0; i < 96; i++) {
+                int prot = (i % 2 == 0) ? PROT_READ : PROT_NONE;
+                void *p = mmap((void *)(hint + (uintptr_t)i * page * 2), page, prot, MAP_PRIVATE | MAP_ANON, -1, 0);
+                (void)p;
+            }
+            sleep(5);
+            return 0;
+        }
+        """.write(to: cSource, atomically: true, encoding: .utf8)
+
+        let clang = Process()
+        clang.executableURL = URL(fileURLWithPath: "/usr/bin/clang")
+        clang.arguments = ["-O0", cSource.path, "-o", binURL.path]
+        try clang.run()
+        clang.waitUntilExit()
+        XCTAssertEqual(clang.terminationStatus, 0)
+
+        let child = Process()
+        child.executableURL = binURL
+        try child.run()
+        defer {
+            if child.isRunning {
+                child.terminate()
+                child.waitUntilExit()
+            }
+        }
+        usleep(80_000)
+
+        var bsd = proc_bsdinfo()
+        let bsdSz = Int32(MemoryLayout<proc_bsdinfo>.size)
+        XCTAssertEqual(proc_pidinfo(child.processIdentifier, PROC_PIDTBSDINFO, 0, &bsd, bsdSz), bsdSz)
+
+        let liveSummary = CodeSignatureInspector().inspectLiveProcess(
+            pid: child.processIdentifier,
+            startSec: bsd.pbi_start_tvsec,
+            startUsec: bsd.pbi_start_tvusec,
+            executablePath: binURL.path
+        )
+        XCTAssertTrue(liveSummary.isSigned)
+        XCTAssertTrue(liveSummary.isValid, "Process with >32 fragmented VM mappings must retain valid signature")
+        XCTAssertTrue(liveSummary.isAdHoc)
+        XCTAssertNotNil(liveSummary.cdHash)
+
+        let vnodeToken = CodeSignatureInspector.queryLiveMappedExecutableVnodeToken(
+            pid: child.processIdentifier,
+            executablePath: binURL.path
+        )
+        XCTAssertNotNil(vnodeToken)
+        XCTAssertFalse(vnodeToken?.hasPrefix("0:0:") ?? true)
     }
 
     func testAppleSystemBinarySignatureVerification() async {

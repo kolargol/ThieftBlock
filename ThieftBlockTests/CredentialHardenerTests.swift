@@ -172,6 +172,15 @@ final class CredentialHardenerTests: XCTestCase {
         let updated = scan()
         XCTAssertEqual(updated.map(\.appPath), [second.path])
         XCTAssertNotEqual(try XCTUnwrap(updated.first?.signature.sha256), oldHash)
+
+        // Symlink alias pointing to the exact same physical bundle inode (like `/Applications/Safari.app` -> Cryptex `Safari.app`)
+        // must be deduplicated to a single identity report while distinct files remain tracked separately.
+        let alias = tempHome.appendingPathComponent("SecondAlias.app")
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: second)
+        vault.appBundlePaths = ["~/SecondAlias.app", "~/Second.app"]
+        let deduplicated = scan()
+        XCTAssertEqual(deduplicated.count, 1)
+        XCTAssertEqual(deduplicated.first?.appPath, alias.path)
     }
 
     func testCustomAuditDoesNotModifyLinkedTargets() throws {

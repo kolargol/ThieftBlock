@@ -23,7 +23,18 @@ public final class CredentialHardener: @unchecked Sendable {
             let resolvedBundles = vault.appBundlePaths.map { p in
                 p.hasPrefix("~/") ? homeDirectory + String(p.dropFirst(1)) : p
             }
-            let installed = resolvedBundles.filter { fm.fileExists(atPath: $0) }
+            // Deduplicate symlink/Cryptex-aliased paths pointing to the exact same physical bundle inode
+            // (e.g. `/Applications/Safari.app` -> Cryptex `Safari.app`), while preserving distinct copies
+            // installed at separate locations (e.g. `/Applications/Foo.app` and `~/Applications/Foo.app`).
+            var seenBundleInodes = Set<String>()
+            let installed = resolvedBundles.filter { candidatePath in
+                guard fm.fileExists(atPath: candidatePath) else { return false }
+                var st = stat()
+                if stat(candidatePath, &st) == 0 {
+                    return seenBundleInodes.insert("\(st.st_dev):\(st.st_ino)").inserted
+                }
+                return true
+            }
             guard !installed.isEmpty else {
                 return [AppIdentityReport(
                     id: vault.id,

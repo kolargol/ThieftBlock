@@ -781,19 +781,16 @@ public final class FileAccessMonitor: @unchecked Sendable {
         return normPath
     }
 
-    /// Lightweight live executable-image token (`<execPath>#<kernelCDHash>` or `<execPath>#<dev:ino:mtime>`)
+    /// Lightweight live executable-image token (`<execPath>#<kernelCDHash>` or `<execPath>#<dev:ino:mtime:mtimensec>`)
     /// queried only for processes holding open vault FDs so retaining an open descriptor across `execve()` into a new
     /// or modified executable immediately invalidates FD deduplication and triggers full policy re-evaluation (CWE-863).
-    private static func liveExecutableImageToken(for pid: Int32) -> String {
+    static func liveExecutableImageToken(for pid: Int32) -> String {
         let execPath = ProcessInspector.executablePath(for: pid) ?? ""
         if let kernelID = CodeSignatureInspector.queryLiveKernelCodeIdentity(pid: pid) {
             return "\(execPath)#\(kernelID.cdHashHex)"
         }
-        var reg = proc_regionwithpathinfo()
-        let regionSize = Int32(MemoryLayout<proc_regionwithpathinfo>.size)
-        if proc_pidinfo(pid, PROC_PIDREGIONPATHINFO, 0, &reg, regionSize) == regionSize {
-            let vstat = reg.prp_vip.vip_vi.vi_stat
-            return "\(execPath)#\(vstat.vst_dev):\(vstat.vst_ino):\(vstat.vst_mtime):\(vstat.vst_mtimensec)"
+        if let vnodeToken = CodeSignatureInspector.queryLiveMappedExecutableVnodeToken(pid: pid, executablePath: execPath) {
+            return "\(execPath)#\(vnodeToken)"
         }
         return execPath
     }
