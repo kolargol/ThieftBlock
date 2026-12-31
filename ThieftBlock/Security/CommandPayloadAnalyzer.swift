@@ -175,7 +175,9 @@ public enum CommandPayloadAnalyzer {
         }
 
         let normHome = PolicyEngine.normalizePath(homeDirectory, homeDirectory: homeDirectory)
-        let isInterpreter = scriptInterpreters.contains(processName.lowercased())
+        let lowerProc = processName.lowercased()
+        let isInterpreter = scriptInterpreters.contains(lowerProc)
+            || ProcessInfoRecord.isScriptRunner(executablePath: executablePath ?? processName, processName: processName)
         var results: [PayloadTargetMatch] = []
         var seenPaths: Set<String> = []
 
@@ -186,14 +188,32 @@ public enum CommandPayloadAnalyzer {
         }
 
         let tailArgs = Array(arguments.dropFirst())
-        let lowerProc = processName.lowercased()
         let isSFTP = (lowerProc == "sftp")
         let isPlainSSH = (lowerProc == "ssh")
         let isSecurityCLI = (lowerProc == "security")
         let isSSHFamily = (lowerProc == "ssh" || lowerProc == "sftp" || lowerProc == "scp")
         let isGitCLI = (lowerProc == "git")
         let isAwk = (lowerProc == "awk" || lowerProc == "gawk" || lowerProc == "nawk")
-        let inlineEvalFlags: Set<String> = ["-c", "-e"]
+        let isShellFamily = ["sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh"].contains(lowerProc)
+        let isPerlOrRuby = lowerProc.hasPrefix("perl") || lowerProc.hasPrefix("ruby")
+        let isNodeFamily = (lowerProc == "node" || lowerProc == "nodejs" || lowerProc == "bun")
+        let isPythonFamily = lowerProc.hasPrefix("python") || lowerProc == "pypy"
+
+        func isInlineCodeEvalOption(_ tok: String) -> Bool {
+            if tok == "-c" || tok == "-e" || tok == "--eval" {
+                return true
+            }
+            if isNodeFamily && (tok == "-p" || tok == "--print") {
+                return true
+            }
+            if tok.hasPrefix("-"), !tok.hasPrefix("--"), tok.count > 2,
+               tok.dropFirst().allSatisfy(\.isLetter) {
+                if isShellFamily && tok.hasSuffix("c") { return true }
+                if isPerlOrRuby && tok.dropFirst().contains("e") { return true }
+            }
+            return false
+        }
+
         let preloadScriptFlags: Set<String> = isSFTP
             ? ["-b"]
             : ["-f", "--file", "-r", "--require", "--import"]
@@ -219,6 +239,7 @@ public enum CommandPayloadAnalyzer {
         var inspectedPrimaryScriptOperand = false
         var sawInlineCodeFlag = false
         var previousFlagIsInlineEval = false
+        var previousFlagIsPythonModule = false
         var previousFlagAllowsScriptFile = false
         var previousFlagIsSecurityAttr = false
         var previousFlagTakesSSHValue = false
@@ -228,6 +249,7 @@ public enum CommandPayloadAnalyzer {
             let trimmed = rawArg.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { continue }
 
+            let isCurrentPythonModuleName = isPythonFamily && previousFlagIsPythonModule
             let isCurrentSSHDestinationOrRemoteCmd: Bool = {
                 guard isPlainSSH else { return false }
                 if sawSSHDestination { return true }
@@ -239,7 +261,7 @@ public enum CommandPayloadAnalyzer {
             }()
 
             let skipDirectPathResolution: Bool = {
-                if isCurrentSSHDestinationOrRemoteCmd {
+                if isCurrentSSHDestinationOrRemoteCmd || isCurrentPythonModuleName {
                     return true
                 }
                 if isInterpreter && previousFlagIsInlineEval {
@@ -333,10 +355,15 @@ public enum CommandPayloadAnalyzer {
                 }
             }
 
-            if inlineEvalFlags.contains(trimmed) {
+            if isCurrentPythonModuleName {
+                inspectedPrimaryScriptOperand = true
+            }
+            let currentIsInlineEval = isInlineCodeEvalOption(trimmed)
+            if currentIsInlineEval {
                 sawInlineCodeFlag = true
             }
-            previousFlagIsInlineEval = inlineEvalFlags.contains(trimmed)
+            previousFlagIsInlineEval = currentIsInlineEval
+            previousFlagIsPythonModule = isPythonFamily && (trimmed == "-m")
             previousFlagAllowsScriptFile = preloadScriptFlags.contains(trimmed)
             previousFlagIsSecurityAttr = isSecurityCLI && securityAttributeFlags.contains(trimmed)
             previousFlagTakesSSHValue = isPlainSSH && sshValueFlags.contains(trimmed)
@@ -586,22 +613,14 @@ public enum CommandPayloadAnalyzer {
         return String(text[start..<idx])
     }
 
-    private static let nonExecutableDataExtensions: Set<String> = [
-        "sqlite", "sqlite3", "db", "wal", "shm", "plist",
-        "pdf", "png", "jpg", "jpeg", "gif", "webp", "icns",
-        "zip", "gz", "bz2", "xz", "tar", "tgz", "dmg", "pkg",
-        "log", "csv", "tsv"
-    ]
-
+    /// Reads up to 512 KiB of an interpreter-executed script file without trusting spoofable filename extensions
+    /// such as `.log`, `.csv`, `.tsv`, `.plist`, or `.png` (`CWE-693`), rejecting binary blobs and genuine structured
+    /// data documents (valid XML plists and JSON/NDJSON) strictly by content.
     static func loadScriptFileHead(atPath path: String) -> String? {
         if (path.hasPrefix("/System/") && !path.hasPrefix(PolicyEngine.dataVolumeRoot + "/"))
             || (path.hasPrefix("/usr/") && !path.hasPrefix("/usr/local/"))
             || path.hasPrefix("/bin/")
             || path.hasPrefix("/sbin/") {
-            return nil
-        }
-        let ext = (path as NSString).pathExtension.lowercased()
-        if !ext.isEmpty && nonExecutableDataExtensions.contains(ext) {
             return nil
         }
         var st = stat()
@@ -617,6 +636,11 @@ public enum CommandPayloadAnalyzer {
               opened.st_dev == st.st_dev, opened.st_ino == st.st_ino,
               opened.st_size > 0, opened.st_size <= limit else { return nil }
         guard let data = try? handle.read(upToCount: limit), !data.isEmpty else { return "" }
+        // Reject binary payloads containing NUL bytes (`SQLite format 3\0`, `bplist00`, tar headers, images, Mach-O)
+        // before UTF-8 decoding, since `0x00` is otherwise valid UTF-8.
+        if data.contains(0) {
+            return ""
+        }
         guard let text = String(data: data, encoding: .utf8) else { return "" }
 
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -627,8 +651,13 @@ public enum CommandPayloadAnalyzer {
             return text
         }
 
-        // Skip structured XML / Property List documents
-        if trimmed.hasPrefix("<?xml") || trimmed.hasPrefix("<!DOCTYPE plist") {
+        // Skip genuine Apple XML Property List documents only when the entire payload parses as a valid plist
+        // and carries no embedded PHP tags (so polyglot scripts starting with `<?xml` followed by shell/PHP commands are still inspected).
+        if (trimmed.hasPrefix("<?xml") || trimmed.hasPrefix("<!DOCTYPE plist") || trimmed.hasPrefix("<plist")),
+           !trimmed.contains("<?php"),
+           !trimmed.contains("<?="),
+           let rawData = trimmed.data(using: .utf8),
+           (try? PropertyListSerialization.propertyList(from: rawData, options: [], format: nil)) != nil {
             return ""
         }
 
