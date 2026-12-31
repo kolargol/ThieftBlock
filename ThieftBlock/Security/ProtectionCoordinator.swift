@@ -3193,6 +3193,10 @@ public final class ProtectionCoordinator: ObservableObject {
            actor.ppid == 1, sig.isSigned, sig.isValid, sig.isApplePlatformBinary, !sig.isAdHoc,
            sig.bundleID == "com.apple.screensharing.agent", !actor.hasInjectionOrDebugAbuse,
            actor.supplyChainManager == nil {
+            if action == "Approve access" {
+                return L10n.tr("Self-Guard blocked approval over Screen Sharing. Approve directly on this Mac.",
+                               "Self-Guard zablokował zgodę przez Udostępnianie ekranu. Zatwierdź dostęp bezpośrednio na Macu.", lang: lang)
+            }
             let localizedAction: String
             switch action {
             case "Reduce protection": localizedAction = L10n.tr(action, "Zmniejsz ochronę", lang: lang)
@@ -3204,6 +3208,10 @@ public final class ProtectionCoordinator: ObservableObject {
                 "Self-Guard blocked “\(localizedAction)”. The input appears to have come through macOS Screen Sharing. To continue, use the Mac’s local controls and authenticate.",
                 "Self-Guard zablokował akcję „\(localizedAction)”. Prawdopodobnym źródłem jest funkcja Udostępnianie ekranu w macOS. Wykonaj tę czynność lokalnie na Macu i potwierdź swoją tożsamość.",
                 lang: lang)
+        }
+        if action == "Approve access" {
+            return L10n.tr("Self-Guard couldn’t verify local input. Approve using this Mac’s keyboard or mouse.",
+                           "Self-Guard nie potwierdził lokalnego działania. Użyj klawiatury lub myszy tego Maca.", lang: lang)
         }
         return L10n.tr(
             "Self-Guard blocked non-hardware Accessibility or synthetic input attempting '\(action)'.",

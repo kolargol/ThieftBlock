@@ -2277,10 +2277,18 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertTrue(alertController.isPanelVisible)
         XCTAssertEqual(alertController.currentDisplayedEvent?.id, heldFirst.id)
 
+        coordinator.recordSelfGuardTamperEvent(.syntheticUIInteraction(action: "Approve access", senderPID: nil))
+        XCTAssertEqual(alertController.currentDisplayedEvent?.id, heldFirst.id)
+        XCTAssertNotNil(alertController.approvalNotice)
+        XCTAssertTrue(coordinator.accessLog.contains { $0.isSelfGuardNotice })
+        XCTAssertTrue(coordinator.trustRules.isEmpty)
+
         // 2. Second held alert arrives -> popup displays newest alert (`heldSecond`)
         coordinator.ingestDetectedEvent(heldSecond)
         XCTAssertTrue(alertController.isPanelVisible)
         XCTAssertEqual(alertController.currentDisplayedEvent?.id, heldSecond.id)
+
+        XCTAssertNil(alertController.approvalNotice)
 
         // 3. User clicks "Deny & Kill" directly inside the Tray Popover (tooltip) on `heldSecond`:
         //    popup must immediately advance to `heldFirst` without needing a click on the popup itself!

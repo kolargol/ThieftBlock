@@ -177,6 +177,7 @@ struct ApprovalMenuItems: View {
 public struct CriticalAlertCardView: View {
     public let event: AccessEvent
     private let recentLookupCount: Int
+    private let approvalNotice: String?
     public let onAllow: (RuleDuration, Bool) -> Void
     public let onDenyKill: () -> Void
     public let onMute: (MutedAlertScope) -> Void
@@ -187,6 +188,7 @@ public struct CriticalAlertCardView: View {
     public init(
         event: AccessEvent,
         recentLookupCount: Int = 0,
+        approvalNotice: String? = nil,
         onAllow: @escaping (RuleDuration, Bool) -> Void,
         onDenyKill: @escaping () -> Void,
         onMute: @escaping (MutedAlertScope) -> Void = { _ in },
@@ -195,6 +197,7 @@ public struct CriticalAlertCardView: View {
     ) {
         self.event = event
         self.recentLookupCount = recentLookupCount
+        self.approvalNotice = approvalNotice
         self.onAllow = onAllow
         self.onDenyKill = onDenyKill
         self.onMute = onMute
@@ -321,6 +324,12 @@ public struct CriticalAlertCardView: View {
                     .truncationMode(.tail)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
+
+                if let approvalNotice {
+                    Label(approvalNotice, systemImage: "lock.fill")
+                        .font(.callout.weight(.medium))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
 
                 if recentLookupCount > 1 {
                     Text(L10n.tr("Same lookup from this caller in the last minute: \(recentLookupCount)",

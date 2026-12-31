@@ -10,6 +10,8 @@ public final class FloatingAlertPanelController {
     private var cancellables: Set<AnyCancellable> = []
     public private(set) var currentDisplayedEvent: AccessEvent?
 
+    private(set) var approvalNotice: String?
+
     public var isPanelVisible: Bool {
         panel?.isVisible == true
     }
@@ -77,15 +79,28 @@ public final class FloatingAlertPanelController {
 
     public func presentAlert(for event: AccessEvent, playSound: Bool = true) {
         guard let coordinator else { return }
-        currentDisplayedEvent = event
+        // Keep the decision visible when Self-Guard rejects its input. The
+        // complete tamper event is still recorded separately in Activity.
+        if event.isSelfGuardNotice, event.operation == "synthetic UI (Approve access)",
+           let held = currentDisplayedEvent, held.requiresLiveDecision,
+           coordinator.pendingHeldEvents.contains(where: { $0.id == held.id }) {
+            display(held, coordinator: coordinator, notice: event.selfGuardMessage(L10n.current), playSound: false)
+            return
+        }
+        display(event, coordinator: coordinator, notice: nil, playSound: playSound)
+    }
 
+    private func display(_ event: AccessEvent, coordinator: ProtectionCoordinator, notice: String?, playSound: Bool) {
+        currentDisplayedEvent = event
+        approvalNotice = notice
         let card = CriticalAlertCardView(
             event: event,
             recentLookupCount: coordinator.recentLookupCount(for: event),
-            onAllow: { [weak self, weak coordinator] duration, allVaults in
+            approvalNotice: notice,
+            onAllow: { [weak coordinator] duration, allVaults in
                 guard let pending = coordinator?.pendingHeldEvents.first(where: { $0.id == event.id }) else { return }
                 coordinator?.allowEvent(pending, duration: duration, applyToAllVaults: allVaults, triggerEvent: NSApp.currentEvent)
-                self?.closeOrShowNext()
+                // Pending-hold observation advances the panel only after a successful decision.
             },
             onDenyKill: { [weak self, weak coordinator] in
                 guard let pending = coordinator?.pendingHeldEvents.first(where: { $0.id == event.id }) else { return }
@@ -159,6 +174,7 @@ public final class FloatingAlertPanelController {
     }
 
     public func dismissPanel() {
+        approvalNotice = nil
         currentDisplayedEvent = nil
         panel?.orderOut(nil)
     }
