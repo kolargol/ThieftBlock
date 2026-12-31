@@ -90,20 +90,44 @@ public struct OwnerMatcher: Codable, Equatable, Sendable {
     public var allowedTeamIDs: Set<String>
     public var allowedAppleProcessNames: Set<String>
     public var allowedExecutableNames: Set<String>
+    /// Normalized executable paths mapped to their verified `CodeSignatureSummary.cdHash` (`40-hex` CDHash or `sha256:<64-hex>`),
+    /// enabling locally built/ad-hoc `.app` bundles and user/Homebrew binaries to own Custom Vaults without name-spoofing (`CWE-290`).
+    public var pinnedExecutables: [String: String]
     public var requireValidCodeSignatureForApps: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case allowedBundleIDPrefixes
+        case allowedTeamIDs
+        case allowedAppleProcessNames
+        case allowedExecutableNames
+        case pinnedExecutables
+        case requireValidCodeSignatureForApps
+    }
 
     public init(
         allowedBundleIDPrefixes: [String] = [],
         allowedTeamIDs: Set<String> = [],
         allowedAppleProcessNames: Set<String> = [],
         allowedExecutableNames: Set<String> = [],
+        pinnedExecutables: [String: String] = [:],
         requireValidCodeSignatureForApps: Bool = true
     ) {
         self.allowedBundleIDPrefixes = allowedBundleIDPrefixes
         self.allowedTeamIDs = allowedTeamIDs
         self.allowedAppleProcessNames = allowedAppleProcessNames
         self.allowedExecutableNames = allowedExecutableNames
+        self.pinnedExecutables = pinnedExecutables
         self.requireValidCodeSignatureForApps = requireValidCodeSignatureForApps
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.allowedBundleIDPrefixes = try c.decodeIfPresent([String].self, forKey: .allowedBundleIDPrefixes) ?? []
+        self.allowedTeamIDs = try c.decodeIfPresent(Set<String>.self, forKey: .allowedTeamIDs) ?? []
+        self.allowedAppleProcessNames = try c.decodeIfPresent(Set<String>.self, forKey: .allowedAppleProcessNames) ?? []
+        self.allowedExecutableNames = try c.decodeIfPresent(Set<String>.self, forKey: .allowedExecutableNames) ?? []
+        self.pinnedExecutables = try c.decodeIfPresent([String: String].self, forKey: .pinnedExecutables) ?? [:]
+        self.requireValidCodeSignatureForApps = try c.decodeIfPresent(Bool.self, forKey: .requireValidCodeSignatureForApps) ?? true
     }
 }
 
@@ -122,14 +146,24 @@ public struct ProtectedVault: Codable, Identifiable, Equatable, Sendable {
     public var mode: VaultProtectionMode
     /// Keychain service labels associated with this vault (e.g., "Chrome Safe Storage").
     public var keychainServiceLabels: [String]
+    /// Optional opt-in allowing verified Apple Spotlight (`mdworker`/`mds`), Time Machine (`backupd`), and `XProtectRemediator`
+    /// directory metadata scans on an ownerless Custom Vault (defaults to `false` so hold-all Custom Vaults remain strict).
+    public var allowsSystemMetadataIndexing: Bool?
 
     public var isAgentWorkspace: Bool {
         category == .agentWorkspace
     }
 
     var isOwnerlessCustomVault: Bool {
-        category == .custom && ownerMatcher.allowedExecutableNames.isEmpty
-            && ownerMatcher.allowedBundleIDPrefixes.isEmpty && ownerMatcher.allowedAppleProcessNames.isEmpty
+        category == .custom
+            && ownerMatcher.allowedExecutableNames.isEmpty
+            && ownerMatcher.allowedBundleIDPrefixes.isEmpty
+            && ownerMatcher.allowedAppleProcessNames.isEmpty
+            && ownerMatcher.pinnedExecutables.isEmpty
+    }
+
+    var permitsSystemMetadataIndexing: Bool {
+        allowsSystemMetadataIndexing == true || !isOwnerlessCustomVault
     }
 
     public init(
@@ -143,7 +177,8 @@ public struct ProtectedVault: Codable, Identifiable, Equatable, Sendable {
         appBundlePaths: [String] = [],
         ownerMatcher: OwnerMatcher,
         mode: VaultProtectionMode = .armedHold,
-        keychainServiceLabels: [String] = []
+        keychainServiceLabels: [String] = [],
+        allowsSystemMetadataIndexing: Bool? = nil
     ) {
         self.id = id
         self.name = name
@@ -156,6 +191,7 @@ public struct ProtectedVault: Codable, Identifiable, Equatable, Sendable {
         self.ownerMatcher = ownerMatcher
         self.mode = mode
         self.keychainServiceLabels = keychainServiceLabels
+        self.allowsSystemMetadataIndexing = allowsSystemMetadataIndexing
     }
 
     public func resolvedPaths(homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path) -> [String] {

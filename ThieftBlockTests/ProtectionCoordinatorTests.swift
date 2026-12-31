@@ -2926,4 +2926,309 @@ final class ProtectionCoordinatorTests: XCTestCase {
             "EVFILT_PROC exit watcher must immediately revoke the Allow-Once rule even when the process exits after >1.5s"
         )
     }
+
+    func testCustomVaultAppBundleAndPinnedOwnerWorkflowSpecificityAndLifecycle() throws {
+        let fm = FileManager.default
+        let secretsDir = tempRoot.appendingPathComponent("Secrets/PsychoPacjent", isDirectory: true)
+        try fm.createDirectory(at: secretsDir, withIntermediateDirectories: true)
+        let dbFile = secretsDir.appendingPathComponent("vault.sqlite")
+        try Data("SQLite format 3\0".utf8).write(to: dbFile)
+
+        // Build a local ad-hoc `.app` bundle simulating a user-built app (`~/Apps/PsychoPacjent.app`)
+        let localApp = tempRoot.appendingPathComponent("Apps/PsychoPacjent.app", isDirectory: true)
+        let localMacOS = localApp.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        try fm.createDirectory(at: localMacOS, withIntermediateDirectories: true)
+        let localExec = localMacOS.appendingPathComponent("PsychoPacjent")
+        try fm.copyItem(at: URL(fileURLWithPath: "/usr/bin/true"), to: localExec)
+        let plistData = try PropertyListSerialization.data(
+            fromPropertyList: [
+                "CFBundleIdentifier": "local.dev.PsychoPacjent",
+                "CFBundleExecutable": "PsychoPacjent"
+            ],
+            format: .xml,
+            options: 0
+        )
+        try plistData.write(to: localApp.appendingPathComponent("Contents/Info.plist"))
+        let codesign = Process()
+        codesign.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        codesign.arguments = ["--force", "--sign", "-", localApp.path]
+        try codesign.run()
+        codesign.waitUntilExit()
+        XCTAssertEqual(codesign.terminationStatus, 0)
+
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: tempRoot.path,
+            storageDirectory: tempRoot.appendingPathComponent("settings"),
+            autoStartMonitoring: false
+        )
+
+        // 1. Add a broader parent ownerless custom vault (`~/Secrets`) AND a more specific child custom vault with owners
+        XCTAssertTrue(coordinator.addCustomVault(
+            name: "All Secrets Root",
+            path: tempRoot.appendingPathComponent("Secrets").path,
+            allowedExecutables: []
+        ))
+        XCTAssertTrue(coordinator.addCustomVault(
+            name: "PsychoPacjent DB",
+            path: dbFile.path,
+            allowedExecutables: [],
+            ownerApplications: [
+                "/System/Applications/TextEdit.app",
+                localApp.path
+            ]
+        ))
+
+        let engine = PolicyEngine()
+        let childVault = try XCTUnwrap(coordinator.vaults.first { $0.name == "PsychoPacjent DB" })
+        XCTAssertFalse(childVault.isOwnerlessCustomVault)
+
+        // Specificity: child custom vault with owners must win over parent ownerless custom vault
+        let matched = try XCTUnwrap(engine.matchingVault(
+            forPath: dbFile.path,
+            in: coordinator.vaults,
+            homeDirectory: tempRoot.path
+        ))
+        XCTAssertEqual(matched.id, childVault.id)
+
+        // 2. Designated Apple Platform `.app` (`TextEdit.app`) is authorized
+        let textEditSig = CodeSignatureInspector.shared.inspect(executableOrBundlePath: "/System/Applications/TextEdit.app")
+        if textEditSig.isValid && textEditSig.isApplePlatformBinary {
+            let textEditActor = ProcessInfoRecord(
+                pid: 88_101,
+                executablePath: "/System/Applications/TextEdit.app/Contents/MacOS/TextEdit",
+                processName: "TextEdit",
+                codeSignature: textEditSig
+            )
+            let teDecision = engine.evaluateFileAccess(
+                actor: textEditActor,
+                touchedPath: dbFile.path,
+                vaults: coordinator.vaults,
+                rules: [],
+                homeDirectory: tempRoot.path
+            )
+            XCTAssertEqual(teDecision?.verdict, .allowed)
+            XCTAssertEqual(teDecision?.threatKind, .ownerAccess)
+        }
+
+        // 3. Locally built ad-hoc `.app` is authorized by pinned CDHash, while spoofed path or modified hash is blocked
+        let pinnedSig = CodeSignatureInspector().inspect(executableOrBundlePath: localExec.path)
+        XCTAssertNotNil(pinnedSig.cdHash)
+        let localOwnerActor = ProcessInfoRecord(
+            pid: 88_102,
+            executablePath: localExec.path,
+            processName: "PsychoPacjent",
+            codeSignature: pinnedSig
+        )
+        let ownerDecision = engine.evaluateFileAccess(
+            actor: localOwnerActor,
+            touchedPath: dbFile.path,
+            vaults: coordinator.vaults,
+            rules: [],
+            homeDirectory: tempRoot.path
+        )
+        XCTAssertEqual(ownerDecision?.verdict, .allowed)
+        XCTAssertEqual(ownerDecision?.threatKind, .ownerAccess)
+
+        // App Signatures tab (`verifyProtectedAppIdentities`) must also validate the hash-pinned local `.app` without false ad-hoc tamper errors
+        let identityReports = CredentialHardener().verifyProtectedAppIdentities(
+            vaults: [childVault],
+            homeDirectory: tempRoot.path
+        )
+        let localReport = try XCTUnwrap(identityReports.first { $0.appPath == localApp.path })
+        XCTAssertEqual(localReport.health, .verified)
+
+        // Same name at `/tmp/PsychoPacjent` with same hash -> rejected (`CWE-290`)
+        var wrongPathActor = localOwnerActor
+        wrongPathActor.executablePath = "/tmp/PsychoPacjent"
+        XCTAssertEqual(
+            engine.evaluateFileAccess(
+                actor: wrongPathActor,
+                touchedPath: dbFile.path,
+                vaults: coordinator.vaults,
+                rules: [],
+                homeDirectory: tempRoot.path
+            )?.verdict,
+            .held
+        )
+
+        // Same path with modified code hash -> rejected
+        var tamperedHashActor = localOwnerActor
+        tamperedHashActor.codeSignature.cdHash = "0000000000000000000000000000000000000000"
+        XCTAssertEqual(
+            engine.evaluateFileAccess(
+                actor: tamperedHashActor,
+                touchedPath: dbFile.path,
+                vaults: coordinator.vaults,
+                rules: [],
+                homeDirectory: tempRoot.path
+            )?.verdict,
+            .held
+        )
+
+        // 4. Edit custom vault (`updateCustomVault`) to ownerless + toggle `allowsSystemMetadataIndexing`
+        let mdworker = ProcessInfoRecord(
+            pid: 88_103,
+            ppid: 1,
+            executablePath: "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/Metadata.framework/Versions/A/Support/mdworker_shared",
+            processName: "mdworker_shared",
+            codeSignature: CodeSignatureSummary(
+                isSigned: true,
+                isValid: true,
+                isApplePlatformBinary: true,
+                isAdHoc: false,
+                bundleID: "com.apple.mdworker.shared"
+            )
+        )
+        XCTAssertTrue(coordinator.updateCustomVault(
+            id: childVault.id,
+            name: "PsychoPacjent Strict",
+            path: secretsDir.path,
+            allowedExecutables: [],
+            ownerApplications: [],
+            allowsSystemMetadataIndexing: false
+        ))
+        XCTAssertEqual(
+            engine.evaluateFileAccess(
+                actor: mdworker,
+                touchedPath: dbFile.path,
+                vaults: coordinator.vaults,
+                rules: [],
+                homeDirectory: tempRoot.path
+            )?.verdict,
+            .held
+        )
+
+        XCTAssertTrue(coordinator.updateCustomVault(
+            id: childVault.id,
+            name: "PsychoPacjent External Drive",
+            path: secretsDir.path,
+            allowedExecutables: [],
+            ownerApplications: [],
+            allowsSystemMetadataIndexing: true
+        ))
+        XCTAssertEqual(
+            engine.evaluateFileAccess(
+                actor: mdworker,
+                touchedPath: dbFile.path,
+                vaults: coordinator.vaults,
+                rules: [],
+                homeDirectory: tempRoot.path
+            )?.verdict,
+            .allowed
+        )
+
+        // 5. Removing custom vault purges vault-scoped trust rules so no orphan rules remain
+        coordinator.trustRules.append(
+            TrustRule(
+                executablePath: "/usr/bin/sqlite3",
+                processName: "sqlite3",
+                vaultID: childVault.id,
+                action: .allow
+            )
+        )
+        XCTAssertTrue(coordinator.trustRules.contains { $0.vaultID == childVault.id })
+        coordinator.removeCustomVault(id: childVault.id)
+        XCTAssertFalse(coordinator.trustRules.contains { $0.vaultID == childVault.id })
+    }
+
+    func testOwnerlessCustomVaultAndCanaryPreventAllVaultsGlobalTrustLeak() throws {
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: tempRoot.path,
+            storageDirectory: tempRoot.appendingPathComponent("settings"),
+            autoStartMonitoring: false
+        )
+        let secretPath = tempRoot.appendingPathComponent("HoldAllVault/vault.sqlite").path
+        XCTAssertTrue(coordinator.addCustomVault(name: "HoldAllVault", path: secretPath, allowedExecutables: []))
+        let customVault = try XCTUnwrap(coordinator.vaults.first { $0.name == "HoldAllVault" })
+        XCTAssertTrue(customVault.isOwnerlessCustomVault)
+
+        let signedAppActor = ProcessInfoRecord(
+            pid: getpid(),
+            executablePath: "/Applications/SampleViewer.app/Contents/MacOS/SampleViewer",
+            processName: "SampleViewer",
+            codeSignature: CodeSignatureSummary(
+                isSigned: true,
+                isValid: true,
+                isAdHoc: false,
+                bundleID: "com.example.SampleViewer",
+                teamID: "ABCDE12345",
+                cdHash: "11223344556677889900aabbccddeeff00112233"
+            ),
+            startTimeMicroseconds: ProcessInspector.birthTimestampMicroseconds(for: getpid())
+        )
+
+        let exitedCustomEvent = AccessEvent(
+            actor: signedAppActor,
+            vaultID: customVault.id,
+            vaultName: customVault.name,
+            vaultCategory: .custom,
+            touchedPath: secretPath,
+            verdict: .held,
+            threatKind: .unauthorizedVaultAccess,
+            reason: "Not owner",
+            isProcessCurrentlyHeld: false,
+            intervention: .exited
+        )
+        coordinator.ingestDetectedEvent(exitedCustomEvent)
+        let ingested = try XCTUnwrap(coordinator.accessLog.first { $0.id == exitedCustomEvent.id })
+        XCTAssertEqual(ingested.requiresVaultScopedApproval, true)
+
+        // 1. UI action state hides "Always Trust for All Vaults" while keeping vault-scoped "Always Trust for HoldAllVault"
+        let actionState = AlertActionState(event: ingested, lang: .english)
+        XCTAssertTrue(actionState.canAllowAlways)
+        XCTAssertFalse(actionState.canAllowAllVaults)
+
+        // 2. Programmatic `applyToAllVaults: true` is rejected so it can never leak global trust to SSH/Keychain/Chrome (`CWE-863`)
+        coordinator.allowEvent(ingested, duration: .forever, applyToAllVaults: true)
+        XCTAssertTrue(coordinator.trustRules.isEmpty)
+
+        // 3. Vault-scoped `applyToAllVaults: false` succeeds for `HoldAllVault` without unlocking `shell.ssh`
+        coordinator.allowEvent(ingested, duration: .forever, applyToAllVaults: false)
+        XCTAssertEqual(coordinator.trustRules.count, 1)
+        XCTAssertEqual(coordinator.trustRules.first?.vaultID, customVault.id)
+
+        let engine = PolicyEngine()
+        XCTAssertEqual(
+            engine.evaluateFileAccess(
+                actor: signedAppActor,
+                touchedPath: secretPath,
+                vaults: coordinator.vaults,
+                rules: coordinator.trustRules,
+                homeDirectory: tempRoot.path
+            )?.verdict,
+            .allowed
+        )
+        XCTAssertEqual(
+            engine.evaluateFileAccess(
+                actor: signedAppActor,
+                touchedPath: "~/.ssh/id_ed25519",
+                vaults: coordinator.vaults,
+                rules: coordinator.trustRules,
+                homeDirectory: tempRoot.path
+            )?.verdict,
+            .held
+        )
+
+        // 4. Canary trap disallows permanent & all-vaults trust completely
+        let canaryEvent = AccessEvent(
+            actor: signedAppActor,
+            vaultID: "canary.honeypot",
+            vaultName: "Canary Honeypot Tripwire",
+            vaultCategory: .canaryTrap,
+            touchedPath: tempRoot.appendingPathComponent(".thieftblock-canary/aws_recovery_keys.ini").path,
+            verdict: .held,
+            threatKind: .canaryTripwire,
+            reason: "Canary hit",
+            isProcessCurrentlyHeld: false,
+            intervention: .exited
+        )
+        coordinator.ingestDetectedEvent(canaryEvent)
+        let ingestedCanary = try XCTUnwrap(coordinator.accessLog.first { $0.id == canaryEvent.id })
+        let canaryActions = AlertActionState(event: ingestedCanary, lang: .english)
+        XCTAssertFalse(canaryActions.canAllowAlways)
+        XCTAssertFalse(canaryActions.canAllowAllVaults)
+        let beforeRules = coordinator.trustRules.count
+        coordinator.allowEvent(ingestedCanary, duration: .forever, applyToAllVaults: false)
+        XCTAssertEqual(coordinator.trustRules.count, beforeRules)
+    }
 }

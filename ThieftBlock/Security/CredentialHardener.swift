@@ -58,6 +58,32 @@ public final class CredentialHardener: @unchecked Sendable {
     private func verifyApp(at foundPath: String, vault: ProtectedVault) -> AppIdentityReport {
         autoreleasepool {
             let sig = signatureInspector.inspect(executableOrBundlePath: foundPath, computeHash: true)
+            if vault.category == .custom, !vault.ownerMatcher.pinnedExecutables.isEmpty {
+                let mainExec = CodeSignatureInspector.resolveMainExecutable(for: foundPath)
+                let normMain = PolicyEngine.normalizePath(mainExec, homeDirectory: "/")
+                let canonMain: String? = {
+                    guard normMain.hasPrefix("/"), let ptr = Darwin.realpath(normMain, nil) else { return nil }
+                    defer { free(ptr) }
+                    return PolicyEngine.normalizePath(String(cString: ptr), homeDirectory: "/")
+                }()
+                if let expectedHash = vault.ownerMatcher.pinnedExecutables[normMain]
+                    ?? canonMain.flatMap({ vault.ownerMatcher.pinnedExecutables[$0] }) {
+                    let execSig = (sig.cdHash != nil) ? sig : signatureInspector.inspect(executableOrBundlePath: mainExec, computeHash: true)
+                    let matchesPin = (execSig.cdHash == expectedHash)
+                    return AppIdentityReport(
+                        id: vault.id,
+                        vaultName: vault.name,
+                        vendor: vault.vendor,
+                        iconSymbol: vault.iconSymbol,
+                        appPath: foundPath,
+                        health: matchesPin ? .verified : .tamperedOrHijacked,
+                        signature: execSig,
+                        expectedTeamIDs: vault.ownerMatcher.allowedTeamIDs,
+                        issues: matchesPin ? [] : ["Pinned custom owner binary hash changed on disk."]
+                    )
+                }
+            }
+
             var issues: [String] = []
 
             if !sig.isSigned {
@@ -77,7 +103,7 @@ public final class CredentialHardener: @unchecked Sendable {
             if !prefixes.isEmpty && !prefixes.contains(where: { sig.bundleID?.hasPrefix($0) == true }) {
                 issues.append("Unexpected signing identifier: \(sig.bundleID ?? "missing").")
             }
-            if !vault.ownerMatcher.allowedTeamIDs.isEmpty {
+            if !vault.ownerMatcher.allowedTeamIDs.isEmpty && !sig.isApplePlatformBinary {
                 if let actualTeam = sig.teamID {
                     if !vault.ownerMatcher.allowedTeamIDs.contains(actualTeam) {
                         issues.append("Team ID mismatch: found \(actualTeam), expected \(vault.ownerMatcher.allowedTeamIDs.sorted().joined(separator: "/")).")

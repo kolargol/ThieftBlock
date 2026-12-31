@@ -56,13 +56,15 @@ public final class PolicyEngine: @unchecked Sendable {
         // unauthorized processes connecting to `SSH_AUTH_SOCK` are caught as `.sshAgentAbuse`.
         let isAgentSocket = ProcessInspector.isSSHAgentSocketPath(normalized, homeDirectory: homeDirectory)
 
-        // Explicit ownerless protection overrides overlapping catalog owners, but not canaries.
-        var bestMatch: (vault: ProtectedVault, score: (Int, Int))?
+        // User-defined custom vaults override built-in catalog vaults, while among custom vaults longer
+        // (more specific) path prefixes win first so a child custom vault with designated owners is never
+        // shadowed by a broader parent ownerless custom vault.
+        var bestMatch: (vault: ProtectedVault, score: (Int, Int, Int))?
 
         for (index, vault) in vaults.enumerated() where vault.mode != .disabled {
             if isAgentSocket && vault.id == "shell.ssh" {
                 if bestMatch == nil || bestMatch!.score.0 < 1 {
-                    bestMatch = (vault, (1, 0))
+                    bestMatch = (vault, (1, 0, 0))
                 }
                 continue
             }
@@ -85,16 +87,18 @@ public final class PolicyEngine: @unchecked Sendable {
                             continue
                         }
                     }
-                    let priority: Int
+                    let tier: Int
                     switch vault.category {
                     case .canaryTrap:
-                        priority = 3
+                        tier = 3
+                    case .custom:
+                        tier = 2
                     case .agentWorkspace:
-                        priority = -1
+                        tier = -1
                     default:
-                        priority = vault.isOwnerlessCustomVault ? 2 : 0
+                        tier = 0
                     }
-                    let score = (priority, normCandidate.count)
+                    let score = (tier, normCandidate.count, vault.isOwnerlessCustomVault ? 1 : 0)
                     if bestMatch == nil || score > bestMatch!.score {
                         bestMatch = (vault, score)
                     }
@@ -1197,7 +1201,10 @@ public final class PolicyEngine: @unchecked Sendable {
                 matchedRuleID: denyRule.id
             )
         }
-        if let allowRule = matchingRules.first(where: { $0.action == .allow }) {
+        if let allowRule = matchingRules.first(where: {
+            $0.action == .allow
+                && (!vault.isOwnerlessCustomVault || $0.vaultID == vault.id)
+        }) {
             return PolicyDecision(
                 vault: vault,
                 touchedPath: touchedPath,
@@ -1517,7 +1524,33 @@ public final class PolicyEngine: @unchecked Sendable {
             }
         }
 
-        // 1b. Standalone Mach-O helpers embedded inside the vault's own `.app/Contents/` bundle
+        // 1b. Code-identity-pinned custom owner binaries (`OwnerMatcher.pinnedExecutables`), supporting locally built
+        //     Xcode/ad-hoc `.app` bundles and user/Homebrew binaries without allowing filename spoofing (`CWE-290`).
+        //     Evaluated before embedded-bundle Team checks so a hash-pinned ad-hoc `.app` coexisting with a signed `.app`
+        //     owner on the same Custom Vault is verified against its pinned CDHash first.
+        if !matcher.pinnedExecutables.isEmpty, !actor.hasInjectionOrDebugAbuse {
+            let normExec = Self.normalizePath(actor.executablePath, homeDirectory: homeDirectory)
+            let canonExec: String? = {
+                guard normExec.hasPrefix("/"), let ptr = Darwin.realpath(normExec, nil) else { return nil }
+                defer { free(ptr) }
+                return Self.normalizePath(String(cString: ptr), homeDirectory: homeDirectory)
+            }()
+            let expectedHash = matcher.pinnedExecutables[normExec]
+                ?? canonExec.flatMap { matcher.pinnedExecutables[$0] }
+            if let expectedHash, !expectedHash.isEmpty {
+                if let pkg = actor.supplyChainManager {
+                    return .supplyChainAbuse(pkg)
+                }
+                guard let actualHash = actor.codeSignature.cdHash, actualHash == expectedHash else {
+                    return .unverifiedUserWritableOwner(
+                        "Pinned owner '\(actor.processName)' at \(actor.executablePath) changed on disk since it was assigned to \(vault.name). Re-save or approve to update its code identity."
+                    )
+                }
+                return .authorizedOwner("Verified pinned owner binary (\(actor.processName)) for \(vault.name).")
+            }
+        }
+
+        // 1c. Standalone Mach-O helpers embedded inside the vault's own `.app/Contents/` bundle
         //     (e.g. Electron/Chromium `chrome_crashpad_handler` or `ShipIt` whose Mach-O identifier is the helper basename
         //     rather than the outer bundle's `CFBundleIdentifier`, while still signed by the vault's verified vendor Team ID).
         if !vault.appBundlePaths.isEmpty,
@@ -1634,7 +1667,7 @@ public final class PolicyEngine: @unchecked Sendable {
         }
 
         // 3f. Core macOS launchd-managed OS indexers, preference daemons (`cfprefsd` on `Library/Preferences`) & system file daemons
-        if !vault.isOwnerlessCustomVault && Self.isVerifiedMacOSSystemFileDaemon(actor, touchedPath: touchedPath) {
+        if vault.permitsSystemMetadataIndexing && Self.isVerifiedMacOSSystemFileDaemon(actor, touchedPath: touchedPath) {
             return .authorizedOwner("Verified macOS system service (\(actor.processName)) indexing/scanning metadata.")
         }
 
@@ -2778,11 +2811,12 @@ public final class PolicyEngine: @unchecked Sendable {
         path: String,
         home: String
     ) -> Bool {
-        guard !vault.isOwnerlessCustomVault,
+        guard vault.permitsSystemMetadataIndexing,
               vault.id != "pm.thieftblock",
               (vault.category == .browser
                 || vault.category == .mailClient
-                || vault.category == .passwordManager) else {
+                || vault.category == .passwordManager
+                || (vault.category == .custom && vault.allowsSystemMetadataIndexing == true)) else {
             return false
         }
 
@@ -2819,9 +2853,21 @@ public final class PolicyEngine: @unchecked Sendable {
         guard home.hasPrefix("/") else { return false }
         let normalizedHome = home.count > 1 && home.hasSuffix("/") ? String(home.dropLast()) : home
         let libraryPrefix = normalizedHome + "/Library/"
-        guard path.hasPrefix(libraryPrefix) else { return false }
+        let relative: Substring
+        if path.hasPrefix(libraryPrefix) {
+            relative = path.dropFirst(libraryPrefix.count)
+        } else if vault.category == .custom, vault.allowsSystemMetadataIndexing == true {
+            let normPath = normalizePath(path, homeDirectory: normalizedHome)
+            let prefixes = effectiveVaultPrefixes(for: vault, homeDirectory: normalizedHome)
+            guard let matchedPrefix = prefixes.first(where: { pathMatchesVaultPrefix(normPath, vaultPrefix: $0) }) else {
+                return false
+            }
+            let tail = normPath.dropFirst(matchedPrefix.count)
+            relative = tail.isEmpty ? Substring((normPath as NSString).lastPathComponent) : tail.dropFirst(tail.first == "/" ? 1 : 0)
+        } else {
+            return false
+        }
 
-        let relative = path.dropFirst(libraryPrefix.count)
         let parts = relative.split(separator: "/", omittingEmptySubsequences: false)
         guard !parts.isEmpty,
               parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else {

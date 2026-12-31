@@ -5,10 +5,13 @@ public struct VaultsView: View {
     @ObservedObject var coordinator: ProtectionCoordinator
     @ObservedObject private var l10n = LocalizationManager.shared
     @State private var searchText = ""
-    @State private var showingAddCustomSheet = false
+    @State private var showingCustomVaultSheet = false
+    @State private var editingCustomVaultID: String?
     @State private var customName = ""
     @State private var customPath = ""
     @State private var customOwners = ""
+    @State private var customOwnerApps: [String] = []
+    @State private var customAllowMetadataIndexing = false
 
     public init(coordinator: ProtectionCoordinator) {
         self.coordinator = coordinator
@@ -49,7 +52,7 @@ public struct VaultsView: View {
                 Spacer()
 
                 Button {
-                    showingAddCustomSheet = true
+                    openAddCustomVaultSheet()
                 } label: {
                     Label(L10n.tr("Add Vault", "Dodaj sejf", lang: lang), systemImage: "plus")
                 }
@@ -92,13 +95,51 @@ public struct VaultsView: View {
             .tbGlassCard(cornerRadius: 14)
         }
         .padding(24)
-        .sheet(isPresented: $showingAddCustomSheet, onDismiss: {
-            customName = ""
-            customPath = ""
-            customOwners = ""
+        .sheet(isPresented: $showingCustomVaultSheet, onDismiss: {
+            resetCustomVaultForm()
         }) {
-            addCustomVaultSheet
+            customVaultSheet
         }
+    }
+
+    private func resetCustomVaultForm() {
+        editingCustomVaultID = nil
+        customName = ""
+        customPath = ""
+        customOwners = ""
+        customOwnerApps = []
+        customAllowMetadataIndexing = false
+    }
+
+    private func openAddCustomVaultSheet() {
+        resetCustomVaultForm()
+        showingCustomVaultSheet = true
+    }
+
+    private func openEditCustomVaultSheet(_ vault: ProtectedVault) {
+        editingCustomVaultID = vault.id
+        customName = vault.name
+        customPath = vault.monitoredPaths.first ?? ""
+        customOwners = vault.ownerMatcher.allowedExecutableNames.sorted().joined(separator: ", ")
+        var apps = vault.appBundlePaths
+        for pinnedPath in vault.ownerMatcher.pinnedExecutables.keys.sorted() {
+            let coversBundle = apps.contains { rawApp in
+                let expandedApp = rawApp.hasPrefix("~/")
+                    ? coordinator.homeDirectory + String(rawApp.dropFirst(1))
+                    : rawApp
+                return pinnedPath == expandedApp || pinnedPath.hasPrefix(expandedApp + "/")
+            }
+            if !coversBundle {
+                let abbreviated = (pinnedPath as NSString).abbreviatingWithTildeInPath
+                let display = abbreviated.hasPrefix("~") ? abbreviated : pinnedPath
+                if !apps.contains(display) {
+                    apps.append(display)
+                }
+            }
+        }
+        customOwnerApps = apps
+        customAllowMetadataIndexing = (vault.allowsSystemMetadataIndexing == true)
+        showingCustomVaultSheet = true
     }
 
     private var vaultSummarySubtitle: String {
@@ -233,6 +274,9 @@ public struct VaultsView: View {
                 }
                 if vault.category == .custom {
                     Divider()
+                    Button(L10n.tr("Edit Custom Vault…", "Edytuj własny sejf…", lang: lang)) {
+                        openEditCustomVaultSheet(vault)
+                    }
                     Button(L10n.tr("Remove Custom Vault", "Usuń własny sejf", lang: lang), role: .destructive) {
                         coordinator.removeCustomVault(id: vault.id, triggerEvent: NSApp.currentEvent)
                     }
@@ -270,6 +314,12 @@ public struct VaultsView: View {
         if !vault.ownerMatcher.allowedBundleIDPrefixes.isEmpty {
             return vault.ownerMatcher.allowedBundleIDPrefixes[0]
         }
+        if !vault.ownerMatcher.pinnedExecutables.isEmpty {
+            let names = Set(vault.ownerMatcher.pinnedExecutables.keys.map {
+                ProcessInspector.fastLastPathComponent($0)
+            }).sorted()
+            return "\(L10n.tr("Pinned", "Przypięto", lang: lang)): \(names.prefix(2).joined(separator: ", "))"
+        }
         if vault.ownerMatcher.allowedAppleProcessNames.isEmpty {
             return L10n.tr("No automatic approval", "Brak automatycznej zgody", lang: lang)
         }
@@ -277,17 +327,22 @@ public struct VaultsView: View {
     }
 
 
-    private var addCustomVaultSheet: some View {
+    private var customVaultSheet: some View {
         let lang = l10n.activeLanguage
+        let isEditing = (editingCustomVaultID != nil)
         return VStack(alignment: .leading, spacing: 16) {
-            Text(L10n.tr("Protect Custom Secret File or Folder", "Chroń własny plik lub katalog z sekretami", lang: lang))
+            Text(
+                isEditing
+                    ? L10n.tr("Edit Custom Secret Vault", "Edytuj własny sejf z sekretami", lang: lang)
+                    : L10n.tr("Protect Custom Secret File or Folder", "Chroń własny plik lub katalog z sekretami", lang: lang)
+            )
                 .font(.system(size: 17, weight: .bold))
                 .foregroundStyle(TBTheme.textPrimary)
 
             Text(
                 L10n.tr(
-                    "Add a project `.env` file, private certificate directory, or custom vault path to monitor and block unauthorized processes.",
-                    "Dodaj plik `.env` projektu, katalog prywatnych certyfikatów lub własną ścieżkę sejfu, aby monitorować i blokować nieautoryzowane procesy.",
+                    "Choose the applications or binaries allowed to read this secret, or leave owners empty to hold every access.",
+                    "Wskaż aplikacje lub programy uprawnione do odczytu tego sekretu albo pozostaw puste, aby wstrzymywać każdy dostęp.",
                     lang: lang
                 )
             )
@@ -329,29 +384,160 @@ public struct VaultsView: View {
                 }
             }
 
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text(
+                        L10n.tr(
+                            "AUTHORIZED APPLICATIONS & BINARIES (PINNED BY SIGNATURE / HASH)",
+                            "AUTORYZOWANE APLIKACJE I PROGRAMY (PODPIS / SKRÓT KODU)",
+                            lang: lang
+                        )
+                    )
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .foregroundStyle(TBTheme.textMuted)
+                    Spacer()
+                    Button {
+                        let panel = NSOpenPanel()
+                        panel.directoryURL = URL(fileURLWithPath: "/Applications", isDirectory: true)
+                        panel.canChooseFiles = true
+                        panel.canChooseDirectories = false
+                        panel.treatsFilePackagesAsDirectories = false
+                        panel.allowsMultipleSelection = true
+                        panel.showsHiddenFiles = true
+                        if panel.runModal() == .OK {
+                            for url in panel.urls {
+                                let info = coordinator.inspectCustomOwnerCandidate(at: url.path, lang: lang)
+                                if !customOwnerApps.contains(info.rawPath) {
+                                    customOwnerApps.append(info.rawPath)
+                                }
+                            }
+                        }
+                    } label: {
+                        Label(
+                            L10n.tr("Add App or Binary…", "Dodaj aplikację lub program…", lang: lang),
+                            systemImage: "plus.app"
+                        )
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
+                if customOwnerApps.isEmpty {
+                    Text(
+                        L10n.tr(
+                            "No applications selected. Pick `.app` bundles or binaries, or leave empty to hold all readers.",
+                            "Nie wybrano aplikacji. Wskaż pakiety `.app` lub pliki wykonywalne albo pozostaw puste, aby wstrzymywać każdy odczyt.",
+                            lang: lang
+                        )
+                    )
+                        .font(.system(size: 11))
+                        .foregroundStyle(TBTheme.textMuted)
+                } else {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(customOwnerApps, id: \.self) { ownerPath in
+                            let info = coordinator.inspectCustomOwnerCandidate(at: ownerPath, lang: lang)
+                            HStack(spacing: 8) {
+                                Image(systemName: info.isAppBundle ? "app.badge.checkmark" : "terminal")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(TBTheme.accent)
+                                Text(info.displayName)
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(TBTheme.textPrimary)
+                                    .lineLimit(1)
+                                Text(info.badge)
+                                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(TBTheme.textSecondary)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.secondary.opacity(0.12), in: Capsule())
+                                Spacer()
+                                Button {
+                                    customOwnerApps.removeAll { $0 == ownerPath }
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .foregroundStyle(TBTheme.textMuted)
+                                }
+                                .buttonStyle(.plain)
+                                .help(ownerPath)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(TBTheme.panel, in: RoundedRectangle(cornerRadius: 8))
+                        }
+                    }
+                }
+            }
+
             VStack(alignment: .leading, spacing: 6) {
                 Text(
                     L10n.tr(
-                        "ALLOWED OWNER EXECUTABLES (COMMA-SEPARATED, LEAVE EMPTY TO HOLD ALL)",
-                        "DOZWOLONE PROGRAMY WŁAŚCICIELA (PO PRZECINKU; PUSTE = WSTRZYMUJ WSZYSTKIE)",
+                        "ADDITIONAL CLI TOOL NAMES OR PATHS (COMMA-SEPARATED, OPTIONAL)",
+                        "DODATKOWE NAZWY LUB ŚCIEŻKI NARZĘDZI CLI (PO PRZECINKU, OPCJONALNE)",
                         lang: lang
                     )
                 )
                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                     .foregroundStyle(TBTheme.textMuted)
-                TextField(L10n.tr("e.g. node, dotenv", "np. node, dotenv", lang: lang), text: $customOwners)
+                TextField(L10n.tr("e.g. git, ssh, sqlite3", "np. git, ssh, sqlite3", lang: lang), text: $customOwners)
                     .textFieldStyle(.roundedBorder)
             }
+
+            Toggle(isOn: $customAllowMetadataIndexing) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(
+                        L10n.tr(
+                            "Allow macOS Spotlight & XProtect metadata scans",
+                            "Zezwalaj na indeksowanie Spotlight i skany metadanych XProtect",
+                            lang: lang
+                        )
+                    )
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(TBTheme.textPrimary)
+                    Text(
+                        L10n.tr(
+                            "Reduces background system-service noise on external drives while still blocking all unauthorized readers.",
+                            "Ogranicza powiadomienia usług systemowych na dyskach zewnętrznych, nadal blokując nieautoryzowane procesy.",
+                            lang: lang
+                        )
+                    )
+                        .font(.system(size: 11))
+                        .foregroundStyle(TBTheme.textSecondary)
+                }
+            }
+            .toggleStyle(.checkbox)
 
             HStack {
                 Spacer()
                 Button(L10n.tr("Cancel", "Anuluj", lang: lang)) {
-                    showingAddCustomSheet = false
+                    showingCustomVaultSheet = false
                 }
-                Button(L10n.tr("Add Protected Secret", "Dodaj chroniony sekret", lang: lang)) {
+                Button(
+                    isEditing
+                        ? L10n.tr("Save Changes", "Zapisz zmiany", lang: lang)
+                        : L10n.tr("Add Protected Secret", "Dodaj chroniony sekret", lang: lang)
+                ) {
                     let owners = customOwners.components(separatedBy: ",")
-                    if coordinator.addCustomVault(name: customName, path: customPath, allowedExecutables: owners) {
-                        showingAddCustomSheet = false
+                    if let editID = editingCustomVaultID {
+                        if coordinator.updateCustomVault(
+                            id: editID,
+                            name: customName,
+                            path: customPath,
+                            allowedExecutables: owners,
+                            ownerApplications: customOwnerApps,
+                            allowsSystemMetadataIndexing: customAllowMetadataIndexing,
+                            triggerEvent: NSApp.currentEvent
+                        ) {
+                            showingCustomVaultSheet = false
+                        }
+                    } else if coordinator.addCustomVault(
+                        name: customName,
+                        path: customPath,
+                        allowedExecutables: owners,
+                        ownerApplications: customOwnerApps,
+                        allowsSystemMetadataIndexing: customAllowMetadataIndexing
+                    ) {
+                        showingCustomVaultSheet = false
                     }
                 }
                 .buttonStyle(.borderedProminent)
@@ -359,7 +545,7 @@ public struct VaultsView: View {
             }
         }
         .padding(22)
-        .frame(width: 520)
+        .frame(width: 540)
         .background(TBTheme.canvas)
     }
 }

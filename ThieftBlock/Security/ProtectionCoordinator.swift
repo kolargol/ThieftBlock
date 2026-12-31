@@ -640,14 +640,28 @@ public final class ProtectionCoordinator: ObservableObject {
             }
             // The writable Data volume is not part of the sealed system volume.
             if executablePath.hasPrefix("/System/") && PolicyEngine.isAppleSystemBinaryPath(executablePath) {
-                // Only pre-freeze a system app for an explicit, enforcing ownerless custom target.
+                // Only pre-freeze a system app for an enforcing custom target that has not designated it as an owner.
                 guard executablePath.hasPrefix("/System/Applications/") else { return false }
                 return matchedVaultPaths.contains { path in
                     guard let vault = engine.matchingVault(
                         forPath: path, in: snap.vaults, homeDirectory: snap.homeDirectory,
                         normalizedPrefixes: snap.normalizedPrefixes
                     ) else { return false }
-                    return vault.isOwnerlessCustomVault && (vault.mode == .armedHold || vault.mode == .strictStop)
+                    let effective = PolicyEngine.resolveEffectiveMode(globalMode: snap.globalMode, vaultMode: vault.mode)
+                    guard vault.category == .custom, (effective == .armedHold || effective == .strictStop) else {
+                        return false
+                    }
+                    if vault.isOwnerlessCustomVault {
+                        return true
+                    }
+                    let ownsViaBundle = vault.appBundlePaths.contains { bundle in
+                        let expanded = bundle.hasPrefix("~/") ? snap.homeDirectory + String(bundle.dropFirst(1)) : bundle
+                        return executablePath.hasPrefix(expanded + "/")
+                    }
+                    return !ownsViaBundle
+                        && !vault.ownerMatcher.allowedAppleProcessNames.contains(processName)
+                        && !vault.ownerMatcher.allowedExecutableNames.contains(processName)
+                        && vault.ownerMatcher.pinnedExecutables[executablePath] == nil
                 }
             }
 
@@ -1093,7 +1107,9 @@ public final class ProtectionCoordinator: ObservableObject {
                 intervention: intervention,
                 observedOnInitialScan: initialScan ? true : nil,
                 isFirstWorkspaceAccess: firstWorkspaceAccess,
-                transferObservation: observedTransfer
+                transferObservation: observedTransfer,
+                requiresVaultScopedApproval: (resolvedDecision.vault.isOwnerlessCustomVault
+                    || resolvedDecision.vault.category == .canaryTrap) ? true : nil
             )
             event.holdEvidence = holdEvidence
 
@@ -1145,6 +1161,12 @@ public final class ProtectionCoordinator: ObservableObject {
         }
 
         var event = event
+        if event.requiresVaultScopedApproval == nil {
+            if event.vaultCategory == .canaryTrap
+                || vaults.first(where: { $0.id == event.vaultID })?.isOwnerlessCustomVault == true {
+                event.requiresVaultScopedApproval = true
+            }
+        }
         let isMutedAlertOnly = isEventMuted(event)
         if isMutedAlertOnly {
             // Mute affects notification delivery. Activity groups repeated observations
@@ -1451,8 +1473,23 @@ public final class ProtectionCoordinator: ObservableObject {
             NSLog("Cannot grant trust based on an access timestamp")
             return
         }
+        let targetVault = vaults.first(where: { $0.id == event.vaultID })
+        let isCanaryEvent = (event.vaultCategory == .canaryTrap) || (targetVault?.category == .canaryTrap)
+        if isCanaryEvent {
+            guard duration != .forever, !applyToAllVaults else {
+                NSLog("Rejected permanent or unscoped approval for canary tripwire %@", event.vaultID)
+                return
+            }
+        }
+        let requiresVaultScope = (event.requiresVaultScopedApproval == true) || (targetVault?.isOwnerlessCustomVault == true)
+        if requiresVaultScope {
+            guard !applyToAllVaults else {
+                NSLog("Rejected unscoped all-vaults approval for vault-scoped custom vault %@", event.vaultID)
+                return
+            }
+        }
         let isWorkspaceEvent = (event.vaultCategory == .agentWorkspace)
-            || vaults.contains(where: { $0.id == event.vaultID && $0.category == .agentWorkspace })
+            || (targetVault?.category == .agentWorkspace)
         if isWorkspaceEvent {
             guard duration != .forever, !applyToAllVaults else {
                 NSLog("Rejected permanent or unscoped approval for agent workspace %@", event.vaultID)
@@ -2081,11 +2118,175 @@ public final class ProtectionCoordinator: ObservableObject {
         return candidate == candidate.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    public struct CustomOwnerInspection: Equatable, Sendable {
+        public let rawPath: String
+        public let displayName: String
+        public let badge: String
+        public let isAppBundle: Bool
+    }
+
+    public func inspectCustomOwnerCandidate(at rawPath: String, lang: ResolvedLanguage = L10n.current) -> CustomOwnerInspection {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let expanded = trimmed.hasPrefix("~/") ? homeDirectory + String(trimmed.dropFirst(1)) : trimmed
+        let norm = PolicyEngine.normalizePath(expanded, homeDirectory: homeDirectory)
+        let isBundle = norm.hasSuffix(".app")
+        let baseName = ((norm as NSString).lastPathComponent as NSString).deletingPathExtension
+        let displayName = baseName.isEmpty ? (norm as NSString).lastPathComponent : baseName
+        let sig = CodeSignatureInspector.shared.inspect(executableOrBundlePath: norm)
+
+        let badge: String
+        if sig.isValid && !sig.isAdHoc && sig.isApplePlatformBinary {
+            badge = L10n.tr("Apple Platform", "Platforma Apple", lang: lang)
+        } else if sig.hasVerifiedDeveloperTeam, let team = sig.teamID {
+            badge = "Team \(team)"
+        } else if let hash = sig.cdHash ?? CodeSignatureInspector.shared.inspect(
+            executableOrBundlePath: CodeSignatureInspector.resolveMainExecutable(for: norm)
+        ).cdHash {
+            let shortHash = hash.hasPrefix("sha256:") ? String(hash.dropFirst(7).prefix(10)) : String(hash.prefix(10))
+            badge = L10n.tr("Pinned (\(shortHash)…)", "Przypięty (\(shortHash)…)", lang: lang)
+        } else {
+            badge = L10n.tr("Unverified", "Niezweryfikowany", lang: lang)
+        }
+
+        let storedPath = (norm as NSString).abbreviatingWithTildeInPath
+        return CustomOwnerInspection(
+            rawPath: storedPath.hasPrefix("~") ? storedPath : norm,
+            displayName: displayName,
+            badge: badge,
+            isAppBundle: isBundle
+        )
+    }
+
+    private func buildCustomVaultComponents(
+        allowedExecutables: [String],
+        ownerApplications: [String]
+    ) -> (appBundlePaths: [String], matcher: OwnerMatcher) {
+        var bundlePaths: [String] = []
+        var bundleIDPrefixes: [String] = []
+        var teamIDs: Set<String> = []
+        var appleProcessNames: Set<String> = []
+        var executableNames: Set<String> = []
+        var pinnedExecutables: [String: String] = [:]
+
+        func recordPinnedExecutable(_ rawExecPath: String, hash: String) {
+            let normExec = PolicyEngine.normalizePath(rawExecPath, homeDirectory: homeDirectory)
+            guard !normExec.isEmpty, !hash.isEmpty else { return }
+            pinnedExecutables[normExec] = hash
+            if normExec.hasPrefix("/"), let resolvedPtr = Darwin.realpath(normExec, nil) {
+                defer { free(resolvedPtr) }
+                let canon = PolicyEngine.normalizePath(String(cString: resolvedPtr), homeDirectory: homeDirectory)
+                if !canon.isEmpty {
+                    pinnedExecutables[canon] = hash
+                }
+            }
+        }
+
+        func ingestPathOwner(_ rawCandidate: String) {
+            let expanded = rawCandidate.hasPrefix("~/")
+                ? homeDirectory + String(rawCandidate.dropFirst(1))
+                : rawCandidate
+            let norm = PolicyEngine.normalizePath(expanded, homeDirectory: homeDirectory)
+            guard norm.hasPrefix("/") else { return }
+
+            if norm.hasSuffix(".app") {
+                let stored = (norm as NSString).abbreviatingWithTildeInPath
+                let displayBundle = stored.hasPrefix("~") ? stored : norm
+                if !bundlePaths.contains(displayBundle) {
+                    bundlePaths.append(displayBundle)
+                }
+                let sig = CodeSignatureInspector.shared.inspect(executableOrBundlePath: norm)
+                if sig.isValid && !sig.isAdHoc && sig.isApplePlatformBinary,
+                   let bid = sig.bundleID, !bid.isEmpty {
+                    if !bundleIDPrefixes.contains(bid) {
+                        bundleIDPrefixes.append(bid)
+                    }
+                } else if sig.hasVerifiedDeveloperTeam,
+                          let bid = sig.bundleID, !bid.isEmpty,
+                          let tid = sig.teamID, !tid.isEmpty {
+                    if !bundleIDPrefixes.contains(bid) {
+                        bundleIDPrefixes.append(bid)
+                    }
+                    teamIDs.insert(tid)
+                } else {
+                    let mainExec = CodeSignatureInspector.resolveMainExecutable(for: norm)
+                    let execSig = (sig.cdHash != nil) ? sig : CodeSignatureInspector.shared.inspect(executableOrBundlePath: mainExec)
+                    if let hash = execSig.cdHash {
+                        recordPinnedExecutable(mainExec, hash: hash)
+                    }
+                }
+                return
+            }
+
+            let base = ProcessInspector.fastLastPathComponent(norm)
+            let sig = CodeSignatureInspector.shared.inspect(executableOrBundlePath: norm)
+            if PolicyEngine.isApplePlatformInstallLocation(norm, processName: base),
+               sig.isValid && !sig.isAdHoc && sig.isApplePlatformBinary {
+                appleProcessNames.insert(base)
+            } else if sig.hasVerifiedDeveloperTeam,
+                      let bid = sig.bundleID, !bid.isEmpty,
+                      let tid = sig.teamID, !tid.isEmpty,
+                      norm.contains(".app/Contents/") {
+                if !bundleIDPrefixes.contains(bid) {
+                    bundleIDPrefixes.append(bid)
+                }
+                teamIDs.insert(tid)
+                if let range = norm.range(of: ".app/Contents/") {
+                    let outerApp = String(norm[..<range.lowerBound]) + ".app"
+                    let stored = (outerApp as NSString).abbreviatingWithTildeInPath
+                    let displayBundle = stored.hasPrefix("~") ? stored : outerApp
+                    if !bundlePaths.contains(displayBundle) {
+                        bundlePaths.append(displayBundle)
+                    }
+                }
+            } else if let hash = sig.cdHash {
+                recordPinnedExecutable(norm, hash: hash)
+            } else if !base.isEmpty {
+                executableNames.insert(base)
+            }
+        }
+
+        for appEntry in ownerApplications {
+            let trimmed = appEntry.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            ingestPathOwner(trimmed)
+        }
+
+        for execEntry in allowedExecutables {
+            let trimmed = execEntry.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            if trimmed.hasPrefix("/") || trimmed.hasPrefix("~/") {
+                ingestPathOwner(trimmed)
+            } else {
+                executableNames.insert(trimmed)
+            }
+        }
+
+        let matcher = OwnerMatcher(
+            allowedBundleIDPrefixes: bundleIDPrefixes,
+            allowedTeamIDs: teamIDs,
+            allowedAppleProcessNames: appleProcessNames,
+            allowedExecutableNames: executableNames,
+            pinnedExecutables: pinnedExecutables,
+            requireValidCodeSignatureForApps: !bundleIDPrefixes.isEmpty
+        )
+        return (bundlePaths, matcher)
+    }
+
     @discardableResult
-    public func addCustomVault(name: String, path: String, allowedExecutables: [String]) -> Bool {
+    public func addCustomVault(
+        name: String,
+        path: String,
+        allowedExecutables: [String],
+        ownerApplications: [String] = [],
+        allowsSystemMetadataIndexing: Bool = false
+    ) -> Bool {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty, Self.isSupportedCustomVaultPath(path) else { return false }
 
+        let built = buildCustomVaultComponents(
+            allowedExecutables: allowedExecutables,
+            ownerApplications: ownerApplications
+        )
         let custom = ProtectedVault(
             id: "custom.\(UUID().uuidString.prefix(8))",
             name: trimmedName,
@@ -2094,15 +2295,82 @@ public final class ProtectionCoordinator: ObservableObject {
             iconSymbol: "lock.doc.fill",
             accentHex: "#BF5AF2",
             monitoredPaths: [path],
-            ownerMatcher: OwnerMatcher(
-                allowedExecutableNames: Set(allowedExecutables.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }),
-                requireValidCodeSignatureForApps: false
-            ),
-            mode: .armedHold
+            appBundlePaths: built.appBundlePaths,
+            ownerMatcher: built.matcher,
+            mode: .armedHold,
+            allowsSystemMetadataIndexing: allowsSystemMetadataIndexing ? true : nil
         )
         vaults.append(custom)
         refreshCredentialAudit()
         monitor.updateVaults(vaults, homeDirectory: homeDirectory, onDetection: makeTransferAwareDetectionCallback())
+        return true
+    }
+
+    @discardableResult
+    public func updateCustomVault(
+        id: String,
+        name: String,
+        path: String,
+        allowedExecutables: [String],
+        ownerApplications: [String] = [],
+        allowsSystemMetadataIndexing: Bool = false,
+        triggerEvent: NSEvent? = nil
+    ) -> Bool {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty,
+              Self.isSupportedCustomVaultPath(path),
+              let existing = vaults.first(where: { $0.id == id && $0.category == .custom }) else {
+            return false
+        }
+
+        let built = buildCustomVaultComponents(
+            allowedExecutables: allowedExecutables,
+            ownerApplications: ownerApplications
+        )
+        let newIndexing: Bool? = allowsSystemMetadataIndexing ? true : nil
+
+        let oldMatcher = existing.ownerMatcher
+        let newMatcher = built.matcher
+        let expandsOwners = !newMatcher.allowedExecutableNames.isSubset(of: oldMatcher.allowedExecutableNames)
+            || !newMatcher.allowedAppleProcessNames.isSubset(of: oldMatcher.allowedAppleProcessNames)
+            || !Set(newMatcher.allowedBundleIDPrefixes).isSubset(of: Set(oldMatcher.allowedBundleIDPrefixes))
+            || !newMatcher.allowedTeamIDs.isSubset(of: oldMatcher.allowedTeamIDs)
+            || newMatcher.pinnedExecutables.contains(where: { oldMatcher.pinnedExecutables[$0.key] != $0.value })
+            || !Set(built.appBundlePaths).isSubset(of: Set(existing.appBundlePaths))
+        let changesBoundary = existing.monitoredPaths != [path]
+        let enablesIndexing = (existing.allowsSystemMetadataIndexing != true) && (newIndexing == true)
+        let weakensProtection = expandsOwners || changesBoundary || enablesIndexing
+
+        let applyUpdate: @MainActor (ProtectionCoordinator) -> Void = { coordinator in
+            guard let idx = coordinator.vaults.firstIndex(where: { $0.id == id && $0.category == .custom }) else {
+                return
+            }
+            coordinator.vaults[idx].name = trimmedName
+            coordinator.vaults[idx].monitoredPaths = [path]
+            coordinator.vaults[idx].appBundlePaths = built.appBundlePaths
+            coordinator.vaults[idx].ownerMatcher = newMatcher
+            coordinator.vaults[idx].allowsSystemMetadataIndexing = newIndexing
+            coordinator.refreshCredentialAudit()
+            coordinator.monitor.updateVaults(
+                coordinator.vaults,
+                homeDirectory: coordinator.homeDirectory,
+                onDetection: coordinator.makeTransferAwareDetectionCallback()
+            )
+        }
+
+        if weakensProtection {
+            performGuardedAction(
+                "Update vault",
+                triggerEvent: triggerEvent,
+                reason: L10n.tr(
+                    "Modify protected paths or authorized owners for \(existing.name).",
+                    "Zmień chronioną ścieżkę lub dozwolonych właścicieli sejfu \(existing.name)."
+                ),
+                perform: applyUpdate
+            )
+        } else {
+            applyUpdate(self)
+        }
         return true
     }
 
@@ -2113,6 +2381,7 @@ public final class ProtectionCoordinator: ObservableObject {
 
     private func deleteCustomVault(id: String) {
         vaults.removeAll { $0.id == id && ($0.category == .custom || $0.category == .canaryTrap) }
+        trustRules.removeAll { $0.vaultID == id }
         mutedAlerts.removeAll { $0.vaultID == id }
         refreshCredentialAudit()
         monitor.updateVaults(vaults, homeDirectory: homeDirectory, onDetection: makeTransferAwareDetectionCallback())

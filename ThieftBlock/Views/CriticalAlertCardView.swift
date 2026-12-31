@@ -4,6 +4,7 @@ struct AlertActionState: Equatable {
     let canResumeHeldPID: Bool
     let canAllowRepeat: Bool
     let canAllowAlways: Bool
+    let canAllowAllVaults: Bool
     let canAllowKeychainSession: Bool
     let inlineNotice: String?
     let allowMenuTooltip: String?
@@ -27,6 +28,7 @@ struct AlertActionState: Equatable {
             self.canResumeHeldPID = false
             self.canAllowRepeat = false
             self.canAllowAlways = false
+            self.canAllowAllVaults = false
             self.canAllowKeychainSession = false
             self.inlineNotice = event.isSelfGuardNotice ? nil : L10n.tr(
                 "The reader could not be identified.",
@@ -44,7 +46,13 @@ struct AlertActionState: Equatable {
 
         self.canResumeHeldPID = canResume
         self.canAllowRepeat = repeatOK
-        self.canAllowAlways = repeatOK && !isWorkspace && !lookup && !event.actor.isScriptRunner
+        let allowPermanent = repeatOK
+            && !isWorkspace
+            && !lookup
+            && !event.actor.isScriptRunner
+            && event.vaultCategory != .canaryTrap
+        self.canAllowAlways = allowPermanent
+        self.canAllowAllVaults = allowPermanent && event.requiresVaultScopedApproval != true
         self.canAllowKeychainSession = repeatOK && !isWorkspace && event.actor.keychainCaller != nil && event.detectionLayer == "CLI Guard"
 
         if !repeatOK {
@@ -184,8 +192,10 @@ struct ApprovalMenuItems: View {
                     Button(L10n.tr("Always Trust \(event.actor.processName) for \(localizedVault)", "Zawsze ufaj \(event.actor.processName) dla \(localizedVault)", lang: lang)) {
                         onAllow(.forever, false)
                     }
-                    Button(L10n.tr("Always Trust \(event.actor.processName) for All Vaults", "Zawsze ufaj \(event.actor.processName) dla wszystkich sejfów", lang: lang)) {
-                        onAllow(.forever, true)
+                    if actionState.canAllowAllVaults {
+                        Button(L10n.tr("Always Trust \(event.actor.processName) for All Vaults", "Zawsze ufaj \(event.actor.processName) dla wszystkich sejfów", lang: lang)) {
+                            onAllow(.forever, true)
+                        }
                     }
                 }
             }
