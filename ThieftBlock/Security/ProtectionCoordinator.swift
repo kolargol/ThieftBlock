@@ -1490,16 +1490,20 @@ public final class ProtectionCoordinator: ObservableObject {
         }
         let isWorkspaceEvent = (event.vaultCategory == .agentWorkspace)
             || (targetVault?.category == .agentWorkspace)
+        var resolvedScriptPin: (canonicalPath: String, sha256: String)? = nil
         if isWorkspaceEvent {
             guard duration != .forever, !applyToAllVaults else {
                 NSLog("Rejected permanent or unscoped approval for agent workspace %@", event.vaultID)
                 return
             }
-        } else {
-            guard duration != .forever || !event.actor.isScriptRunner else {
+        } else if event.actor.isScriptRunner && duration == .forever {
+            guard !applyToAllVaults,
+                  event.actor.approvalHash != nil,
+                  let scriptPin = event.actor.resolveVerifiableScriptFile(homeDirectory: homeDirectory) else {
                 NSLog("Rejected permanent interpreter approval for PID %d", event.actor.pid)
                 return
             }
+            resolvedScriptPin = scriptPin
         }
         let now = Date()
         // A historical PID can already belong to a different pending decision.
@@ -1608,7 +1612,7 @@ public final class ProtectionCoordinator: ObservableObject {
 
         // Validate before replacing existing grants or suppressing notifications. A next-run
         // approval crosses process boundaries too, even though it has only one use.
-        let requiresPin = isWorkspaceEvent || !event.actor.hasBoundApprovalIdentity
+        let requiresPin = isWorkspaceEvent || resolvedScriptPin != nil || !event.actor.hasBoundApprovalIdentity
         let codeIdentityPin = requiresPin ? event.actor.approvalHash : nil
         guard !requiresPin || codeIdentityPin != nil || (duration == .once && event.isProcessCurrentlyHeld) else {
             NSLog("Rejected approval without a code identity for PID %d", event.actor.pid)
@@ -1638,6 +1642,7 @@ public final class ProtectionCoordinator: ObservableObject {
                 && existing.allowedPID == nil
                 && existing.keychainLookup == lookup
                 && existing.workspaceScope == resolvedWorkspaceScope
+                && existing.pinnedScriptPath == resolvedScriptPin?.canonicalPath
                 && (resolvedWorkspaceScope?.allowDescendantToolsOfIdentifiedAgent == true || existing.executablePath == event.actor.executablePath)
                 && (applyToAllVaults || existing.vaultID == targetVaultScope) {
                 approvedFlags.formUnion(existing.allowedSuspiciousFlags)
@@ -1647,6 +1652,7 @@ public final class ProtectionCoordinator: ObservableObject {
                     && existing.allowedPID == nil
                     && existing.keychainLookup == lookup
                     && existing.workspaceScope == resolvedWorkspaceScope
+                    && existing.pinnedScriptPath == resolvedScriptPin?.canonicalPath
                     && (resolvedWorkspaceScope?.allowDescendantToolsOfIdentifiedAgent == true || existing.executablePath == event.actor.executablePath)
                     && (applyToAllVaults || existing.vaultID == targetVaultScope)
             }
@@ -1670,6 +1676,8 @@ public final class ProtectionCoordinator: ObservableObject {
                 ? "Workspace task approved (\(duration.rawValue))"
                 : "Approved from alert (\(duration.rawValue))",
             executableCDHash: codeIdentityPin,
+            pinnedScriptPath: resolvedScriptPin?.canonicalPath,
+            pinnedScriptSHA256: resolvedScriptPin?.sha256,
             workspaceScope: resolvedWorkspaceScope
         )
         rule.keychainLookup = lookup

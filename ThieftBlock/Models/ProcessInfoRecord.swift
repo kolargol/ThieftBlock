@@ -186,9 +186,110 @@ public struct ProcessInfoRecord: Codable, Equatable, Sendable {
         Self.isScriptRunner(executablePath: executablePath, processName: processName)
     }
 
-    /// Displays `Python (s3cmd)` or `bash (steal.sh)` when an interpreter is executing a script file in `argv`.
+    /// Returns `true` when `arguments` passes module-preload, inspector, or post-script interactive flags
+    /// (`-r`, `--require`, `--import`, `--loader`, `-i`, `--inspect*`) that execute unpinned code alongside the entrypoint (`CWE-863`).
+    static func hasInterpreterPreloadOrInteractiveFlags(_ arguments: [String]) -> Bool {
+        let preloadFlags: Set<String> = [
+            "-r", "--require", "--import", "--loader", "--experimental-loader",
+            "-i", "--inspect", "--inspect-brk", "--inspect-port"
+        ]
+        let preloadPrefixes = [
+            "--require=", "--import=", "--loader=", "--experimental-loader=",
+            "--inspect=", "--inspect-brk=", "--inspect-port="
+        ]
+        for arg in arguments.dropFirst() {
+            if arg == "--" || !arg.hasPrefix("-") {
+                break
+            }
+            if preloadFlags.contains(arg) || preloadPrefixes.contains(where: { arg.hasPrefix($0) }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Resolves and hashes the concrete on-disk script file (or isolated Python venv `-m <module>` `__main__.py`)
+    /// executed by an interpreter process, returning `nil` for inline `-c`/`-e` code, stdin streams, preload flags,
+    /// relative non-path tokens, or missing/non-regular files.
+    func resolveVerifiableScriptFile(
+        homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
+    ) -> (canonicalPath: String, sha256: String)? {
+        guard isScriptRunner,
+              !hasInjectionOrDebugAbuse,
+              !Self.hasInterpreterPreloadOrInteractiveFlags(arguments),
+              let rawEntry = ProcessInspector.extractInterpreterEntrypoint(from: arguments),
+              !rawEntry.isEmpty else {
+            return nil
+        }
+
+        if rawEntry.hasPrefix("module:") {
+            let modName = String(rawEntry.dropFirst("module:".count))
+            guard !modName.isEmpty,
+                  !modName.contains("/"),
+                  !modName.contains(".."),
+                  modName.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "." || $0 == "_") }),
+                  executablePath.hasPrefix("/"),
+                  let execRealPtr = Darwin.realpath(executablePath, nil) else {
+                return nil
+            }
+            defer { free(execRealPtr) }
+            let canonExec = String(cString: execRealPtr)
+            // Resolve `<prefix>/bin/python*` -> `<prefix>/lib/python*/site-packages/<module>/__main__.py`
+            let binDir = (canonExec as NSString).deletingLastPathComponent
+            guard (binDir as NSString).lastPathComponent == "bin" else { return nil }
+            let prefixDir = (binDir as NSString).deletingLastPathComponent
+            let libDir = (prefixDir as NSString).appendingPathComponent("lib")
+            guard let libEntries = try? FileManager.default.contentsOfDirectory(atPath: libDir) else { return nil }
+            let relModPath = modName.replacingOccurrences(of: ".", with: "/")
+            for entry in libEntries.sorted() where entry.hasPrefix("python") {
+                let sitePackages = ((libDir as NSString).appendingPathComponent(entry) as NSString)
+                    .appendingPathComponent("site-packages")
+                for candidateRel in ["\(relModPath)/__main__.py", "\(relModPath).py"] {
+                    let candidate = (sitePackages as NSString).appendingPathComponent(candidateRel)
+                    if let modRealPtr = Darwin.realpath(candidate, nil) {
+                        defer { free(modRealPtr) }
+                        let canonMod = PolicyEngine.normalizePath(String(cString: modRealPtr), homeDirectory: homeDirectory)
+                        if let digest = CodeSignatureInspector.shared.cachedSHA256Hex(forRegularFileAt: canonMod) {
+                            return (canonMod, digest)
+                        }
+                    }
+                }
+            }
+            return nil
+        }
+
+        guard rawEntry.hasPrefix("/") || rawEntry.hasPrefix("~/") else {
+            return nil
+        }
+        let expanded = rawEntry.hasPrefix("~/")
+            ? homeDirectory + String(rawEntry.dropFirst(1))
+            : rawEntry
+        guard let realPtr = Darwin.realpath(expanded, nil) else {
+            return nil
+        }
+        defer { free(realPtr) }
+        let canonScript = PolicyEngine.normalizePath(String(cString: realPtr), homeDirectory: homeDirectory)
+        guard let digest = CodeSignatureInspector.shared.cachedSHA256Hex(forRegularFileAt: canonScript) else {
+            return nil
+        }
+        return (canonScript, digest)
+    }
+
+    var canPinScriptForPermanentApproval: Bool {
+        isScriptRunner && approvalHash != nil && resolveVerifiableScriptFile() != nil
+    }
+
+    /// Displays `Python (s3cmd)`, `python3.14 (gcloud.py)`, or `python3 (azure.cli)` when an interpreter executes a script or `-m` module.
     public var effectiveDisplayName: String {
-        if Self.scriptRunnerNames.contains(processName.lowercased()), arguments.count >= 2 {
+        if isScriptRunner, arguments.count >= 2 {
+            if let entry = ProcessInspector.extractInterpreterEntrypoint(from: arguments) {
+                let label = entry.hasPrefix("module:")
+                    ? String(entry.dropFirst("module:".count))
+                    : ProcessInspector.fastLastPathComponent(entry)
+                if !label.isEmpty && label.lowercased() != processName.lowercased() {
+                    return "\(processName) (\(label))"
+                }
+            }
             for arg in arguments.dropFirst() where !arg.hasPrefix("-") && !arg.isEmpty {
                 let scriptBase = ProcessInspector.fastLastPathComponent(arg)
                 if !scriptBase.isEmpty && scriptBase.lowercased() != processName.lowercased() && !arg.contains(" ") {

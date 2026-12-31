@@ -46,13 +46,16 @@ struct AlertActionState: Equatable {
 
         self.canResumeHeldPID = canResume
         self.canAllowRepeat = repeatOK
+        let scriptCanPinPermanent = event.actor.canPinScriptForPermanentApproval
         let allowPermanent = repeatOK
             && !isWorkspace
             && !lookup
-            && !event.actor.isScriptRunner
+            && (!event.actor.isScriptRunner || scriptCanPinPermanent)
             && event.vaultCategory != .canaryTrap
         self.canAllowAlways = allowPermanent
-        self.canAllowAllVaults = allowPermanent && event.requiresVaultScopedApproval != true
+        self.canAllowAllVaults = allowPermanent
+            && !event.actor.isScriptRunner
+            && event.requiresVaultScopedApproval != true
         self.canAllowKeychainSession = repeatOK && !isWorkspace && event.actor.keychainCaller != nil && event.detectionLayer == "CLI Guard"
 
         if !repeatOK {
@@ -103,11 +106,17 @@ struct AlertActionState: Equatable {
                     lang: lang
                 )
             } else if event.actor.isScriptRunner {
-                self.allowMenuTooltip = L10n.tr(
-                    "Timed rules only — permanent trust is disabled so it cannot cover every script.",
-                    "Tylko zgody czasowe — stałe zaufanie jest wyłączone, aby nie objęło wszystkich skryptów.",
-                    lang: lang
-                )
+                self.allowMenuTooltip = scriptCanPinPermanent
+                    ? L10n.tr(
+                        "Permanent trust pins this exact interpreter and script file digest for \(localizedVault).",
+                        "Stałe zaufanie przypina ten dokładny interpreter oraz skrót pliku skryptu dla \(localizedVault).",
+                        lang: lang
+                    )
+                    : L10n.tr(
+                        "Timed rules only — permanent trust is disabled so it cannot cover every script.",
+                        "Tylko zgody czasowe — stałe zaufanie jest wyłączone, aby nie objęło wszystkich skryptów.",
+                        lang: lang
+                    )
             } else {
                 self.allowMenuTooltip = nil
             }
@@ -188,8 +197,11 @@ struct ApprovalMenuItems: View {
                     onAllow(.oneHour, false)
                 }
                 if actionState.canAllowAlways {
+                    let permanentSubject = event.actor.isScriptRunner
+                        ? event.actor.effectiveDisplayName
+                        : event.actor.processName
                     Divider()
-                    Button(L10n.tr("Always Trust \(event.actor.processName) for \(localizedVault)", "Zawsze ufaj \(event.actor.processName) dla \(localizedVault)", lang: lang)) {
+                    Button(L10n.tr("Always Trust \(permanentSubject) for \(localizedVault)", "Zawsze ufaj \(permanentSubject) dla \(localizedVault)", lang: lang)) {
                         onAllow(.forever, false)
                     }
                     if actionState.canAllowAllVaults {

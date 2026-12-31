@@ -575,13 +575,23 @@ public enum VaultCatalog {
                 iconSymbol: "paperplane.fill", accentHex: "#229ED9",
                 monitoredPaths: [
                     "~/Library/Application Support/Telegram Desktop/tdata",
-                    "~/Library/Containers/org.telegram.desktop/Data/Library/Application Support/Telegram Desktop/tdata"
+                    "~/Library/Containers/org.telegram.desktop/Data/Library/Application Support/Telegram Desktop/tdata",
+                    "~/Library/Containers/com.tdesktop.Telegram/Data/Library/Application Support/Telegram Desktop/tdata",
+                    "~/Library/Group Containers/6N38VWS5BX.ru.keepcoder.Telegram"
                 ],
                 appBundlePaths: [
                     "/Applications/Telegram Desktop.app", "~/Applications/Telegram Desktop.app",
-                    "/Applications/Telegram Lite.app", "~/Applications/Telegram Lite.app"
+                    "/Applications/Telegram Lite.app", "~/Applications/Telegram Lite.app",
+                    "/Applications/Telegram.app", "~/Applications/Telegram.app"
                 ],
-                ownerMatcher: OwnerMatcher(allowedBundleIDPrefixes: ["org.telegram.desktop"], allowedTeamIDs: ["6N38VWS5BX"])
+                ownerMatcher: OwnerMatcher(
+                    allowedBundleIDPrefixes: [
+                        "org.telegram.desktop",
+                        "com.tdesktop.Telegram",
+                        "ru.keepcoder.Telegram"
+                    ],
+                    allowedTeamIDs: ["6N38VWS5BX"]
+                )
             ),
             ProtectedVault(
                 id: "pm.discord", name: "Discord", vendor: "Discord Inc.", category: .passwordManager,
@@ -622,7 +632,15 @@ public enum VaultCatalog {
                     "~/Library/Application Support/Exodus/Backups",
                     "~/Library/Application Support/Exodus/backups"
                 ],
-                ownerMatcher: OwnerMatcher()
+                appBundlePaths: [
+                    "/Applications/Exodus.app",
+                    "~/Applications/Exodus.app"
+                ],
+                ownerMatcher: OwnerMatcher(
+                    allowedBundleIDPrefixes: ["com.electron.exodus"],
+                    allowedTeamIDs: ["VK5Q293EVL"]
+                ),
+                keychainServiceLabels: ["Exodus Safe Storage"]
             ),
 
             // MARK: - Shell & Cloud Credentials
@@ -638,7 +656,7 @@ public enum VaultCatalog {
                 ],
                 ownerMatcher: OwnerMatcher(
                     allowedAppleProcessNames: ["ssh", "ssh-agent", "ssh-add", "ssh-keygen", "ssh-keyscan", "scp", "sftp"],
-                    allowedExecutableNames: ["ssh", "ssh-agent", "gpg-agent", "ssh-add", "ssh-keygen", "ssh-keyscan", "scp", "sftp", "git", "git-remote-ssh"],
+                    allowedExecutableNames: ["ssh", "ssh-agent", "gpg-agent", "gpgconf", "ssh-add", "ssh-keygen", "ssh-keyscan", "scp", "sftp", "git", "git-remote-ssh"],
                     requireValidCodeSignatureForApps: false
                 ),
                 mode: .armedHold
@@ -704,9 +722,15 @@ public enum VaultCatalog {
                 monitoredPaths: [
                     "~/.gnupg"
                 ],
+                appBundlePaths: [
+                    "/Applications/GPG Keychain.app",
+                    "~/Applications/GPG Keychain.app"
+                ],
                 ownerMatcher: OwnerMatcher(
+                    allowedBundleIDPrefixes: ["org.gpgtools."],
+                    allowedTeamIDs: ["PKV8ZPD836"],
                     allowedExecutableNames: ["gpg", "gpg2", "gpg-agent", "gpgconf", "keyboxd", "pinentry-mac"],
-                    requireValidCodeSignatureForApps: false
+                    requireValidCodeSignatureForApps: true
                 ),
                 mode: .armedHold
             ),
@@ -725,6 +749,7 @@ public enum VaultCatalog {
                     "~/.docker/config.json",
                     "~/.config/gh/hosts.yml",
                     "~/.cargo/credentials.toml",
+                    "~/.cargo/credentials",
                     "~/.gem/credentials",
                     "~/.composer/auth.json",
                     "~/.pgpass",
@@ -732,8 +757,10 @@ public enum VaultCatalog {
                 ],
                 ownerMatcher: OwnerMatcher(
                     allowedExecutableNames: [
-                        "npm", "pnpm", "yarn", "twine", "git", "git-credential-osxkeychain",
-                        "docker", "gh", "cargo", "gem", "bundle", "composer",
+                        "npm", "pnpm", "yarn", "bun", "twine", "uv",
+                        "git", "git-remote-https", "git-remote-http", "git-credential-osxkeychain",
+                        "docker", "docker-buildx", "docker-compose", "docker-credential-desktop", "docker-credential-osxkeychain",
+                        "gh", "cargo", "gem", "bundle", "composer",
                         "psql", "pg_dump", "pg_restore", "mysql", "mysqldump"
                     ],
                     requireValidCodeSignatureForApps: false
@@ -752,15 +779,16 @@ public enum VaultCatalog {
                     "~/.zsh_sessions",
                     "~/.bash_history",
                     "~/.bash_sessions",
+                    "~/.local/share/fish/fish_history",
                     "~/.psql_history",
                     "~/.mysql_history",
                     "~/.node_repl_history"
                 ],
-                // Note: PolicyEngine restricts `zsh`/`bash`/`sh` ownership on `shell.history` strictly
-                // to interactive TTY shell sessions so non-interactive scripts/builtins remain blocked.
+                // Note: PolicyEngine restricts `zsh`/`bash`/`sh`/`fish` (and interactive `node` REPL) ownership on `shell.history`
+                // strictly to interactive TTY sessions so non-interactive scripts/builtins remain blocked.
                 ownerMatcher: OwnerMatcher(
                     allowedAppleProcessNames: ["zsh", "bash", "sh"],
-                    allowedExecutableNames: ["zsh", "bash", "psql", "mysql"],
+                    allowedExecutableNames: ["zsh", "bash", "fish", "psql", "mysql", "node"],
                     requireValidCodeSignatureForApps: false
                 ),
                 mode: .armedHold

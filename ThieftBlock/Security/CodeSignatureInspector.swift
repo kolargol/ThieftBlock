@@ -53,6 +53,7 @@ public final class CodeSignatureInspector: @unchecked Sendable {
 
     private let lock = NSLock()
     private var cache: [String: (stamp: InodeStamp, summary: CodeSignatureSummary)] = [:]
+    private var fileDigestCache: [String: (stamp: StatStamp, sha256: String)] = [:]
 
     // SecCodeSignatureFlags / <sys/codesign.h> bitmask & csops constants
     private static let csOpsStatus: UInt32 = 0
@@ -641,5 +642,69 @@ public final class CodeSignatureInspector: @unchecked Sendable {
         }) {}
         let digest = hasher.finalize()
         return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Returns the SHA-256 hex digest of a regular file (up to 16 MiB), caching the result against its nanosecond
+    /// `(dev, ino, mode, uid, size, mtimespec, ctimespec)` inode stamp so repeated script-rule checks avoid disk I/O
+    /// while immediately invalidating if the script is overwritten or replaced (`CWE-345`).
+    public func cachedSHA256Hex(forRegularFileAt path: String) -> String? {
+        guard !path.isEmpty, path.hasPrefix("/") else { return nil }
+        var st = stat()
+        guard lstat(path, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_size >= 0,
+              st.st_size <= 16_777_216 else {
+            return nil
+        }
+        let stamp = StatStamp(st)
+        let canCache = !(stamp.uid != 0 && stamp.ctimeNsec == 0 && stamp.mtimeNsec == 0)
+        if canCache {
+            lock.lock()
+            if let hit = fileDigestCache[path], hit.stamp == stamp {
+                lock.unlock()
+                return hit.sha256
+            }
+            lock.unlock()
+        }
+
+        let fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var fst = stat()
+        guard fstat(fd, &fst) == 0,
+              fst.st_dev == st.st_dev,
+              fst.st_ino == st.st_ino,
+              (fst.st_mode & S_IFMT) == S_IFREG,
+              fst.st_size == st.st_size else {
+            return nil
+        }
+
+        var hasher = SHA256()
+        var buf = [UInt8](repeating: 0, count: 64 * 1024)
+        while true {
+            let n = buf.withUnsafeMutableBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                return Darwin.read(fd, base, raw.count)
+            }
+            if n > 0 {
+                hasher.update(data: buf.prefix(n))
+            } else if n == 0 {
+                break
+            } else if errno == EINTR {
+                continue
+            } else {
+                return nil
+            }
+        }
+        let hex = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        if canCache {
+            lock.lock()
+            if fileDigestCache.count > 512 {
+                fileDigestCache.removeAll(keepingCapacity: true)
+            }
+            fileDigestCache[path] = (stamp, hex)
+            lock.unlock()
+        }
+        return hex
     }
 }

@@ -1192,6 +1192,13 @@ public final class ProcessInspector: @unchecked Sendable {
                 || arg.hasSuffix(".ts")
                 || arg.hasSuffix(".py")
                 || arg.hasSuffix(".rb")
+                || arg.hasSuffix(".sh")
+                || arg.hasSuffix(".bash")
+                || arg.hasSuffix(".zsh")
+                || arg.hasSuffix(".pl")
+                || arg.hasSuffix(".php")
+                || arg.hasSuffix(".phar")
+                || arg.hasSuffix(".lua")
             )) {
                 return arg
             }

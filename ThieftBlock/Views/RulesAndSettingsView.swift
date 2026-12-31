@@ -589,6 +589,9 @@ public struct RulesAndSettingsView: View {
                                    let agentName = ws.attributedAgentName {
                                     return "\(agentName) → \(targetVaultDisplay)"
                                 }
+                                if let script = rule.pinnedScriptPath, !script.isEmpty {
+                                    return "\(rule.processName) (\(ProcessInspector.fastLastPathComponent(script))) → \(targetVaultDisplay)"
+                                }
                                 return "\(rule.processName) → \(targetVaultDisplay)"
                             }()
                             Text(primaryTitle)
@@ -607,6 +610,10 @@ public struct RulesAndSettingsView: View {
                                         return "\(agent.name) (PID \(agent.pid)) → \(lookup.caller.name) → \(rule.executablePath)"
                                     }
                                     return "\(lookup.caller.name) (PID \(lookup.caller.pid)) → \(rule.executablePath)"
+                                }
+                                if let script = rule.pinnedScriptPath, !script.isEmpty {
+                                    let shortScript = (script as NSString).abbreviatingWithTildeInPath
+                                    return "\(rule.executablePath) · \(shortScript)"
                                 }
                                 return rule.executablePath
                             }()

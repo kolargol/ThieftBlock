@@ -428,6 +428,10 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
     /// Optional code-identity pin (`CodeSignatureSummary.cdHash`). When set, an Allow rule only matches that exact binary,
     /// so replacing an approved unsigned/ad-hoc CLI in a user-writable directory invalidates the approval.
     public var executableCDHash: String?
+    /// Canonical `realpath` of the approved script file (or Python `-m` `__main__.py`) for script-pinned interpreter rules (`CWE-863`).
+    public var pinnedScriptPath: String?
+    /// SHA-256 hex digest of `pinnedScriptPath` verified against the live file on disk so modifying an approved script invalidates trust.
+    public var pinnedScriptSHA256: String?
     var keychainLookup: KeychainLookupScope?
     public var workspaceScope: AgentWorkspaceScope?
 
@@ -448,6 +452,8 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
         case allowedSuspiciousFlags
         case note
         case executableCDHash
+        case pinnedScriptPath
+        case pinnedScriptSHA256
         case keychainLookup
         case workspaceScope
     }
@@ -469,6 +475,8 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
         allowedSuspiciousFlags: Set<String> = [],
         note: String? = nil,
         executableCDHash: String? = nil,
+        pinnedScriptPath: String? = nil,
+        pinnedScriptSHA256: String? = nil,
         workspaceScope: AgentWorkspaceScope? = nil
     ) {
         self.id = id
@@ -487,6 +495,8 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
         self.allowedSuspiciousFlags = allowedSuspiciousFlags
         self.note = note
         self.executableCDHash = executableCDHash
+        self.pinnedScriptPath = pinnedScriptPath
+        self.pinnedScriptSHA256 = pinnedScriptSHA256
         self.workspaceScope = workspaceScope
     }
 
@@ -508,6 +518,8 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
         self.allowedSuspiciousFlags = try c.decodeIfPresent(Set<String>.self, forKey: .allowedSuspiciousFlags) ?? []
         self.note = try c.decodeIfPresent(String.self, forKey: .note)
         self.executableCDHash = try c.decodeIfPresent(String.self, forKey: .executableCDHash)
+        self.pinnedScriptPath = try c.decodeIfPresent(String.self, forKey: .pinnedScriptPath)
+        self.pinnedScriptSHA256 = try c.decodeIfPresent(String.self, forKey: .pinnedScriptSHA256)
         self.keychainLookup = try c.decodeIfPresent(KeychainLookupScope.self, forKey: .keychainLookup)
         self.workspaceScope = try c.decodeIfPresent(AgentWorkspaceScope.self, forKey: .workspaceScope)
     }
@@ -521,8 +533,22 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
             && workspaceScope == nil
     }
 
+    var hasCompleteScriptPin: Bool {
+        guard vaultID != nil,
+              let execHash = executableCDHash, !execHash.isEmpty,
+              let scriptPath = pinnedScriptPath, !scriptPath.isEmpty,
+              let scriptHash = pinnedScriptSHA256, !scriptHash.isEmpty else {
+            return false
+        }
+        return true
+    }
+
     var isBlockedInterpreterAllow: Bool {
-        isPermanentAllow && ProcessInfoRecord.isScriptRunner(executablePath: executablePath, processName: processName)
+        guard isPermanentAllow,
+              ProcessInfoRecord.isScriptRunner(executablePath: executablePath, processName: processName) else {
+            return false
+        }
+        return !hasCompleteScriptPin
     }
 
     public func isExpired(at now: Date = Date()) -> Bool {
@@ -660,10 +686,24 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
             }
             guard expectedBundle == actualBundle else { return false }
         }
-        // Team + bundle rules can also match a different executable path.
-        let bundlePinned = bundleID?.isEmpty == false && teamID?.isEmpty == false
+        if action == .allow, let expectedScript = pinnedScriptPath, !expectedScript.isEmpty {
+            guard let expectedScriptHash = pinnedScriptSHA256, !expectedScriptHash.isEmpty,
+                  let liveScript = actor.resolveVerifiableScriptFile(),
+                  liveScript.canonicalPath == expectedScript,
+                  liveScript.sha256 == expectedScriptHash else {
+                return false
+            }
+        }
+        // Team + bundle rules can also match a different executable path (never for script-pinned interpreter rules).
+        let bundlePinned = pinnedScriptPath == nil && bundleID?.isEmpty == false && teamID?.isEmpty == false
         guard bundlePinned || executablePath == actor.executablePath else { return false }
-        return !isPermanentAllow || (!isBlockedInterpreterAllow && !actor.isScriptRunner)
+        if isPermanentAllow {
+            guard !isBlockedInterpreterAllow else { return false }
+            if actor.isScriptRunner {
+                return hasCompleteScriptPin
+            }
+        }
+        return true
     }
 
     private static func actorChainContainsCoordinator(
