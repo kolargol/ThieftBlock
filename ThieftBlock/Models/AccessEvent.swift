@@ -337,8 +337,14 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
         return reason
     }
     var canManageFutureAccess: Bool {
-        verdict.isThreat && !isSelfGuardNotice && !readerUnconfirmed &&
-            actor.executablePath.hasPrefix("/") && !vaultID.isEmpty
+        let isActionableVerdict = verdict.isThreat
+            || (verdict == .watched && threatKind != .ownerAccess && threatKind != .trustedRule)
+        return isActionableVerdict
+            && !isSelfGuardNotice
+            && !readerUnconfirmed
+            && detectionLayer != FileAccessMonitor.transferOnlyLayer
+            && actor.executablePath.hasPrefix("/")
+            && !vaultID.isEmpty
     }
 
     func permanentBlockWarning(_ lang: ResolvedLanguage) -> String {

@@ -3665,4 +3665,117 @@ final class ProtectionCoordinatorTests: XCTestCase {
             "Verified /usr/bin/ssh execution during the sampling window must suppress unconfirmed atime alerts on ~/.ssh/config"
         )
     }
+
+    func testWatchOnlyBaselineLearningWatchedFilterAndManualRuleCreation() async throws {
+        let fm = FileManager.default
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: tempRoot.path,
+            storageDirectory: tempRoot.appendingPathComponent("watch-learning-settings"),
+            autoStartMonitoring: false
+        )
+
+        // 1. `.watched` unauthorized events expose `canManageFutureAccess == true`, appear under `.watched` filter,
+        //    surface in `ActivityTimeline.computeWatchBaselineSuggestions`, and allow future trust or permanent block!
+        let customCLI = tempRoot.appendingPathComponent("backup-cli")
+        try fm.copyItem(at: URL(fileURLWithPath: "/usr/bin/true"), to: customCLI)
+        let cliSig = CodeSignatureInspector.shared.inspect(executableOrBundlePath: customCLI.path)
+
+        let watchedActor = ProcessInfoRecord(
+            pid: 94_100,
+            executablePath: customCLI.path,
+            processName: "backup-cli",
+            codeSignature: cliSig
+        )
+        let watchedEvent = AccessEvent(
+            actor: watchedActor,
+            vaultID: "shell.aws",
+            vaultName: "AWS Credentials (.aws)",
+            vaultCategory: .shellCredential,
+            touchedPath: "\(tempRoot.path)/.aws/credentials",
+            verdict: .watched,
+            threatKind: .unauthorizedVaultAccess,
+            reason: "Observed in Watch Only",
+            isProcessCurrentlyHeld: false
+        )
+        XCTAssertTrue(watchedEvent.canManageFutureAccess, "Watch Only unauthorized observations must allow rule training")
+
+        let ownerWatchedTransfer = AccessEvent(
+            actor: ProcessInfoRecord(pid: 94_101, executablePath: "/usr/bin/ssh", processName: "ssh"),
+            vaultID: "shell.ssh",
+            vaultName: "SSH Keys (.ssh)",
+            vaultCategory: .shellCredential,
+            touchedPath: "\(tempRoot.path)/.ssh/id_ed25519",
+            verdict: .watched,
+            threatKind: .ownerAccess,
+            reason: "Authorized owner"
+        )
+        XCTAssertFalse(ownerWatchedTransfer.canManageFutureAccess, "Routine owner events must not prompt for redundant user rules")
+
+        coordinator.ingestDetectedEvent(watchedEvent)
+        coordinator.ingestDetectedEvent(ownerWatchedTransfer)
+
+        let timeline = ActivityTimeline()
+        let watchedPage = await timeline.page(
+            for: ActivityQuery(revision: coordinator.activityRevision, filter: .watched),
+            events: coordinator.accessLog,
+            markers: [],
+            rules: coordinator.trustRules
+        )
+        XCTAssertEqual(watchedPage.positions.count, 2)
+        XCTAssertEqual(watchedPage.watchSuggestions.count, 1)
+        XCTAssertEqual(watchedPage.watchSuggestions.first?.displaySubject, "backup-cli")
+
+        // Approve the `.watched` event permanently -> rule added, `resolutionNote` recorded, suggestion disappears!
+        let ingestedWatched = try XCTUnwrap(coordinator.accessLog.first { $0.id == watchedEvent.id })
+        coordinator.allowEvent(ingestedWatched, duration: .forever, applyToAllVaults: false)
+        XCTAssertEqual(coordinator.trustRules.count, 1)
+        XCTAssertEqual(coordinator.accessLog.first(where: { $0.id == watchedEvent.id })?.resolutionNote, "Allow rule added for future access")
+
+        let postApprovePage = await timeline.page(
+            for: ActivityQuery(revision: coordinator.activityRevision, filter: .watched),
+            events: coordinator.accessLog,
+            markers: [],
+            rules: coordinator.trustRules
+        )
+        XCTAssertTrue(postApprovePage.watchSuggestions.isEmpty, "Approved baseline owner must be removed from Watch suggestions")
+
+        // 2. Manual `addManualTrustRule` supports `.app` bundles, native binaries, and `#!` script files (triple-pinned!),
+        //    while rejecting permanent unscoped Allow on bare interpreters (CWE-863)!
+        XCTAssertFalse(
+            coordinator.addManualTrustRule(rawPath: "/bin/bash", action: .allow, vaultID: "shell.ssh", duration: .forever),
+            "Bare interpreter binary must never receive a permanent Allow rule (CWE-863)"
+        )
+        XCTAssertTrue(
+            coordinator.addManualTrustRule(rawPath: "/bin/bash", action: .deny, vaultID: "shell.ssh"),
+            "Permanent Deny rule on an interpreter binary must be permitted"
+        )
+
+        // `#!` script CLI -> triple-pinned `(interpreter executablePath + cdHash, pinnedScriptPath, pinnedScriptSHA256)`
+        let shebangTool = tempRoot.appendingPathComponent("my-s3-sync.py")
+        try "#!/usr/bin/env python3\nprint('sync')\n".write(to: shebangTool, atomically: true, encoding: .utf8)
+        XCTAssertFalse(
+            coordinator.addManualTrustRule(rawPath: shebangTool.path, action: .allow, vaultID: nil, duration: .forever),
+            "Script-pinned Allow rule must require a specific vault scope (never All Vaults)"
+        )
+        XCTAssertTrue(
+            coordinator.addManualTrustRule(rawPath: shebangTool.path, action: .allow, vaultID: "shell.aws", duration: .forever)
+        )
+        let scriptRule = try XCTUnwrap(coordinator.trustRules.first { $0.pinnedScriptPath != nil })
+        XCTAssertFalse(scriptRule.isBlockedInterpreterAllow)
+        XCTAssertNotNil(scriptRule.executableCDHash)
+        XCTAssertNotNil(scriptRule.pinnedScriptSHA256)
+
+        // `.app` bundle -> resolves main executable & bundle signature
+        XCTAssertTrue(
+            coordinator.addManualTrustRule(
+                rawPath: "/System/Applications/TextEdit.app",
+                action: .allow,
+                vaultID: "pm.applenotes",
+                duration: .forever
+            )
+        )
+        let appRule = try XCTUnwrap(coordinator.trustRules.first { $0.bundleID == "com.apple.TextEdit" })
+        XCTAssertTrue(appRule.requireValidSignature)
+        XCTAssertTrue(appRule.executablePath.hasSuffix("/TextEdit.app/Contents/MacOS/TextEdit"))
+    }
 }

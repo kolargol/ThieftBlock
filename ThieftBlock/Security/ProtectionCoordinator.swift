@@ -2610,6 +2610,257 @@ public final class ProtectionCoordinator: ObservableObject {
         trustRules.removeAll { $0.id == id }
     }
 
+    public struct ManualRuleCandidateInspection: Equatable, Sendable {
+        public let resolvedExecutablePath: String
+        public let processName: String
+        public let signature: CodeSignatureSummary
+        public let pinnedScriptPath: String?
+        public let pinnedScriptSHA256: String?
+        public let isBareInterpreter: Bool
+
+        public var canCreatePermanentAllow: Bool {
+            if isBareInterpreter && pinnedScriptPath == nil {
+                return false
+            }
+            if pinnedScriptPath != nil {
+                return !(signature.cdHash ?? "").isEmpty && !(pinnedScriptSHA256 ?? "").isEmpty
+            }
+            let hasBoundIdentity = (signature.isApplePlatformBinary && signature.isValid && !signature.isAdHoc)
+                || signature.hasVerifiedDeveloperTeam
+            return hasBoundIdentity || !(signature.cdHash ?? "").isEmpty
+        }
+
+        public var canAllowAllVaults: Bool {
+            canCreatePermanentAllow && pinnedScriptPath == nil && !isBareInterpreter
+        }
+    }
+
+    public func inspectManualRuleCandidate(rawPath: String) -> ManualRuleCandidateInspection? {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.hasPrefix("/") || trimmed.hasPrefix("~/") else {
+            return nil
+        }
+        let expanded = trimmed.hasPrefix("~/")
+            ? homeDirectory + String(trimmed.dropFirst(1))
+            : trimmed
+        let normInput = PolicyEngine.normalizePath(expanded, homeDirectory: homeDirectory)
+        guard normInput.hasPrefix("/") else { return nil }
+
+        var st = stat()
+        guard stat(normInput, &st) == 0 else { return nil }
+        let fileMode = st.st_mode & S_IFMT
+
+        // 1. `.app` bundle -> resolve main executable + bundle signature
+        if normInput.hasSuffix(".app") && fileMode == S_IFDIR {
+            let bundleSig = CodeSignatureInspector.shared.inspect(executableOrBundlePath: normInput)
+            let mainExec = PolicyEngine.normalizePath(
+                CodeSignatureInspector.resolveMainExecutable(for: normInput),
+                homeDirectory: homeDirectory
+            )
+            let execSig = (bundleSig.cdHash != nil)
+                ? bundleSig
+                : CodeSignatureInspector.shared.inspect(executableOrBundlePath: mainExec)
+            var mergedSig = bundleSig.isSigned ? bundleSig : execSig
+            if mergedSig.cdHash == nil {
+                mergedSig.cdHash = execSig.cdHash
+            }
+            let procName = ProcessInspector.fastLastPathComponent(mainExec)
+            return ManualRuleCandidateInspection(
+                resolvedExecutablePath: mainExec,
+                processName: procName.isEmpty ? ProcessInspector.fastLastPathComponent(normInput) : procName,
+                signature: mergedSig,
+                pinnedScriptPath: nil,
+                pinnedScriptSHA256: nil,
+                isBareInterpreter: ProcessInfoRecord.isScriptRunner(executablePath: mainExec, processName: procName)
+            )
+        }
+
+        guard fileMode == S_IFREG else { return nil }
+        guard let realPtr = Darwin.realpath(normInput, nil) else { return nil }
+        defer { free(realPtr) }
+        let canonTarget = PolicyEngine.normalizePath(String(cString: realPtr), homeDirectory: homeDirectory)
+
+        // 2. Check if `canonTarget` is a `#!` script file; if so, resolve its interpreter + script SHA-256
+        if let shebangInterp = Self.resolveShebangInterpreterPath(forFileAt: canonTarget, homeDirectory: homeDirectory),
+           let scriptHash = CodeSignatureInspector.shared.cachedSHA256Hex(forRegularFileAt: canonTarget) {
+            let interpSig = CodeSignatureInspector.shared.inspect(executableOrBundlePath: shebangInterp)
+            let interpName = ProcessInspector.fastLastPathComponent(shebangInterp)
+            return ManualRuleCandidateInspection(
+                resolvedExecutablePath: shebangInterp,
+                processName: interpName,
+                signature: interpSig,
+                pinnedScriptPath: canonTarget,
+                pinnedScriptSHA256: scriptHash,
+                isBareInterpreter: false
+            )
+        }
+
+        // 3. Native Mach-O binary
+        let sig = CodeSignatureInspector.shared.inspect(executableOrBundlePath: canonTarget)
+        let procName = ProcessInspector.fastLastPathComponent(canonTarget)
+        return ManualRuleCandidateInspection(
+            resolvedExecutablePath: canonTarget,
+            processName: procName,
+            signature: sig,
+            pinnedScriptPath: nil,
+            pinnedScriptSHA256: nil,
+            isBareInterpreter: ProcessInfoRecord.isScriptRunner(executablePath: canonTarget, processName: procName)
+        )
+    }
+
+    private static func resolveShebangInterpreterPath(forFileAt path: String, homeDirectory: String) -> String? {
+        let fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var st = stat()
+        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_size >= 4 else { return nil }
+        var head = [UInt8](repeating: 0, count: 256)
+        let n = Darwin.read(fd, &head, head.count)
+        guard n >= 4, head[0] == 0x23, head[1] == 0x21 else { return nil } // `#!`
+        let lineBytes = head.prefix(n).prefix { $0 != 0x0A && $0 != 0x0D && $0 != 0x00 }
+        guard let line = String(bytes: lineBytes.dropFirst(2), encoding: .utf8)?
+            .trimmingCharacters(in: .whitespaces) else {
+            return nil
+        }
+        let parts = line.split(whereSeparator: \.isWhitespace).map(String.init)
+        guard let first = parts.first, first.hasPrefix("/") else { return nil }
+
+        let candidateInterp: String
+        if first == "/usr/bin/env" {
+            guard let tool = parts.dropFirst().first(where: { !$0.hasPrefix("-") && !$0.contains("/") && !$0.isEmpty }) else {
+                return nil
+            }
+            let searchPaths = [
+                "/opt/homebrew/bin/\(tool)",
+                "/usr/local/bin/\(tool)",
+                "/usr/bin/\(tool)",
+                "/bin/\(tool)"
+            ]
+            guard let found = searchPaths.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+                return nil
+            }
+            candidateInterp = found
+        } else {
+            candidateInterp = first
+        }
+
+        let dynamicLaunchers: Set<String> = ["npx", "npx-cli.js", "pnpx", "bunx", "uvx"]
+        if dynamicLaunchers.contains(ProcessInspector.fastLastPathComponent(path).lowercased()) {
+            return nil
+        }
+        guard let realPtr = Darwin.realpath(candidateInterp, nil) else { return nil }
+        defer { free(realPtr) }
+        return PolicyEngine.normalizePath(String(cString: realPtr), homeDirectory: homeDirectory)
+    }
+
+    @discardableResult
+    public func addManualTrustRule(
+        rawPath: String,
+        action: RuleAction,
+        vaultID: String?,
+        duration: RuleDuration = .forever,
+        triggerEvent: NSEvent? = nil
+    ) -> Bool {
+        guard let candidate = inspectManualRuleCandidate(rawPath: rawPath) else {
+            return false
+        }
+        if let vid = vaultID {
+            guard let targetVault = vaults.first(where: { $0.id == vid }) else { return false }
+            if targetVault.category == .agentWorkspace {
+                return false
+            }
+            if action == .allow && targetVault.category == .canaryTrap && duration == .forever {
+                return false
+            }
+        }
+        if action == .allow {
+            if duration == .session || duration == .once {
+                return false
+            }
+            if duration == .forever && !candidate.canCreatePermanentAllow {
+                return false
+            }
+            if vaultID == nil && !candidate.canAllowAllVaults {
+                return false
+            }
+            let hasBoundIdentity = (candidate.signature.isApplePlatformBinary
+                && candidate.signature.isValid
+                && !candidate.signature.isAdHoc)
+                || candidate.signature.hasVerifiedDeveloperTeam
+            let requiresHashPin = candidate.pinnedScriptPath != nil || candidate.isBareInterpreter || !hasBoundIdentity
+            if requiresHashPin && (candidate.signature.cdHash ?? "").isEmpty {
+                return false
+            }
+        }
+
+        let commitRule: @MainActor (ProtectionCoordinator) -> Void = { coordinator in
+            let now = Date()
+            let sig = candidate.signature
+            let hasBoundIdentity = (sig.isApplePlatformBinary && sig.isValid && !sig.isAdHoc)
+                || sig.hasVerifiedDeveloperTeam
+            let codePin: String? = (action == .allow && (candidate.pinnedScriptPath != nil || candidate.isBareInterpreter || !hasBoundIdentity))
+                ? sig.cdHash
+                : nil
+            let expiresAt: Date? = (action == .allow) ? duration.expirationDate(from: now) : nil
+
+            coordinator.trustRules.removeAll { existing in
+                existing.action == action
+                    && existing.allowedPID == nil
+                    && existing.keychainLookup == nil
+                    && existing.workspaceScope == nil
+                    && existing.executablePath == candidate.resolvedExecutablePath
+                    && existing.pinnedScriptPath == candidate.pinnedScriptPath
+                    && existing.vaultID == vaultID
+            }
+
+            let rule = TrustRule(
+                executablePath: candidate.resolvedExecutablePath,
+                processName: candidate.processName,
+                bundleID: sig.bundleID,
+                teamID: sig.teamID,
+                requireValidSignature: action == .allow && sig.isValid && !sig.isAdHoc,
+                vaultID: vaultID,
+                action: action,
+                createdAt: now,
+                expiresAt: expiresAt,
+                note: action == .allow
+                    ? "Added manually in Rules (\(duration.rawValue))"
+                    : "Blocked permanently in Rules",
+                executableCDHash: codePin,
+                pinnedScriptPath: action == .allow ? candidate.pinnedScriptPath : nil,
+                pinnedScriptSHA256: action == .allow ? candidate.pinnedScriptSHA256 : nil
+            )
+            coordinator.trustRules.insert(rule, at: 0)
+        }
+
+        if action == .allow && selfGuardEnabled {
+            let lang = L10n.current
+            let scopeLabel: String = {
+                guard let vid = vaultID else {
+                    return L10n.tr("all vaults", "wszystkich sejfów", lang: lang)
+                }
+                let raw = vaults.first(where: { $0.id == vid })?.name ?? vid
+                return L10n.localizedVaultName(id: vid, fallbackName: raw, lang: lang)
+            }()
+            let subject = candidate.pinnedScriptPath.map {
+                "\(candidate.processName) (\(ProcessInspector.fastLastPathComponent($0)))"
+            } ?? candidate.processName
+            let reason = L10n.tr(
+                "allow “\(subject)” to access \(scopeLabel) (\(duration.localizedTitle(lang: lang).lowercased()))",
+                "zezwolić „\(subject)” na dostęp do \(scopeLabel) (\(duration.localizedTitle(lang: lang).lowercased()))",
+                lang: lang
+            )
+            performGuardedAction("Approve access", triggerEvent: triggerEvent, reason: reason, requireOwner: true) { coordinator in
+                commitRule(coordinator)
+            }
+            return trustRules.first?.executablePath == candidate.resolvedExecutablePath
+                && trustRules.first?.action == .allow
+        }
+
+        commitRule(self)
+        return true
+    }
+
     public func isEventMuted(_ event: AccessEvent) -> Bool {
         guard event.canMuteAlert else { return false }
         return mutedAlerts.contains { $0.matchesAlertOnlyEvent(event, homeDirectory: homeDirectory) }
