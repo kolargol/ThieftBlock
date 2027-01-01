@@ -883,7 +883,8 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
                 }
             }
         }
-        if let scopedVault = vaultID, scopedVault != targetVaultID {
+        if let scopedVault = vaultID, scopedVault != targetVaultID,
+           !(action == .allow && keychainLookup != nil && targetVaultID == "pm.keychain") {
             return false
         }
         if action == .allow {

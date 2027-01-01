@@ -470,6 +470,17 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
         threatKind == .canaryTripwire || vaultCategory == .canaryTrap || vaultID == "canary.honeypot"
     }
 
+    var isLiveKeychainLookupObservation: Bool {
+        !isSelfGuardNotice
+            && !readerUnconfirmed
+            && actor.isKeychainPasswordLookup
+            && (detectionLayer == "CLI Guard" || detectionLayer == "VNode/libproc")
+    }
+
+    var supportsKeychainSessionApproval: Bool {
+        isLiveKeychainLookupObservation && actor.keychainCaller != nil
+    }
+
     var hasUnresolvedReadExposure: Bool {
         !isDecoyObservation && intervention != .openDenied && intervention != .terminationBlocked
     }

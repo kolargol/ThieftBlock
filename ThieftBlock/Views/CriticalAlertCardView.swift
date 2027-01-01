@@ -59,7 +59,7 @@ struct AlertActionState: Equatable {
             && !event.actor.isScriptRunner
             && !isGenericUtility
             && event.requiresVaultScopedApproval != true
-        self.canAllowKeychainSession = repeatOK && !isWorkspace && event.actor.keychainCaller != nil && event.detectionLayer == "CLI Guard"
+        self.canAllowKeychainSession = repeatOK && !isWorkspace && event.supportsKeychainSessionApproval
 
         if !repeatOK {
             if !canResume {
@@ -139,7 +139,7 @@ struct KeychainSessionPreview {
     let caller: AncestorProcess
 
     static func resolve(_ event: AccessEvent) async -> Self? {
-        guard event.detectionLayer == "CLI Guard", event.actor.keychainCaller != nil,
+        guard event.supportsKeychainSessionApproval,
               event.hasRepeatApprovalIdentity else { return nil }
         return await Task.detached(priority: .userInitiated) {
             guard let scope = KeychainLookupScope(event.actor, isSessionBound: true) else { return nil }

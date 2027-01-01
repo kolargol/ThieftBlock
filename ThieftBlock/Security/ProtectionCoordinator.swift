@@ -1089,7 +1089,7 @@ public final class ProtectionCoordinator: ObservableObject {
             let eligibleForOwnerCooldown = layer == "VNode/libproc"
                 || layer == "UNIX Socket/libproc"
                 || (layer == "CLI Guard" && resolvedDecision.vault.id == "pm.keychain")
-            let ownerCooldownActorPath = (layer == "CLI Guard" && resolvedDecision.vault.id == "pm.keychain")
+            let ownerCooldownActorPath = (resolvedDecision.vault.id == "pm.keychain" && actor.isKeychainPasswordLookup)
                 ? (actor.keychainCaller?.executablePath ?? actor.executablePath)
                 : actor.executablePath
             if eligibleForOwnerCooldown,
@@ -1480,7 +1480,7 @@ public final class ProtectionCoordinator: ObservableObject {
         let vaultID: String
 
         init?(_ event: AccessEvent) {
-            guard event.detectionLayer == "CLI Guard",
+            guard event.isLiveKeychainLookupObservation,
                   let query = KeychainLookupScope.gitHubQuery(event.actor),
                   let caller = event.actor.keychainCaller,
                   let candidate = KeychainLookupScope.gitHubSessionCandidate(event.actor) else { return nil }
@@ -1494,7 +1494,7 @@ public final class ProtectionCoordinator: ObservableObject {
         // directly rather than running the Homebrew path regex for each row.
         func contains(_ entry: AccessEvent) -> Bool {
             let actor = entry.actor
-            return entry.vaultID == vaultID && entry.detectionLayer == "CLI Guard"
+            return entry.vaultID == vaultID && entry.isLiveKeychainLookupObservation
                 && actor.ancestry.last?.executablePath == callerPath && actor.ancestry.last?.scriptPath == nil
                 && actor.suspiciousFlags.isEmpty && actor.supplyChainManager == nil
                 && actor.codeSignature.isValid && actor.codeSignature.isApplePlatformBinary
@@ -1525,13 +1525,13 @@ public final class ProtectionCoordinator: ObservableObject {
     // a request. The log is newest first, so stop at the edge of the window.
     func recentLookupCount(for event: AccessEvent, now: Date = Date()) -> Int {
         let actor = event.actor
-        guard event.detectionLayer == "CLI Guard", let caller = actor.keychainCaller else { return 0 }
+        guard event.isLiveKeychainLookupObservation, let caller = actor.keychainCaller else { return 0 }
         let group = GitHubAlertGroup(event)
         let cutoff = now.addingTimeInterval(group == nil ? -60 : -120)
         var count = 0
         for entry in accessLog {
             if entry.timestamp <= cutoff { break }
-            guard entry.timestamp <= now, entry.vaultID == event.vaultID, entry.detectionLayer == "CLI Guard",
+            guard entry.timestamp <= now, entry.vaultID == event.vaultID, entry.isLiveKeychainLookupObservation,
                   !restoredEventIDs.contains(entry.id) else { continue }
             if let group {
                 guard group.contains(entry) else { continue }
@@ -1990,7 +1990,7 @@ public final class ProtectionCoordinator: ObservableObject {
                 guard event.isProcessCurrentlyHeld else { return }
             }
         } else {
-            guard duration != .session || (lookup != nil && event.detectionLayer == "CLI Guard") else {
+            guard duration != .session || (lookup != nil && event.supportsKeychainSessionApproval) else {
                 NSLog("Rejected session approval without an identified Keychain caller")
                 return
             }

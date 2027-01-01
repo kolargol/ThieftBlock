@@ -219,6 +219,46 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertFalse(rule.matches(actor: restarted.actor, targetVaultID: event.vaultID))
         XCTAssertFalse(rule.matches(actor: other.actor, targetVaultID: event.vaultID))
         XCTAssertFalse(rule.matches(actor: event.actor, targetVaultID: "browser.chrome"))
+
+        // VNode/libproc observations of `/usr/bin/security` also expose session-scoped approval (while keeping permanent trust disabled)
+        var vnodeLookupEvent = request(999_997)
+        vnodeLookupEvent.detectionLayer = "VNode/libproc"
+        vnodeLookupEvent.operation = "open file observed"
+        vnodeLookupEvent.touchedPath = tempRoot.appendingPathComponent("Library/Keychains/login.keychain-db").path
+        vnodeLookupEvent.isProcessCurrentlyHeld = true
+        let vnodeActionState = AlertActionState(event: vnodeLookupEvent, lang: .english)
+        XCTAssertTrue(vnodeActionState.canAllowKeychainSession)
+        XCTAssertFalse(vnodeActionState.canAllowAlways)
+        let vnodePreview = await KeychainSessionPreview.resolve(vnodeLookupEvent)
+        XCTAssertEqual(vnodePreview?.caller, parent)
+
+        let engine = PolicyEngine()
+        XCTAssertEqual(
+            engine.evaluateFileAccess(
+                actor: vnodeLookupEvent.actor,
+                touchedPath: vnodeLookupEvent.touchedPath,
+                operation: "open file observed",
+                detectionLayer: "VNode/libproc",
+                vaults: coordinator.vaults,
+                rules: coordinator.trustRules,
+                homeDirectory: tempRoot.path,
+                now: now
+            )?.verdict,
+            .allowed
+        )
+        XCTAssertEqual(
+            engine.evaluateFileAccess(
+                actor: vnodeLookupEvent.actor,
+                touchedPath: tempRoot.appendingPathComponent("Library/Keychains/nondefault.keychain-db").path,
+                operation: "open file observed",
+                detectionLayer: "VNode/libproc",
+                vaults: coordinator.vaults,
+                rules: coordinator.trustRules,
+                homeDirectory: tempRoot.path,
+                now: now
+            )?.verdict,
+            .held
+        )
         let reloaded = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: storage, autoStartMonitoring: false)
         XCTAssertTrue(reloaded.trustRules.isEmpty)
         try await Task.sleep(nanoseconds: 100_000_000)

@@ -2536,9 +2536,11 @@ final class PolicyEngineTests: XCTestCase {
         )
 
         // 1. Verified Google LLC (`EQHXZ8M8AV`) `language_server` and `agy` reading Antigravity's own Keychain items are ALLOWED (.ownerAccess)
+        //    across BOTH `CLI Guard` (`evaluateCommandLineThreat`) and `VNode/libproc` (`open file observed` on default macOS keychains).
         for (callerPath, callerName, secArgs) in [
             ("/Applications/Antigravity.app/Contents/Resources/bin/language_server", "language_server", ["/usr/bin/security", "find-generic-password", "-s", "antigravity.plugins", "-wa", "u47b490bd8e360ed5/oauth2:7df3395843dd0845_ACCOUNTS"]),
             ("/Applications/Antigravity.app/Contents/Resources/bin/language_server", "language_server", ["/usr/bin/security", "find-generic-password", "-s", "antigravity.byok", "-wa", "gemini_api_key"]),
+            ("/Applications/Antigravity.app/Contents/Resources/bin/language_server", "language_server", ["/usr/bin/security", "find-generic-password", "-s", "gemini", "-wa", "antigravity-unified"]),
             ("/Applications/Gemini.app/Contents/Helpers/agy", "agy", ["/usr/bin/security", "find-generic-password", "-s", "antigravity.plugins", "-wa", "agy-keychain-probe"]),
             ("\(home)/.gemini/bin/agy", "agy", ["/usr/bin/security", "find-generic-password", "-s", "gemini", "-wa", "antigravity-unified"])
         ] {
@@ -2552,6 +2554,38 @@ final class PolicyEngineTests: XCTestCase {
             )
             XCTAssertEqual(decision?.verdict, .allowed, "Verified Google Antigravity caller \(callerPath) on \(secArgs) must be allowed")
             XCTAssertEqual(decision?.threatKind, .ownerAccess)
+
+            for defaultKeychainPath in [
+                "\(home)/Library/Keychains/login.keychain-db",
+                "\(home)/Library/Keychains/login.keychain-db-wal",
+                "/Library/Keychains/System.keychain"
+            ] {
+                let vnodeDecision = engine.evaluateFileAccess(
+                    actor: actor,
+                    touchedPath: defaultKeychainPath,
+                    operation: "open file observed",
+                    detectionLayer: "VNode/libproc",
+                    vaults: vaults,
+                    rules: [],
+                    homeDirectory: home,
+                    callerSignatureInspector: { _, _, _, _ in googleCallerSig }
+                )
+                XCTAssertEqual(vnodeDecision?.verdict, .allowed, "VNode/libproc open of \(defaultKeychainPath) must match CLI Guard owner decision")
+                XCTAssertEqual(vnodeDecision?.threatKind, .ownerAccess)
+            }
+
+            // Non-default custom keychain files must remain HELD even for a verified first-party caller
+            let nonDefaultDecision = engine.evaluateFileAccess(
+                actor: actor,
+                touchedPath: "\(home)/Library/Keychains/custom-extra.keychain-db",
+                operation: "open file observed",
+                detectionLayer: "VNode/libproc",
+                vaults: vaults,
+                rules: [],
+                homeDirectory: home,
+                callerSignatureInspector: { _, _, _, _ in googleCallerSig }
+            )
+            XCTAssertEqual(nonDefaultDecision?.verdict, .held)
         }
 
         // 2. Exact same Google-signed `language_server` querying Chrome, 1Password, GitHub CLI, or non-Antigravity `gemini` account MUST remain HELD

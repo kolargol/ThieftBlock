@@ -167,7 +167,8 @@ public final class PolicyEngine: @unchecked Sendable {
         globalMode: VaultProtectionMode = .armedHold,
         homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path,
         normalizedPrefixes: [[String]]? = nil,
-        now: Date = Date()
+        now: Date = Date(),
+        callerSignatureInspector: ((Int32, UInt64, UInt64, String) -> CodeSignatureSummary)? = nil
     ) -> PolicyDecision? {
         evaluateFileAccessInternal(
             actor: actor,
@@ -181,7 +182,8 @@ public final class PolicyEngine: @unchecked Sendable {
             now: now,
             fromPayloadMatch: false,
             directVNodeOpen: detectionLayer == "VNode/libproc" && operation == "open file observed",
-            readOnlyDirectory: detectionLayer == "VNode/libproc" && operation == FileAccessMonitor.directoryOperation
+            readOnlyDirectory: detectionLayer == "VNode/libproc" && operation == FileAccessMonitor.directoryOperation,
+            callerSignatureInspector: callerSignatureInspector
         )
     }
 
@@ -197,7 +199,8 @@ public final class PolicyEngine: @unchecked Sendable {
         now: Date,
         fromPayloadMatch: Bool,
         directVNodeOpen: Bool = false,
-        readOnlyDirectory: Bool = false
+        readOnlyDirectory: Bool = false,
+        callerSignatureInspector: ((Int32, UInt64, UInt64, String) -> CodeSignatureSummary)? = nil
     ) -> PolicyDecision? {
         guard globalMode != .disabled else { return nil }
         guard let initialVault = matchingVault(
@@ -283,6 +286,11 @@ public final class PolicyEngine: @unchecked Sendable {
                   (!vault.isOwnerlessCustomVault || rule.vaultID == vault.id) else {
                 return false
             }
+            if rule.keychainLookup != nil,
+               vault.id == "pm.keychain",
+               !Self.isDefaultKeychainSearchListFile(touchedPath, homeDirectory: homeDirectory) {
+                return false
+            }
             if rule.allowedPID == nil,
                multiToolScopedVaultIDs.contains(vault.id),
                let scopedCLI = Self.resolveScopedRuleCLITool(for: actor, in: vault),
@@ -342,8 +350,14 @@ public final class PolicyEngine: @unchecked Sendable {
         }
 
         // 4. Verify Genuine Vault Owner Identity
-        switch verifyOwner(actor: actor, vault: vault, touchedPath: touchedPath,
-                           homeDirectory: homeDirectory, directVNodeOpen: directVNodeOpen) {
+        switch verifyOwner(
+            actor: actor,
+            vault: vault,
+            touchedPath: touchedPath,
+            homeDirectory: homeDirectory,
+            directVNodeOpen: directVNodeOpen,
+            callerSignatureInspector: callerSignatureInspector
+        ) {
         case .authorizedOwner(let note):
             if !fromPayloadMatch,
                let transferReason = Self.ownerToolTransferReason(
@@ -2143,7 +2157,8 @@ public final class PolicyEngine: @unchecked Sendable {
         vault: ProtectedVault,
         touchedPath: String,
         homeDirectory: String,
-        directVNodeOpen: Bool = false
+        directVNodeOpen: Bool = false,
+        callerSignatureInspector: ((Int32, UInt64, UInt64, String) -> CodeSignatureSummary)? = nil
     ) -> OwnerCheckResult {
         let matcher = vault.ownerMatcher
 
@@ -2382,6 +2397,18 @@ public final class PolicyEngine: @unchecked Sendable {
         if directVNodeOpen, vault.id == "pm.keychain",
            Self.isKeychainMaintenanceOpen(actor, path: touchedPath, home: homeDirectory) {
             return .authorizedOwner("Verified \(ProcessInspector.fastLastPathComponent(actor.executablePath)) opened a Keychain maintenance file.")
+        }
+
+        if directVNodeOpen, vault.id == "pm.keychain", actor.uid == getuid(),
+           Self.isDefaultKeychainSearchListFile(touchedPath, homeDirectory: homeDirectory),
+           let ownerDecision = Self.evaluateVerifiedFirstPartyKeychainCLIOwner(
+               actor: actor,
+               subcommand: "find-generic-password",
+               vault: vault,
+               homeDirectory: homeDirectory,
+               callerSignatureInspector: callerSignatureInspector
+           ) {
+            return .authorizedOwner(ownerDecision.reason)
         }
 
         // 3d. Match the service's exact path, signing identity and vault together.
@@ -4073,6 +4100,41 @@ public final class PolicyEngine: @unchecked Sendable {
         default:
             return nil
         }
+    }
+
+    private static let defaultUserKeychainLeaves: Set<String> = [
+        "login.keychain-db",
+        "login.keychain-db-wal",
+        "login.keychain-db-shm",
+        "login.keychain-db-journal",
+        "login.keychain"
+    ]
+
+    private static let defaultSystemKeychainLeaves: Set<String> = [
+        "System.keychain",
+        "System.keychain-db",
+        "System.keychain-db-wal",
+        "System.keychain-db-shm",
+        "System.keychain-db-journal"
+    ]
+
+    static func isDefaultKeychainSearchListFile(_ rawPath: String, homeDirectory: String) -> Bool {
+        let normHome = normalizePath(homeDirectory, homeDirectory: homeDirectory)
+        guard normHome.hasPrefix("/") else { return false }
+        let normPath = normalizePath(rawPath, homeDirectory: normHome)
+        let userDir = normHome + "/Library/Keychains/"
+        if normPath.hasPrefix(userDir) {
+            let leaf = String(normPath.dropFirst(userDir.count))
+            guard !leaf.isEmpty, !leaf.contains("/") else { return false }
+            return defaultUserKeychainLeaves.contains(leaf) || keychainMaintenanceKind(leaf) != nil
+        }
+        let sysDir = "/Library/Keychains/"
+        if normPath.hasPrefix(sysDir) {
+            let leaf = String(normPath.dropFirst(sysDir.count))
+            guard !leaf.isEmpty, !leaf.contains("/") else { return false }
+            return defaultSystemKeychainLeaves.contains(leaf) || keychainMaintenanceKind(leaf) != nil
+        }
+        return false
     }
 
     private static func isKeychainMaintenanceOpen(_ actor: ProcessInfoRecord, path: String, home: String) -> Bool {
