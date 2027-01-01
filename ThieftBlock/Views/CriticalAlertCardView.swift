@@ -219,38 +219,63 @@ public struct CriticalAlertCardView: View {
     public let event: AccessEvent
     private let recentLookupCount: Int
     private let approvalNotice: String?
+    private let pendingQueuePosition: (index: Int, total: Int)?
+    private let siblingBatch: ProtectionCoordinator.PendingSiblingBatch?
+    private let onNavigateQueue: ((Int) -> Void)?
     private let onNextLookup: (() -> Void)?
     @State private var sessionPreview: KeychainSessionPreview?
+    @ObservedObject private var presentationState: FloatingAlertPresentationState
     private let onKeychainSession: ((AncestorProcess) -> Void)?
     public let onAllow: (RuleDuration, Bool) -> Void
+    private let onAllowSiblingBatchOnce: (() -> Void)?
     public let onDenyKill: () -> Void
+    private let onDenyBlockPermanently: (() -> Void)?
+    private let onDenySiblingBatch: (() -> Void)?
     public let onMute: (MutedAlertScope) -> Void
     public let onViewDetails: () -> Void
     public let onDismiss: () -> Void
+    private let onDismissReviewNotice: (() -> Void)?
     @ObservedObject private var l10n = LocalizationManager.shared
 
+    @MainActor
     public init(
         event: AccessEvent,
         recentLookupCount: Int = 0,
         approvalNotice: String? = nil,
+        pendingQueuePosition: (index: Int, total: Int)? = nil,
+        siblingBatch: ProtectionCoordinator.PendingSiblingBatch? = nil,
+        presentationState: FloatingAlertPresentationState? = nil,
+        onNavigateQueue: ((Int) -> Void)? = nil,
         onNextLookup: (() -> Void)? = nil,
         onKeychainSession: ((AncestorProcess) -> Void)? = nil,
         onAllow: @escaping (RuleDuration, Bool) -> Void,
+        onAllowSiblingBatchOnce: (() -> Void)? = nil,
         onDenyKill: @escaping () -> Void,
+        onDenyBlockPermanently: (() -> Void)? = nil,
+        onDenySiblingBatch: (() -> Void)? = nil,
         onMute: @escaping (MutedAlertScope) -> Void = { _ in },
         onViewDetails: @escaping () -> Void,
-        onDismiss: @escaping () -> Void
+        onDismiss: @escaping () -> Void,
+        onDismissReviewNotice: (() -> Void)? = nil
     ) {
         self.event = event
         self.recentLookupCount = recentLookupCount
         self.approvalNotice = approvalNotice
+        self.pendingQueuePosition = pendingQueuePosition
+        self.siblingBatch = siblingBatch
+        self._presentationState = ObservedObject(wrappedValue: presentationState ?? FloatingAlertPresentationState())
+        self.onNavigateQueue = onNavigateQueue
         self.onNextLookup = onNextLookup
         self.onKeychainSession = onKeychainSession
         self.onAllow = onAllow
+        self.onAllowSiblingBatchOnce = onAllowSiblingBatchOnce
         self.onDenyKill = onDenyKill
+        self.onDenyBlockPermanently = onDenyBlockPermanently
+        self.onDenySiblingBatch = onDenySiblingBatch
         self.onMute = onMute
         self.onViewDetails = onViewDetails
         self.onDismiss = onDismiss
+        self.onDismissReviewNotice = onDismissReviewNotice
     }
 
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -332,7 +357,7 @@ public struct CriticalAlertCardView: View {
                     .fixedSize()
                 }
                 Spacer()
-                Button(L10n.tr("Dismiss", "Zamknij", lang: lang), action: onDismiss)
+                Button(L10n.tr("Dismiss", "Zamknij", lang: lang), action: onDismissReviewNotice ?? onDismiss)
                     .buttonStyle(.bordered)
                 Button(L10n.tr("Review Activity", "Przejrzyj aktywność", lang: lang), action: onViewDetails)
                     .buttonStyle(.borderedProminent)
@@ -342,6 +367,10 @@ public struct CriticalAlertCardView: View {
 
     private var accessDecision: some View {
         let lang = l10n.activeLanguage
+        let localizedVault = event.localizedVaultDisplayName(lang: lang)
+        let actionState = AlertActionState(event: event, lang: lang)
+        let dwellLocked = presentationState.isActionDwellActive
+
         return VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 8) {
                 Image(systemName: "shield.lefthalf.filled")
@@ -350,6 +379,41 @@ public struct CriticalAlertCardView: View {
                 Text("ThieftBlock").font(.headline)
                 Text(event.statusLabel(lang)).foregroundStyle(.secondary)
                 Spacer()
+                if let queue = pendingQueuePosition, queue.total > 1 {
+                    HStack(spacing: 4) {
+                        if let onNavigateQueue {
+                            Button {
+                                onNavigateQueue(-1)
+                            } label: {
+                                Image(systemName: "chevron.left")
+                                    .font(.caption.weight(.semibold))
+                                    .frame(width: 18, height: 18)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(L10n.tr("Previous pending hold", "Poprzednie wstrzymanie", lang: lang))
+                        }
+                        Text(L10n.tr("\(queue.index) of \(queue.total) pending",
+                                     "\(queue.index) z \(queue.total) oczekujących", lang: lang))
+                            .font(.caption.monospacedDigit().weight(.medium))
+                            .foregroundStyle(.secondary)
+                        if let onNavigateQueue {
+                            Button {
+                                onNavigateQueue(1)
+                            } label: {
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.weight(.semibold))
+                                    .frame(width: 18, height: 18)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(L10n.tr("Next pending hold", "Kolejne wstrzymanie", lang: lang))
+                        }
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(.quaternary.opacity(0.6), in: Capsule())
+                }
                 Text(Self.timeString(event.timestamp))
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
@@ -433,7 +497,6 @@ public struct CriticalAlertCardView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
 
-                let localizedVault = event.localizedVaultDisplayName(lang: lang)
                 let attribution = event.agentAttribution
                 VStack(spacing: 0) {
                     Divider()
@@ -480,32 +543,87 @@ public struct CriticalAlertCardView: View {
                     )
                     Divider()
                 }
+
+                if let inlineNotice = actionState.inlineNotice {
+                    Label(inlineNotice, systemImage: "info.circle")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
 
-            let actionState = AlertActionState(event: event, lang: lang)
-            HStack(spacing: 8) {
-                Menu {
-                    ApprovalMenuItems(event: event, lang: lang, actionState: actionState,
-                                      session: sessionPreview?.eventID == event.id ? sessionPreview?.caller : nil,
-                                      onSession: onKeychainSession ?? { _ in onAllow(.session, false) }, onAllow: onAllow)
-                } label: {
-                    Text(L10n.tr("Allow", "Zezwól", lang: lang))
-                        .frame(maxWidth: .infinity)
-                }
-                .menuStyle(.borderedButton)
-                .disabled(!actionState.hasAnyAllowAction)
-                .help(actionState.inlineNotice ?? actionState.allowMenuTooltip ?? "")
+            let hasBatchAllow = (siblingBatch?.allowOnceCount ?? 0) > 1 && onAllowSiblingBatchOnce != nil
+            let hasSecondaryDenyItems = (event.canManageFutureAccess && onDenyBlockPermanently != nil)
+                || ((siblingBatch?.denyCount ?? 0) > 1 && onDenySiblingBatch != nil)
 
-                Menu {
-                    Button(L10n.tr("Deny & Kill Process (SIGKILL)", "Odrzuć i zakończ proces (SIGKILL)", lang: lang)) {
+            HStack(spacing: 8) {
+                if actionState.isAllowOnceOnly && !hasBatchAllow {
+                    Button {
+                        onAllow(.once, false)
+                    } label: {
+                        Text(L10n.tr("Allow Once", "Zezwól raz", lang: lang))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(!actionState.hasAnyAllowAction || dwellLocked)
+                    .help(actionState.inlineNotice ?? "")
+                } else {
+                    Menu {
+                        ApprovalMenuItems(event: event, lang: lang, actionState: actionState,
+                                          session: sessionPreview?.eventID == event.id ? sessionPreview?.caller : nil,
+                                          onSession: onKeychainSession ?? { _ in onAllow(.session, false) }, onAllow: onAllow)
+                        if let batch = siblingBatch, batch.allowOnceCount > 1, let onAllowSiblingBatchOnce {
+                            Divider()
+                            Button(L10n.tr("Allow All \(batch.allowOnceCount) Held Once (from \(batch.coordinatorName))",
+                                           "Zezwól wszystkim \(batch.allowOnceCount) raz (z \(batch.coordinatorName))", lang: lang)) {
+                                onAllowSiblingBatchOnce()
+                            }
+                        }
+                    } label: {
+                        Text(L10n.tr("Allow", "Zezwól", lang: lang))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .menuStyle(.borderedButton)
+                    .disabled(!actionState.hasAnyAllowAction || dwellLocked)
+                    .help(actionState.inlineNotice ?? actionState.allowMenuTooltip ?? "")
+                }
+
+                if hasSecondaryDenyItems {
+                    Menu {
+                        Button(L10n.tr("Deny & Kill Process (SIGKILL)", "Odrzuć i zakończ proces (SIGKILL)", lang: lang)) {
+                            onDenyKill()
+                        }
+                        if event.canManageFutureAccess, let onDenyBlockPermanently {
+                            Button(L10n.tr("Deny & Always Block \(event.actor.processName) (\(localizedVault))",
+                                           "Odrzuć i zawsze blokuj \(event.actor.processName) (\(localizedVault))", lang: lang)) {
+                                onDenyBlockPermanently()
+                            }
+                        }
+                        if let batch = siblingBatch, batch.denyCount > 1, let onDenySiblingBatch {
+                            Divider()
+                            Button(L10n.tr("Deny & Kill All \(batch.denyCount) Held (from \(batch.coordinatorName))",
+                                           "Odrzuć i zakończ wszystkie \(batch.denyCount) (z \(batch.coordinatorName))", lang: lang)) {
+                                onDenySiblingBatch()
+                            }
+                        }
+                    } label: {
+                        Text(L10n.tr("Deny & Kill", "Zablokuj", lang: lang))
+                            .frame(maxWidth: .infinity)
+                    } primaryAction: {
                         onDenyKill()
                     }
-                } label: {
-                    Text(L10n.tr("Deny", "Odrzuć", lang: lang))
-                        .frame(maxWidth: .infinity)
+                    .menuStyle(.borderedButton)
+                    .tint(.red)
+                    .disabled(dwellLocked)
+                } else {
+                    Button(role: .destructive, action: onDenyKill) {
+                        Text(L10n.tr("Deny & Kill", "Zablokuj", lang: lang))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.red)
+                    .disabled(dwellLocked)
                 }
-                .menuStyle(.borderedButton)
-                .tint(.red)
 
                 Button(L10n.tr("Details", "Szczegóły", lang: lang), action: onViewDetails)
                     .buttonStyle(.bordered)

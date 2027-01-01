@@ -3,11 +3,50 @@ import Combine
 import SwiftUI
 
 @MainActor
+public final class FloatingAlertPresentationState: ObservableObject {
+    @Published public private(set) var isActionDwellActive: Bool = false
+    private var unlockTask: Task<Void, Never>?
+
+    public init() {}
+
+    func armDwell(duration: TimeInterval) {
+        unlockTask?.cancel()
+        guard duration > 0 else {
+            isActionDwellActive = false
+            return
+        }
+        isActionDwellActive = true
+        let nanos = UInt64(max(1, (duration * 1_000_000_000).rounded()))
+        unlockTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: nanos)
+            guard !Task.isCancelled else { return }
+            self?.isActionDwellActive = false
+        }
+    }
+
+    func clearDwell() {
+        unlockTask?.cancel()
+        unlockTask = nil
+        if isActionDwellActive {
+            isActionDwellActive = false
+        }
+    }
+}
+
+@MainActor
 public final class FloatingAlertPanelController {
+    nonisolated public static let defaultSwapDwellSeconds: TimeInterval = 0.40
+    nonisolated public static let defaultSoundCooldownSeconds: TimeInterval = 3.0
+
     private var panel: NSPanel?
     private weak var coordinator: ProtectionCoordinator?
     private let onOpenDetails: (AccessEvent) -> Void
+    private let swapDwellSeconds: TimeInterval
+    private let soundCooldownSeconds: TimeInterval
+    private let presentationState = FloatingAlertPresentationState()
     private var cancellables: Set<AnyCancellable> = []
+    private var lastSoundUptime: TimeInterval = -.greatestFiniteMagnitude
+    public private(set) var soundPlayCount: Int = 0
     public private(set) var currentDisplayedEvent: AccessEvent?
 
     private(set) var approvalNotice: String?
@@ -16,8 +55,19 @@ public final class FloatingAlertPanelController {
         panel?.isVisible == true
     }
 
-    public init(coordinator: ProtectionCoordinator, onOpenDetails: @escaping (AccessEvent) -> Void) {
+    public var isActionDwellActive: Bool {
+        presentationState.isActionDwellActive
+    }
+
+    public init(
+        coordinator: ProtectionCoordinator,
+        swapDwellSeconds: TimeInterval = FloatingAlertPanelController.defaultSwapDwellSeconds,
+        soundCooldownSeconds: TimeInterval = FloatingAlertPanelController.defaultSoundCooldownSeconds,
+        onOpenDetails: @escaping (AccessEvent) -> Void
+    ) {
         self.coordinator = coordinator
+        self.swapDwellSeconds = max(0, swapDwellSeconds)
+        self.soundCooldownSeconds = max(0, soundCooldownSeconds)
         self.onOpenDetails = onOpenDetails
         observeCoordinator(coordinator)
     }
@@ -54,7 +104,13 @@ public final class FloatingAlertPanelController {
         let stillPending = remainingPending.contains { pending in
             pending.id == displayed.id
         }
-        guard !stillPending else { return }
+        if stillPending {
+            // Re-render queue badge ("1 of N pending") and sibling burst actions when queue size changes
+            if isPanelVisible, let coordinator {
+                display(displayed, coordinator: coordinator, notice: approvalNotice, playSound: false, isUserNavigation: true)
+            }
+            return
+        }
 
         if let next = remainingPending.first {
             presentAlert(for: next, playSound: false)
@@ -77,6 +133,17 @@ public final class FloatingAlertPanelController {
         }
     }
 
+    public func showAdjacentPendingHold(offset: Int) {
+        guard let coordinator, !coordinator.pendingHeldEvents.isEmpty else { return }
+        let pending = coordinator.pendingHeldEvents
+        let currentIdx = currentDisplayedEvent.flatMap { cur in
+            pending.firstIndex(where: { $0.id == cur.id })
+        } ?? 0
+        let count = pending.count
+        let nextIdx = ((currentIdx + offset) % count + count) % count
+        display(pending[nextIdx], coordinator: coordinator, notice: nil, playSound: false, isUserNavigation: true)
+    }
+
     public func presentAlert(for event: AccessEvent, playSound: Bool = true) {
         guard let coordinator else { return }
         // Keep the decision visible when Self-Guard rejects its input. The
@@ -84,40 +151,119 @@ public final class FloatingAlertPanelController {
         if event.isSelfGuardNotice, event.operation == "synthetic UI (Approve access)",
            let held = currentDisplayedEvent, held.requiresLiveDecision,
            coordinator.pendingHeldEvents.contains(where: { $0.id == held.id }) {
-            display(held, coordinator: coordinator, notice: event.selfGuardMessage(L10n.current), playSound: false)
+            display(held, coordinator: coordinator, notice: event.selfGuardMessage(L10n.current), playSound: false, isUserNavigation: true)
             return
         }
-        display(event, coordinator: coordinator, notice: nil, playSound: playSound)
+        // Keep active live holds pinned above passive `.alertOnly` / `.exited` background notices so an incoming
+        // non-actionable notice cannot hide or dismiss a frozen process waiting for a user decision.
+        if !event.requiresLiveDecision,
+           let held = currentDisplayedEvent,
+           isPanelVisible,
+           held.id != event.id,
+           held.requiresLiveDecision,
+           coordinator.pendingHeldEvents.contains(where: { $0.id == held.id }) {
+            return
+        }
+        display(event, coordinator: coordinator, notice: nil, playSound: playSound, isUserNavigation: false)
     }
 
-    private func display(_ event: AccessEvent, coordinator: ProtectionCoordinator, notice: String?, playSound: Bool) {
+    private func shouldPlayAlertSound(requested: Bool, nowUptime: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        guard requested else { return false }
+        guard (nowUptime - lastSoundUptime) >= soundCooldownSeconds else { return false }
+        lastSoundUptime = nowUptime
+        return true
+    }
+
+    private func display(
+        _ event: AccessEvent,
+        coordinator: ProtectionCoordinator,
+        notice: String?,
+        playSound: Bool,
+        isUserNavigation: Bool
+    ) {
+        let wasVisible = isPanelVisible
+        let previousID = currentDisplayedEvent?.id
+        let isSurpriseDecisionSwap = wasVisible
+            && !isUserNavigation
+            && previousID != nil
+            && previousID != event.id
+            && event.requiresLiveDecision
+
         currentDisplayedEvent = event
         approvalNotice = notice
+
+        if isSurpriseDecisionSwap {
+            presentationState.armDwell(duration: swapDwellSeconds)
+        } else if previousID != event.id {
+            presentationState.clearDwell()
+        }
+
+        let pending = coordinator.pendingHeldEvents
+        let queuePos: (index: Int, total: Int)? = {
+            guard event.requiresLiveDecision, pending.count > 1,
+                  let idx = pending.firstIndex(where: { $0.id == event.id }) else {
+                return nil
+            }
+            return (idx + 1, pending.count)
+        }()
+        let siblingBatch = coordinator.pendingSiblingBatch(for: event)
         let nextLookup = coordinator.nextRelatedLookup(for: event)
+
         let card = CriticalAlertCardView(
             event: event,
             recentLookupCount: coordinator.recentLookupCount(for: event),
             approvalNotice: notice,
+            pendingQueuePosition: queuePos,
+            siblingBatch: siblingBatch,
+            presentationState: presentationState,
+            onNavigateQueue: queuePos != nil ? { [weak self] delta in
+                self?.showAdjacentPendingHold(offset: delta)
+            } : nil,
             onNextLookup: nextLookup.map { id in
                 { [weak self, weak coordinator] in
-                    guard let next = coordinator?.pendingHeldEvents.first(where: { $0.id == id }) else { return }
-                    self?.presentAlert(for: next, playSound: false)
+                    guard let self, let coordinator,
+                          let next = coordinator.pendingHeldEvents.first(where: { $0.id == id }) else { return }
+                    self.display(next, coordinator: coordinator, notice: nil, playSound: false, isUserNavigation: true)
                 }
             },
-            onKeychainSession: { [weak coordinator] session in
-                guard let pending = coordinator?.pendingHeldEvents.first(where: { $0.id == event.id }) else { return }
+            onKeychainSession: { [weak self, weak coordinator] session in
+                guard self?.isActionDwellActive != true,
+                      let pending = coordinator?.pendingHeldEvents.first(where: { $0.id == event.id }) else { return }
                 coordinator?.allowEvent(pending, duration: .session, triggerEvent: NSApp.currentEvent,
                                         expectedSession: session)
             },
-            onAllow: { [weak coordinator] duration, allVaults in
-                guard let pending = coordinator?.pendingHeldEvents.first(where: { $0.id == event.id }) else { return }
+            onAllow: { [weak self, weak coordinator] duration, allVaults in
+                guard self?.isActionDwellActive != true,
+                      let pending = coordinator?.pendingHeldEvents.first(where: { $0.id == event.id }) else { return }
                 coordinator?.allowEvent(pending, duration: duration, applyToAllVaults: allVaults, triggerEvent: NSApp.currentEvent)
                 // Pending-hold observation advances the panel only after a successful decision.
             },
+            onAllowSiblingBatchOnce: siblingBatch.flatMap { batch in
+                batch.allowOnceCount > 1 ? { [weak self, weak coordinator] in
+                    guard self?.isActionDwellActive != true,
+                          let pending = coordinator?.pendingHeldEvents.first(where: { $0.id == event.id }) else { return }
+                    coordinator?.allowSiblingBatchOnce(for: pending, triggerEvent: NSApp.currentEvent)
+                } : nil
+            },
             onDenyKill: { [weak self, weak coordinator] in
-                guard let pending = coordinator?.pendingHeldEvents.first(where: { $0.id == event.id }) else { return }
+                guard self?.isActionDwellActive != true,
+                      let pending = coordinator?.pendingHeldEvents.first(where: { $0.id == event.id }) else { return }
                 coordinator?.denyAndKillEvent(pending)
                 self?.closeOrShowNext()
+            },
+            onDenyBlockPermanently: event.canManageFutureAccess ? { [weak self, weak coordinator] in
+                guard self?.isActionDwellActive != true,
+                      let pending = coordinator?.pendingHeldEvents.first(where: { $0.id == event.id }) else { return }
+                coordinator?.denyAndKillEvent(pending, createPermanentBlockRule: true)
+                self?.closeOrShowNext()
+            } : nil,
+            onDenySiblingBatch: siblingBatch.flatMap { batch in
+                batch.denyCount > 1 ? { [weak self, weak coordinator] in
+                    guard self?.isActionDwellActive != true,
+                          let pending = coordinator?.pendingHeldEvents.first(where: { $0.id == event.id }) else { return }
+                    coordinator?.denyAndKillSiblingBatch(for: pending)
+                    self?.closeOrShowNext()
+                } : nil
             },
             onMute: { [weak self, weak coordinator] scope in
                 coordinator?.muteAlert(for: event, scope: scope)
@@ -129,12 +275,19 @@ public final class FloatingAlertPanelController {
             },
             onDismiss: { [weak self] in
                 self?.deferDecision()
+            },
+            onDismissReviewNotice: { [weak self] in
+                self?.closeOrShowNext()
             }
         )
 
         let hosting = NSHostingView(rootView: card)
+        hosting.sizingOptions = [.intrinsicContentSize]
+        hosting.frame = NSRect(x: 0, y: 0, width: 440, height: 10)
+        hosting.layoutSubtreeIfNeeded()
         let fitting = hosting.fittingSize
-        let size = NSSize(width: 440, height: max(fitting.height, 265))
+        let minHeight: CGFloat = event.requiresLiveDecision ? 240 : 150
+        let size = NSSize(width: 440, height: ceil(max(fitting.height, minHeight)))
 
         let activePanel: NSPanel
         if let existing = panel {
@@ -162,7 +315,8 @@ public final class FloatingAlertPanelController {
 
         positionTopRight(panel: activePanel, size: size)
         activePanel.orderFrontRegardless()
-        if playSound {
+        if shouldPlayAlertSound(requested: playSound) {
+            soundPlayCount += 1
             NSSound.beep()
         }
     }
@@ -186,6 +340,7 @@ public final class FloatingAlertPanelController {
     }
 
     public func dismissPanel() {
+        presentationState.clearDwell()
         approvalNotice = nil
         currentDisplayedEvent = nil
         panel?.orderOut(nil)

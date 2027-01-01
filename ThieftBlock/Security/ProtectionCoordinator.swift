@@ -1367,6 +1367,153 @@ public final class ProtectionCoordinator: ObservableObject {
         return count
     }
 
+    public struct PendingSiblingBatch: Equatable, Sendable {
+        public let coordinatorPID: Int32
+        public let coordinatorStartTimeMicroseconds: UInt64
+        public let coordinatorName: String
+        public let vaultID: String
+        public let denyEventIDs: [UUID]
+        public let allowOnceEventIDs: [UUID]
+
+        public var denyCount: Int { denyEventIDs.count }
+        public var allowOnceCount: Int { allowOnceEventIDs.count }
+    }
+
+    private func siblingCoordinatorAnchor(for event: AccessEvent) -> AncestorProcess? {
+        let attribution = event.agentAttribution
+        if case .identified(_, _, let coord) = attribution.agentState,
+           coord.pid > 1, let start = coord.startTimeMicroseconds, start > 0 {
+            return coord
+        }
+        if let parent = event.actor.ancestry.last,
+           parent.pid > 1, let start = parent.startTimeMicroseconds, start > 0 {
+            return parent
+        }
+        return nil
+    }
+
+    private func sharesSiblingCoordinator(_ anchor: AncestorProcess, with candidate: AccessEvent) -> Bool {
+        let attribution = candidate.agentAttribution
+        if case .identified(_, _, let coord) = attribution.agentState,
+           coord.pid == anchor.pid,
+           coord.startTimeMicroseconds == anchor.startTimeMicroseconds {
+            return true
+        }
+        return candidate.actor.ancestry.contains { anc in
+            anc.pid == anchor.pid && anc.startTimeMicroseconds == anchor.startTimeMicroseconds
+        }
+    }
+
+    public func pendingSiblingBatch(for event: AccessEvent) -> PendingSiblingBatch? {
+        guard event.requiresLiveDecision,
+              pendingHeldEvents.count > 1,
+              let anchor = siblingCoordinatorAnchor(for: event),
+              let anchorStart = anchor.startTimeMicroseconds else {
+            return nil
+        }
+
+        let matchingSiblings = pendingHeldEvents.filter { pending in
+            pending.requiresLiveDecision
+                && pending.vaultID == event.vaultID
+                && sharesSiblingCoordinator(anchor, with: pending)
+        }
+        guard matchingSiblings.count > 1 else { return nil }
+
+        let denyIDs = matchingSiblings.map(\.id)
+        let eventAttribution = event.agentAttribution
+        let canBatchAllowEvent = !event.actor.isKeychainPasswordLookup
+            && event.threatKind != .symlinkOrAliasBypass
+            && !event.actor.hasInjectionOrDebugAbuse
+
+        let allowIDs: [UUID]
+        if !canBatchAllowEvent {
+            allowIDs = []
+        } else {
+            allowIDs = matchingSiblings.compactMap { sibling in
+                guard !sibling.actor.isKeychainPasswordLookup,
+                      sibling.threatKind != .symlinkOrAliasBypass,
+                      !sibling.actor.hasInjectionOrDebugAbuse else {
+                    return nil
+                }
+                if event.vaultCategory == .agentWorkspace {
+                    let sibAttr = sibling.agentAttribution
+                    guard event.supportsWorkspaceTask(eventAttribution),
+                          sibling.supportsWorkspaceTask(sibAttr) else {
+                        return nil
+                    }
+                    return sibling.id
+                }
+                guard sibling.actor.executablePath == event.actor.executablePath,
+                      sibling.actor.codeSignature.cdHash == event.actor.codeSignature.cdHash,
+                      sibling.actor.suspiciousFlags == event.actor.suspiciousFlags else {
+                    return nil
+                }
+                return sibling.id
+            }
+        }
+
+        return PendingSiblingBatch(
+            coordinatorPID: anchor.pid,
+            coordinatorStartTimeMicroseconds: anchorStart,
+            coordinatorName: anchor.name,
+            vaultID: event.vaultID,
+            denyEventIDs: denyIDs,
+            allowOnceEventIDs: allowIDs.count > 1 ? allowIDs : []
+        )
+    }
+
+    public func allowSiblingBatchOnce(for event: AccessEvent, triggerEvent: NSEvent? = nil) {
+        guard !event.isSelfGuardNotice, !event.readerUnconfirmed,
+              let initialBatch = pendingSiblingBatch(for: event),
+              initialBatch.allowOnceCount > 1 else {
+            return
+        }
+        let executeBatch: @MainActor (ProtectionCoordinator) -> Void = { coordinator in
+            guard let current = coordinator.pendingHeldEvents.first(where: { $0.id == event.id }),
+                  let liveBatch = coordinator.pendingSiblingBatch(for: current),
+                  liveBatch.allowOnceCount > 1 else {
+                return
+            }
+            let targetIDs = Set(liveBatch.allowOnceEventIDs)
+            let snapshot = coordinator.pendingHeldEvents.filter { targetIDs.contains($0.id) }
+            for sibling in snapshot {
+                if coordinator.selfGuardEnabled {
+                    guard coordinator.interceptor.canApproveHold(
+                        pid: sibling.actor.pid,
+                        expectedStartTimeMicroseconds: sibling.actor.startTimeMicroseconds
+                    ) else {
+                        continue
+                    }
+                }
+                coordinator.applyApproval(sibling, duration: .once, applyToAllVaults: false, expectedSession: nil)
+            }
+        }
+        guard selfGuardEnabled else {
+            executeBatch(self)
+            return
+        }
+        let lang = L10n.current
+        let reason = L10n.tr(
+            "resume \(initialBatch.allowOnceCount) held processes from “\(initialBatch.coordinatorName)” once",
+            "wznowić jednorazowo \(initialBatch.allowOnceCount) wstrzymane procesy z „\(initialBatch.coordinatorName)”",
+            lang: lang
+        )
+        performGuardedAction("Approve access", triggerEvent: triggerEvent, reason: reason, requireOwner: false, perform: executeBatch)
+    }
+
+    public func denyAndKillSiblingBatch(for event: AccessEvent) {
+        guard !event.isSelfGuardNotice, !event.readerUnconfirmed,
+              let batch = pendingSiblingBatch(for: event),
+              batch.denyCount > 1 else {
+            return
+        }
+        let targetIDs = Set(batch.denyEventIDs)
+        let snapshot = pendingHeldEvents.filter { targetIDs.contains($0.id) }
+        for sibling in snapshot {
+            denyAndKillEvent(sibling, createPermanentBlockRule: false)
+        }
+    }
+
     private func watchSessionExit(ruleID: UUID, caller: AncestorProcess) {
         let source = DispatchSource.makeProcessSource(identifier: caller.pid, eventMask: .exit, queue: .main)
         source.setEventHandler { [weak self] in

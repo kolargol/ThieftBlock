@@ -3896,4 +3896,183 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertNil(unmutedRow.resolutionNote, "Removing a mute rule must clear the Muted by alert rule note")
         XCTAssertEqual(coordinator.alertsTodayCount, 1)
     }
+
+    // MARK: - Stage 3 Commit 3.1: Dwell Guard, Sound Cooldown, Pinned Holds & Sibling Burst Batching (`CWE-362`)
+
+    func testFloatingAlertDwellGuardSoundCooldownPinnedHoldsAndQueueNavigationCWE362() async throws {
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: tempRoot.path,
+            storageDirectory: tempRoot.appendingPathComponent("stage3-alert-dwell"),
+            autoStartMonitoring: false
+        )
+        defer { coordinator.stopMonitoring() }
+
+        let alertController = FloatingAlertPanelController(
+            coordinator: coordinator,
+            swapDwellSeconds: 0.12,
+            soundCooldownSeconds: 3.0,
+            onOpenDetails: { _ in }
+        )
+        defer { alertController.dismissPanel() }
+
+        coordinator.onCriticalAlert = { [weak alertController] event in
+            alertController?.presentAlert(for: event, playSound: true)
+        }
+
+        let parent = AncestorProcess(
+            pid: 77_000,
+            name: "cargo",
+            executablePath: "/opt/homebrew/bin/cargo",
+            startTimeMicroseconds: 1_700_000_000_123_456
+        )
+        let signedSig = CodeSignatureSummary(
+            isSigned: true,
+            isValid: true,
+            isAdHoc: false,
+            teamID: "ABCDE12345",
+            cdHash: "1122334455667788"
+        )
+        let hold1 = AccessEvent(
+            actor: ProcessInfoRecord(
+                pid: 77_001,
+                ppid: parent.pid,
+                executablePath: "/opt/homebrew/bin/rustc",
+                processName: "rustc",
+                ancestry: [parent],
+                codeSignature: signedSig,
+                startTimeMicroseconds: 1_700_000_000_200_001
+            ),
+            vaultID: "shell.ssh",
+            vaultName: "SSH Keys (.ssh)",
+            vaultCategory: .shellCredential,
+            touchedPath: "/Users/test/.ssh/id_ed25519",
+            verdict: .held,
+            threatKind: .unauthorizedVaultAccess,
+            reason: "Sibling #1",
+            isProcessCurrentlyHeld: true
+        )
+        let hold2 = AccessEvent(
+            actor: ProcessInfoRecord(
+                pid: 77_002,
+                ppid: parent.pid,
+                executablePath: "/opt/homebrew/bin/rustc",
+                processName: "rustc",
+                ancestry: [parent],
+                codeSignature: signedSig,
+                startTimeMicroseconds: 1_700_000_000_200_002
+            ),
+            vaultID: "shell.ssh",
+            vaultName: "SSH Keys (.ssh)",
+            vaultCategory: .shellCredential,
+            touchedPath: "/Users/test/.ssh/config",
+            verdict: .held,
+            threatKind: .unauthorizedVaultAccess,
+            reason: "Sibling #2",
+            isProcessCurrentlyHeld: true
+        )
+
+        // 1. Initial panel appearance from hidden has NO dwell delay and plays 1 sound
+        coordinator.ingestDetectedEvent(hold1)
+        XCTAssertTrue(alertController.isPanelVisible)
+        XCTAssertEqual(alertController.currentDisplayedEvent?.id, hold1.id)
+        XCTAssertFalse(alertController.isActionDwellActive, "Initial presentation from hidden must not delay user input")
+        XCTAssertEqual(alertController.soundPlayCount, 1)
+
+        // 2. Surprise in-place swap (`hold2` arriving while `hold1` is visible) arms the dwell guard (`CWE-362`)
+        //    and suppresses duplicate audio beep within the 3.0s cooldown!
+        coordinator.ingestDetectedEvent(hold2)
+        XCTAssertEqual(alertController.currentDisplayedEvent?.id, hold2.id)
+        XCTAssertTrue(alertController.isActionDwellActive, "In-place decision card swap must lock Allow/Deny during dwell")
+        XCTAssertEqual(alertController.soundPlayCount, 1, "3s audio cooldown must suppress burst beeps")
+
+        try await Task.sleep(nanoseconds: 180_000_000)
+        XCTAssertFalse(alertController.isActionDwellActive, "Dwell lock must release automatically after dwell duration")
+
+        // 3. Explicit user queue navigation (`◀` / `▶`) steps between queued holds without re-locking dwell
+        alertController.showAdjacentPendingHold(offset: 1)
+        XCTAssertEqual(alertController.currentDisplayedEvent?.id, hold1.id)
+        XCTAssertFalse(alertController.isActionDwellActive, "Explicit user navigation must not trigger surprise-swap dwell lock")
+
+        // 4. Passive `.alertOnly` background notice must NEVER displace an active live hold on screen
+        let backgroundAtime = AccessEvent(
+            actor: ProcessInfoRecord(pid: 0, executablePath: "", processName: "Unknown reader"),
+            vaultID: "shell.ssh",
+            vaultName: "SSH Keys (.ssh)",
+            vaultCategory: .shellCredential,
+            touchedPath: "/Users/test/.ssh/known_hosts",
+            verdict: .alertOnly,
+            threatKind: .unauthorizedVaultAccess,
+            reason: "Access time changed. Reader unknown.",
+            detectionLayer: "APFS Atime Sentinel",
+            isProcessCurrentlyHeld: false,
+            intervention: .alertOnly
+        )
+        coordinator.ingestDetectedEvent(backgroundAtime)
+        XCTAssertEqual(
+            alertController.currentDisplayedEvent?.id,
+            hold1.id,
+            "Active held decision must remain pinned above passive .alertOnly background notices"
+        )
+
+        // 5. Sibling burst batch detection groups `hold1` + `hold2` under shared `cargo` parent,
+        //    while disallowing batch Allow on distinct Keychain lookups!
+        let batch = try XCTUnwrap(coordinator.pendingSiblingBatch(for: hold1))
+        XCTAssertEqual(batch.coordinatorName, "cargo")
+        XCTAssertEqual(batch.denyCount, 2)
+        XCTAssertEqual(batch.allowOnceCount, 2)
+
+        coordinator.allowSiblingBatchOnce(for: hold1)
+        XCTAssertTrue(coordinator.pendingHeldEvents.isEmpty, "Batch Allow Once must resume all matching held siblings")
+        XCTAssertFalse(alertController.isPanelVisible)
+
+        // Verify Keychain lookups under the same parent allow batch Deny & Kill, NEVER batch Allow (`CWE-863`)
+        let kc1 = AccessEvent(
+            actor: ProcessInfoRecord(
+                pid: 77_101,
+                ppid: parent.pid,
+                executablePath: "/usr/bin/security",
+                processName: "security",
+                arguments: ["security", "find-generic-password", "-s", "gh:github.com", "-a", "alice", "-w"],
+                ancestry: [parent],
+                startTimeMicroseconds: 1_700_000_000_300_001
+            ),
+            vaultID: "pm.keychain",
+            vaultName: "macOS Keychains",
+            vaultCategory: .passwordManager,
+            touchedPath: "Keychain query (gh:github.com)",
+            verdict: .held,
+            threatKind: .keychainCLIDump,
+            reason: "Keychain #1",
+            detectionLayer: "CLI Guard",
+            isProcessCurrentlyHeld: true
+        )
+        let kc2 = AccessEvent(
+            actor: ProcessInfoRecord(
+                pid: 77_102,
+                ppid: parent.pid,
+                executablePath: "/usr/bin/security",
+                processName: "security",
+                arguments: ["security", "find-generic-password", "-s", "gh:github.com", "-a", "bob", "-w"],
+                ancestry: [parent],
+                startTimeMicroseconds: 1_700_000_000_300_002
+            ),
+            vaultID: "pm.keychain",
+            vaultName: "macOS Keychains",
+            vaultCategory: .passwordManager,
+            touchedPath: "Keychain query (gh:github.com)",
+            verdict: .held,
+            threatKind: .keychainCLIDump,
+            reason: "Keychain #2",
+            detectionLayer: "CLI Guard",
+            isProcessCurrentlyHeld: true
+        )
+        coordinator.ingestDetectedEvent(kc1)
+        coordinator.ingestDetectedEvent(kc2)
+        let kcBatch = try XCTUnwrap(coordinator.pendingSiblingBatch(for: kc1))
+        XCTAssertEqual(kcBatch.denyCount, 2)
+        XCTAssertEqual(kcBatch.allowOnceCount, 0, "Distinct Keychain lookups must never share batch approvals")
+
+        coordinator.denyAndKillSiblingBatch(for: kc1)
+        XCTAssertTrue(coordinator.pendingHeldEvents.isEmpty, "Batch Deny & Kill must terminate all held siblings from parent")
+    }
 }
