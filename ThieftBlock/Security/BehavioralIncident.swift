@@ -176,6 +176,30 @@ public struct BehavioralIncident: Identifiable, Equatable, Sendable {
     public var latestTimestamp: Date { latestEvent.timestamp }
     public var earliestTimestamp: Date { earliestEvent.timestamp }
 
+    /// Stable UUID key for persisted recovery checklist items derived from `incident.id` (falling back to `earliestEvent.id`),
+    /// so new events joining an active incident never wipe out checked recovery steps.
+    public var stableChecklistKey: UUID {
+        UUID(uuidString: id) ?? earliestEvent.id
+    }
+
+    public func checkedRecoverySteps(in recoveryChecks: [UUID: Set<String>]) -> Set<String> {
+        if let direct = recoveryChecks[stableChecklistKey] {
+            return direct
+        }
+        if let earliest = recoveryChecks[earliestEvent.id] {
+            return earliest
+        }
+        if let legacyLatest = recoveryChecks[latestEvent.id] {
+            return legacyLatest
+        }
+        for ev in events {
+            if let existing = recoveryChecks[ev.id] {
+                return existing
+            }
+        }
+        return []
+    }
+
     public var durationSeconds: TimeInterval {
         max(0, latestTimestamp.timeIntervalSince(earliestTimestamp))
     }

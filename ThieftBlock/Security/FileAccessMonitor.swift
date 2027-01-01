@@ -77,7 +77,28 @@ public final class FileAccessMonitor: @unchecked Sendable {
         "QuotaManager", "History", "Favicons", "Shortcuts"
     ]
 
-    private static let maxVNodeWatchers = 96
+    static let maxVNodeWatchers: Int = configureDescriptorBudget()
+
+    /// Safely raises the process `RLIMIT_NOFILE` soft descriptor limit (default 256 under `launchd`) up to `4096`
+    /// (bounded by `rlim_max`) and computes a safe `EVFILT_VNODE` watcher budget (`96...512`) so expanding the catalog
+    /// and custom vaults does not exhaust file descriptors or force degraded monitoring.
+    static func configureDescriptorBudget(targetSoftLimit: rlim_t = 4096) -> Int {
+        var rl = rlimit()
+        guard getrlimit(RLIMIT_NOFILE, &rl) == 0 else {
+            return 96
+        }
+        if rl.rlim_cur < targetSoftLimit {
+            let desired = min(targetSoftLimit, rl.rlim_max)
+            if desired > rl.rlim_cur {
+                var updated = rl
+                updated.rlim_cur = desired
+                _ = setrlimit(RLIMIT_NOFILE, &updated)
+                _ = getrlimit(RLIMIT_NOFILE, &rl)
+            }
+        }
+        let cappedSoft = min(UInt64(rl.rlim_cur), 8192)
+        return min(max(Int(cappedSoft / 4), 96), 512)
+    }
 
     private var vnodeSources: [String: DispatchSourceFileSystemObject] = [:]
     private var unavailablePaths: Set<String> = []
@@ -1027,12 +1048,16 @@ public final class FileAccessMonitor: @unchecked Sendable {
         if normalizedHome != realUserHome {
             return true
         }
-        let safariDir = (homeDirectory as NSString).appendingPathComponent("Library/Safari")
-        guard fm.fileExists(atPath: safariDir) else {
-            // If Safari directory has never been created, check ~/Library/Application Support/com.apple.TCC
-            let tccDir = "/Library/Application Support/com.apple.TCC"
-            return (try? fm.contentsOfDirectory(atPath: tccDir)) != nil
+        let userScopedProbes = [
+            (homeDirectory as NSString).appendingPathComponent("Library/Application Support/com.apple.TCC"),
+            (homeDirectory as NSString).appendingPathComponent("Library/Safari"),
+            (homeDirectory as NSString).appendingPathComponent("Library/Mail"),
+            (homeDirectory as NSString).appendingPathComponent("Library/Messages")
+        ]
+        var st = stat()
+        for candidate in userScopedProbes where lstat(candidate, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR {
+            return (try? fm.contentsOfDirectory(atPath: candidate)) != nil
         }
-        return (try? fm.contentsOfDirectory(atPath: safariDir)) != nil
+        return (try? fm.contentsOfDirectory(atPath: "/Library/Application Support/com.apple.TCC")) != nil
     }
 }

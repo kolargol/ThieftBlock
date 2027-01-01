@@ -1157,11 +1157,12 @@ public final class ProtectionCoordinator: ObservableObject {
             if !isKernelPreOpen && !isTrustedShell && !isHeuristicAtimeOnly && !destinationOnly {
                 switch resolvedDecision.verdict {
                 case .held:
-                    if procInterceptor.isHeldGeneration(
+                    if procInterceptor.isConfirmedSuspendedGeneration(
                         pid: actor.pid,
                         expectedStartTimeMicroseconds: actor.startTimeMicroseconds
                     ) {
-                        intervention = .stopSent
+                        intervention = .suspended
+                        holdEvidence = procInterceptor.holdEvidence(pid: actor.pid)
                     } else {
                         let outcome = procInterceptor.holdProcess(
                             pid: actor.pid,
@@ -1170,10 +1171,10 @@ public final class ProtectionCoordinator: ObservableObject {
                             expectedStartTimeMicroseconds: actor.startTimeMicroseconds
                         )
                         intervention = InterventionOutcome(outcome)
-                    }
-                    if intervention == .stopSent {
-                        holdEvidence = procInterceptor.holdEvidence(pid: actor.pid)
-                        if holdEvidence?.observedState == "SSTOP" { intervention = .suspended }
+                        if intervention == .stopSent {
+                            holdEvidence = procInterceptor.holdEvidence(pid: actor.pid)
+                            if holdEvidence?.observedState == "SSTOP" { intervention = .suspended }
+                        }
                     }
                 case .stopped:
                     let outcome = procInterceptor.terminateProcess(
@@ -1352,7 +1353,7 @@ public final class ProtectionCoordinator: ObservableObject {
             guard checked.insert(pid).inserted else { continue }
             let (outcome, evidence) = interceptor.checkHold(pid: pid)
             // Do not republish and persist the entire log on every unchanged watchdog tick.
-            if let evidence, outcome != .held || event.holdEvidence?.observedState != evidence.observedState {
+            if let evidence, outcome != .held || event.holdEvidence?.observedState != evidence.observedState || (evidence.observedState == "SSTOP" && event.intervention != .suspended) {
                 for index in accessLog.indices where accessLog[index].actor.pid == pid && accessLog[index].isProcessCurrentlyHeld {
                     accessLog[index].recordHoldObservation(evidence, outcome: outcome)
                 }
@@ -3617,7 +3618,23 @@ public final class ProtectionCoordinator: ObservableObject {
             let droppedIDs = Set(expired.lazy.filter { !$0.isProcessCurrentlyHeld }.map(\.id))
             accessLog.replaceSubrange(firstExpired..., with: held)
             if !recoveryChecks.isEmpty {
-                recoveryChecks = recoveryChecks.filter { !droppedIDs.contains($0.key) }
+                let survivingIncidents = IncidentCorrelator.correlate(events: accessLog)
+                var migrated = recoveryChecks
+                for inc in survivingIncidents {
+                    let targetKey = inc.stableChecklistKey
+                    if migrated[targetKey] == nil {
+                        for ev in inc.events {
+                            if let saved = recoveryChecks[ev.id] {
+                                migrated[targetKey] = saved
+                                break
+                            }
+                        }
+                    }
+                }
+                let validIncidentKeys = Set(survivingIncidents.map(\.stableChecklistKey))
+                recoveryChecks = migrated.filter { key, _ in
+                    !droppedIDs.contains(key) || validIncidentKeys.contains(key)
+                }
             }
             if !resolvedIncidentEvents.isEmpty, resolvedIncidentEvents.keys.contains(where: { droppedIDs.contains($0) }) {
                 resolvedIncidentEvents = resolvedIncidentEvents.filter { !droppedIDs.contains($0.key) }
@@ -3634,12 +3651,21 @@ public final class ProtectionCoordinator: ObservableObject {
         return false
     }
 
+    public func checkedRecoverySteps(for incident: BehavioralIncident) -> Set<String> {
+        incident.checkedRecoverySteps(in: recoveryChecks)
+    }
+
     func setRecoveryCheck(_ step: String, completed: Bool, for incident: BehavioralIncident) {
         guard retains(incident) else { return }
-        let key = incident.latestEvent.id
-        var checks = recoveryChecks[key] ?? []
+        let key = incident.stableChecklistKey
+        var checks = incident.checkedRecoverySteps(in: recoveryChecks)
         if completed { checks.insert(step) } else { checks.remove(step) }
-        recoveryChecks[key] = checks.isEmpty ? nil : checks
+        var updated = recoveryChecks
+        for ev in incident.events where ev.id != key {
+            updated.removeValue(forKey: ev.id)
+        }
+        updated[key] = checks.isEmpty ? nil : checks
+        recoveryChecks = updated
     }
 
     /// Marks the supporting observations in `incident` as reviewed/resolved for investigation tracking
@@ -3695,9 +3721,12 @@ public final class ProtectionCoordinator: ObservableObject {
                     viewedVaultAlertID = history.viewedVaultAlertID
                     pruneAccessLog()
                     let survivingIDs = Set(accessLog.map(\.id))
+                    let correlatedSurvivingKeys = Set(IncidentCorrelator.correlate(events: accessLog).map(\.stableChecklistKey))
                     resolvedIncidentEvents = (history.resolvedIncidentEvents ?? [:])
                         .filter { survivingIDs.contains($0.key) }
-                    recoveryChecks = (history.recoveryChecks ?? [:]).filter { survivingIDs.contains($0.key) }
+                    recoveryChecks = (history.recoveryChecks ?? [:]).filter {
+                        survivingIDs.contains($0.key) || correlatedSurvivingKeys.contains($0.key)
+                    }
                     restoredEventIDs = survivingIDs
                 }
             } catch {
@@ -4599,7 +4628,7 @@ public final class ProtectionCoordinator: ObservableObject {
     }
 
     // The sender PID is a hint. It can inform the message but never authorizes input.
-    static func blockedInputMessage(action: String, actor: ProcessInfoRecord, lang: ResolvedLanguage) -> String {
+    nonisolated static func blockedInputMessage(action: String, actor: ProcessInfoRecord, lang: ResolvedLanguage) -> String {
         let sig = actor.codeSignature
         if actor.executablePath == "/System/Library/CoreServices/RemoteManagement/ScreensharingAgent.bundle/Contents/MacOS/ScreensharingAgent",
            actor.ppid == 1, sig.isSigned, sig.isValid, sig.isApplePlatformBinary, !sig.isAdHoc,
@@ -4647,15 +4676,12 @@ public final class ProtectionCoordinator: ObservableObject {
             actor = ProcessInfoRecord(
                 pid: 0,
                 executablePath: "",
-                processName: L10n.tr("External signal sender", "Zewnętrzny nadawca sygnału")
+                processName: "External signal sender"
             )
             operation = "signals (\(sigName))"
             verdict = .stopped
             intervention = .terminationBlocked
-            reason = L10n.tr(
-                "Self-Guard intercepted and ignored external termination signal \(sigName).",
-                "Self-Guard przechwycił i zignorował zewnętrzny sygnał zakończenia \(sigName)."
-            )
+            reason = "Self-Guard intercepted and ignored external termination signal \(sigName)."
 
         case .externalAppleEventQuit(let senderPID):
             if let pid = senderPID, pid > 0, let inspected = ProcessInspector.shared.inspectProcess(pid: pid) {
@@ -4670,10 +4696,7 @@ public final class ProtectionCoordinator: ObservableObject {
             operation = "quit AppleEvent"
             verdict = .stopped
             intervention = .terminationBlocked
-            reason = L10n.tr(
-                "\(actor.displayChain) attempted to terminate ThieftBlock via AppleEvent (kAEQuitApplication) — blocked by Self-Guard.",
-                "\(actor.displayChain) próbował zamknąć ThieftBlock przez AppleEvent (kAEQuitApplication) — zablokowano przez Self-Guard."
-            )
+            reason = "\(actor.displayChain) attempted to terminate ThieftBlock via AppleEvent (kAEQuitApplication) — blocked by Self-Guard."
 
         case .syntheticUIInteraction(let action, let senderPID):
             if let pid = senderPID, pid > 0, let inspected = ProcessInspector.shared.inspectProcess(pid: pid) {
@@ -4682,17 +4705,20 @@ public final class ProtectionCoordinator: ObservableObject {
                 actor = ProcessInfoRecord(
                     pid: senderPID ?? 0,
                     executablePath: "",
-                    processName: L10n.tr("Synthetic UI / Accessibility client", "Klient Dostępności / sztuczne kliknięcie")
+                    processName: "Synthetic UI / Accessibility client"
                 )
             }
             operation = "synthetic UI (\(action))"
             verdict = .stopped
             intervention = .terminationBlocked
-            reason = Self.blockedInputMessage(action: action, actor: actor, lang: L10n.current)
+            reason = Self.blockedInputMessage(action: action, actor: actor, lang: .english)
 
         case .unexpectedTerminationRecovery(let previousPID, _, let restoredFromBackup):
-            actor = ProcessInfoRecord(pid: 0, executablePath: "",
-                                      processName: L10n.tr("Unknown cause", "Nieznana przyczyna"))
+            actor = ProcessInfoRecord(
+                pid: 0,
+                executablePath: "",
+                processName: "Unknown cause"
+            )
             operation = restoredFromBackup ? "restarted using verified backup" : "restarted after unexpected exit"
             verdict = .alertOnly
             intervention = .alertOnly
@@ -4701,21 +4727,18 @@ public final class ProtectionCoordinator: ObservableObject {
                 exitObservedAt: exitObservedAt, checkedAt: Date(), monitoring: recoveryMonitoring
             )
             recovery = report
-            reason = report.description(L10n.current)
+            reason = report.description(.english)
 
         case .externalSigstopUnfrozen(let count):
             actor = ProcessInfoRecord(
                 pid: 0,
                 executablePath: "",
-                processName: L10n.tr("External SIGSTOP sender", "Zewnętrzny nadawca SIGSTOP")
+                processName: "External SIGSTOP sender"
             )
             operation = "unfrozen via SIGCONT"
             verdict = .stopped
             intervention = .terminationBlocked
-            reason = L10n.tr(
-                "Self-Guard root daemon detected \(count) external SIGSTOP suspension attempt(s) against ThieftBlock and immediately resumed protection via SIGCONT.",
-                "Demon root Self-Guard wykrył próbę zamrożenia ThieftBlock sygnałem SIGSTOP (\(count)×) i natychmiast wznowił ochronę sygnałem SIGCONT."
-            )
+            reason = "Self-Guard root daemon detected \(count) external SIGSTOP suspension attempt(s) against ThieftBlock and immediately resumed protection via SIGCONT."
         }
 
         var event = AccessEvent(

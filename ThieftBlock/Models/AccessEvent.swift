@@ -515,7 +515,55 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
     public var alertHeadline: String { localizedAlertHeadline(lang: .english) }
 
     public func localizedVaultDisplayName(lang: ResolvedLanguage = L10n.current) -> String {
-        L10n.localizedVaultName(id: vaultID, fallbackName: vaultName, lang: lang)
+        if isSelfGuardNotice {
+            return L10n.tr("ThieftBlock Self-Guard", "Ochrona własna ThieftBlock (Self-Guard)", lang: lang)
+        }
+        return L10n.localizedVaultName(id: vaultID, fallbackName: vaultName, lang: lang)
+    }
+
+    public func localizedReason(lang: ResolvedLanguage = L10n.current) -> String {
+        if let recovery = selfGuardRecovery {
+            return recovery.description(lang)
+        }
+        if isSelfGuardNotice {
+            if operation.hasPrefix("signals (") && operation.hasSuffix(")") {
+                let sigName = String(operation.dropFirst("signals (".count).dropLast())
+                return L10n.tr(
+                    "Self-Guard intercepted and ignored external termination signal \(sigName).",
+                    "Self-Guard przechwycił i zignorował zewnętrzny sygnał zakończenia \(sigName).",
+                    lang: lang
+                )
+            }
+            if operation == "quit AppleEvent" {
+                let caller = actor.pid > 0 ? actor.displayChain : L10n.localizedProcessActorName(actor.processName, lang: lang)
+                return L10n.tr(
+                    "\(caller) attempted to terminate ThieftBlock via AppleEvent (kAEQuitApplication) — blocked by Self-Guard.",
+                    "\(caller) próbował zamknąć ThieftBlock przez AppleEvent (kAEQuitApplication) — zablokowano przez Self-Guard.",
+                    lang: lang
+                )
+            }
+            if operation.hasPrefix("synthetic UI (") && operation.hasSuffix(")") {
+                let action = String(operation.dropFirst("synthetic UI (".count).dropLast())
+                return ProtectionCoordinator.blockedInputMessage(action: action, actor: actor, lang: lang)
+            }
+            if operation == "unfrozen via SIGCONT" {
+                if lang == .polish, reason.hasPrefix("Self-Guard root daemon detected ") {
+                    let digits = reason.split(separator: " ").compactMap { Int($0) }.first ?? 1
+                    return "Demon root Self-Guard wykrył próbę zamrożenia ThieftBlock sygnałem SIGSTOP (\(digits)×) i natychmiast wznowił ochronę sygnałem SIGCONT."
+                }
+                if lang == .english, reason.hasPrefix("Demon root Self-Guard") {
+                    let digits = reason.components(separatedBy: CharacterSet.decimalDigits.inverted).compactMap { Int($0) }.first ?? 1
+                    return "Self-Guard root daemon detected \(digits) external SIGSTOP suspension attempt(s) against ThieftBlock and immediately resumed protection via SIGCONT."
+                }
+            }
+            return reason
+        }
+        return L10n.localizedEventReason(
+            reason,
+            vaultName: vaultName,
+            localizedVault: localizedVaultDisplayName(lang: lang),
+            lang: lang
+        )
     }
 
     public func localizedTargetSummary(lang: ResolvedLanguage = L10n.current) -> String {
@@ -554,7 +602,9 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
             return L10n.tr("\(caller) requested a Keychain lookup via security: \(service)",
                            "\(caller) żąda wyszukania w Pęku kluczy przez security: \(service)", lang: lang)
         }
-        let subject = "\(backgroundServiceName(lang) ?? actor.effectiveDisplayName) · \(target)"
+        let subjectLabel = backgroundServiceName(lang)
+            ?? (actor.pid <= 0 ? L10n.localizedProcessActorName(actor.processName, lang: lang) : actor.effectiveDisplayName)
+        let subject = "\(subjectLabel) · \(target)"
         return includeStatus ? "\(subject) — \(statusLabel(lang))" : subject
     }
 
@@ -592,7 +642,7 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
                 "Wynik           : \(statusLabel(lang))",
                 "Obserwacja      : \(evidenceLabel(lang))",
                 "Podsumowanie    : \(localizedAlertHeadline(lang: .polish))",
-                "Powód           : \(reason)"
+                "Powód           : \(localizedReason(lang: .polish))"
             ]
             if let note = resolutionNote, !note.isEmpty {
                 lines.append("Rozstrzygnięcie : \(L10n.localizedResolutionNote(note, lang: .polish))")
@@ -654,10 +704,10 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
             "Outcome         : \(statusLabel(lang))",
             "Evidence        : \(evidenceLabel(lang))",
             "Headline        : \(alertHeadline)",
-            "Reason          : \(reason)"
+            "Reason          : \(localizedReason(lang: .english))"
         ]
         if let note = resolutionNote, !note.isEmpty {
-            lines.append("Resolution      : \(note)")
+            lines.append("Resolution      : \(L10n.localizedResolutionNote(note, lang: .english))")
         }
         lines.append(contentsOf: [
             "Vault           : \(vaultName) [\(vaultID) · \(vaultCategory.rawValue)]",

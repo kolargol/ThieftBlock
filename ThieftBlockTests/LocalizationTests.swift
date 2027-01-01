@@ -290,4 +290,57 @@ final class LocalizationTests: XCTestCase {
         XCTAssertTrue(polishReport.contains("Pęk kluczy macOS"))
         XCTAssertTrue(polishReport.contains("WSTRZYMANO"))
     }
+
+    func testDynamicBilingualEventReasonsSelfGuardNoticesCredentialLabelsAndDescriptorBudget() {
+        let storageDir = tempRoot.appendingPathComponent("bilingual-dynamic", isDirectory: true)
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: tempRoot.path,
+            storageDirectory: storageDir,
+            autoStartMonitoring: false
+        )
+
+        // 1. Record a Self-Guard tamper notice while English is active, then switch to Polish and verify dynamic re-rendering
+        coordinator.appLanguage = .english
+        coordinator.recordSelfGuardTamperEvent(.posixSignal("SIGTERM"))
+        let sgEvent = coordinator.accessLog[0]
+        XCTAssertEqual(sgEvent.localizedVaultDisplayName(lang: .english), "ThieftBlock Self-Guard")
+        XCTAssertEqual(sgEvent.localizedVaultDisplayName(lang: .polish), "Ochrona własna ThieftBlock (Self-Guard)")
+        XCTAssertTrue(sgEvent.localizedReason(lang: .english).contains("Self-Guard intercepted and ignored"))
+        XCTAssertTrue(sgEvent.localizedReason(lang: .polish).contains("Self-Guard przechwycił i zignorował"))
+        XCTAssertTrue(sgEvent.localizedAlertHeadline(lang: .polish).contains("Zewnętrzny nadawca sygnału"))
+
+        // 2. PolicyEngine stored English reasons re-render dynamically in Polish (including localized vault names)
+        let policyEvent = AccessEvent(
+            actor: ProcessInfoRecord(pid: 9123, executablePath: "/usr/bin/curl", processName: "curl"),
+            vaultID: "shell.ssh",
+            vaultName: "SSH Keys (.ssh)",
+            vaultCategory: .shellCredential,
+            touchedPath: "/Users/test/.ssh/id_ed25519",
+            verdict: .held,
+            threatKind: .unauthorizedVaultAccess,
+            reason: "zsh › curl is not an authorized owner of SSH Keys (.ssh)."
+        )
+        XCTAssertEqual(
+            policyEvent.localizedReason(lang: .polish),
+            "zsh › curl nie jest autoryzowanym właścicielem sejfu Klucze SSH (.ssh)."
+        )
+        XCTAssertTrue(policyEvent.formattedForensicReport(lang: .polish).contains("nie jest autoryzowanym właścicielem sejfu Klucze SSH (.ssh)."))
+
+        // 3. Every built-in CredentialHardener audit item has a localized Polish label and recommendation
+        let auditItems = CredentialHardener().auditShellCredentials(homeDirectory: tempRoot.path)
+        XCTAssertFalse(auditItems.isEmpty)
+        for item in auditItems {
+            let plLabel = L10n.localizedCredentialAuditLabel(id: item.id, fallback: item.label, lang: .polish)
+            let plRec = L10n.localizedCredentialRecommendation(item.recommendation, lang: .polish)
+            XCTAssertFalse(plLabel.isEmpty)
+            XCTAssertEqual(plRec, "Brak pliku na dysku")
+        }
+        XCTAssertEqual(
+            L10n.localizedIdentityIssue("Pinned custom owner binary hash changed on disk.", lang: .polish),
+            "Skrót przypiętego pliku binarnego właściciela uległ zmianie na dysku."
+        )
+
+        // 4. RLIMIT_NOFILE raises dynamic EVFILT_VNODE watcher budget above the legacy 96 cap
+        XCTAssertGreaterThanOrEqual(FileAccessMonitor.maxVNodeWatchers, 256)
+    }
 }

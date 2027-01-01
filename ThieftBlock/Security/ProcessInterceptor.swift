@@ -677,7 +677,7 @@ public final class ProcessInterceptor: @unchecked Sendable {
 
         if kill(pid, SIGSTOP) == 0 {
             let sentAt = HoldEvidence.nowMs
-            guard let stamp = Self.queryBirthIdentity(for: pid, fallbackPath: "", stopSentAtMs: sentAt),
+            guard var stamp = Self.queryBirthIdentity(for: pid, fallbackPath: "", stopSentAtMs: sentAt),
                   stamp.startSec > 0 else {
                 if kill(pid, SIGCONT) == -1 && errno == ESRCH { return .processAlreadyExited }
                 return .permissionDenied(EPERM)
@@ -697,6 +697,50 @@ public final class ProcessInterceptor: @unchecked Sendable {
             if activeInputTapChecker(pid) {
                 _ = kill(pid, SIGCONT)
                 return .activeInputEventTap
+            }
+            // XNU `POSIX_SPAWN_SETEXEC` trampolines (e.g. `/bin/sh` -> `/bin/bash`) swap `proc->task` during
+            // `exec_mach_imgact`, which can discard a `SIGSTOP` delivered to the outgoing Mach task while keeping
+            // the same PID and birth timestamp. If `pbi_status` is not yet `SSTOP (4)`, perform up to 3 bounded
+            // micro-confirmations (40 µs each) and re-assert `SIGSTOP` once the post-exec task settles.
+            if stamp.evidence?.observedState != "SSTOP" {
+                let infoSize = Int32(MemoryLayout<proc_bsdinfo>.size)
+                for attempt in 0..<3 {
+                    usleep(40)
+                    var bsd = proc_bsdinfo()
+                    guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, infoSize) == infoSize else {
+                        if errno == ESRCH { return .processAlreadyExited }
+                        break
+                    }
+                    let liveBirthUs = bsd.pbi_start_tvsec &* 1_000_000 &+ bsd.pbi_start_tvusec
+                    guard liveBirthUs == targetBirthUs else {
+                        _ = kill(pid, SIGCONT)
+                        return .targetProcessRecycled
+                    }
+                    if let postPath = ProcessInspector.executablePath(for: pid), !postPath.isEmpty {
+                        if Self.isProtectedSystemExecutable(postPath) {
+                            _ = kill(pid, SIGCONT)
+                            return .protectedSystemProcess
+                        }
+                        if postPath != stamp.executablePath {
+                            stamp = HeldProcessIdentity(
+                                startSec: stamp.startSec,
+                                startUsec: stamp.startUsec,
+                                executablePath: postPath,
+                                evidence: stamp.evidence
+                            )
+                        }
+                    }
+                    stamp.evidence?.observe(status: bsd.pbi_status)
+                    if bsd.pbi_status == 4 {
+                        break
+                    }
+                    if bsd.pbi_status == 5 {
+                        return .processAlreadyExited
+                    }
+                    if attempt < 2 {
+                        _ = kill(pid, SIGSTOP)
+                    }
+                }
             }
             let resolvedStamp = stamp.executablePath.isEmpty
                 ? HeldProcessIdentity(
@@ -890,6 +934,24 @@ public final class ProcessInterceptor: @unchecked Sendable {
             heldProcesses.removeValue(forKey: pid)
             return false
         }
+        return true
+    }
+
+    /// Returns `true` only when `pid` is recorded in `heldProcesses` for that exact birth generation AND XNU confirms
+    /// the current Mach task is actually in BSD `SSTOP (4)` (preventing `POSIX_SPAWN_SETEXEC` task-swap bypasses).
+    public func isConfirmedSuspendedGeneration(pid: Int32, expectedStartTimeMicroseconds: UInt64?) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard var held = heldProcesses[pid] else { return false }
+        if let expectedUs = expectedStartTimeMicroseconds, expectedUs > 0, held.startTimeMicroseconds != expectedUs {
+            heldProcesses.removeValue(forKey: pid)
+            return false
+        }
+        guard Self.suspendedBirthTimestamp(pid: pid) == held.startTimeMicroseconds else {
+            return false
+        }
+        held.evidence?.observe(status: 4)
+        heldProcesses[pid] = held
         return true
     }
 

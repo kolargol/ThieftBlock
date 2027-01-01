@@ -1479,7 +1479,7 @@ public struct LiveAccessLogView: View {
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
 
-                Text(event.reason)
+                Text(event.localizedReason(lang: lang))
                     .font(.system(size: 11.5))
                     .foregroundStyle(TBTheme.textSecondary)
                     .lineLimit(4)

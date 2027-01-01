@@ -335,7 +335,7 @@ struct IncidentInvestigationView: View {
         investigation: IncidentInvestigation,
         lang: ResolvedLanguage
     ) -> some View {
-        let checks = coordinator.recoveryChecks[incident.latestEvent.id] ?? []
+        let checks = coordinator.checkedRecoverySteps(for: incident)
         let steps = investigation.recoverySteps.filter { $0.kind != .decidePendingHolds }
         let progress = "\(steps.filter { checks.contains($0.id) }.count)/\(steps.count)"
         return VStack(alignment: .leading, spacing: 10) {

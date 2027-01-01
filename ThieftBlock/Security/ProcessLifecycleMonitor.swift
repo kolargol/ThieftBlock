@@ -484,7 +484,7 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         guard let fastBirthUs = ProcessInspector.birthTimestampMicroseconds(for: pid) else {
             return
         }
-        if ProcessInterceptor.shared.isHeldGeneration(pid: pid, expectedStartTimeMicroseconds: fastBirthUs) {
+        if ProcessInterceptor.shared.isConfirmedSuspendedGeneration(pid: pid, expectedStartTimeMicroseconds: fastBirthUs) {
             return
         }
 

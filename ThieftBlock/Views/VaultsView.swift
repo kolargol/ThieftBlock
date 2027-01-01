@@ -258,8 +258,29 @@ public struct VaultsView: View {
                 .frame(maxWidth: 215, alignment: .trailing)
                 .layoutPriority(1)
 
-            // Protection Mode Selector (widened to 108pt + single-line locked so Polish "Uzbrojony" never wraps)
+            // Protection Mode Selector (widened to 108pt + single-line locked so Polish "Uzbrojony" never wraps,
+            // surfacing effective mode whenever Global Mode overrides the saved per-vault mode)
+            let effectiveMode = PolicyEngine.resolveEffectiveMode(globalMode: coordinator.globalMode, vaultMode: vault.mode)
+            let isGlobalOverride = (effectiveMode != vault.mode)
+            let overrideHelpText = isGlobalOverride
+                ? L10n.tr(
+                    "Effective mode: \(effectiveMode.localizedTitle(lang: lang)) (overridden by Global Mode: \(coordinator.globalMode.localizedTitle(lang: lang))). Saved vault mode: \(vault.mode.localizedTitle(lang: lang)).",
+                    "Aktywny tryb: \(effectiveMode.localizedTitle(lang: lang)) (wymuszony trybem globalnym: \(coordinator.globalMode.localizedTitle(lang: lang))). Zapisany tryb sejfu: \(vault.mode.localizedTitle(lang: lang)).",
+                    lang: lang
+                )
+                : vault.mode.localizedTitle(lang: lang)
+
             Menu {
+                if isGlobalOverride {
+                    Text(
+                        L10n.tr(
+                            "Effective: \(effectiveMode.localizedShortLabel(lang: lang)) (Global \(coordinator.globalMode.localizedShortLabel(lang: lang)))",
+                            "Aktywny: \(effectiveMode.localizedShortLabel(lang: lang)) (globalny: \(coordinator.globalMode.localizedShortLabel(lang: lang)))",
+                            lang: lang
+                        )
+                    )
+                    Divider()
+                }
                 ForEach(VaultProtectionMode.allCases) { mode in
                     Button {
                         coordinator.setVaultMode(vaultID: vault.id, mode: mode, triggerEvent: NSApp.currentEvent)
@@ -284,9 +305,9 @@ public struct VaultsView: View {
             } label: {
                 HStack(spacing: 5) {
                     Circle()
-                        .fill(vault.mode.modeTint)
+                        .fill(effectiveMode.modeTint)
                         .frame(width: 6, height: 6)
-                    Text(vault.mode.localizedShortLabel(lang: lang))
+                    Text(isGlobalOverride ? "\(effectiveMode.localizedShortLabel(lang: lang))*" : vault.mode.localizedShortLabel(lang: lang))
                         .font(.system(size: 11, weight: .semibold, design: .monospaced))
                         .lineLimit(1)
                 }
@@ -294,6 +315,7 @@ public struct VaultsView: View {
             }
             .menuStyle(.borderedButton)
             .fixedSize()
+            .help(overrideHelpText)
         }
         .padding(.vertical, 10)
         .overlay(alignment: .bottom) {
