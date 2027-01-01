@@ -199,10 +199,13 @@ public final class MenuBarController: NSObject {
         menu.addItem(quitItem)
 
         statusItem.menu = menu
-        verifiedContextMenuSession = SelfGuardManager.recordVerifiedMenuOpenEvent(NSApp.currentEvent)
+        verifiedContextMenuSession = SelfGuardManager.beginVerifiedMenuSession(NSApp.currentEvent)
+        defer {
+            SelfGuardManager.endVerifiedMenuSession()
+            verifiedContextMenuSession = false
+            statusItem.menu = nil
+        }
         button.performClick(nil)
-        verifiedContextMenuSession = false
-        statusItem.menu = nil
     }
 
     @objc private func openSection(_ sender: NSMenuItem) {

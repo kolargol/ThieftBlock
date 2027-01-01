@@ -2637,8 +2637,30 @@ public final class ProtectionCoordinator: ObservableObject {
         mountObservers.removeAll()
     }
 
-    public func removeTrustRule(id: UUID) {
-        trustRules.removeAll { $0.id == id }
+    public func removeTrustRule(id: UUID, triggerEvent: NSEvent? = nil) {
+        guard let target = trustRules.first(where: { $0.id == id }) else { return }
+        // Removing an `.allow` rule tightens protection (and is invoked automatically when a watched session exits).
+        // Removing a `.deny` block rule weakens protection and must pass Self-Guard physical HID + owner verification (`CWE-863`).
+        guard target.action == .deny, selfGuardEnabled else {
+            trustRules.removeAll { $0.id == id }
+            return
+        }
+        let subject: String = {
+            if !target.processName.isEmpty { return target.processName }
+            if !target.executablePath.isEmpty { return target.executablePath }
+            return L10n.tr("blocked process", "zablokowanego procesu")
+        }()
+        performGuardedAction(
+            "Remove block rule",
+            triggerEvent: triggerEvent,
+            reason: L10n.tr(
+                "Remove permanent block rule for \(subject).",
+                "Usuń stałą regułę blokowania dla \(subject)."
+            ),
+            requireOwner: true
+        ) { coordinator in
+            coordinator.trustRules.removeAll { $0.id == id }
+        }
     }
 
     public struct ManualRuleCandidateInspection: Equatable, Sendable {
@@ -4129,6 +4151,8 @@ public final class ProtectionCoordinator: ObservableObject {
             let localizedAction: String
             switch action {
             case "Reduce protection": localizedAction = L10n.tr(action, "Zmniejsz ochronę", lang: lang)
+            case "Remove vault": localizedAction = L10n.tr(action, "Usuń sejf", lang: lang)
+            case "Remove block rule": localizedAction = L10n.tr(action, "Usuń regułę blokowania", lang: lang)
             case "Disable Self-Guard": localizedAction = L10n.tr(action, "Wyłącz Self-Guard", lang: lang)
             case "Quit ThieftBlock": localizedAction = L10n.tr(action, "Zakończ ThieftBlock", lang: lang)
             default: localizedAction = action

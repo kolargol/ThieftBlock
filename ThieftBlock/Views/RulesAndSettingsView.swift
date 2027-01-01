@@ -680,7 +680,7 @@ public struct RulesAndSettingsView: View {
                         }
 
                         Button {
-                            coordinator.removeTrustRule(id: rule.id)
+                            coordinator.removeTrustRule(id: rule.id, triggerEvent: NSApp.currentEvent)
                         } label: {
                             Image(systemName: "trash")
                                 .foregroundStyle(TBTheme.critical)
