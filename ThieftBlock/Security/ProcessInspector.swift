@@ -7,8 +7,8 @@ public struct ProcessActivityStamp: Equatable, Sendable {
     public var startSec: UInt64
     public var startUsec: UInt64
     public var openFDCount: UInt32
-    /// Monotonic BSD Unix syscall counter (`pti_syscalls_unix`), or `-1` when task info is unavailable (e.g. non-owned PID).
-    public var unixSyscalls: Int32
+    /// Monotonic BSD Unix syscall counter (`pti_syscalls_unix`, wrapping modulo $2^{32}$), or `nil` when task info is unavailable.
+    public var unixSyscalls: UInt32?
     /// `true` when `pbi_comm` matches a high-risk CLI credential scraper (`security` or `osascript`).
     public var isSuspiciousCLIComm: Bool
 
@@ -17,7 +17,7 @@ public struct ProcessActivityStamp: Equatable, Sendable {
         startSec: UInt64,
         startUsec: UInt64,
         openFDCount: UInt32,
-        unixSyscalls: Int32,
+        unixSyscalls: UInt32?,
         isSuspiciousCLIComm: Bool
     ) {
         self.uid = uid
@@ -70,9 +70,61 @@ public final class ProcessInspector: @unchecked Sendable {
 
     private static let dangerousArgSubstrings: [String] = [
         "--remote-debugging-port",
+        "--remote-debugging-pipe",
+        "--remote-debugging-address",
         "--remote-allow-origins",
         "--headless"
     ]
+
+    /// Exact or `=`-prefixed browser automation / sideloaded-extension injection flags (`CWE-693`).
+    private static func detectDangerousArgumentFlags(in arguments: [String], into suspicious: inout [String]) {
+        func appendUnique(_ flag: String) {
+            if !suspicious.contains(flag) {
+                suspicious.append(flag)
+            }
+        }
+        let args = Array(arguments.dropFirst())
+        var idx = 0
+        while idx < args.count {
+            let arg = args[idx]
+            for needle in dangerousArgSubstrings where arg.contains(needle) {
+                appendUnique(needle)
+            }
+            let lower = arg.lowercased()
+            if lower == "-headless" || lower.hasPrefix("-headless=") {
+                appendUnique("--headless")
+            } else if lower == "--ssl-key-log-file" || lower.hasPrefix("--ssl-key-log-file=") {
+                appendUnique("--ssl-key-log-file")
+            } else if lower == "--log-net-log" || lower.hasPrefix("--log-net-log=") {
+                appendUnique("--log-net-log")
+            } else if lower == "--load-extension" || lower.hasPrefix("--load-extension=") {
+                appendUnique("--load-extension")
+            } else if lower == "--disable-extensions-except" || lower.hasPrefix("--disable-extensions-except=") {
+                appendUnique("--disable-extensions-except")
+            } else if lower == "-marionette" || lower == "--marionette" {
+                appendUnique("-marionette")
+            } else if lower == "-start-debugger-server"
+                || lower == "--start-debugger-server"
+                || lower.hasPrefix("--start-debugger-server=") {
+                appendUnique("-start-debugger-server")
+            } else if lower == "-remote-debugging-port" || lower.hasPrefix("-remote-debugging-port=") {
+                appendUnique("--remote-debugging-port")
+            } else if lower == "--user-data-dir" || lower == "-profile" || lower == "--profile" {
+                if (idx + 1) < args.count {
+                    let val = args[idx + 1]
+                    if untrustedStagingPathNeedles.contains(where: { val.contains($0) }) {
+                        appendUnique("--user-data-dir")
+                    }
+                }
+            } else if lower.hasPrefix("--user-data-dir=") {
+                let val = String(arg.dropFirst("--user-data-dir=".count))
+                if untrustedStagingPathNeedles.contains(where: { val.contains($0) }) {
+                    appendUnique("--user-data-dir")
+                }
+            }
+            idx += 1
+        }
+    }
 
     private static let maxProcArgsBytes: Int = {
         var argMax: Int = 0
@@ -280,26 +332,44 @@ public final class ProcessInspector: @unchecked Sendable {
         guard !execPath.isEmpty,
               !execPath.contains("/Contents/Resources/"),
               execPath.contains(".app/Contents/MacOS/"),
-              let firstAppRange = execPath.range(of: ".app/") else {
+              execPath.contains(".app/") else {
             return false
         }
-        let outerAppBundle = String(execPath[..<firstAppRange.lowerBound]) + ".app"
 
         electronBundleCacheLock.lock()
-        if let cached = electronBundleCache[outerAppBundle] {
+        if let cached = electronBundleCache[execPath] {
             electronBundleCacheLock.unlock()
             return cached
         }
         electronBundleCacheLock.unlock()
 
-        let frameworkPath = outerAppBundle + "/Contents/Frameworks/Electron Framework.framework"
-        let isElectron = FileManager.default.fileExists(atPath: frameworkPath)
+        let fm = FileManager.default
+        var isElectron = false
+        var searchStart = execPath.startIndex
+        while let appRange = execPath.range(of: ".app/", range: searchStart..<execPath.endIndex) {
+            let candidateBundle = String(execPath[..<appRange.lowerBound]) + ".app"
+            let innerFramework = candidateBundle + "/Contents/Frameworks/Electron Framework.framework"
+            if fm.fileExists(atPath: innerFramework) {
+                isElectron = true
+                break
+            }
+            // Standalone/relocated `<App> Helper.app` staged alongside `Electron Framework.framework` via `@rpath = @executable_path/../../..`
+            let parentDir = (candidateBundle as NSString).deletingLastPathComponent
+            if parentDir != "/Applications" && parentDir != "/System/Applications" {
+                let siblingFramework = (parentDir as NSString).appendingPathComponent("Electron Framework.framework")
+                if fm.fileExists(atPath: siblingFramework) {
+                    isElectron = true
+                    break
+                }
+            }
+            searchStart = appRange.upperBound
+        }
 
         electronBundleCacheLock.lock()
         if electronBundleCache.count > 256 {
             electronBundleCache.removeAll(keepingCapacity: true)
         }
-        electronBundleCache[outerAppBundle] = isElectron
+        electronBundleCache[execPath] = isElectron
         electronBundleCacheLock.unlock()
         return isElectron
     }
@@ -363,11 +433,7 @@ public final class ProcessInspector: @unchecked Sendable {
 
         let isElectronExec = Self.isElectronBundleExecutable(tokenExecPath)
         var suspicious = Self.detectSuspiciousEnvironmentFlags(in: envVars, isElectronExec: isElectronExec, executablePath: tokenExecPath)
-        for arg in args {
-            for needle in Self.dangerousArgSubstrings where arg.contains(needle) && !suspicious.contains(needle) {
-                suspicious.append(needle)
-            }
-        }
+        Self.detectDangerousArgumentFlags(in: args, into: &suspicious)
 
         let ancestry = Self.buildAncestry(startingFromPPID: Int32(bsd.pbi_ppid))
         let supplyChain = Self.detectSupplyChain(actorName: procName, actorArgs: args, ancestry: ancestry)
@@ -437,13 +503,7 @@ public final class ProcessInspector: @unchecked Sendable {
 
         let isElectronExec = Self.isElectronBundleExecutable(execPath)
         var suspicious = Self.detectSuspiciousEnvironmentFlags(in: envVars, isElectronExec: isElectronExec, executablePath: execPath)
-        for arg in args {
-            for needle in Self.dangerousArgSubstrings where arg.contains(needle) {
-                if !suspicious.contains(needle) {
-                    suspicious.append(needle)
-                }
-            }
-        }
+        Self.detectDangerousArgumentFlags(in: args, into: &suspicious)
 
         let ancestry = Self.buildAncestry(startingFromPPID: Int32(bsd.pbi_ppid))
         let supplyChain = Self.detectSupplyChain(
@@ -594,7 +654,7 @@ public final class ProcessInspector: @unchecked Sendable {
                 startSec: allInfo.pbsd.pbi_start_tvsec,
                 startUsec: allInfo.pbsd.pbi_start_tvusec,
                 openFDCount: allInfo.pbsd.pbi_nfiles,
-                unixSyscalls: allInfo.ptinfo.pti_syscalls_unix,
+                unixSyscalls: UInt32(bitPattern: allInfo.ptinfo.pti_syscalls_unix),
                 isSuspiciousCLIComm: isSecurityOrOsascriptComm(allInfo.pbsd)
             )
         }
@@ -613,9 +673,16 @@ public final class ProcessInspector: @unchecked Sendable {
             startSec: bsd.pbi_start_tvsec,
             startUsec: bsd.pbi_start_tvusec,
             openFDCount: bsd.pbi_nfiles,
-            unixSyscalls: -1,
+            unixSyscalls: nil,
             isSuspiciousCLIComm: isSecurityOrOsascriptComm(bsd)
         )
+    }
+
+    /// Overflow-safe ($> 2^{31}$) comparison of `pti_syscalls_unix` counters across consecutive scans.
+    @inline(__always)
+    public static func hasUnchangedSyscallDelta(previous: UInt32?, current: UInt32?) -> Bool {
+        guard let previous, let current else { return false }
+        return previous == current
     }
 
     /// Evaluates runtime environment variables for dynamic-linker injection (`DYLD_*`), TLS key logging (`SSLKEYLOGFILE`),
@@ -632,6 +699,16 @@ public final class ProcessInspector: @unchecked Sendable {
                 suspicious.append(flag)
             }
         }
+
+        let execBase = executablePath.map { fastLastPathComponent($0).lowercased() } ?? ""
+        let isNodeRuntime = execBase == "node" || execBase == "nodejs" || execBase == "bun"
+        let isPythonRuntime = execBase.hasPrefix("python") || execBase.hasPrefix("pypy")
+        let isRubyRuntime = execBase.hasPrefix("ruby")
+        let isPerlRuntime = execBase.hasPrefix("perl")
+        let isScriptExec = !execBase.isEmpty && ProcessInfoRecord.isScriptRunner(
+            executablePath: executablePath ?? "",
+            processName: execBase
+        )
 
         for env in envVars {
             // An inherited Bash startup hook is not a code-loading mechanism for unrelated apps.
@@ -653,9 +730,43 @@ public final class ProcessInspector: @unchecked Sendable {
             if env.hasPrefix("NODE_OPTIONS=") {
                 let val = String(env.dropFirst("NODE_OPTIONS=".count))
                 let lowerVal = val.lowercased()
-                let hasPreloadHook = lowerVal.contains("--require") || lowerVal.contains("--import") || lowerVal.contains("-r ")
-                if hasPreloadHook && untrustedStagingPathNeedles.contains(where: { val.contains($0) }) {
+                let hasPreloadOrInspectHook = lowerVal.contains("--require")
+                    || lowerVal.contains("--import")
+                    || lowerVal.contains("--loader")
+                    || lowerVal.contains("--experimental-loader")
+                    || lowerVal.contains("--inspect")
+                    || lowerVal.contains("-r ")
+                    || lowerVal.contains("-r/")
+                    || lowerVal.contains("-r.")
+                    || lowerVal.hasPrefix("-r")
+                if hasPreloadOrInspectHook && (isNodeRuntime || isScriptExec || isElectronExec
+                    || untrustedStagingPathNeedles.contains(where: { val.contains($0) })) {
                     appendUnique("NODE_OPTIONS")
+                }
+            }
+            if isRubyRuntime && env.hasPrefix("RUBYOPT=") {
+                let val = String(env.dropFirst("RUBYOPT=".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if val.contains("-r") || val.contains("-e") || val.contains("-d") {
+                    appendUnique("RUBYOPT")
+                }
+            }
+            if isPerlRuntime && env.hasPrefix("PERL5OPT=") {
+                let val = String(env.dropFirst("PERL5OPT=".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if val.contains("-M") || val.contains("-m") || val.contains("-d") || val.contains("-e") {
+                    appendUnique("PERL5OPT")
+                }
+            }
+            if isPythonRuntime && env.hasPrefix("PYTHONPATH=") {
+                let val = String(env.dropFirst("PYTHONPATH=".count))
+                var st = stat()
+                for entry in val.split(separator: ":") {
+                    let dir = String(entry).trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !dir.isEmpty else { continue }
+                    if lstat((dir as NSString).appendingPathComponent("sitecustomize.py"), &st) == 0
+                        || lstat((dir as NSString).appendingPathComponent("usercustomize.py"), &st) == 0 {
+                        appendUnique("PYTHONPATH")
+                        break
+                    }
                 }
             }
             for hookPrefix in untrustedStagingHookEnvKeys where env.hasPrefix(hookPrefix) {
@@ -676,7 +787,7 @@ public final class ProcessInspector: @unchecked Sendable {
                 let first = cStr[0]
                 // 's'=115 ("security"/"ssh"/"ssh-add"/"scp"/"sftp"), 'o'=111 ("osascript"/"op"), 'g'=103 ("gpg"/"gpg2"/"gcore"), 'l'=108 ("lldb"), 'm'=109 ("mdfind")
                 switch first {
-                case 97: return strcmp(cStr, "aws") == 0
+                case 97: return strcmp(cStr, "aws") == 0 || strcmp(cStr, "az") == 0
                 case 115:
                     return strcmp(cStr, "security") == 0
                         || strcmp(cStr, "ssh") == 0
@@ -686,7 +797,12 @@ public final class ProcessInspector: @unchecked Sendable {
                 case 111:
                     return strcmp(cStr, "osascript") == 0 || strcmp(cStr, "op") == 0
                 case 103:
-                    return strcmp(cStr, "gpg") == 0 || strcmp(cStr, "gpg2") == 0 || strcmp(cStr, "gcore") == 0
+                    return strcmp(cStr, "gpg") == 0
+                        || strcmp(cStr, "gpg2") == 0
+                        || strcmp(cStr, "gcore") == 0
+                        || strcmp(cStr, "gh") == 0
+                        || strncmp(cStr, "gh-", 3) == 0
+                        || strcmp(cStr, "gcloud") == 0
                 case 108:
                     return strcmp(cStr, "lldb") == 0
                 case 109:
@@ -1108,7 +1224,7 @@ public final class ProcessInspector: @unchecked Sendable {
         var chain: [AncestorProcess] = []
         var current = startPPID
         var visited = Set<Int32>()
-        while current > 1 && chain.count < 6 && !visited.contains(current) {
+        while current > 1 && chain.count < 12 && !visited.contains(current) {
             visited.insert(current)
             var bsd = proc_bsdinfo()
             let sz = proc_pidinfo(current, PROC_PIDTBSDINFO, 0, &bsd, Int32(MemoryLayout<proc_bsdinfo>.size))
@@ -1136,14 +1252,108 @@ public final class ProcessInspector: @unchecked Sendable {
             } else if ProcessInfoRecord.isScriptRunner(executablePath: path, processName: name) {
                 let ancArgs = argumentsOnly(for: current)
                 resolvedScript = extractInterpreterEntrypoint(from: ancArgs)
+            } else if ["npx", "pnpx", "bunx", "uvx", "uv"].contains(lowerName) {
+                let ancArgs = argumentsOnly(for: current)
+                resolvedScript = extractPackageRunnerTarget(executableName: lowerName, arguments: ancArgs)
             }
+            let bundleID = CodeSignatureInspector.shared.cachedOrBundlePlistIdentifier(forExecutablePath: path)
             let start = bsd.pbi_start_tvsec * 1_000_000 + bsd.pbi_start_tvusec
             chain.insert(AncestorProcess(pid: current, name: name, executablePath: path, scriptPath: resolvedScript,
                                          startTimeMicroseconds: start > 0 ? start : nil,
-                                         isInteractiveShell: interactiveShell), at: 0)
+                                         isInteractiveShell: interactiveShell,
+                                         bundleID: bundleID), at: 0)
             current = Int32(bsd.pbi_ppid)
         }
         return chain
+    }
+
+    /// Extracts `<pkg>` (returned as `"pkg:<package>"`) from dynamic package-runner CLIs (`npx -y <pkg>`, `bunx <pkg>`,
+    /// `uvx <pkg>`, `uv tool run <pkg>`, `pnpm dlx <pkg>`) so MCP servers and CLI agents keep their true package identity.
+    public static func extractPackageRunnerTarget(executableName: String, arguments: [String]) -> String? {
+        guard arguments.count >= 2 else { return nil }
+        let lowerExec = executableName.lowercased()
+        var startIdx = 1
+
+        if lowerExec == "uv" {
+            // `uv tool run [flags] <pkg>` or `uvx [flags] <pkg>`
+            guard arguments.count >= 4, arguments[1] == "tool", arguments[2] == "run" else { return nil }
+            startIdx = 3
+        } else if lowerExec == "pnpm" || lowerExec == "yarn" {
+            guard arguments.count >= 3, arguments[1] == "dlx" else { return nil }
+            startIdx = 2
+        } else if lowerExec == "bun" {
+            guard arguments.count >= 3, arguments[1] == "x" else { return nil }
+            startIdx = 2
+        }
+
+        let valueFlags: Set<String> = [
+            "-p", "--package", "-c", "--call", "--from", "--python", "--with", "--index-url", "--extra-index-url"
+        ]
+        var explicitPackageFlagValue: String?
+        var idx = startIdx
+        while idx < arguments.count {
+            let tok = arguments[idx]
+            if tok == "--" {
+                idx += 1
+                break
+            }
+            if tok == "-c" || tok == "--call" || tok.hasPrefix("--call=") {
+                return nil
+            }
+            if valueFlags.contains(tok) {
+                if (tok == "-p" || tok == "--package" || tok == "--from"), idx + 1 < arguments.count {
+                    let val = arguments[idx + 1]
+                    if !val.isEmpty, !val.hasPrefix("-") {
+                        explicitPackageFlagValue = val
+                    }
+                }
+                idx += 2
+                continue
+            }
+            if tok.hasPrefix("--package=") || tok.hasPrefix("--from=") {
+                let eq = tok.firstIndex(of: "=")!
+                let val = String(tok[tok.index(after: eq)...])
+                if !val.isEmpty {
+                    explicitPackageFlagValue = val
+                }
+                idx += 1
+                continue
+            }
+            if tok.hasPrefix("-") {
+                idx += 1
+                continue
+            }
+            return normalizePackageRunnerSpec(tok)
+        }
+        if idx < arguments.count {
+            return normalizePackageRunnerSpec(arguments[idx])
+        }
+        if let pkg = explicitPackageFlagValue {
+            return normalizePackageRunnerSpec(pkg)
+        }
+        return nil
+    }
+
+    private static func normalizePackageRunnerSpec(_ rawSpec: String) -> String? {
+        let trimmed = rawSpec.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.hasPrefix("-"), !trimmed.contains(" "), !trimmed.contains("\n") else {
+            return nil
+        }
+        // Strip trailing `@<version>` while preserving scoped `@org/pkg` leading `@`
+        let withoutVersion: String = {
+            if trimmed.hasPrefix("@"), let slashIdx = trimmed.firstIndex(of: "/") {
+                let afterSlash = trimmed[trimmed.index(after: slashIdx)...]
+                if let verAt = afterSlash.firstIndex(of: "@") {
+                    return String(trimmed[..<verAt])
+                }
+                return trimmed
+            }
+            if !trimmed.hasPrefix("@"), let verAt = trimmed.firstIndex(of: "@") {
+                return String(trimmed[..<verAt])
+            }
+            return trimmed
+        }()
+        return withoutVersion.isEmpty ? nil : "pkg:\(withoutVersion)"
     }
 
     /// Extracts a non-inline script path or `-m <module>` entrypoint for interpreter ancestors (`node`, `python3`, `bun`, `deno`, `ruby`)
@@ -1151,15 +1361,23 @@ public final class ProcessInspector: @unchecked Sendable {
     /// without storing inline `-e` / `-c` evaluation payloads.
     public static func extractInterpreterEntrypoint(from arguments: [String]) -> String? {
         guard arguments.count >= 2 else { return nil }
+        let execBase = fastLastPathComponent(arguments[0]).lowercased()
+        if execBase == "bun" && arguments.count >= 3 && arguments[1] == "x" {
+            return extractPackageRunnerTarget(executableName: "bun", arguments: arguments)
+        }
         let inlineEvalFlags: Set<String> = ["-c", "-e", "--eval", "-p", "--print"]
 
         let optionsTakingValue: Set<String> = [
             "-r", "--require", "--import", "--loader", "--experimental-loader",
-            "-C", "--conditions", "--input-type", "--config", "-W", "-X"
+            "-C", "--conditions", "--input-type", "--config", "-W", "-X", "-I",
+            "--env-file", "--env-file-if-exists"
         ]
         var idx = 1
         while idx < arguments.count {
             let arg = arguments[idx]
+            if execBase == "php" && (arg == "-r" || arg.hasPrefix("-r")) {
+                return nil
+            }
             if inlineEvalFlags.contains(arg) || arg.hasPrefix("--eval=") || arg.hasPrefix("--print=")
                 || arg.hasPrefix("-c") || arg.hasPrefix("-e") || arg.hasPrefix("-p") {
                 return nil
@@ -1192,7 +1410,24 @@ public final class ProcessInspector: @unchecked Sendable {
                 || arg.hasSuffix(".ts")
                 || arg.hasSuffix(".py")
                 || arg.hasSuffix(".rb")
+                || arg.hasSuffix(".sh")
+                || arg.hasSuffix(".bash")
+                || arg.hasSuffix(".zsh")
+                || arg.hasSuffix(".pl")
+                || arg.hasSuffix(".php")
+                || arg.hasSuffix(".phar")
+                || arg.hasSuffix(".lua")
             )) {
+                let scriptBase = fastLastPathComponent(arg).lowercased()
+                if ["npx", "npx-cli.js", "pnpx", "bunx", "uvx"].contains(scriptBase) {
+                    let subArgs = Array(arguments[idx...])
+                    return extractPackageRunnerTarget(executableName: "npx", arguments: subArgs)
+                }
+                if (scriptBase == "pnpm" || scriptBase == "pnpm.cjs" || scriptBase == "yarn" || scriptBase == "yarn.js"),
+                   idx + 1 < arguments.count, arguments[idx + 1] == "dlx" {
+                    let subArgs = Array(arguments[idx...])
+                    return extractPackageRunnerTarget(executableName: "pnpm", arguments: subArgs)
+                }
                 return arg
             }
             return nil

@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Foundation
 import XCTest
 @testable import ThieftBlock
@@ -204,10 +205,14 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertEqual(coordinator.recentLookupCount(for: event, now: now), 2)
         var unknown = event
         unknown.actor.ancestry = []
+        let preview = await KeychainSessionPreview.resolve(event)
+        XCTAssertEqual(preview?.caller, parent)
+        coordinator.allowEvent(event, duration: .session, expectedSession: restarted.actor.ancestry[0])
+        XCTAssertTrue(coordinator.trustRules.isEmpty)
         coordinator.allowEvent(unknown, duration: .session)
         coordinator.allowEvent(event, duration: .session, applyToAllVaults: true)
         XCTAssertTrue(coordinator.trustRules.isEmpty)
-        coordinator.allowEvent(event, duration: .session)
+        coordinator.allowEvent(event, duration: .session, expectedSession: preview?.caller)
         let rule = try XCTUnwrap(coordinator.trustRules.first)
         XCTAssertTrue(rule.matches(actor: request(999_996).actor, targetVaultID: event.vaultID,
                                    now: now.addingTimeInterval(7200)))
@@ -223,6 +228,64 @@ final class ProtectionCoordinatorTests: XCTestCase {
             try await Task.sleep(nanoseconds: 50_000_000)
         }
         XCTAssertTrue(coordinator.trustRules.isEmpty)
+    }
+
+    func testApprovalReasonNamesKeychainCallerAndServiceWithoutAccountOrControlCharacters() {
+        let gh = AncestorProcess(pid: 30, name: "gh", executablePath: "/opt/homebrew/bin/gh", startTimeMicroseconds: 1)
+        let actor = ProcessInfoRecord(pid: 31, ppid: gh.pid, executablePath: "/usr/bin/security",
+            arguments: ["security", "find-generic-password", "-s", "gh:github.com", "-wa", "private-account"],
+            ancestry: [gh])
+        var event = AccessEvent(actor: actor, vaultID: "pm.keychain", vaultName: "Keychain",
+                                vaultCategory: .passwordManager, touchedPath: "query", verdict: .held,
+                                threatKind: .keychainCLIDump, reason: "Test", detectionLayer: "CLI Guard")
+        func reason(_ lang: ResolvedLanguage, _ duration: RuleDuration) -> String {
+            ProtectionCoordinator.approvalReason(event, duration: duration, allVaults: false, session: gh, lang: lang)
+        }
+        let prompt = reason(.english, .fiveMinutes)
+        XCTAssertTrue(prompt.contains("gh:github.com"))
+        XCTAssertTrue(prompt.contains("by “gh” (5 minutes)"))
+        XCTAssertFalse(prompt.contains("private-account"))
+        XCTAssertFalse(prompt.hasSuffix("."))
+        XCTAssertTrue(reason(.polish, .session).contains("do zakończenia procesu gh"))
+        event.actor.arguments[3] = "test\n\u{202e}" + String(repeating: "a", count: 300)
+        let suspicious = reason(.english, .session)
+        XCTAssertFalse(suspicious.contains("\n"))
+        XCTAssertFalse(suspicious.contains("\u{202e}"))
+        XCTAssertLessThan(suspicious.count, 180)
+    }
+
+    func testGitHubAlertGroupingDoesNotMergePendingDecisions() {
+        let coordinator = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: tempRoot,
+                                                autoStartMonitoring: false)
+        let now = Date()
+        func request(_ pid: Int32, _ age: Double, agentStart: UInt64 = 10,
+                     service: String = "gh:github.com", account: String = "user") -> AccessEvent {
+            let agent = AncestorProcess(pid: 40, name: "codex", executablePath: "/tools/codex",
+                                        startTimeMicroseconds: agentStart)
+            let gh = AncestorProcess(pid: pid - 1, name: "gh", executablePath: "/opt/homebrew/Cellar/gh/2.1/bin/gh",
+                                     startTimeMicroseconds: UInt64(pid))
+            let actor = ProcessInfoRecord(pid: pid, ppid: gh.pid, executablePath: "/usr/bin/security",
+                arguments: ["/usr/bin/security", "find-generic-password", "-s", service, "-wa", account],
+                ancestry: [agent, gh], codeSignature: CodeSignatureSummary(
+                    isSigned: true, isValid: true, isApplePlatformBinary: true))
+            return AccessEvent(timestamp: now.addingTimeInterval(-age), actor: actor, vaultID: "pm.keychain",
+                vaultName: "Keychain", vaultCategory: .passwordManager, touchedPath: "query", verdict: .held,
+                threatKind: .keychainCLIDump, reason: "Test", detectionLayer: "CLI Guard", isProcessCurrentlyHeld: true)
+        }
+        let retry = request(970030, 0, account: "")
+        let events = [request(970010, 79), request(970020, 60), retry, request(970040, 120),
+                      request(970050, 30, agentStart: 11), request(970060, 5, service: "gh:other.example")]
+        for event in events { coordinator.ingestDetectedEvent(event) }
+        XCTAssertEqual(coordinator.recentLookupCount(for: retry, now: now), 3)
+        XCTAssertEqual(coordinator.pendingHeldEvents.count, events.count)
+        XCTAssertEqual(coordinator.nextRelatedLookup(for: retry), events[1].id)
+        XCTAssertEqual(coordinator.nextRelatedLookup(for: events[0]), events[3].id)
+        XCTAssertEqual(coordinator.nextRelatedLookup(for: events[3]), retry.id)
+        XCTAssertNil(coordinator.nextRelatedLookup(for: events[4]))
+        XCTAssertNil(coordinator.nextRelatedLookup(for: events[5]))
+        XCTAssertTrue(coordinator.trustRules.isEmpty)
+        XCTAssertEqual(KeychainLookupScope.gitHubQuery(retry.actor)?.named, false)
+        XCTAssertEqual(KeychainLookupScope.gitHubQuery(events[0].actor)?.named, true)
     }
 
     func testGitHubSessionRequiresSameAgentBinaryAndExactKeychainLookup() throws {
@@ -272,13 +335,38 @@ final class ProtectionCoordinatorTests: XCTestCase {
             change(&changed)
             XCTAssertFalse(matches(changed))
         }
+        // gh can retry a named account with an explicitly empty one. Neither
+        // direction may inherit the other lookup's approval.
+        var empty = next
+        empty.arguments[5] = ""
+        XCTAssertFalse(matches(empty))
+        let emptyScope = try grant(empty)
+        XCTAssertEqual(emptyScope.watchedSessionCaller, agent)
+        XCTAssertFalse(emptyScope.matches(next, readArguments: { _ in command }, callerInspector: inspect))
+        XCTAssertTrue(emptyScope.matches(empty, readArguments: { _ in command }, callerInspector: inspect))
+        var missing = empty
+        missing.arguments.removeLast()
+        XCTAssertFalse(emptyScope.matches(missing, readArguments: { _ in command }, callerInspector: inspect))
+        let missingScope = try grant(missing)
+        XCTAssertEqual(missingScope.watchedSessionCaller, agent)
+        XCTAssertFalse(missingScope.matches(empty, readArguments: { _ in command }, callerInspector: inspect))
+        XCTAssertFalse(missingScope.matches(next, readArguments: { _ in command }, callerInspector: inspect))
         first.ancestry[1].isInteractiveShell = true
         XCTAssertFalse(matches(first))
         first.ancestry[1].executablePath = "/bin/bash"
         XCTAssertFalse(matches(first))
         command = ["gh", "api", "repos/example/project"]
         XCTAssertTrue(matches(next))
-        for unsupported in [[], ["gh", "auth", "token"], ["gh", "custom", "view"],
+        for query in [["gh", "release", "view"],
+                      ["gh", "release", "view", "v1.7.2", "--json", "tagName,assets", "--jq", ".tagName"],
+                      ["gh", "release", "list", "--exclude-drafts", "-L", "5"]] {
+            command = query
+            XCTAssertTrue(matches(next))
+        }
+        for unsupported in [["gh", "release", "create"], ["gh", "release", "delete", "v1"],
+                            ["gh", "release", "view", "--web"], ["gh", "release", "view", "--json"],
+                            ["gh", "release", "list", "v1"], ["gh", "release", "view", "v1", "extra"],
+                            ["gh", "release", "list", "--limit", "-1"], [], ["gh", "auth", "token"], ["gh", "custom", "view"],
                             ["gh", "api", "graphql"], ["gh", "api", "user", "-X", "PATCH"]] {
             command = unsupported
             XCTAssertFalse(matches(next))
@@ -1388,7 +1476,7 @@ final class ProtectionCoordinatorTests: XCTestCase {
         let myPID = getpid()
         let stampBefore = try XCTUnwrap(ProcessInspector.queryActivityStamp(for: myPID))
         XCTAssertEqual(stampBefore.uid, getuid())
-        XCTAssertGreaterThan(stampBefore.unixSyscalls, 0)
+        XCTAssertGreaterThan(try XCTUnwrap(stampBefore.unixSyscalls), 0)
 
         let secretDir = tempRoot.appendingPathComponent(".ssh", isDirectory: true)
         try FileManager.default.createDirectory(at: secretDir, withIntermediateDirectories: true)
@@ -1671,6 +1759,18 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertTrue(coordinator.pendingHeldEvents.isEmpty)
         XCTAssertFalse(interceptor.currentlyHeldPIDs().contains(pid))
         try await waitForTestCondition("resume after final approval") { !interceptor.isProcessSuspended(pid: pid) }
+    }
+
+    func testFinalUsePreservesOpenDescriptorButRevocationAndExpiryInvalidateIt() {
+        var rule = TrustRule(executablePath: "/bin/cat", processName: "cat", vaultID: "shell.ssh",
+                             action: .allow, remainingUses: 1)
+        XCTAssertFalse(ProtectionCoordinator.shouldInvalidateDescriptors(removing: rule, consuming: rule.id))
+        XCTAssertTrue(ProtectionCoordinator.shouldInvalidateDescriptors(removing: rule, consuming: nil))
+        XCTAssertTrue(ProtectionCoordinator.shouldInvalidateDescriptors(removing: rule, consuming: UUID()))
+        rule.expiresAt = .distantPast
+        XCTAssertTrue(ProtectionCoordinator.shouldInvalidateDescriptors(removing: rule, consuming: nil))
+        rule.allowedPID = 42
+        XCTAssertFalse(ProtectionCoordinator.shouldInvalidateDescriptors(removing: rule, consuming: nil))
     }
 
     func testConcurrentDetectionsCannotShareSingleRemainingUseAllowNextRunOnceGrant() async throws {
@@ -2277,22 +2377,33 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertTrue(alertController.isPanelVisible)
         XCTAssertEqual(alertController.currentDisplayedEvent?.id, heldFirst.id)
 
+        coordinator.recordSelfGuardTamperEvent(.syntheticUIInteraction(action: "Approve access", senderPID: nil))
+        XCTAssertEqual(alertController.currentDisplayedEvent?.id, heldFirst.id)
+        XCTAssertNotNil(alertController.approvalNotice)
+        XCTAssertTrue(coordinator.accessLog.contains { $0.isSelfGuardNotice })
+        XCTAssertTrue(coordinator.trustRules.isEmpty)
+
         // 2. Second held alert arrives -> popup displays newest alert (`heldSecond`)
         coordinator.ingestDetectedEvent(heldSecond)
         XCTAssertTrue(alertController.isPanelVisible)
         XCTAssertEqual(alertController.currentDisplayedEvent?.id, heldSecond.id)
 
+        XCTAssertNil(alertController.approvalNotice)
+
+        XCTAssertEqual(alertController.displayedQueueCount, 2)
         // 3. User clicks "Deny & Kill" directly inside the Tray Popover (tooltip) on `heldSecond`:
         //    popup must immediately advance to `heldFirst` without needing a click on the popup itself!
         coordinator.denyAndKillEvent(heldSecond, createPermanentBlockRule: false)
         XCTAssertTrue(alertController.isPanelVisible)
         XCTAssertEqual(alertController.currentDisplayedEvent?.id, heldFirst.id)
 
+        XCTAssertEqual(alertController.displayedQueueCount, 1)
         // 4. User clicks "Allow Once" directly inside the Tray Popover (tooltip) on `heldFirst`:
         //    popup notification must immediately close (`isPanelVisible == false`)!
         coordinator.allowEvent(heldFirst, duration: .once, applyToAllVaults: false)
         XCTAssertFalse(alertController.isPanelVisible, "Floating alert popup must disappear when the held event is resolved from the tray popover.")
         XCTAssertNil(alertController.currentDisplayedEvent)
+        XCTAssertEqual(alertController.displayedQueueCount, 0)
     }
 
     func testReviewNoticesUseRecordedOutcomeAndKeepOnlyLiveHoldsActionable() {
@@ -2717,5 +2828,1926 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertEqual(mutedFolder.localizedActorSubtitle(lang: .english), "Muted by alert rule")
         XCTAssertEqual(mutedFolder.filesPreviewText, "vault.sqlite")
         XCTAssertEqual(safariFolder.events.count, 2)
+    }
+
+    @MainActor
+    func testAllowOnceHeldProcessRulePinsBirthTimeBlocksPIDReuseAndRevokesOnLateExitCWE863() async throws {
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: tempRoot.path,
+            storageDirectory: tempRoot.appendingPathComponent("cwe863-allow-once"),
+            autoStartMonitoring: false
+        )
+        let sshDir = tempRoot.appendingPathComponent(".ssh", isDirectory: true)
+        try FileManager.default.createDirectory(at: sshDir, withIntermediateDirectories: true)
+        let sshKey = sshDir.appendingPathComponent("id_ed25519")
+        try Data("SECRET".utf8).write(to: sshKey)
+
+        // 1. Fail-closed check: a PID-pinned Allow rule without `allowedPIDStartTimeMicroseconds` never authorizes access
+        let unpinnedPIDRule = TrustRule(
+            executablePath: "/bin/bash",
+            processName: "bash",
+            vaultID: "shell.ssh",
+            action: .allow,
+            expiresAt: Date().addingTimeInterval(15),
+            allowedPID: 42_424
+        )
+        let candidateActor = ProcessInfoRecord(
+            pid: 42_424,
+            executablePath: "/bin/bash",
+            processName: "bash",
+            startTimeMicroseconds: 1_700_000_000_000_000
+        )
+        XCTAssertFalse(unpinnedPIDRule.matches(actor: candidateActor, targetVaultID: "shell.ssh"))
+
+        // 2. Spawn a real process, hold it, and grant `Allow Once`
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/bin/bash")
+        child.arguments = ["--noprofile", "--norc", "-s"]
+        let stdinPipe = Pipe()
+        child.standardInput = stdinPipe
+        child.standardOutput = FileHandle.nullDevice
+        child.standardError = FileHandle.nullDevice
+        try child.run()
+        let pid = child.processIdentifier
+        defer {
+            if child.isRunning { _ = kill(pid, SIGKILL) }
+            while child.isRunning { usleep(5_000) }
+        }
+
+        let birthUs = try XCTUnwrap(ProcessInspector.birthTimestampMicroseconds(for: pid))
+        XCTAssertEqual(
+            ProcessInterceptor.shared.holdProcess(
+                pid: pid,
+                processName: "bash",
+                executablePath: "/bin/bash",
+                expectedStartTimeMicroseconds: birthUs
+            ),
+            .held
+        )
+
+        let originalActor = ProcessInfoRecord(
+            pid: pid,
+            executablePath: "/bin/bash",
+            processName: "bash",
+            codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, isApplePlatformBinary: true, cdHash: "bash-cdhash"),
+            startTimeMicroseconds: birthUs
+        )
+        let heldEvent = AccessEvent(
+            actor: originalActor,
+            vaultID: "shell.ssh",
+            vaultName: "SSH Keys (.ssh)",
+            vaultCategory: .shellCredential,
+            touchedPath: sshKey.path,
+            verdict: .held,
+            threatKind: .shellOrScriptSecretAccess,
+            reason: "Held bash session",
+            isProcessCurrentlyHeld: true
+        )
+        coordinator.ingestDetectedEvent(heldEvent)
+        coordinator.allowEvent(heldEvent, duration: .once)
+
+        let activeRule = try XCTUnwrap(coordinator.trustRules.first { $0.allowedPID == pid })
+        XCTAssertEqual(activeRule.allowedPIDStartTimeMicroseconds, birthUs)
+        XCTAssertTrue(activeRule.matches(actor: originalActor, targetVaultID: "shell.ssh"))
+
+        // 3. Simulated PID reuse within the 15s window by another invocation of the SAME executable (`/bin/bash`)
+        var recycledSameExecActor = originalActor
+        recycledSameExecActor.startTimeMicroseconds = birthUs + 250_000
+        XCTAssertFalse(
+            activeRule.matches(actor: recycledSameExecActor, targetVaultID: "shell.ssh"),
+            "Recycled PID with newer birth time must not inherit Allow-Once approval"
+        )
+        let engine = PolicyEngine()
+        let recycledDecision = engine.evaluateFileAccess(
+            actor: recycledSameExecActor,
+            touchedPath: sshKey.path,
+            vaults: coordinator.vaults,
+            rules: coordinator.trustRules,
+            homeDirectory: tempRoot.path
+        )
+        XCTAssertEqual(recycledDecision?.verdict, .held)
+
+        // 4. Wait past the legacy 1.5s timer (e.g. 1.7s), verify the rule is still active while the process lives,
+        //    then terminate the process and verify EVFILT_PROC `.exit` immediately revokes the rule well before 15s!
+        try await Task.sleep(nanoseconds: 1_700_000_000)
+        XCTAssertTrue(coordinator.trustRules.contains { $0.id == activeRule.id })
+
+        try? stdinPipe.fileHandleForWriting.close()
+        _ = kill(pid, SIGKILL)
+        for _ in 0..<40 where coordinator.trustRules.contains(where: { $0.id == activeRule.id }) {
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertFalse(
+            coordinator.trustRules.contains { $0.id == activeRule.id },
+            "EVFILT_PROC exit watcher must immediately revoke the Allow-Once rule even when the process exits after >1.5s"
+        )
+    }
+
+    func testCustomVaultAppBundleAndPinnedOwnerWorkflowSpecificityAndLifecycle() throws {
+        let fm = FileManager.default
+        let secretsDir = tempRoot.appendingPathComponent("Secrets/PsychoPacjent", isDirectory: true)
+        try fm.createDirectory(at: secretsDir, withIntermediateDirectories: true)
+        let dbFile = secretsDir.appendingPathComponent("vault.sqlite")
+        try Data("SQLite format 3\0".utf8).write(to: dbFile)
+
+        // Build a local ad-hoc `.app` bundle simulating a user-built app (`~/Apps/PsychoPacjent.app`)
+        let localApp = tempRoot.appendingPathComponent("Apps/PsychoPacjent.app", isDirectory: true)
+        let localMacOS = localApp.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        try fm.createDirectory(at: localMacOS, withIntermediateDirectories: true)
+        let localExec = localMacOS.appendingPathComponent("PsychoPacjent")
+        try fm.copyItem(at: URL(fileURLWithPath: "/usr/bin/true"), to: localExec)
+        let plistData = try PropertyListSerialization.data(
+            fromPropertyList: [
+                "CFBundleIdentifier": "local.dev.PsychoPacjent",
+                "CFBundleExecutable": "PsychoPacjent"
+            ],
+            format: .xml,
+            options: 0
+        )
+        try plistData.write(to: localApp.appendingPathComponent("Contents/Info.plist"))
+        let codesign = Process()
+        codesign.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        codesign.arguments = ["--force", "--sign", "-", localApp.path]
+        try codesign.run()
+        codesign.waitUntilExit()
+        XCTAssertEqual(codesign.terminationStatus, 0)
+
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: tempRoot.path,
+            storageDirectory: tempRoot.appendingPathComponent("settings"),
+            autoStartMonitoring: false
+        )
+
+        // 1. Add a broader parent ownerless custom vault (`~/Secrets`) AND a more specific child custom vault with owners
+        XCTAssertTrue(coordinator.addCustomVault(
+            name: "All Secrets Root",
+            path: tempRoot.appendingPathComponent("Secrets").path,
+            allowedExecutables: []
+        ))
+        XCTAssertTrue(coordinator.addCustomVault(
+            name: "PsychoPacjent DB",
+            path: dbFile.path,
+            allowedExecutables: [],
+            ownerApplications: [
+                "/System/Applications/TextEdit.app",
+                localApp.path
+            ]
+        ))
+
+        let engine = PolicyEngine()
+        let childVault = try XCTUnwrap(coordinator.vaults.first { $0.name == "PsychoPacjent DB" })
+        XCTAssertFalse(childVault.isOwnerlessCustomVault)
+
+        // Specificity: child custom vault with owners must win over parent ownerless custom vault
+        let matched = try XCTUnwrap(engine.matchingVault(
+            forPath: dbFile.path,
+            in: coordinator.vaults,
+            homeDirectory: tempRoot.path
+        ))
+        XCTAssertEqual(matched.id, childVault.id)
+
+        // 2. Designated Apple Platform `.app` (`TextEdit.app`) is authorized
+        let textEditSig = CodeSignatureInspector.shared.inspect(executableOrBundlePath: "/System/Applications/TextEdit.app")
+        if textEditSig.isValid && textEditSig.isApplePlatformBinary {
+            let textEditActor = ProcessInfoRecord(
+                pid: 88_101,
+                executablePath: "/System/Applications/TextEdit.app/Contents/MacOS/TextEdit",
+                processName: "TextEdit",
+                codeSignature: textEditSig
+            )
+            let teDecision = engine.evaluateFileAccess(
+                actor: textEditActor,
+                touchedPath: dbFile.path,
+                vaults: coordinator.vaults,
+                rules: [],
+                homeDirectory: tempRoot.path
+            )
+            XCTAssertEqual(teDecision?.verdict, .allowed)
+            XCTAssertEqual(teDecision?.threatKind, .ownerAccess)
+        }
+
+        // 3. Locally built ad-hoc `.app` is authorized by pinned CDHash, while spoofed path or modified hash is blocked
+        let pinnedSig = CodeSignatureInspector().inspect(executableOrBundlePath: localExec.path)
+        XCTAssertNotNil(pinnedSig.cdHash)
+        let localOwnerActor = ProcessInfoRecord(
+            pid: 88_102,
+            executablePath: localExec.path,
+            processName: "PsychoPacjent",
+            codeSignature: pinnedSig
+        )
+        let ownerDecision = engine.evaluateFileAccess(
+            actor: localOwnerActor,
+            touchedPath: dbFile.path,
+            vaults: coordinator.vaults,
+            rules: [],
+            homeDirectory: tempRoot.path
+        )
+        XCTAssertEqual(ownerDecision?.verdict, .allowed)
+        XCTAssertEqual(ownerDecision?.threatKind, .ownerAccess)
+
+        // App Signatures tab (`verifyProtectedAppIdentities`) must also validate the hash-pinned local `.app` without false ad-hoc tamper errors
+        let identityReports = CredentialHardener().verifyProtectedAppIdentities(
+            vaults: [childVault],
+            homeDirectory: tempRoot.path
+        )
+        let localReport = try XCTUnwrap(identityReports.first { $0.appPath == localApp.path })
+        XCTAssertEqual(localReport.health, .verified)
+
+        // Same name at `/tmp/PsychoPacjent` with same hash -> rejected (`CWE-290`)
+        var wrongPathActor = localOwnerActor
+        wrongPathActor.executablePath = "/tmp/PsychoPacjent"
+        XCTAssertEqual(
+            engine.evaluateFileAccess(
+                actor: wrongPathActor,
+                touchedPath: dbFile.path,
+                vaults: coordinator.vaults,
+                rules: [],
+                homeDirectory: tempRoot.path
+            )?.verdict,
+            .held
+        )
+
+        // Same path with modified code hash -> rejected
+        var tamperedHashActor = localOwnerActor
+        tamperedHashActor.codeSignature.cdHash = "0000000000000000000000000000000000000000"
+        XCTAssertEqual(
+            engine.evaluateFileAccess(
+                actor: tamperedHashActor,
+                touchedPath: dbFile.path,
+                vaults: coordinator.vaults,
+                rules: [],
+                homeDirectory: tempRoot.path
+            )?.verdict,
+            .held
+        )
+
+        // 4. Edit custom vault (`updateCustomVault`) to ownerless + toggle `allowsSystemMetadataIndexing`
+        let mdworker = ProcessInfoRecord(
+            pid: 88_103,
+            ppid: 1,
+            executablePath: "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/Metadata.framework/Versions/A/Support/mdworker_shared",
+            processName: "mdworker_shared",
+            codeSignature: CodeSignatureSummary(
+                isSigned: true,
+                isValid: true,
+                isApplePlatformBinary: true,
+                isAdHoc: false,
+                bundleID: "com.apple.mdworker.shared"
+            )
+        )
+        XCTAssertTrue(coordinator.updateCustomVault(
+            id: childVault.id,
+            name: "PsychoPacjent Strict",
+            path: secretsDir.path,
+            allowedExecutables: [],
+            ownerApplications: [],
+            allowsSystemMetadataIndexing: false
+        ))
+        XCTAssertEqual(
+            engine.evaluateFileAccess(
+                actor: mdworker,
+                touchedPath: dbFile.path,
+                vaults: coordinator.vaults,
+                rules: [],
+                homeDirectory: tempRoot.path
+            )?.verdict,
+            .held
+        )
+
+        XCTAssertTrue(coordinator.updateCustomVault(
+            id: childVault.id,
+            name: "PsychoPacjent External Drive",
+            path: secretsDir.path,
+            allowedExecutables: [],
+            ownerApplications: [],
+            allowsSystemMetadataIndexing: true
+        ))
+        XCTAssertEqual(
+            engine.evaluateFileAccess(
+                actor: mdworker,
+                touchedPath: dbFile.path,
+                vaults: coordinator.vaults,
+                rules: [],
+                homeDirectory: tempRoot.path
+            )?.verdict,
+            .allowed
+        )
+
+        // 5. Removing custom vault purges vault-scoped trust rules so no orphan rules remain
+        coordinator.trustRules.append(
+            TrustRule(
+                executablePath: "/usr/bin/sqlite3",
+                processName: "sqlite3",
+                vaultID: childVault.id,
+                action: .allow
+            )
+        )
+        XCTAssertTrue(coordinator.trustRules.contains { $0.vaultID == childVault.id })
+        coordinator.removeCustomVault(id: childVault.id)
+        XCTAssertFalse(coordinator.trustRules.contains { $0.vaultID == childVault.id })
+    }
+
+    func testOwnerlessCustomVaultAndCanaryPreventAllVaultsGlobalTrustLeak() throws {
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: tempRoot.path,
+            storageDirectory: tempRoot.appendingPathComponent("settings"),
+            autoStartMonitoring: false
+        )
+        let secretPath = tempRoot.appendingPathComponent("HoldAllVault/vault.sqlite").path
+        XCTAssertTrue(coordinator.addCustomVault(name: "HoldAllVault", path: secretPath, allowedExecutables: []))
+        let customVault = try XCTUnwrap(coordinator.vaults.first { $0.name == "HoldAllVault" })
+        XCTAssertTrue(customVault.isOwnerlessCustomVault)
+
+        let signedAppActor = ProcessInfoRecord(
+            pid: getpid(),
+            executablePath: "/Applications/SampleViewer.app/Contents/MacOS/SampleViewer",
+            processName: "SampleViewer",
+            codeSignature: CodeSignatureSummary(
+                isSigned: true,
+                isValid: true,
+                isAdHoc: false,
+                bundleID: "com.example.SampleViewer",
+                teamID: "ABCDE12345",
+                cdHash: "11223344556677889900aabbccddeeff00112233"
+            ),
+            startTimeMicroseconds: ProcessInspector.birthTimestampMicroseconds(for: getpid())
+        )
+
+        let exitedCustomEvent = AccessEvent(
+            actor: signedAppActor,
+            vaultID: customVault.id,
+            vaultName: customVault.name,
+            vaultCategory: .custom,
+            touchedPath: secretPath,
+            verdict: .held,
+            threatKind: .unauthorizedVaultAccess,
+            reason: "Not owner",
+            isProcessCurrentlyHeld: false,
+            intervention: .exited
+        )
+        coordinator.ingestDetectedEvent(exitedCustomEvent)
+        let ingested = try XCTUnwrap(coordinator.accessLog.first { $0.id == exitedCustomEvent.id })
+        XCTAssertEqual(ingested.requiresVaultScopedApproval, true)
+
+        // 1. UI action state hides "Always Trust for All Vaults" while keeping vault-scoped "Always Trust for HoldAllVault"
+        let actionState = AlertActionState(event: ingested, lang: .english)
+        XCTAssertTrue(actionState.canAllowAlways)
+        XCTAssertFalse(actionState.canAllowAllVaults)
+
+        // 2. Programmatic `applyToAllVaults: true` is rejected so it can never leak global trust to SSH/Keychain/Chrome (`CWE-863`)
+        coordinator.allowEvent(ingested, duration: .forever, applyToAllVaults: true)
+        XCTAssertTrue(coordinator.trustRules.isEmpty)
+
+        // 3. Vault-scoped `applyToAllVaults: false` succeeds for `HoldAllVault` without unlocking `shell.ssh`
+        coordinator.allowEvent(ingested, duration: .forever, applyToAllVaults: false)
+        XCTAssertEqual(coordinator.trustRules.count, 1)
+        XCTAssertEqual(coordinator.trustRules.first?.vaultID, customVault.id)
+
+        let engine = PolicyEngine()
+        XCTAssertEqual(
+            engine.evaluateFileAccess(
+                actor: signedAppActor,
+                touchedPath: secretPath,
+                vaults: coordinator.vaults,
+                rules: coordinator.trustRules,
+                homeDirectory: tempRoot.path
+            )?.verdict,
+            .allowed
+        )
+        XCTAssertEqual(
+            engine.evaluateFileAccess(
+                actor: signedAppActor,
+                touchedPath: "~/.ssh/id_ed25519",
+                vaults: coordinator.vaults,
+                rules: coordinator.trustRules,
+                homeDirectory: tempRoot.path
+            )?.verdict,
+            .held
+        )
+
+        // 4. Canary trap disallows permanent & all-vaults trust completely
+        let canaryEvent = AccessEvent(
+            actor: signedAppActor,
+            vaultID: "canary.honeypot",
+            vaultName: "Canary Honeypot Tripwire",
+            vaultCategory: .canaryTrap,
+            touchedPath: tempRoot.appendingPathComponent(".thieftblock-canary/aws_recovery_keys.ini").path,
+            verdict: .held,
+            threatKind: .canaryTripwire,
+            reason: "Canary hit",
+            isProcessCurrentlyHeld: false,
+            intervention: .exited
+        )
+        coordinator.ingestDetectedEvent(canaryEvent)
+        let ingestedCanary = try XCTUnwrap(coordinator.accessLog.first { $0.id == canaryEvent.id })
+        let canaryActions = AlertActionState(event: ingestedCanary, lang: .english)
+        XCTAssertFalse(canaryActions.canAllowAlways)
+        XCTAssertFalse(canaryActions.canAllowAllVaults)
+        let beforeRules = coordinator.trustRules.count
+        coordinator.allowEvent(ingestedCanary, duration: .forever, applyToAllVaults: false)
+        XCTAssertEqual(coordinator.trustRules.count, beforeRules)
+    }
+
+    func testTimedKeychainCLIApprovalsMatchNewCallerPIDsInSameSessionAndPinCDHash() throws {
+        let ghSig = CodeSignatureSummary(
+            isSigned: true,
+            isValid: true,
+            isAdHoc: false,
+            bundleID: "gh",
+            teamID: "VEKTX9H2N7",
+            cdHash: "gh-2-103-3-cdhash"
+        )
+        let zshTabA = AncestorProcess(
+            pid: 944,
+            name: "zsh",
+            executablePath: "/bin/zsh",
+            startTimeMicroseconds: 5_000_000,
+            isInteractiveShell: true
+        )
+        let zshTabB = AncestorProcess(
+            pid: 988,
+            name: "zsh",
+            executablePath: "/bin/zsh",
+            startTimeMicroseconds: 6_000_000,
+            isInteractiveShell: true
+        )
+        let ghRun1 = AncestorProcess(
+            pid: 42_001,
+            name: "gh",
+            executablePath: "/opt/homebrew/bin/gh",
+            startTimeMicroseconds: 5_010_000
+        )
+        let ghRun2 = AncestorProcess(
+            pid: 42_099,
+            name: "gh",
+            executablePath: "/opt/homebrew/bin/gh",
+            startTimeMicroseconds: 5_020_000
+        )
+        let appleSecSig = CodeSignatureSummary(
+            isSigned: true,
+            isValid: true,
+            isApplePlatformBinary: true,
+            bundleID: "com.apple.security"
+        )
+
+        // 1. Timed 5-minute approval in an interactive terminal tab matches new `gh` PIDs in the SAME tab only
+        let lookup1 = ProcessInfoRecord(
+            pid: 42_002,
+            ppid: ghRun1.pid,
+            executablePath: "/usr/bin/security",
+            arguments: ["/usr/bin/security", "find-generic-password", "-s", "gh:github.com", "-wa", "zbyszek"],
+            ancestry: [zshTabA, ghRun1],
+            codeSignature: appleSecSig
+        )
+        var currentGHSig = ghSig
+        let timedScope = try XCTUnwrap(
+            KeychainLookupScope(
+                lookup1,
+                isSessionBound: false,
+                allowsTimedCallerRespawn: true,
+                callerInspector: { _, _, _, _ in currentGHSig }
+            )
+        )
+        XCTAssertEqual(timedScope.sessionAnchor, zshTabA)
+        XCTAssertEqual(timedScope.directCallerCDHash, "gh-2-103-3-cdhash")
+        XCTAssertNil(timedScope.approvedService, "Standalone gh CLI must keep separate approvals per account")
+
+        var lookup2SameTab = lookup1
+        lookup2SameTab.pid = 42_100
+        lookup2SameTab.ppid = ghRun2.pid
+        lookup2SameTab.ancestry = [zshTabA, ghRun2]
+        XCTAssertTrue(timedScope.matches(lookup2SameTab, callerInspector: { _, _, _, _ in currentGHSig }))
+
+        // Different terminal tab (`zshTabB`) MUST NOT match
+        var lookupOtherTab = lookup2SameTab
+        lookupOtherTab.ancestry = [zshTabB, ghRun2]
+        XCTAssertFalse(timedScope.matches(lookupOtherTab, callerInspector: { _, _, _, _ in currentGHSig }))
+
+        // Different account on `-s gh:github.com` MUST NOT match even when `gh` is vendor-signed (`VEKTX9H2N7`)
+        var lookupOtherAccount = lookup2SameTab
+        lookupOtherAccount.arguments[5] = "other-user"
+        XCTAssertFalse(timedScope.matches(lookupOtherAccount, callerInspector: { _, _, _, _ in currentGHSig }))
+
+        // Tampered `gh` binary (`cdHash` changed) MUST NOT match
+        currentGHSig.cdHash = "tampered-gh-hash"
+        XCTAssertFalse(timedScope.matches(lookup2SameTab, callerInspector: { _, _, _, _ in currentGHSig }))
+        currentGHSig = ghSig
+
+        // 2. Single-use 30s "Allow Next Run Once" on an already-exited top-level CLI (`ancestry == [caller]`)
+        //    uses disk signature capture at approval time and verifies live `cdHash` on the next run
+        let exitedTopCaller = AncestorProcess(
+            pid: 888_777,
+            name: "my-cli",
+            executablePath: "/opt/homebrew/bin/my-cli",
+            startTimeMicroseconds: 123_456
+        )
+        let exitedTopLookup = ProcessInfoRecord(
+            pid: 888_778,
+            ppid: exitedTopCaller.pid,
+            executablePath: "/usr/bin/security",
+            arguments: ["/usr/bin/security", "find-generic-password", "-s", "my-api-token", "-w"],
+            ancestry: [exitedTopCaller],
+            codeSignature: appleSecSig
+        )
+        let cliDiskSig = CodeSignatureSummary(isSigned: true, isValid: true, isAdHoc: true, cdHash: "my-cli-hash-v1")
+        let nextRunScope = try XCTUnwrap(
+            KeychainLookupScope(
+                exitedTopLookup,
+                isSessionBound: false,
+                allowsTimedCallerRespawn: true,
+                allowsSingleNextRunRespawn: true,
+                callerInspector: { _, _, _, _ in CodeSignatureSummary() },
+                exitedCallerDiskInspector: { _ in cliDiskSig }
+            )
+        )
+        XCTAssertEqual(nextRunScope.allowsSingleNextRunRespawn, true)
+        XCTAssertEqual(nextRunScope.directCallerCDHash, "my-cli-hash-v1")
+
+        let respawnedTopCaller = AncestorProcess(
+            pid: 888_900,
+            name: "my-cli",
+            executablePath: "/opt/homebrew/bin/my-cli",
+            startTimeMicroseconds: 223_456
+        )
+        var nextTopLookup = exitedTopLookup
+        nextTopLookup.pid = 888_901
+        nextTopLookup.ppid = respawnedTopCaller.pid
+        nextTopLookup.ancestry = [respawnedTopCaller]
+        XCTAssertTrue(nextRunScope.matches(nextTopLookup, callerInspector: { _, _, _, _ in cliDiskSig }))
+        var wrongHashSig = cliDiskSig
+        wrongHashSig.cdHash = "different-hash"
+        XCTAssertFalse(nextRunScope.matches(nextTopLookup, callerInspector: { _, _, _, _ in wrongHashSig }))
+
+        // 3. Session-bound Antigravity (`language_server -> language_server -> gh-2.103.3 api ... --paginate --jq ...`)
+        //    and Homebrew ad-hoc `codex -> gh`
+        let agyRootLS = AncestorProcess(
+            pid: 60_330,
+            name: "language_server",
+            executablePath: "/Applications/Antigravity.app/Contents/Resources/bin/language_server",
+            startTimeMicroseconds: 9_000_000
+        )
+        let agyWorkerLS = AncestorProcess(
+            pid: 60_335,
+            name: "language_server",
+            executablePath: "/Applications/Antigravity.app/Contents/Resources/bin/language_server",
+            startTimeMicroseconds: 9_001_000
+        )
+        let agyGH1 = AncestorProcess(
+            pid: 60_440,
+            name: "gh-2.103.3",
+            executablePath: "/Users/tester/.gemini/antigravity/plugin_data/github/bin/gh-2.103.3",
+            startTimeMicroseconds: 9_002_000
+        )
+        let agyLookup1 = ProcessInfoRecord(
+            pid: 60_441,
+            ppid: agyGH1.pid,
+            executablePath: "/usr/bin/security",
+            arguments: ["/usr/bin/security", "find-generic-password", "-s", "gh:github.com", "-wa", "kolargol"],
+            ancestry: [agyRootLS, agyWorkerLS, agyGH1],
+            codeSignature: appleSecSig
+        )
+        let googleLSSig = CodeSignatureSummary(
+            isSigned: true,
+            isValid: true,
+            bundleID: "language_server",
+            teamID: "EQHXZ8M8AV",
+            cdHash: "google-ls-cdhash"
+        )
+        let agyInspect: (Int32, UInt64, UInt64, String) -> CodeSignatureSummary = { pid, _, _, _ in
+            (pid == agyRootLS.pid || pid == agyWorkerLS.pid) ? googleLSSig : ghSig
+        }
+        let paginatedAPICmd = [
+            "gh-2.103.3", "api",
+            "repos/kolargol/ThieftBlock/code-scanning/alerts?state=open&per_page=100",
+            "--paginate", "--jq", ".[]"
+        ]
+        let agySessionScope = try XCTUnwrap(
+            KeychainLookupScope(
+                agyLookup1,
+                isSessionBound: true,
+                readArguments: { _ in paginatedAPICmd },
+                callerInspector: agyInspect
+            )
+        )
+        XCTAssertEqual(agySessionScope.watchedSessionCaller, agyRootLS, "Must climb past worker fork to outermost language_server")
+
+        var agyGH2 = agyGH1
+        agyGH2.pid = 60_550
+        agyGH2.startTimeMicroseconds = 9_050_000
+        var agyLookup2 = agyLookup1
+        agyLookup2.pid = 60_551
+        agyLookup2.ppid = agyGH2.pid
+        agyLookup2.ancestry = [agyRootLS, agyGH2]
+        XCTAssertTrue(
+            agySessionScope.matches(
+                agyLookup2,
+                readArguments: { _ in paginatedAPICmd },
+                callerInspector: agyInspect
+            )
+        )
+        // Mutating API call (`-f title=x`) must still be rejected
+        XCTAssertFalse(
+            agySessionScope.matches(
+                agyLookup2,
+                readArguments: { _ in ["gh-2.103.3", "api", "repos/a/b/issues", "-f", "title=x"] },
+                callerInspector: agyInspect
+            )
+        )
+
+        // Homebrew ad-hoc `codex` (`/opt/homebrew/Cellar/codex/.../bin/codex`) is also accepted with cdHash pinning
+        let brewCodex = AncestorProcess(
+            pid: 70_100,
+            name: "codex",
+            executablePath: "/opt/homebrew/Cellar/codex/0.9.0/bin/codex",
+            startTimeMicroseconds: 8_000_000
+        )
+        let brewCodexSig = CodeSignatureSummary(isSigned: true, isValid: true, isAdHoc: true, bundleID: "codex", cdHash: "brew-codex-hash")
+        var brewCodexLookup = lookup1
+        brewCodexLookup.ancestry = [brewCodex, ghRun1]
+        let brewCodexScope = try XCTUnwrap(
+            KeychainLookupScope(
+                brewCodexLookup,
+                isSessionBound: true,
+                readArguments: { _ in ["gh", "pr", "list"] },
+                callerInspector: { pid, _, _, _ in pid == brewCodex.pid ? brewCodexSig : ghSig }
+            )
+        )
+        XCTAssertEqual(brewCodexScope.watchedSessionCaller, brewCodex)
+
+        // 4. End-to-end ProtectionCoordinator + PolicyEngine integration with live parent & real system caller binary
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: tempRoot.path,
+            storageDirectory: tempRoot.appendingPathComponent("timed-kc-settings"),
+            autoStartMonitoring: false
+        )
+        let liveSession = Process()
+        liveSession.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        liveSession.arguments = ["30"]
+        try liveSession.run()
+        defer {
+            if liveSession.isRunning { liveSession.terminate() }
+            coordinator.stopMonitoring()
+        }
+        let sessionPID = liveSession.processIdentifier
+        let sessionStamp = try XCTUnwrap(ProcessInspector.queryActivityStamp(for: sessionPID))
+        let sessionAnc = AncestorProcess(
+            pid: sessionPID,
+            name: "zsh",
+            executablePath: "/bin/sleep",
+            startTimeMicroseconds: sessionStamp.startSec * 1_000_000 + sessionStamp.startUsec,
+            isInteractiveShell: true
+        )
+        let exitedShortCLI = AncestorProcess(
+            pid: 999_810,
+            name: "sleep",
+            executablePath: "/bin/sleep",
+            startTimeMicroseconds: 77_001
+        )
+        let exitedEvent = AccessEvent(
+            actor: ProcessInfoRecord(
+                pid: 999_811,
+                ppid: exitedShortCLI.pid,
+                executablePath: "/usr/bin/security",
+                arguments: ["/usr/bin/security", "find-generic-password", "-s", "cli-token", "-w"],
+                ancestry: [sessionAnc, exitedShortCLI],
+                codeSignature: appleSecSig
+            ),
+            vaultID: "pm.keychain",
+            vaultName: "macOS Keychain",
+            vaultCategory: .passwordManager,
+            touchedPath: "Keychain query",
+            verdict: .held,
+            threatKind: .keychainCLIDump,
+            reason: "Test",
+            detectionLayer: "CLI Guard",
+            isProcessCurrentlyHeld: false,
+            intervention: .exited
+        )
+        coordinator.ingestDetectedEvent(exitedEvent)
+        coordinator.allowEvent(exitedEvent, duration: .fiveMinutes)
+        XCTAssertEqual(coordinator.trustRules.count, 1)
+
+        // Spawn a real live `/bin/sleep` child representing a brand-new PID of the same caller binary
+        let nextCallerProc = Process()
+        nextCallerProc.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        nextCallerProc.arguments = ["30"]
+        try nextCallerProc.run()
+        defer {
+            if nextCallerProc.isRunning { nextCallerProc.terminate() }
+        }
+        let nextCallerPID = nextCallerProc.processIdentifier
+        let nextCallerStamp = try XCTUnwrap(ProcessInspector.queryActivityStamp(for: nextCallerPID))
+        let newCallerAnc = AncestorProcess(
+            pid: nextCallerPID,
+            name: "sleep",
+            executablePath: "/bin/sleep",
+            startTimeMicroseconds: nextCallerStamp.startSec * 1_000_000 + nextCallerStamp.startUsec
+        )
+        let nextSecurityActor = ProcessInfoRecord(
+            pid: 999_856,
+            ppid: newCallerAnc.pid,
+            executablePath: "/usr/bin/security",
+            arguments: ["/usr/bin/security", "find-generic-password", "-s", "cli-token", "-w"],
+            ancestry: [sessionAnc, newCallerAnc],
+            codeSignature: appleSecSig
+        )
+        let engine = PolicyEngine()
+        XCTAssertEqual(
+            engine.evaluateCommandLineThreat(
+                actor: nextSecurityActor,
+                vaults: coordinator.vaults,
+                rules: coordinator.trustRules
+            )?.verdict,
+            .allowed,
+            "5-minute approval on an exited short-lived CLI must authorize subsequent PIDs of the same verified binary in the same session"
+        )
+    }
+
+    func testAtimeSentinelSuppressesFastOwnerReadsNeverBlamesIdleShellOrPromptBystandersAndExcludesPublicKeyrings() async throws {
+        // 1. Public PGP keyrings, trust caches, and GnuPG lockfiles are excluded from atime tracking,
+        //    while private keys and shell credentials remain tracked.
+        for excluded in [
+            "/Users/alice/.gnupg/pubring.kbx",
+            "/Users/alice/.gnupg/pubring.kbx~",
+            "/Users/alice/.gnupg/trustdb.gpg",
+            "/Users/alice/.gnupg/tofu.db",
+            "/Users/alice/.gnupg/.#lk0x0000600001.host.1234",
+            "/Users/alice/.gnupg/S.gpg-agent.ssh",
+            "/Users/alice/.ssh/known_hosts",
+            "/Users/alice/.ssh/id_ed25519.pub"
+        ] {
+            XCTAssertFalse(ProcessLifecycleMonitor.isTrackableSecretFile(excluded), "Expected \(excluded) to be excluded")
+        }
+        for tracked in [
+            "/Users/alice/.gnupg/private-keys-v1.d/ABCDEF123456.key",
+            "/Users/alice/.ssh/id_ed25519",
+            "/Users/alice/.aws/credentials",
+            "/Users/alice/.npmrc"
+        ] {
+            XCTAssertTrue(ProcessLifecycleMonitor.isTrackableSecretFile(tracked), "Expected \(tracked) to be tracked")
+        }
+
+        // 2. Bystander prompt helpers (`starship`, `git status`, `direnv`) and idle `-zsh` never match `findPlausibleAtimeCandidate`
+        let home = PolicyEngine.normalizePath(tempRoot.path, homeDirectory: tempRoot.path)
+        let bystanders: [ProcessInfoRecord] = [
+            ProcessInfoRecord(pid: 801, executablePath: "/opt/homebrew/bin/starship", processName: "starship", arguments: ["starship", "prompt", "--status=0"]),
+            ProcessInfoRecord(pid: 802, executablePath: "/usr/bin/git", processName: "git", arguments: ["git", "status", "--porcelain"]),
+            ProcessInfoRecord(pid: 803, executablePath: "/opt/homebrew/bin/direnv", processName: "direnv", arguments: ["direnv", "export", "zsh"]),
+            ProcessInfoRecord(pid: 804, executablePath: "/bin/zsh", processName: "zsh", arguments: ["-zsh"])
+        ]
+        XCTAssertNil(
+            ProcessLifecycleMonitor.findPlausibleAtimeCandidate(
+                forSecretFile: "\(home)/.ssh/id_ed25519",
+                in: bystanders,
+                homeDirectory: home
+            ),
+            "Prompt bystanders and idle shells must never be accused of reading ~/.ssh/id_ed25519"
+        )
+
+        // 3. Live end-to-end check: unattributed `.ssh/id_ed25519` atime change emits `Unknown reader` (PID 0) `.alertOnly`
+        //    (never blaming a live running `zsh` tab), and fast `/usr/bin/ssh -V` owner execution suppresses atime alerts on `.ssh/config`!
+        let sshDir = tempRoot.appendingPathComponent(".ssh", isDirectory: true)
+        try FileManager.default.createDirectory(at: sshDir, withIntermediateDirectories: true)
+        let sshKey = sshDir.appendingPathComponent("id_ed25519")
+        let sshConfig = sshDir.appendingPathComponent("config")
+        try Data("PRIVATE KEY".utf8).write(to: sshKey)
+        try Data("Host github.com\n".utf8).write(to: sshConfig)
+
+        // Start a watched parent shell before `startMonitoring()` (since `ProcessLifecycleMonitor` skips `getpid()`).
+        let shellIn = Pipe()
+        let shell = Process()
+        shell.executableURL = URL(fileURLWithPath: "/bin/sh")
+        shell.standardInput = shellIn
+        shell.standardOutput = FileHandle.nullDevice
+        shell.standardError = FileHandle.nullDevice
+        try shell.run()
+        defer {
+            try? shellIn.fileHandleForWriting.close()
+            if shell.isRunning {
+                _ = kill(shell.processIdentifier, SIGKILL)
+                shell.waitUntilExit()
+            }
+        }
+
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: tempRoot.path,
+            storageDirectory: tempRoot.appendingPathComponent("atime-honest-settings"),
+            autoStartMonitoring: true
+        )
+        defer { coordinator.stopMonitoring() }
+
+        for _ in 0..<40 where coordinator.monitorSnapshot().lastScan == nil {
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        XCTAssertNotNil(coordinator.monitorSnapshot().lastScan)
+
+        let normKey = PolicyEngine.normalizePath(sshKey.path, homeDirectory: home)
+        let normConfig = PolicyEngine.normalizePath(sshConfig.path, homeDirectory: home)
+
+        // 3a. Unattributed atime bump on `.ssh/id_ed25519` -> must log `Unknown reader` (`pid == 0`), NEVER a running `zsh` PID!
+        var keyTimes = [timeval(tv_sec: time(nil) + 10, tv_usec: 0), timeval(tv_sec: time(nil), tv_usec: 0)]
+        XCTAssertEqual(utimes(sshKey.path, &keyTimes), 0)
+        for _ in 0..<35 where !coordinator.accessLog.contains(where: { $0.touchedPath == normKey && $0.detectionLayer == "APFS Atime Sentinel" }) {
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        let unattributedKeyEvent = try XCTUnwrap(
+            coordinator.accessLog.first { $0.touchedPath == normKey && $0.detectionLayer == "APFS Atime Sentinel" }
+        )
+        XCTAssertEqual(unattributedKeyEvent.actor.pid, 0, "Unattributed atime bump must emit Unknown reader (PID 0), never an idle zsh tab")
+        XCTAssertEqual(unattributedKeyEvent.actor.processName, "Unknown reader")
+        XCTAssertEqual(unattributedKeyEvent.verdict, .alertOnly)
+        XCTAssertTrue(unattributedKeyEvent.canMuteAlert)
+
+        // 3b. Spawn real `/usr/bin/ssh -G localhost` from the watched shell (verified Apple owner of `shell.ssh`, observed by
+        //     `EVFILT_PROC` into `recentExecRing` without naming `.ssh/config` in `argv`) alongside a bystander `/usr/bin/true`
+        //     command, then bump `.ssh/config` atime -> must suppress false atime alerts!
+        let markerURL = tempRoot.appendingPathComponent("ssh_done.txt")
+        let shellCmd = "HOME='\(tempRoot.path)' /usr/bin/ssh -G localhost >/dev/null 2>&1; /usr/bin/true > '\(markerURL.path)'\n"
+        try shellIn.fileHandleForWriting.write(contentsOf: Data(shellCmd.utf8))
+        for _ in 0..<40 where !FileManager.default.fileExists(atPath: markerURL.path) {
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: markerURL.path))
+
+        var cfgTimes = [timeval(tv_sec: time(nil) + 20, tv_usec: 0), timeval(tv_sec: time(nil), tv_usec: 0)]
+        XCTAssertEqual(utimes(sshConfig.path, &cfgTimes), 0)
+        try await Task.sleep(nanoseconds: 1_600_000_000)
+
+        let falseConfigAtimeAlert = coordinator.accessLog.first {
+            $0.touchedPath == normConfig && $0.detectionLayer == "APFS Atime Sentinel"
+        }
+        XCTAssertNil(
+            falseConfigAtimeAlert,
+            "Verified /usr/bin/ssh execution during the sampling window must suppress unconfirmed atime alerts on ~/.ssh/config"
+        )
+    }
+
+    func testWatchOnlyBaselineLearningWatchedFilterAndManualRuleCreation() async throws {
+        let fm = FileManager.default
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: tempRoot.path,
+            storageDirectory: tempRoot.appendingPathComponent("watch-learning-settings"),
+            autoStartMonitoring: false
+        )
+
+        // 1. `.watched` unauthorized events expose `canManageFutureAccess == true`, appear under `.watched` filter,
+        //    surface in `ActivityTimeline.computeWatchBaselineSuggestions`, and allow future trust or permanent block!
+        let customCLI = tempRoot.appendingPathComponent("backup-cli")
+        try fm.copyItem(at: URL(fileURLWithPath: "/usr/bin/true"), to: customCLI)
+        let cliSig = CodeSignatureInspector.shared.inspect(executableOrBundlePath: customCLI.path)
+
+        let watchedActor = ProcessInfoRecord(
+            pid: 94_100,
+            executablePath: customCLI.path,
+            processName: "backup-cli",
+            codeSignature: cliSig
+        )
+        let watchedEvent = AccessEvent(
+            actor: watchedActor,
+            vaultID: "shell.aws",
+            vaultName: "AWS Credentials (.aws)",
+            vaultCategory: .shellCredential,
+            touchedPath: "\(tempRoot.path)/.aws/credentials",
+            verdict: .watched,
+            threatKind: .unauthorizedVaultAccess,
+            reason: "Observed in Watch Only",
+            isProcessCurrentlyHeld: false
+        )
+        XCTAssertTrue(watchedEvent.canManageFutureAccess, "Watch Only unauthorized observations must allow rule training")
+
+        let ownerWatchedTransfer = AccessEvent(
+            actor: ProcessInfoRecord(pid: 94_101, executablePath: "/usr/bin/ssh", processName: "ssh"),
+            vaultID: "shell.ssh",
+            vaultName: "SSH Keys (.ssh)",
+            vaultCategory: .shellCredential,
+            touchedPath: "\(tempRoot.path)/.ssh/id_ed25519",
+            verdict: .watched,
+            threatKind: .ownerAccess,
+            reason: "Authorized owner"
+        )
+        XCTAssertFalse(ownerWatchedTransfer.canManageFutureAccess, "Routine owner events must not prompt for redundant user rules")
+
+        coordinator.ingestDetectedEvent(watchedEvent)
+        coordinator.ingestDetectedEvent(ownerWatchedTransfer)
+
+        let timeline = ActivityTimeline()
+        let watchedPage = await timeline.page(
+            for: ActivityQuery(revision: coordinator.activityRevision, filter: .watched),
+            events: coordinator.accessLog,
+            markers: [],
+            rules: coordinator.trustRules
+        )
+        XCTAssertEqual(watchedPage.positions.count, 2)
+        XCTAssertEqual(watchedPage.watchSuggestions.count, 1)
+        XCTAssertEqual(watchedPage.watchSuggestions.first?.displaySubject, "backup-cli")
+
+        // Approve the `.watched` event permanently -> rule added, `resolutionNote` recorded, suggestion disappears!
+        let ingestedWatched = try XCTUnwrap(coordinator.accessLog.first { $0.id == watchedEvent.id })
+        coordinator.allowEvent(ingestedWatched, duration: .forever, applyToAllVaults: false)
+        XCTAssertEqual(coordinator.trustRules.count, 1)
+        XCTAssertEqual(coordinator.accessLog.first(where: { $0.id == watchedEvent.id })?.resolutionNote, "Allow rule added for future access")
+
+        let postApprovePage = await timeline.page(
+            for: ActivityQuery(revision: coordinator.activityRevision, filter: .watched),
+            events: coordinator.accessLog,
+            markers: [],
+            rules: coordinator.trustRules
+        )
+        XCTAssertTrue(postApprovePage.watchSuggestions.isEmpty, "Approved baseline owner must be removed from Watch suggestions")
+
+        // 2. Manual `addManualTrustRule` supports `.app` bundles, native binaries, and `#!` script files (triple-pinned!),
+        //    while rejecting permanent unscoped Allow on bare interpreters (CWE-863)!
+        XCTAssertFalse(
+            coordinator.addManualTrustRule(rawPath: "/bin/bash", action: .allow, vaultID: "shell.ssh", duration: .forever),
+            "Bare interpreter binary must never receive a permanent Allow rule (CWE-863)"
+        )
+        XCTAssertTrue(
+            coordinator.addManualTrustRule(rawPath: "/bin/bash", action: .deny, vaultID: "shell.ssh"),
+            "Permanent Deny rule on an interpreter binary must be permitted"
+        )
+
+        // `#!` script CLI -> triple-pinned `(interpreter executablePath + cdHash, pinnedScriptPath, pinnedScriptSHA256)`
+        let shebangTool = tempRoot.appendingPathComponent("my-s3-sync.py")
+        try "#!/usr/bin/env python3\nprint('sync')\n".write(to: shebangTool, atomically: true, encoding: .utf8)
+        XCTAssertFalse(
+            coordinator.addManualTrustRule(rawPath: shebangTool.path, action: .allow, vaultID: nil, duration: .forever),
+            "Script-pinned Allow rule must require a specific vault scope (never All Vaults)"
+        )
+        XCTAssertTrue(
+            coordinator.addManualTrustRule(rawPath: shebangTool.path, action: .allow, vaultID: "shell.aws", duration: .forever)
+        )
+        let scriptRule = try XCTUnwrap(coordinator.trustRules.first { $0.pinnedScriptPath != nil })
+        XCTAssertFalse(scriptRule.isBlockedInterpreterAllow)
+        XCTAssertNotNil(scriptRule.executableCDHash)
+        XCTAssertNotNil(scriptRule.pinnedScriptSHA256)
+
+        // `.app` bundle -> resolves main executable & bundle signature
+        XCTAssertTrue(
+            coordinator.addManualTrustRule(
+                rawPath: "/System/Applications/TextEdit.app",
+                action: .allow,
+                vaultID: "pm.applenotes",
+                duration: .forever
+            )
+        )
+        let appRule = try XCTUnwrap(coordinator.trustRules.first { $0.bundleID == "com.apple.TextEdit" })
+        XCTAssertTrue(appRule.requireValidSignature)
+        XCTAssertTrue(appRule.executablePath.hasSuffix("/TextEdit.app/Contents/MacOS/TextEdit"))
+    }
+
+    func testRuleHitTelemetryNearMissDiagnosticsAndReversibleAlertMutes() throws {
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: tempRoot.path,
+            storageDirectory: tempRoot.appendingPathComponent("telemetry-diag-settings"),
+            autoStartMonitoring: false
+        )
+
+        // 1. Rule hit telemetry (`hitCount`, `lastMatchedAt`) & `AccessEvent.matchedRuleID` persistence
+        let rule = TrustRule(
+            executablePath: "/opt/homebrew/Cellar/mytool/1.0/bin/mytool",
+            processName: "mytool",
+            vaultID: "shell.aws",
+            action: .allow,
+            executableCDHash: "mytool-hash-v1"
+        )
+        coordinator.trustRules = [rule]
+
+        let matchingActor = ProcessInfoRecord(
+            pid: 95_001,
+            executablePath: "/opt/homebrew/Cellar/mytool/1.0/bin/mytool",
+            processName: "mytool",
+            codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, isAdHoc: true, cdHash: "mytool-hash-v1")
+        )
+        let allowedEvent = AccessEvent(
+            actor: matchingActor,
+            vaultID: "shell.aws",
+            vaultName: "AWS Credentials (.aws)",
+            vaultCategory: .shellCredential,
+            touchedPath: "\(tempRoot.path)/.aws/credentials",
+            verdict: .allowed,
+            threatKind: .trustedRule,
+            reason: "Permitted by rule"
+        )
+        coordinator.ingestDetectedEvent(allowedEvent, matchedRuleID: rule.id)
+        XCTAssertEqual(coordinator.accessLog.first?.matchedRuleID, rule.id)
+        XCTAssertEqual(coordinator.trustRules.first?.hitCount, 1)
+        XCTAssertNotNil(coordinator.trustRules.first?.lastMatchedAt)
+
+        // 2. Near-miss diagnostics: updated `cdHash`, updated Cellar version path, wrong vault scope, and modified pinned script
+        var updatedHashActor = matchingActor
+        updatedHashActor.codeSignature.cdHash = "mytool-hash-v2-updated"
+        let cdHashMissEvent = AccessEvent(
+            actor: updatedHashActor,
+            vaultID: "shell.aws",
+            vaultName: "AWS Credentials (.aws)",
+            vaultCategory: .shellCredential,
+            touchedPath: "\(tempRoot.path)/.aws/credentials",
+            verdict: .held,
+            threatKind: .unauthorizedVaultAccess,
+            reason: "Not owner"
+        )
+        let cdHashDiags = coordinator.diagnoseNearMissRules(for: cdHashMissEvent, lang: .english)
+        XCTAssertEqual(cdHashDiags.count, 1)
+        XCTAssertTrue(cdHashDiags[0].explanation.contains("CDHash"))
+        XCTAssertTrue(coordinator.diagnoseNearMissRules(for: cdHashMissEvent, lang: .polish)[0].explanation.contains("CDHash"))
+
+        var updatedPathActor = matchingActor
+        updatedPathActor.executablePath = "/opt/homebrew/Cellar/mytool/1.1/bin/mytool"
+        let pathMissEvent = AccessEvent(
+            actor: updatedPathActor,
+            vaultID: "shell.aws",
+            vaultName: "AWS Credentials (.aws)",
+            vaultCategory: .shellCredential,
+            touchedPath: "\(tempRoot.path)/.aws/credentials",
+            verdict: .held,
+            threatKind: .unauthorizedVaultAccess,
+            reason: "Not owner"
+        )
+        XCTAssertTrue(
+            coordinator.diagnoseNearMissRules(for: pathMissEvent, lang: .english).first?.explanation.contains("Executable path changed") == true
+        )
+
+        let wrongVaultEvent = AccessEvent(
+            actor: matchingActor,
+            vaultID: "shell.ssh",
+            vaultName: "SSH Keys (.ssh)",
+            vaultCategory: .shellCredential,
+            touchedPath: "\(tempRoot.path)/.ssh/id_ed25519",
+            verdict: .held,
+            threatKind: .unauthorizedVaultAccess,
+            reason: "Not owner"
+        )
+        XCTAssertTrue(
+            coordinator.diagnoseNearMissRules(for: wrongVaultEvent, lang: .english).first?.explanation.contains("AWS") == true
+        )
+
+        // 3. Reversible alert muting: `removeMutedAlert` restores `isMuted == nil`, clears `"Muted by alert rule"`,
+        //    and restores `wasAlerted` / `alertsTodayCount` on historical rows!
+        let alertOnlyEvent = AccessEvent(
+            actor: ProcessInfoRecord(pid: 0, executablePath: "", processName: "Unknown reader"),
+            vaultID: "shell.ssh",
+            vaultName: "SSH Keys (.ssh)",
+            vaultCategory: .shellCredential,
+            touchedPath: "\(tempRoot.path)/.ssh/id_ed25519",
+            operation: "access time changed",
+            verdict: .alertOnly,
+            threatKind: .unauthorizedVaultAccess,
+            reason: "Access time changed. Reader unknown.",
+            detectionLayer: "APFS Atime Sentinel",
+            isProcessCurrentlyHeld: false,
+            intervention: .alertOnly
+        )
+        coordinator.ingestDetectedEvent(alertOnlyEvent)
+        XCTAssertEqual(coordinator.alertsTodayCount, 1)
+
+        let muteRule = try XCTUnwrap(coordinator.muteAlert(for: alertOnlyEvent, scope: .targetPath))
+        let mutedRow = try XCTUnwrap(coordinator.accessLog.first { $0.id == alertOnlyEvent.id })
+        XCTAssertEqual(mutedRow.isMuted, true)
+        XCTAssertEqual(mutedRow.resolutionNote, "Muted by alert rule")
+        XCTAssertEqual(coordinator.alertsTodayCount, 0)
+
+        coordinator.removeMutedAlert(id: muteRule.id)
+        let unmutedRow = try XCTUnwrap(coordinator.accessLog.first { $0.id == alertOnlyEvent.id })
+        XCTAssertNil(unmutedRow.isMuted, "Removing a mute rule must dynamically unmute historical matching rows")
+        XCTAssertNil(unmutedRow.resolutionNote, "Removing a mute rule must clear the Muted by alert rule note")
+        XCTAssertEqual(coordinator.alertsTodayCount, 1)
+    }
+
+    // MARK: - Stage 3 Commit 3.1: Dwell Guard, Sound Cooldown, Pinned Holds & Sibling Burst Batching (`CWE-362`)
+
+    func testFloatingAlertDwellGuardSoundCooldownPinnedHoldsAndQueueNavigationCWE362() async throws {
+        let interceptor = ProcessInterceptor()
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: tempRoot.path,
+            storageDirectory: tempRoot.appendingPathComponent("stage3-alert-dwell"),
+            interceptor: interceptor,
+            autoStartMonitoring: false
+        )
+        defer { coordinator.stopMonitoring() }
+
+        let child1 = Process()
+        child1.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        child1.arguments = ["30"]
+        try child1.run()
+        let child2 = Process()
+        child2.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        child2.arguments = ["30"]
+        try child2.run()
+        defer {
+            for proc in [child1, child2] where proc.isRunning {
+                _ = kill(proc.processIdentifier, SIGCONT)
+                proc.terminate()
+            }
+        }
+        let pid1 = child1.processIdentifier
+        let pid2 = child2.processIdentifier
+        let birth1 = try XCTUnwrap(ProcessInspector.birthTimestampMicroseconds(for: pid1))
+        let birth2 = try XCTUnwrap(ProcessInspector.birthTimestampMicroseconds(for: pid2))
+        XCTAssertEqual(interceptor.holdProcess(pid: pid1, processName: "sleep", executablePath: "/bin/sleep"), .held)
+        XCTAssertEqual(interceptor.holdProcess(pid: pid2, processName: "sleep", executablePath: "/bin/sleep"), .held)
+
+        let alertController = FloatingAlertPanelController(
+            coordinator: coordinator,
+            swapDwellSeconds: 0.08,
+            soundCooldownSeconds: 3.0,
+            onOpenDetails: { _ in }
+        )
+        defer { alertController.dismissPanel() }
+
+        coordinator.onCriticalAlert = { [weak alertController] event in
+            alertController?.presentAlert(for: event, playSound: true)
+        }
+
+        let parent = AncestorProcess(
+            pid: 77_000,
+            name: "cargo",
+            executablePath: "/opt/homebrew/bin/cargo",
+            startTimeMicroseconds: 1_700_000_000_123_456
+        )
+        let signedSig = CodeSignatureSummary(
+            isSigned: true,
+            isValid: true,
+            isAdHoc: false,
+            teamID: "ABCDE12345",
+            cdHash: "1122334455667788"
+        )
+        let hold1 = AccessEvent(
+            actor: ProcessInfoRecord(
+                pid: pid1,
+                ppid: parent.pid,
+                executablePath: "/bin/sleep",
+                processName: "sleep",
+                ancestry: [parent],
+                codeSignature: signedSig,
+                startTimeMicroseconds: birth1
+            ),
+            vaultID: "shell.ssh",
+            vaultName: "SSH Keys (.ssh)",
+            vaultCategory: .shellCredential,
+            touchedPath: "/Users/test/.ssh/id_ed25519",
+            verdict: .held,
+            threatKind: .unauthorizedVaultAccess,
+            reason: "Sibling #1",
+            isProcessCurrentlyHeld: true
+        )
+        let hold2 = AccessEvent(
+            actor: ProcessInfoRecord(
+                pid: pid2,
+                ppid: parent.pid,
+                executablePath: "/bin/sleep",
+                processName: "sleep",
+                ancestry: [parent],
+                codeSignature: signedSig,
+                startTimeMicroseconds: birth2
+            ),
+            vaultID: "shell.ssh",
+            vaultName: "SSH Keys (.ssh)",
+            vaultCategory: .shellCredential,
+            touchedPath: "/Users/test/.ssh/config",
+            verdict: .held,
+            threatKind: .unauthorizedVaultAccess,
+            reason: "Sibling #2",
+            isProcessCurrentlyHeld: true
+        )
+
+        // 1. Initial panel appearance from hidden has NO dwell delay and plays 1 sound
+        coordinator.ingestDetectedEvent(hold1)
+        XCTAssertTrue(alertController.isPanelVisible)
+        XCTAssertEqual(alertController.currentDisplayedEvent?.id, hold1.id)
+        XCTAssertFalse(alertController.isActionDwellActive, "Initial presentation from hidden must not delay user input")
+        XCTAssertEqual(alertController.soundPlayCount, 1)
+
+        // 2. Surprise in-place swap (`hold2` arriving while `hold1` is visible) arms the dwell guard (`CWE-362`)
+        //    and suppresses duplicate audio beep within the 3.0s cooldown!
+        coordinator.ingestDetectedEvent(hold2)
+        XCTAssertEqual(alertController.currentDisplayedEvent?.id, hold2.id)
+        XCTAssertTrue(alertController.isActionDwellActive, "In-place decision card swap must lock Allow/Deny during dwell")
+        XCTAssertEqual(alertController.soundPlayCount, 1, "3s audio cooldown must suppress burst beeps")
+
+        try await Task.sleep(nanoseconds: 140_000_000)
+        XCTAssertFalse(alertController.isActionDwellActive, "Dwell lock must release automatically after dwell duration")
+
+        // 3. Explicit user queue navigation (`◀` / `▶`) steps between queued holds without re-locking dwell
+        alertController.showAdjacentPendingHold(offset: 1)
+        XCTAssertEqual(alertController.currentDisplayedEvent?.id, hold1.id)
+        XCTAssertFalse(alertController.isActionDwellActive, "Explicit user navigation must not trigger surprise-swap dwell lock")
+
+        // 4. Passive `.alertOnly` background notice must NEVER displace an active live hold on screen
+        let backgroundAtime = AccessEvent(
+            actor: ProcessInfoRecord(pid: 0, executablePath: "", processName: "Unknown reader"),
+            vaultID: "shell.ssh",
+            vaultName: "SSH Keys (.ssh)",
+            vaultCategory: .shellCredential,
+            touchedPath: "/Users/test/.ssh/known_hosts",
+            verdict: .alertOnly,
+            threatKind: .unauthorizedVaultAccess,
+            reason: "Access time changed. Reader unknown.",
+            detectionLayer: "APFS Atime Sentinel",
+            isProcessCurrentlyHeld: false,
+            intervention: .alertOnly
+        )
+        coordinator.ingestDetectedEvent(backgroundAtime)
+        XCTAssertEqual(
+            alertController.currentDisplayedEvent?.id,
+            hold1.id,
+            "Active held decision must remain pinned above passive .alertOnly background notices"
+        )
+
+        // 5. Sibling burst batch detection groups `hold1` + `hold2` under shared `cargo` parent,
+        //    while disallowing batch Allow on distinct Keychain lookups!
+        let batch = try XCTUnwrap(coordinator.pendingSiblingBatch(for: hold1))
+        XCTAssertEqual(batch.coordinatorName, "cargo")
+        XCTAssertEqual(batch.denyCount, 2)
+        XCTAssertEqual(batch.allowOnceCount, 2)
+
+        var late = hold2
+        late.id = UUID()
+        late.actor.pid = 781_003
+        late.actor.startTimeMicroseconds = birth2 + 1
+        coordinator.ingestDetectedEvent(late)
+        XCTAssertEqual(coordinator.pendingSiblingBatch(for: hold1)?.allowOnceCount, 3)
+        coordinator.allowSiblingBatchOnce(for: hold1, displayed: batch)
+        coordinator.denyAndKillSiblingBatch(for: hold1, displayed: batch)
+        XCTAssertEqual(coordinator.pendingHeldEvents.count, 3, "Stale cards cannot widen a decision")
+        coordinator.denyAndKillEvent(late)
+        coordinator.allowSiblingBatchOnce(for: hold1, displayed: batch)
+        XCTAssertTrue(coordinator.pendingHeldEvents.isEmpty, "Batch Allow Once must resume all matching held siblings")
+        XCTAssertFalse(alertController.isPanelVisible)
+
+        // Verify Keychain lookups under the same parent allow batch Deny & Kill, NEVER batch Allow (`CWE-863`)
+        let kc1 = AccessEvent(
+            actor: ProcessInfoRecord(
+                pid: 77_101,
+                ppid: parent.pid,
+                executablePath: "/usr/bin/security",
+                processName: "security",
+                arguments: ["security", "find-generic-password", "-s", "gh:github.com", "-a", "alice", "-w"],
+                ancestry: [parent],
+                startTimeMicroseconds: 1_700_000_000_300_001
+            ),
+            vaultID: "pm.keychain",
+            vaultName: "macOS Keychains",
+            vaultCategory: .passwordManager,
+            touchedPath: "Keychain query (gh:github.com)",
+            verdict: .held,
+            threatKind: .keychainCLIDump,
+            reason: "Keychain #1",
+            detectionLayer: "CLI Guard",
+            isProcessCurrentlyHeld: true
+        )
+        let kc2 = AccessEvent(
+            actor: ProcessInfoRecord(
+                pid: 77_102,
+                ppid: parent.pid,
+                executablePath: "/usr/bin/security",
+                processName: "security",
+                arguments: ["security", "find-generic-password", "-s", "gh:github.com", "-a", "bob", "-w"],
+                ancestry: [parent],
+                startTimeMicroseconds: 1_700_000_000_300_002
+            ),
+            vaultID: "pm.keychain",
+            vaultName: "macOS Keychains",
+            vaultCategory: .passwordManager,
+            touchedPath: "Keychain query (gh:github.com)",
+            verdict: .held,
+            threatKind: .keychainCLIDump,
+            reason: "Keychain #2",
+            detectionLayer: "CLI Guard",
+            isProcessCurrentlyHeld: true
+        )
+        coordinator.ingestDetectedEvent(kc1)
+        coordinator.ingestDetectedEvent(kc2)
+        let kcBatch = try XCTUnwrap(coordinator.pendingSiblingBatch(for: kc1))
+        XCTAssertEqual(kcBatch.denyCount, 2)
+        XCTAssertEqual(kcBatch.allowOnceCount, 0, "Distinct Keychain lookups must never share batch approvals")
+
+        coordinator.denyAndKillSiblingBatch(for: kc1, displayed: kcBatch)
+        XCTAssertTrue(coordinator.pendingHeldEvents.isEmpty, "Batch Deny & Kill must terminate all held siblings from parent")
+    }
+
+    func testSharedShellAndDistantBuildTasksDoNotFormBatches() {
+        let c = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: tempRoot,
+                                      autoStartMonitoring: false)
+        for (index, tool) in ["zsh", "cargo"].enumerated() {
+            let parent = AncestorProcess(pid: Int32(300 + index), name: tool,
+                                         executablePath: "/bin/" + tool, startTimeMicroseconds: 400)
+            let first = AccessEvent(actor: ProcessInfoRecord(pid: Int32(800000 + index * 2), ppid: parent.pid,
+                executablePath: "/bin/cat", ancestry: [parent], startTimeMicroseconds: 500),
+                vaultID: "shell.ssh", vaultName: "SSH", vaultCategory: .shellCredential,
+                touchedPath: "/tmp/test", verdict: .held, threatKind: .unauthorizedVaultAccess,
+                reason: "Test", isProcessCurrentlyHeld: true)
+            var other = first
+            other.id = UUID()
+            other.actor.pid += 1
+            if tool == "cargo" { other.timestamp.addTimeInterval(60) }
+            c.ingestDetectedEvent(first)
+            c.ingestDetectedEvent(other)
+            XCTAssertNil(c.pendingSiblingBatch(for: first))
+        }
+    }
+
+    // MARK: - Stage 3 Commit 3.2: CGEventTap Hold Fallback, Unattended Hold Timeout & Pending Hold Reconciliation
+
+    func testTimeoutReportsOnlyConfirmedSignalDelivery() {
+        for outcome: InterceptOutcome in [.processAlreadyExited, .targetProcessRecycled, .protectedSystemProcess,
+                                           .permissionDenied(EPERM), .stopped] {
+            let resolution = ProtectionCoordinator.timeoutResolution(outcome, duration: "2m")
+            XCTAssertEqual(resolution.verdict == .stopped, outcome == .stopped)
+            for lang: ResolvedLanguage in [.english, .polish] {
+                let text = L10n.localizedResolutionNote(resolution.note, lang: lang)
+                XCTAssertTrue(text.contains(InterventionOutcome(outcome).label(lang)))
+                XCTAssertEqual(text.contains("SIGKILL"), outcome == .stopped)
+            }
+        }
+    }
+
+    func testRecycledPIDResolutionPreservesNewGenerationHoldAndFailedTimeoutStopsRetryLoop() throws {
+        let interceptor = ProcessInterceptor()
+        let storageDir = tempRoot.appendingPathComponent("recycled-pid-hold", isDirectory: true)
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: tempRoot.path,
+            storageDirectory: storageDir,
+            interceptor: interceptor,
+            autoStartMonitoring: false
+        )
+        defer { coordinator.stopMonitoring() }
+
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        child.arguments = ["30"]
+        try child.run()
+        let pid = child.processIdentifier
+        defer {
+            _ = interceptor.resumeProcess(pid: pid)
+            if child.isRunning { child.terminate() }
+            child.waitUntilExit()
+        }
+
+        let liveBirth = try XCTUnwrap(ProcessInspector.birthTimestampMicroseconds(for: pid))
+        XCTAssertEqual(
+            interceptor.holdProcess(
+                pid: pid,
+                processName: "sleep",
+                executablePath: "/bin/sleep",
+                expectedStartTimeMicroseconds: liveBirth
+            ),
+            .held
+        )
+
+        let oldTimestamp = Date().addingTimeInterval(-180)
+        let staleGenEvent = AccessEvent(
+            timestamp: oldTimestamp,
+            actor: ProcessInfoRecord(
+                pid: pid,
+                executablePath: "/bin/sleep",
+                processName: "sleep",
+                startTimeMicroseconds: liveBirth &- 5_000
+            ),
+            vaultID: "shell.ssh",
+            vaultName: "SSH Keys",
+            vaultCategory: .shellCredential,
+            touchedPath: "/tmp/id_ed25519",
+            verdict: .held,
+            threatKind: .unauthorizedVaultAccess,
+            reason: "Stale generation",
+            isProcessCurrentlyHeld: true,
+            intervention: .suspended
+        )
+        let liveGenEvent = AccessEvent(
+            timestamp: Date(),
+            actor: ProcessInfoRecord(
+                pid: pid,
+                executablePath: "/bin/sleep",
+                processName: "sleep",
+                startTimeMicroseconds: liveBirth
+            ),
+            vaultID: "shell.aws",
+            vaultName: "AWS Credentials",
+            vaultCategory: .shellCredential,
+            touchedPath: "/tmp/credentials",
+            verdict: .held,
+            threatKind: .unauthorizedVaultAccess,
+            reason: "Live generation",
+            isProcessCurrentlyHeld: true,
+            intervention: .suspended
+        )
+
+        coordinator.ingestDetectedEvent(staleGenEvent)
+        coordinator.ingestDetectedEvent(liveGenEvent)
+        XCTAssertEqual(coordinator.pendingHeldEvents.count, 2)
+
+        // 1. Denying the stale PID generation must resolve ONLY `staleGenEvent` without stranding `liveGenEvent`
+        coordinator.denyAndKillEvent(staleGenEvent)
+        XCTAssertEqual(coordinator.pendingHeldEvents.map(\.id), [liveGenEvent.id])
+        XCTAssertTrue(interceptor.isProcessSuspended(pid: pid))
+        let resolvedStale = try XCTUnwrap(coordinator.accessLog.first { $0.id == staleGenEvent.id })
+        XCTAssertFalse(resolvedStale.isProcessCurrentlyHeld)
+        XCTAssertEqual(resolvedStale.intervention, .recycled)
+
+        // 2. Once an expired hold has already recorded a failed unattended timeout attempt, subsequent 250ms ticks must not loop
+        coordinator.requestUnattendedHoldTimeoutChange(.denyAfter1Minute)
+        var failedExpired = liveGenEvent
+        failedExpired.id = UUID()
+        failedExpired.actor.pid = 999_991
+        failedExpired.timestamp = oldTimestamp
+        failedExpired.intervention = .failed
+        failedExpired.resolutionNote = "Unattended hold timed out (1m) — Action failed"
+        coordinator.ingestDetectedEvent(failedExpired)
+
+        var logPublishCount = 0
+        let sub = coordinator.$accessLog.dropFirst().sink { _ in logPublishCount += 1 }
+        defer { sub.cancel() }
+
+        // Resolve the unheld synthetic PID once, then verify a held failed-timeout entry is not retried on every tick
+        coordinator.checkHeldProcesses(now: Date())
+        let baselinePublishes = logPublishCount
+        coordinator.checkHeldProcesses(now: Date().addingTimeInterval(0.25))
+        XCTAssertEqual(logPublishCount, baselinePublishes)
+    }
+
+    func testActiveInputEventTapDegradesToUnmutableAlertOnlyAndUnattendedHoldTimeoutFailsClosed() async throws {
+        final class TapState: @unchecked Sendable {
+            var activeTapPIDs: Set<Int32> = []
+        }
+        let tapState = TapState()
+        let interceptor = ProcessInterceptor { pid in
+            tapState.activeTapPIDs.contains(pid)
+        }
+        let storageDir = tempRoot.appendingPathComponent("stage3-tap-timeout", isDirectory: true)
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: tempRoot.path,
+            storageDirectory: storageDir,
+            interceptor: interceptor,
+            autoStartMonitoring: false
+        )
+        defer { coordinator.stopMonitoring() }
+
+        let tapChild = Process()
+        tapChild.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        tapChild.arguments = ["30"]
+        try tapChild.run()
+        let tapPID = tapChild.processIdentifier
+        defer {
+            if tapChild.isRunning {
+                _ = kill(tapPID, SIGCONT)
+                tapChild.terminate()
+            }
+        }
+        tapState.activeTapPIDs.insert(tapPID)
+        let tapBirth = try XCTUnwrap(ProcessInspector.birthTimestampMicroseconds(for: tapPID))
+
+        // 1. Active CGEventTap holder touching armed SSH vault falls back to `.alertOnly` (`.activeInputEventTap`)
+        //    without freezing input, cannot be muted by unknown-reader mute rules, and remains actionable for rules
+        let sshSecret = "\(tempRoot.path)/.ssh/id_ed25519"
+        let detect = coordinator.makeDetectionCallback()
+        let allowed = detect(
+            ProcessInfoRecord(
+                pid: tapPID,
+                executablePath: "/bin/sleep",
+                processName: "sleep",
+                startTimeMicroseconds: tapBirth
+            ),
+            sshSecret,
+            "reads",
+            "VNode/libproc",
+            false,
+            nil,
+            false
+        )
+        XCTAssertFalse(allowed)
+        for _ in 0..<40 where coordinator.accessLog.isEmpty {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let tapEvent = try XCTUnwrap(coordinator.accessLog.first)
+        XCTAssertEqual(tapEvent.verdict, .alertOnly)
+        XCTAssertEqual(tapEvent.intervention, .activeInputEventTap)
+        XCTAssertFalse(tapEvent.isProcessCurrentlyHeld)
+        XCTAssertFalse(tapEvent.canMuteAlert, "Active process holding input tap must not be mutable as an unknown-reader notice")
+        XCTAssertTrue(tapEvent.canManageFutureAccess)
+        XCTAssertTrue(coordinator.pendingHeldEvents.isEmpty)
+        XCTAssertFalse(interceptor.isProcessSuspended(pid: tapPID))
+
+        // 2. Unattended hold timeout persists in signed config and terminates expired holds fail-closed with SIGKILL (`CWE-636`)
+        coordinator.unattendedHoldTimeout = .denyAfter2Minutes
+        let reloaded = ProtectionCoordinator(
+            homeDirectory: tempRoot.path,
+            storageDirectory: storageDir,
+            interceptor: interceptor,
+            autoStartMonitoring: false
+        )
+        XCTAssertEqual(reloaded.unattendedHoldTimeout, .denyAfter2Minutes)
+
+        let heldChild = Process()
+        heldChild.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        heldChild.arguments = ["30"]
+        try heldChild.run()
+        let heldPID = heldChild.processIdentifier
+        defer {
+            if heldChild.isRunning {
+                _ = kill(heldPID, SIGCONT)
+                heldChild.terminate()
+            }
+        }
+        let heldBirth = try XCTUnwrap(ProcessInspector.birthTimestampMicroseconds(for: heldPID))
+        XCTAssertEqual(
+            interceptor.holdProcess(
+                pid: heldPID,
+                processName: "sleep",
+                executablePath: "/bin/sleep",
+                expectedStartTimeMicroseconds: heldBirth
+            ),
+            .held
+        )
+        let holdStart = Date()
+        let heldEvent = AccessEvent(
+            timestamp: holdStart,
+            actor: ProcessInfoRecord(
+                pid: heldPID,
+                executablePath: "/bin/sleep",
+                processName: "sleep",
+                startTimeMicroseconds: heldBirth
+            ),
+            vaultID: "shell.ssh",
+            vaultName: "SSH Keys (.ssh)",
+            vaultCategory: .shellCredential,
+            touchedPath: sshSecret,
+            verdict: .held,
+            threatKind: .unauthorizedVaultAccess,
+            reason: "Unattended hold",
+            isProcessCurrentlyHeld: true,
+            intervention: .suspended
+        )
+        coordinator.ingestDetectedEvent(heldEvent)
+        XCTAssertEqual(coordinator.pendingHeldEvents.count, 1)
+
+        // Before 2-minute deadline: still held
+        coordinator.checkHeldProcesses(now: holdStart.addingTimeInterval(119))
+        XCTAssertEqual(coordinator.pendingHeldEvents.count, 1)
+        XCTAssertTrue(interceptor.isProcessSuspended(pid: heldPID))
+
+        // At 2-minute deadline: fail-closed SIGKILL terminates hold and records bilingual resolution note
+        coordinator.checkHeldProcesses(now: holdStart.addingTimeInterval(121))
+        heldChild.waitUntilExit()
+        XCTAssertTrue(coordinator.pendingHeldEvents.isEmpty)
+        let resolvedRow = try XCTUnwrap(coordinator.accessLog.first { $0.id == heldEvent.id })
+        XCTAssertEqual(resolvedRow.verdict, .stopped)
+        XCTAssertEqual(resolvedRow.intervention, .killSent)
+        XCTAssertFalse(resolvedRow.isProcessCurrentlyHeld)
+        let note = try XCTUnwrap(resolvedRow.resolutionNote)
+        XCTAssertTrue(L10n.localizedResolutionNote(note, lang: .polish).contains("Przekroczono limit czasu wstrzymania"))
+    }
+
+    func testPendingHoldsReconcileAcrossModeSwitchesCustomVaultDeletionAndMultiVaultPIDs() throws {
+        let interceptor = ProcessInterceptor()
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: tempRoot.path,
+            storageDirectory: tempRoot.appendingPathComponent("stage3-reconcile"),
+            interceptor: interceptor,
+            autoStartMonitoring: false
+        )
+        defer { coordinator.stopMonitoring() }
+
+        let customFolder = tempRoot.appendingPathComponent("CustomSecrets", isDirectory: true)
+        try FileManager.default.createDirectory(at: customFolder, withIntermediateDirectories: true)
+        XCTAssertTrue(coordinator.addCustomVault(name: "MyVault", path: customFolder.path, allowedExecutables: []))
+        let customVault = try XCTUnwrap(coordinator.vaults.first { $0.category == .custom })
+
+        let child1 = Process()
+        child1.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        child1.arguments = ["30"]
+        try child1.run()
+        let pid1 = child1.processIdentifier
+        defer {
+            if child1.isRunning {
+                _ = kill(pid1, SIGCONT)
+                child1.terminate()
+            }
+        }
+        XCTAssertEqual(interceptor.holdProcess(pid: pid1, processName: "sleep", executablePath: "/bin/sleep"), .held)
+
+        // PID 1 is held on BOTH `customVault` AND `shell.ssh`
+        let customHold = AccessEvent(
+            actor: ProcessInfoRecord(pid: pid1, executablePath: "/bin/sleep", processName: "sleep"),
+            vaultID: customVault.id,
+            vaultName: customVault.name,
+            vaultCategory: .custom,
+            touchedPath: "\(customFolder.path)/token.txt",
+            verdict: .held,
+            threatKind: .unauthorizedVaultAccess,
+            reason: "Custom hold",
+            isProcessCurrentlyHeld: true,
+            intervention: .suspended
+        )
+        let sshHold = AccessEvent(
+            actor: ProcessInfoRecord(pid: pid1, executablePath: "/bin/sleep", processName: "sleep"),
+            vaultID: "shell.ssh",
+            vaultName: "SSH Keys (.ssh)",
+            vaultCategory: .shellCredential,
+            touchedPath: "\(tempRoot.path)/.ssh/id_ed25519",
+            verdict: .held,
+            threatKind: .unauthorizedVaultAccess,
+            reason: "SSH hold",
+            isProcessCurrentlyHeld: true,
+            intervention: .suspended
+        )
+        coordinator.ingestDetectedEvent(customHold)
+        coordinator.ingestDetectedEvent(sshHold)
+        XCTAssertEqual(coordinator.pendingHeldEvents.count, 2)
+
+        // 1. Deleting `customVault` resolves `customHold` immediately while keeping PID 1 frozen for `sshHold`!
+        coordinator.removeCustomVault(id: customVault.id)
+        XCTAssertEqual(coordinator.pendingHeldEvents.map(\.id), [sshHold.id])
+        XCTAssertTrue(interceptor.isProcessSuspended(pid: pid1), "PID must stay suspended while another armed vault hold remains")
+        let resolvedCustom = try XCTUnwrap(coordinator.accessLog.first { $0.id == customHold.id })
+        XCTAssertFalse(resolvedCustom.isProcessCurrentlyHeld)
+        XCTAssertEqual(resolvedCustom.resolutionNote, "Resumed — vault removed")
+
+        // 2. Switching `shell.ssh` vault mode to `.watchOnly` resumes PID 1 (`SIGCONT`) and clears `pendingHeldEvents`!
+        coordinator.setVaultMode(vaultID: "shell.ssh", mode: .watchOnly)
+        XCTAssertTrue(coordinator.pendingHeldEvents.isEmpty)
+        XCTAssertFalse(interceptor.isProcessSuspended(pid: pid1), "Process must be resumed when its last armed vault switches to Watch Only")
+        let resolvedSSH = try XCTUnwrap(coordinator.accessLog.first { $0.id == sshHold.id })
+        XCTAssertFalse(resolvedSSH.isProcessCurrentlyHeld)
+        XCTAssertEqual(resolvedSSH.verdict, .watched)
+        XCTAssertEqual(resolvedSSH.resolutionNote, "Resumed — switched to Watch Only")
+
+        // 3. Re-arming `shell.ssh`, freezing PID 1 again, and switching Global Mode `Armed -> Watch Only` also resumes immediately!
+        coordinator.setVaultMode(vaultID: "shell.ssh", mode: .armedHold)
+        XCTAssertEqual(interceptor.holdProcess(pid: pid1, processName: "sleep", executablePath: "/bin/sleep"), .held)
+        var secondSSHHold = sshHold
+        secondSSHHold.id = UUID()
+        coordinator.ingestDetectedEvent(secondSSHHold)
+        XCTAssertEqual(coordinator.pendingHeldEvents.count, 1)
+
+        coordinator.requestGlobalProtectionModeChange(.watchOnly)
+        XCTAssertTrue(coordinator.pendingHeldEvents.isEmpty)
+        XCTAssertFalse(interceptor.isProcessSuspended(pid: pid1))
+    }
+
+    func testSecureFileIOEnforces0600RejectsSymlinksAndCancelsSessionExitWatchersCWE59CWE404() async throws {
+        let fm = FileManager.default
+        let storageDir = tempRoot.appendingPathComponent("cwe43-storage", isDirectory: true)
+        let homeDir = tempRoot.appendingPathComponent("cwe43-home", isDirectory: true)
+        try fm.createDirectory(at: homeDir, withIntermediateDirectories: true)
+
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: homeDir.path,
+            storageDirectory: storageDir,
+            autoStartMonitoring: false
+        )
+        defer { coordinator.stopMonitoring() }
+
+        // 1. Config/config.json is created with strict 0600 permissions inside a 0700 Config directory
+        let configURL = storageDir.appendingPathComponent("Config/config.json")
+        var cfgStat = stat()
+        XCTAssertEqual(lstat(configURL.path, &cfgStat), 0)
+        XCTAssertEqual(cfgStat.st_mode & 0o777, 0o600)
+        var cfgDirStat = stat()
+        XCTAssertEqual(lstat(configURL.deletingLastPathComponent().path, &cfgDirStat), 0)
+        XCTAssertEqual(cfgDirStat.st_mode & 0o777, 0o700)
+
+        // 2. ActivityHistoryStore writes 0600 and rejects symlink swaps (`CWE-59`)
+        let histURL = storageDir.appendingPathComponent("Config/test-history.enc")
+        let store = ActivityHistoryStore(url: histURL, configurationKey: .init(size: .bits256))
+        try store.flush(ActivityHistory(events: [], markers: [], viewedVaultAlertID: nil))
+        var histStat = stat()
+        XCTAssertEqual(lstat(histURL.path, &histStat), 0)
+        XCTAssertEqual(histStat.st_mode & 0o777, 0o600)
+
+        let victimFile = tempRoot.appendingPathComponent("victim.txt")
+        try Data("intact".utf8).write(to: victimFile)
+        try fm.removeItem(at: histURL)
+        try fm.createSymbolicLink(at: histURL, withDestinationURL: victimFile)
+        XCTAssertThrowsError(try store.load())
+        XCTAssertThrowsError(try store.flush(ActivityHistory(events: [], markers: [], viewedVaultAlertID: nil)))
+        XCTAssertEqual(try Data(contentsOf: victimFile), Data("intact".utf8))
+
+        // 3. AutoStartManager writes 0600 LaunchAgent plist and rejects symlinked plist target (`CWE-59`)
+        let autoStart = AutoStartManager()
+        try autoStart.setEnabled(true, executablePath: "/Applications/ThieftBlock.app/Contents/MacOS/ThieftBlock", homeDirectory: homeDir.path)
+        let plistURL = autoStart.launchAgentPlistURL(homeDirectory: homeDir.path)
+        var plistStat = stat()
+        XCTAssertEqual(lstat(plistURL.path, &plistStat), 0)
+        XCTAssertEqual(plistStat.st_mode & 0o777, 0o600)
+        try fm.removeItem(at: plistURL)
+        try fm.createSymbolicLink(at: plistURL, withDestinationURL: victimFile)
+        XCTAssertFalse(autoStart.isEnabled(homeDirectory: homeDir.path))
+        XCTAssertThrowsError(try autoStart.setEnabled(true, executablePath: "/Applications/ThieftBlock.app/Contents/MacOS/ThieftBlock", homeDirectory: homeDir.path))
+        XCTAssertThrowsError(try autoStart.setEnabled(false, homeDirectory: homeDir.path))
+        XCTAssertEqual(try Data(contentsOf: victimFile), Data("intact".utf8))
+
+        // 4. Canary deployment rejects symlinked `.thieftblock-canary` directory (`CWE-59`)
+        let hardener = CredentialHardener()
+        let canaryDirURL = URL(fileURLWithPath: CredentialHardener.canaryDirectoryPath(homeDirectory: homeDir.path))
+        let outsideDir = tempRoot.appendingPathComponent("outside-canary-target", isDirectory: true)
+        try fm.createDirectory(at: outsideDir, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: canaryDirURL, withDestinationURL: outsideDir)
+        XCTAssertThrowsError(try hardener.deployCanaryTrap(homeDirectory: homeDir.path))
+
+        // 5. Persistence scanner flags symlinked shell profile as unreadable without following symlink (`CWE-59`)
+        let bashrcLink = homeDir.appendingPathComponent(".bashrc")
+        try fm.createSymbolicLink(at: bashrcLink, withDestinationURL: victimFile)
+        let persistenceEntries = hardener.scanPersistenceEntries(homeDirectory: homeDir.path)
+        let bashrcEntry = try XCTUnwrap(persistenceEntries.first { $0.path == bashrcLink.path })
+        XCTAssertEqual(bashrcEntry.availability, .unreadable)
+
+        // 6. Session exit DispatchSourceProcess watchers are cancelled on stopMonitoring and reconciled on startMonitoring (`CWE-404`)
+        let callerProc = Process()
+        callerProc.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        callerProc.arguments = ["30"]
+        try callerProc.run()
+        defer { if callerProc.isRunning { callerProc.terminate() } }
+
+        let callerStartUs = try XCTUnwrap(ProcessInspector.birthTimestampMicroseconds(for: callerProc.processIdentifier))
+        let callerAnc = AncestorProcess(
+            pid: callerProc.processIdentifier,
+            name: "sleep",
+            executablePath: "/bin/sleep",
+            startTimeMicroseconds: callerStartUs
+        )
+        let secActor = ProcessInfoRecord(
+            pid: 998_771,
+            ppid: callerProc.processIdentifier,
+            executablePath: "/usr/bin/security",
+            processName: "security",
+            arguments: ["security", "find-generic-password", "-s", "svc.cwe404", "-a", "acct", "-w"],
+            ancestry: [callerAnc],
+            codeSignature: CodeSignatureInspector.shared.inspect(executableOrBundlePath: "/usr/bin/security")
+        )
+        let secEvent = AccessEvent(
+            actor: secActor,
+            vaultID: "pm.keychain",
+            vaultName: "macOS Keychain",
+            vaultCategory: .passwordManager,
+            touchedPath: "security",
+            operation: "executes",
+            verdict: .held,
+            threatKind: .keychainCLIDump,
+            reason: "Keychain test",
+            detectionLayer: "CLI Guard"
+        )
+        coordinator.ingestDetectedEvent(secEvent)
+        coordinator.allowEvent(secEvent, duration: .session, expectedSession: callerAnc)
+        XCTAssertEqual(coordinator.trustRules.count, 1)
+        XCTAssertEqual(coordinator.activeSessionExitWatcherCount, 1)
+
+        // Pausing / stopping cancels all DispatchSourceProcess watchers (`CWE-404`)
+        coordinator.stopMonitoring()
+        XCTAssertEqual(coordinator.activeSessionExitWatcherCount, 0)
+
+        // Re-arming while caller is alive re-attaches the exit watcher
+        coordinator.startMonitoring()
+        XCTAssertEqual(coordinator.activeSessionExitWatcherCount, 1)
+
+        // Stopping again, terminating the session caller while paused, and re-arming immediately purges the stale session rule
+        coordinator.stopMonitoring()
+        XCTAssertEqual(coordinator.activeSessionExitWatcherCount, 0)
+        callerProc.terminate()
+        callerProc.waitUntilExit()
+
+        coordinator.startMonitoring()
+        for _ in 0..<30 where !coordinator.trustRules.isEmpty {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertTrue(coordinator.trustRules.isEmpty)
+        XCTAssertEqual(coordinator.activeSessionExitWatcherCount, 0)
+    }
+
+    func testSyscallDeltaWrapSafetyStructuralVNodeFilteringOwnerFastSkipAndPostureDebounce() {
+        // 1. UInt32 `pti_syscalls_unix` wrap safety past 2^31 (`0x8000_0000...0xFFFF_FFFF`)
+        let highCounter: UInt32 = 0x8000_0123
+        XCTAssertTrue(ProcessInspector.hasUnchangedSyscallDelta(previous: highCounter, current: highCounter))
+        XCTAssertTrue(ProcessInspector.hasUnchangedSyscallDelta(previous: UInt32.max, current: UInt32.max))
+        XCTAssertFalse(ProcessInspector.hasUnchangedSyscallDelta(previous: UInt32.max, current: 0))
+        XCTAssertFalse(ProcessInspector.hasUnchangedSyscallDelta(previous: nil, current: highCounter))
+        XCTAssertFalse(ProcessInspector.hasUnchangedSyscallDelta(previous: highCounter, current: nil))
+
+        // 2. EVFILT_VNODE immediate rescans fire ONLY on structural events (`.rename`, `.delete`, `.link`, `.revoke`),
+        //    ignoring high-churn LevelDB/SQLite/history `.write`/`.extend`/`.attrib` flushes
+        XCTAssertFalse(FileAccessMonitor.shouldScheduleImmediateVNodeScan(for: [.write]))
+        XCTAssertFalse(FileAccessMonitor.shouldScheduleImmediateVNodeScan(for: [.write, .extend, .attrib]))
+        XCTAssertTrue(FileAccessMonitor.shouldScheduleImmediateVNodeScan(for: [.rename]))
+        XCTAssertTrue(FileAccessMonitor.shouldScheduleImmediateVNodeScan(for: [.delete]))
+        XCTAssertTrue(FileAccessMonitor.shouldScheduleImmediateVNodeScan(for: [.link]))
+        XCTAssertTrue(FileAccessMonitor.shouldScheduleImmediateVNodeScan(for: [.revoke]))
+        XCTAssertTrue(FileAccessMonitor.shouldScheduleImmediateVNodeScan(for: [.write, .rename]))
+
+        // 3. Non-growing FD fast-skip eligibility strictly requires verified non-flagged `.app` vault owners
+        //    and excludes terminals, IDEs, multi-tenant `Helper (Plugin)` hosts, scripts, and flagged binaries
+        let engine = PolicyEngine()
+        let vaults = VaultCatalog.defaultVaults()
+
+        let verifiedChrome = ProcessInfoRecord(
+            pid: 51_001,
+            executablePath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            processName: "Google Chrome",
+            arguments: ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"],
+            codeSignature: CodeSignatureSummary(
+                isSigned: true,
+                isValid: true,
+                isApplePlatformBinary: false,
+                isAdHoc: false,
+                bundleID: "com.google.Chrome",
+                teamID: "EQHXZ8M8AV",
+                signingAuthority: "Developer ID Application: Google LLC (EQHXZ8M8AV)"
+            )
+        )
+        XCTAssertTrue(engine.isEligibleForNonGrowingOwnerFDFastSkip(actor: verifiedChrome, vaults: vaults, homeDirectory: tempRoot.path))
+
+        var debugFlaggedChrome = verifiedChrome
+        debugFlaggedChrome.suspiciousFlags = ["--remote-debugging-port"]
+        XCTAssertFalse(engine.isEligibleForNonGrowingOwnerFDFastSkip(actor: debugFlaggedChrome, vaults: vaults, homeDirectory: tempRoot.path))
+
+        let cursorPluginHost = ProcessInfoRecord(
+            pid: 51_002,
+            executablePath: "/Applications/Cursor.app/Contents/Frameworks/Cursor Helper (Plugin).app/Contents/MacOS/Cursor Helper (Plugin)",
+            processName: "Cursor Helper (Plugin)",
+            arguments: ["Cursor Helper (Plugin)"],
+            codeSignature: CodeSignatureSummary(
+                isSigned: true,
+                isValid: true,
+                isApplePlatformBinary: false,
+                isAdHoc: false,
+                bundleID: "com.todesktop.230313mzl4w4u92.helper.Plugin",
+                teamID: "VDXQ22DGB9"
+            )
+        )
+        XCTAssertFalse(engine.isEligibleForNonGrowingOwnerFDFastSkip(actor: cursorPluginHost, vaults: vaults, homeDirectory: tempRoot.path))
+
+        let terminalApp = ProcessInfoRecord(
+            pid: 51_003,
+            executablePath: "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal",
+            processName: "Terminal",
+            arguments: ["Terminal"],
+            codeSignature: CodeSignatureSummary(
+                isSigned: true,
+                isValid: true,
+                isApplePlatformBinary: true,
+                isAdHoc: false,
+                bundleID: "com.apple.Terminal"
+            )
+        )
+        XCTAssertFalse(engine.isEligibleForNonGrowingOwnerFDFastSkip(actor: terminalApp, vaults: vaults, homeDirectory: tempRoot.path))
+
+        // 4. Screen-sleep MonitorSnapshot health window & 5-minute Cmd-Tab posture refresh TTL debounce
+        let nowInstant = ContinuousClock.now
+        var snap = MonitorSnapshot(enabled: true, processes: .running, lastScan: Date(), lastScanInstant: nowInstant)
+        XCTAssertEqual(snap.scannerHealth(at: nowInstant.advanced(by: .seconds(6))), .degraded)
+        snap.powerSaveThrottled = true
+        XCTAssertEqual(snap.scannerHealth(at: nowInstant.advanced(by: .seconds(6))), .running)
+        XCTAssertEqual(snap.scannerHealth(at: nowInstant.advanced(by: .seconds(15))), .degraded)
+
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: tempRoot.path,
+            storageDirectory: tempRoot.appendingPathComponent("ttl-storage", isDirectory: true),
+            autoStartMonitoring: false
+        )
+        coordinator.recordAutomaticPostureRefreshForTesting(at: nil)
+        let t0 = Date()
+        XCTAssertTrue(coordinator.shouldRunAutomaticPostureRefresh(now: t0))
+        coordinator.recordAutomaticPostureRefreshForTesting(at: t0)
+        XCTAssertFalse(coordinator.shouldRunAutomaticPostureRefresh(now: t0.addingTimeInterval(60)))
+        XCTAssertFalse(coordinator.shouldRunAutomaticPostureRefresh(now: t0.addingTimeInterval(299)))
+        XCTAssertTrue(coordinator.shouldRunAutomaticPostureRefresh(now: t0.addingTimeInterval(300)))
+
+        // 5. Generic `/Applications/*.app` Keychain client (`pm.keychain` only) must NOT qualify as a dedicated vault owner
+        //    in `isEligibleForNonGrowingOwnerFDFastSkip`, and 2,000 `evaluateFileAccess` checks across all 63 built-in vaults
+        //    with precomputed `normalizedPrefixes` must execute within `< 0.15s` with zero redundant `realpath()` churn.
+        let genericInstalledApp = ProcessInfoRecord(
+            pid: 51_004,
+            executablePath: "/Applications/SomeUtility.app/Contents/MacOS/SomeUtility",
+            processName: "SomeUtility",
+            arguments: ["SomeUtility"],
+            codeSignature: CodeSignatureSummary(
+                isSigned: true,
+                isValid: true,
+                isApplePlatformBinary: false,
+                isAdHoc: false,
+                bundleID: "com.vendor.SomeUtility",
+                teamID: "XYZ1234567"
+            )
+        )
+        XCTAssertFalse(
+            engine.isEligibleForNonGrowingOwnerFDFastSkip(actor: genericInstalledApp, vaults: vaults, homeDirectory: tempRoot.path),
+            "Generic pm.keychain client apps must not bypass cross-vault open-FD inspection"
+        )
+
+        let precomputedPrefixes = vaults.map { PolicyEngine.effectiveVaultPrefixes(for: $0, homeDirectory: tempRoot.path) }
+        let probePath = "\(tempRoot.path)/.ssh/id_ed25519"
+        let startPerf = ContinuousClock.now
+        for _ in 0..<2_000 {
+            _ = engine.evaluateFileAccess(
+                actor: verifiedChrome,
+                touchedPath: probePath,
+                vaults: vaults,
+                rules: [],
+                globalMode: .armedHold,
+                homeDirectory: tempRoot.path,
+                normalizedPrefixes: precomputedPrefixes
+            )
+        }
+        let elapsed = startPerf.duration(to: ContinuousClock.now)
+        let elapsedSec = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
+        XCTAssertLessThan(elapsedSec, 0.25, "2,000 63-vault policy evaluations with normalizedPrefixes took \(elapsedSec)s (budget 0.25s)")
     }
 }

@@ -590,6 +590,10 @@ public final class AutoUpdateManager: @unchecked Sendable {
             throw AutoUpdateError.invalidManifest("Update downloadURL must point to a signed .dmg disk image.")
         }
 
+        if let remoteBuild = manifest.buildNumber, remoteBuild <= 0 {
+            throw AutoUpdateError.invalidManifest("Manifest buildNumber must be a positive integer.")
+        }
+
         if let size = manifest.sizeBytes {
             guard size > 0, size <= AutoUpdateSecurityPolicy.maxDMGBytes else {
                 throw AutoUpdateError.downloadSizeExceeded(size)
@@ -653,39 +657,79 @@ public final class AutoUpdateManager: @unchecked Sendable {
 
     /// Creates and verifies an owner-only (`0700`, non-symlink) staging session directory under `Application Support/ThieftBlock/Updates/`.
     public func createSecureStagingSessionDirectory() throws -> URL {
-        let fm = FileManager.default
-        if !fm.fileExists(atPath: stagingRootDirectory.path) {
-            try fm.createDirectory(
-                at: stagingRootDirectory,
-                withIntermediateDirectories: true,
-                attributes: [.posixPermissions: 0o700]
-            )
+        let physRoot = SecureFileIO.physicalSystemPath(stagingRootDirectory.path)
+        var rootStat = stat()
+        if lstat(physRoot, &rootStat) != 0 {
+            guard errno == ENOENT else {
+                throw AutoUpdateError.stagingDirectoryInsecure("Cannot lstat '\(stagingRootDirectory.path)'.")
+            }
+            do {
+                try FileManager.default.createDirectory(
+                    atPath: physRoot,
+                    withIntermediateDirectories: true,
+                    attributes: [.posixPermissions: 0o700]
+                )
+            } catch {
+                throw AutoUpdateError.stagingDirectoryInsecure(error.localizedDescription)
+            }
+        } else if (rootStat.st_mode & S_IFMT) != S_IFDIR || rootStat.st_uid != getuid() {
+            throw AutoUpdateError.stagingDirectoryInsecure("'\(stagingRootDirectory.path)' is a symlink, non-directory, or foreign-owned.")
         }
-        _ = chmod(stagingRootDirectory.path, 0o700)
 
-        let sessionDir = stagingRootDirectory.appendingPathComponent("session-\(UUID().uuidString)", isDirectory: true)
-        try fm.createDirectory(
-            at: sessionDir,
-            withIntermediateDirectories: false,
-            attributes: [.posixPermissions: 0o700]
-        )
+        let rootFD = open(physRoot, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+        guard rootFD >= 0 else {
+            throw AutoUpdateError.stagingDirectoryInsecure("'\(stagingRootDirectory.path)' contains a symlink component or cannot be opened.")
+        }
+        defer { close(rootFD) }
+
+        var verifiedRootStat = stat()
+        guard fstat(rootFD, &verifiedRootStat) == 0,
+              (verifiedRootStat.st_mode & S_IFMT) == S_IFDIR,
+              verifiedRootStat.st_uid == getuid() else {
+            throw AutoUpdateError.stagingDirectoryInsecure("'\(stagingRootDirectory.path)' failed directory ownership verification.")
+        }
+        if (verifiedRootStat.st_mode & 0o777) != 0o700 {
+            guard fchmod(rootFD, 0o700) == 0 else {
+                throw AutoUpdateError.stagingDirectoryInsecure("Failed to tighten permissions on '\(stagingRootDirectory.path)'.")
+            }
+        }
+        try Self.verifySecureOwnedDirectory(atPath: stagingRootDirectory.path)
+
+        let sessionName = "session-\(UUID().uuidString)"
+        guard mkdirat(rootFD, sessionName, 0o700) == 0 else {
+            throw AutoUpdateError.stagingDirectoryInsecure("Cannot create staging session '\(sessionName)'.")
+        }
+        let sessionDir = stagingRootDirectory.appendingPathComponent(sessionName, isDirectory: true)
         try Self.verifySecureOwnedDirectory(atPath: sessionDir.path)
         return sessionDir
     }
 
     public static func verifySecureOwnedDirectory(atPath path: String) throws {
+        let physPath = SecureFileIO.physicalSystemPath(path)
         var st = stat()
-        guard lstat(path, &st) == 0 else {
+        guard lstat(physPath, &st) == 0 else {
             throw AutoUpdateError.stagingDirectoryInsecure("Cannot lstat '\(path)'.")
         }
         guard (st.st_mode & S_IFMT) == S_IFDIR else {
             throw AutoUpdateError.stagingDirectoryInsecure("'\(path)' is a symlink or non-directory.")
         }
-        guard st.st_uid == getuid() else {
+        let fd = open(physPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+        guard fd >= 0 else {
+            throw AutoUpdateError.stagingDirectoryInsecure("'\(path)' traverses a symlink or non-directory parent.")
+        }
+        defer { close(fd) }
+        var fst = stat()
+        guard fstat(fd, &fst) == 0,
+              (fst.st_mode & S_IFMT) == S_IFDIR,
+              fst.st_dev == st.st_dev,
+              fst.st_ino == st.st_ino else {
+            throw AutoUpdateError.stagingDirectoryInsecure("'\(path)' changed during verification.")
+        }
+        guard fst.st_uid == getuid() else {
             throw AutoUpdateError.stagingDirectoryInsecure("'\(path)' is not owned by current UID.")
         }
-        guard (st.st_mode & 0o077) == 0 else {
-            throw AutoUpdateError.stagingDirectoryInsecure("'\(path)' has group/world permissions (\(String(st.st_mode & 0o777, radix: 8))).")
+        guard (fst.st_mode & 0o077) == 0 else {
+            throw AutoUpdateError.stagingDirectoryInsecure("'\(path)' has group/world permissions (\(String(fst.st_mode & 0o777, radix: 8))).")
         }
     }
 
@@ -753,9 +797,14 @@ public final class AutoUpdateManager: @unchecked Sendable {
         }
 
         // Anti-replay check: Info.plist is cryptographically sealed by CodeResources under kSecCSStrictValidate.
-        // Verify its version & build actually match the manifest so an older signed DMG cannot be replayed as a newer release!
+        // Verify its version & build actually match the manifest (and fail closed on missing/malformed CFBundleVersion, CWE-494)
+        // so an older signed DMG cannot be replayed as a newer release!
         let infoPlistURL = appBundleURL.appendingPathComponent("Contents/Info.plist")
-        guard let plistData = try? Data(contentsOf: infoPlistURL),
+        guard let plistData = (try? SecureFileIO.readOwnedRegularFile(
+                  at: infoPlistURL,
+                  maxBytes: 1_048_576,
+                  requireCurrentUID: false
+              )) ?? nil,
               let plist = try? PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any],
               let bundleShortVer = plist["CFBundleShortVersionString"] as? String,
               let bundleSemver = SemanticVersion(parsing: bundleShortVer),
@@ -770,10 +819,23 @@ public final class AutoUpdateManager: @unchecked Sendable {
             )
         }
 
-        if let expectedBuild = expectedBuildNumber,
-           let rawBuildStr = plist["CFBundleVersion"] as? String,
-           let actualBuild = Int(rawBuildStr),
-           actualBuild < expectedBuild {
+        let rawBuildString: String? = {
+            if let s = plist["CFBundleVersion"] as? String {
+                return s.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if let n = plist["CFBundleVersion"] as? NSNumber {
+                return n.stringValue
+            }
+            return nil
+        }()
+        guard let rawBuild = rawBuildString,
+              !rawBuild.isEmpty,
+              let actualBuild = Int(rawBuild),
+              actualBuild > 0 else {
+            throw AutoUpdateError.codeSignatureVerificationFailed("Missing or malformed CFBundleVersion in staged Contents/Info.plist.")
+        }
+
+        if let expectedBuild = expectedBuildNumber, actualBuild != expectedBuild {
             throw AutoUpdateError.bundleMetadataReplayMismatch(
                 expectedVersion: "\(expectedVersion) (\(expectedBuild))",
                 actualVersion: "\(bundleShortVer) (\(actualBuild))"

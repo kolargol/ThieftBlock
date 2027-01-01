@@ -58,9 +58,14 @@ public struct AgentProcessRole: Codable, Equatable, Sendable {
     public func summaryLabel(lang: ResolvedLanguage = L10n.current) -> String {
         let base: String
         if let script = scriptPath, !script.isEmpty {
-            let shortScript = script.hasPrefix("module:")
-                ? String(script.dropFirst("module:".count))
-                : ProcessInspector.fastLastPathComponent(script)
+            let shortScript: String
+            if script.hasPrefix("module:") {
+                shortScript = String(script.dropFirst("module:".count))
+            } else if script.hasPrefix("pkg:") {
+                shortScript = String(script.dropFirst("pkg:".count))
+            } else {
+                shortScript = ProcessInspector.fastLastPathComponent(script)
+            }
             base = shortScript.isEmpty || shortScript == name ? name : "\(name) (\(shortScript))"
         } else {
             base = name
@@ -190,20 +195,24 @@ public struct AgentAttribution: Equatable, Sendable {
     ]
 
     private static let terminalEmulatorNames: Set<String> = [
-        "terminal", "iterm2", "iterm", "warp", "ghostty", "alacritty",
+        "terminal", "iterm2", "iterm", "itermserver", "warp", "stable", "ghostty", "alacritty",
         "kitty", "wezterm", "wezterm-gui", "hyper", "tmux", "screen",
-        "code helper (pty)", "cursor helper (pty)", "windsurf helper (pty)"
+        "code helper (pty)", "cursor helper (pty)", "windsurf helper (pty)", "antigravity ide helper (pty)"
     ]
 
     private static let sharedPluginHostNames: Set<String> = [
         "code helper (plugin)",
         "code helper",
+        "code - insiders helper (plugin)",
+        "code - insiders helper",
         "cursor helper (plugin)",
         "cursor helper",
         "windsurf helper (plugin)",
         "windsurf helper",
         "antigravity helper (plugin)",
         "antigravity helper",
+        "antigravity ide helper (plugin)",
+        "antigravity ide helper",
         "vscodium helper (plugin)",
         "vscodium helper",
         "positron helper (plugin)",
@@ -221,6 +230,9 @@ public struct AgentAttribution: Equatable, Sendable {
         }
         if actor.isScriptRunner {
             return ProcessInspector.extractInterpreterEntrypoint(from: actor.arguments)
+        }
+        if ["npx", "pnpx", "bunx", "uvx", "uv"].contains(lower) {
+            return ProcessInspector.extractPackageRunnerTarget(executableName: lower, arguments: actor.arguments)
         }
         return nil
     }
@@ -268,19 +280,31 @@ public struct AgentAttribution: Equatable, Sendable {
             }
         }
 
-        // 2. Extract shared IDE / extension Plugin Host
+        // 2. Extract shared IDE / extension Plugin Host (excluding generic non-`(Plugin)` PTY helpers when an interactive
+        //    terminal shell sits underneath them in integrated IDE terminals)
         var detectedPluginHost: AgentProcessRole?
-        for node in allNodes {
+        for (idx, node) in allNodes.enumerated() {
             let args = (node.pid == actor.pid) ? actor.arguments : []
             if isSharedPluginHost(name: node.name, executablePath: node.executablePath, arguments: args) {
-                detectedPluginHost = AgentProcessRole(
-                    pid: node.pid,
-                    name: node.name,
-                    executablePath: node.executablePath,
-                    scriptPath: node.scriptPath,
-                    startTimeMicroseconds: node.startTimeMicroseconds,
-                    isSharedHost: true
-                )
+                let lowerN = node.name.lowercased()
+                let lowerE = node.executablePath.lowercased()
+                let isExplicitPluginBundle = lowerN.contains("(plugin)")
+                    || lowerE.contains("helper (plugin).app/")
+                    || args.contains("--type=extensionHost")
+                    || lowerN == "zed-extension-host"
+                    || lowerN == "plugin-host"
+                let hasInteractiveShellDescendant = !isExplicitPluginBundle
+                    && allNodes[(idx + 1)...].contains(where: { $0.isInteractiveShell == true })
+                if !hasInteractiveShellDescendant {
+                    detectedPluginHost = AgentProcessRole(
+                        pid: node.pid,
+                        name: node.name,
+                        executablePath: node.executablePath,
+                        scriptPath: node.scriptPath,
+                        startTimeMicroseconds: node.startTimeMicroseconds,
+                        isSharedHost: true
+                    )
+                }
             }
         }
 
@@ -356,9 +380,9 @@ public struct AgentAttribution: Equatable, Sendable {
 
         // 5. Explicit Agent / MCP Server Attribution (innermost -> outermost so dedicated MCP/agent workers win over outer host apps)
         for node in allNodes.reversed() {
-            if node.pid == detectedPluginHost?.pid { break }
+            if node.pid == detectedPluginHost?.pid { continue }
             let nodeArgs = (node.pid == actor.pid) ? actor.arguments : []
-            let nodeBundleID = (node.pid == actor.pid) ? actor.codeSignature.bundleID : nil
+            let nodeBundleID = (node.pid == actor.pid) ? (actor.codeSignature.bundleID ?? node.bundleID) : node.bundleID
             if let match = matchExplicitAgentIdentity(
                 node: node,
                 arguments: nodeArgs,
@@ -453,6 +477,12 @@ public struct AgentAttribution: Equatable, Sendable {
         let lowerBundle = (bundleID ?? "").lowercased()
 
         // A. MCP Servers (`.mcpServer`)
+        if lowerName == "lldb-mcp" || lowerBase == "lldb-mcp" {
+            return (.mcpServer, "Xcode LLDB MCP")
+        }
+        if lowerName == "computer-use-mcp" || lowerBase == "computer-use-mcp" {
+            return (.mcpServer, "Copilot Computer Use MCP")
+        }
         if lowerName.hasPrefix("mcp-server-") || lowerBase.hasPrefix("mcp-server-")
             || lowerName.hasPrefix("mcp_server_") || lowerBase.hasPrefix("mcp_server_")
             || lowerName == "mcp-proxy" || lowerBase == "mcp-proxy"
@@ -475,8 +505,16 @@ public struct AgentAttribution: Equatable, Sendable {
             || entrypointSignal.contains("@openai/codex") || entrypointSignal.hasSuffix("/bin/codex") {
             return (.codingAssistant, "Codex CLI")
         }
+        if lowerName == "copilot-runtime" || lowerBase == "copilot-runtime"
+            || entrypointSignal.contains("@github/copilot") {
+            return (.codingAssistant, "GitHub Copilot CLI")
+        }
+        if (lowerName == "agy" || lowerBase == "agy")
+            && (lowerExec.contains("/.gemini/") || lowerExec.contains("/gemini.app/") || lowerExec.contains("/antigravity")) {
+            return (.codingAssistant, "Google Antigravity (agy)")
+        }
         if lowerName == "aider" || lowerBase == "aider" || lowerName == "aider-chat"
-            || entrypointSignal == "module:aider" || entrypointSignal.hasSuffix("/bin/aider") {
+            || entrypointSignal == "module:aider" || entrypointSignal.hasSuffix("/bin/aider") || entrypointSignal == "pkg:aider-chat" {
             return (.codingAssistant, "Aider")
         }
         if (lowerName == "goose" || lowerBase == "goose") && !lowerExec.hasPrefix("/usr/sbin/")
@@ -487,7 +525,7 @@ public struct AgentAttribution: Equatable, Sendable {
             return (.codingAssistant, "OpenCode")
         }
         if entrypointSignal.contains("@google/gemini-cli") || entrypointSignal.contains("/gemini-cli/")
-            || ((lowerName == "gemini" || lowerBase == "gemini") && lowerExec.contains("gemini")) {
+            || ((lowerName == "gemini" || lowerBase == "gemini") && lowerExec.contains("gemini") && !lowerExec.contains("/gemini.app/")) {
             return (.codingAssistant, "Gemini CLI")
         }
         if entrypointSignal.contains("@sourcegraph/amp") || lowerName == "amp-cli" || lowerBase == "amp-cli" {
@@ -495,8 +533,24 @@ public struct AgentAttribution: Equatable, Sendable {
         }
 
         // C. Dedicated IDE Agent Workers (`.ideAgent`) — ONLY dedicated worker binaries or explicit extension entrypoints
+        if (lowerName == "language_server" || lowerBase == "language_server"
+            || lowerName.hasPrefix("language_server_macos") || lowerBase.hasPrefix("language_server_macos")) {
+            if lowerExec.contains("/antigravity.app/")
+                || lowerExec.contains("/antigravity ide.app/")
+                || lowerExec.contains("/.gemini/antigravity/")
+                || lowerBundle.contains("antigravity") {
+                return (.ideAgent, "Google Antigravity")
+            }
+            if lowerExec.contains("/windsurf.app/")
+                || lowerExec.contains("/.codeium/")
+                || lowerExec.contains("codeium") {
+                return (.ideAgent, "Windsurf / Cascade")
+            }
+        }
         if lowerName == "cursor-agent" || lowerBase == "cursor-agent"
-            || entrypointSignal.contains("anysphere.cursor-agent") {
+            || lowerName == "cursor-agent-exec" || lowerBase == "cursor-agent-exec"
+            || entrypointSignal.contains("anysphere.cursor-agent")
+            || entrypointSignal.contains("cursor-agent") {
             return (.ideAgent, "Cursor Agent")
         }
         if lowerName == "copilot-language-server" || lowerBase == "copilot-language-server"
@@ -506,7 +560,18 @@ public struct AgentAttribution: Equatable, Sendable {
         }
         if lowerName == "codeium_language_server" || lowerBase == "codeium_language_server"
             || lowerName.hasPrefix("codeium_language_server_") {
-            return (.ideAgent, "Codeium / Windsurf Agent")
+            return (.ideAgent, "Windsurf / Cascade")
+        }
+        if lowerName == "zed-agent" || lowerBase == "zed-agent"
+            || entrypointSignal.contains("zed-industries") {
+            return (.ideAgent, "Zed Agent")
+        }
+        if lowerName == "junie" || lowerBase == "junie"
+            || lowerName == "junie-cli" || lowerBase == "junie-cli"
+            || lowerName == "jetbrains-ai-agent" || lowerBase == "jetbrains-ai-agent"
+            || entrypointSignal.contains("org.jetbrains.junie")
+            || entrypointSignal.contains("com.intellij.ml.llm") {
+            return (.ideAgent, "JetBrains Junie")
         }
         if entrypointSignal.contains("saoudrizwan.claude-dev") {
             return (.ideAgent, "Cline")
@@ -554,8 +619,11 @@ public struct AgentAttribution: Equatable, Sendable {
 
     private static func extractMCPPackageName(from lowerPath: String) -> String? {
         guard !lowerPath.isEmpty else { return nil }
-        if let range = lowerPath.range(of: "@modelcontextprotocol/server-") {
-            let tail = lowerPath[range.upperBound...]
+        let cleaned = lowerPath.hasPrefix("pkg:")
+            ? String(lowerPath.dropFirst("pkg:".count))
+            : lowerPath
+        if let range = cleaned.range(of: "@modelcontextprotocol/server-") {
+            let tail = cleaned[range.upperBound...]
             let serverName = tail.prefix { $0 != "/" && $0 != ":" && $0 != " " }
             if !serverName.isEmpty {
                 return "MCP (\(serverName))"
@@ -563,15 +631,21 @@ public struct AgentAttribution: Equatable, Sendable {
             return "MCP Server"
         }
         for marker in ["mcp-server-", "mcp_server_"] {
-            if let range = lowerPath.range(of: marker) {
-                let tail = lowerPath[range.upperBound...]
+            if let range = cleaned.range(of: marker) {
+                let tail = cleaned[range.upperBound...]
                 let raw = tail.prefix { $0 != "/" && $0 != "." && $0 != ":" && $0 != " " }
                 if !raw.isEmpty {
                     return "MCP (\(raw))"
                 }
             }
         }
-        if lowerPath == "module:fastmcp" || lowerPath.contains("/fastmcp/") {
+        if lowerPath.hasPrefix("pkg:") && (cleaned.contains("/mcp-") || cleaned.hasSuffix("-mcp") || cleaned.hasSuffix("-mcp-server")) {
+            let shortPkg = ProcessInspector.fastLastPathComponent(cleaned)
+            if !shortPkg.isEmpty {
+                return "MCP (\(shortPkg))"
+            }
+        }
+        if cleaned == "module:fastmcp" || cleaned == "fastmcp" || cleaned.contains("/fastmcp/") {
             return "FastMCP Server"
         }
         return nil

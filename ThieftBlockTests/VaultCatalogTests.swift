@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 import XCTest
 @testable import ThieftBlock
 
@@ -152,7 +153,7 @@ final class VaultCatalogTests: XCTestCase {
                 cwd: home, watchedPrefixes: prefixes, homeDirectory: home
             ).map(\.matchedPath)
         }
-        for id in ["com.apple.mail", "com.microsoft.Outlook", "com.readdle.smartemail"] {
+        for id in ["com.apple.mail", "com.microsoft.Outlook", "com.readdle.smartemail", "com.mimestream.Mimestream", "io.canarymail.mac"] {
             XCTAssertTrue(matches("defaults read \(id)").isEmpty)
             XCTAssertTrue(matches("rg '\(id)' Sources").isEmpty)
         }
@@ -471,5 +472,331 @@ final class VaultCatalogTests: XCTestCase {
         let correlated = try XCTUnwrap(IncidentCorrelator.correlate(events: [unauthorizedMailEvent1, unauthorizedMailEvent2]).first)
         let investigation = IncidentInvestigation(incident: correlated)
         XCTAssertTrue(investigation.recoverySteps.contains { $0.kind == .reviewMailAccounts })
+    }
+
+    func testStage5ExpandedApplicationCatalogTeamIDInvariantsAndScopedCLIOwners() throws {
+        let home = "/Users/alice"
+        let engine = PolicyEngine()
+        let vaults = VaultCatalog.defaultVaults()
+        let ids = vaults.map(\.id)
+
+        // 1. Unique vault IDs and non-empty monitored paths across the expanded catalog
+        XCTAssertEqual(ids.count, Set(ids).count, "Every built-in vault ID must be unique.")
+        for vault in vaults {
+            XCTAssertFalse(vault.monitoredPaths.isEmpty, "Vault \(vault.id) must declare at least one monitored path.")
+            // CWE-290 / CWE-863 invariant: every non-Apple vault with `allowedBundleIDPrefixes` MUST pin at least one
+            // verified 10-character Apple Developer Team ID so third-party Developer ID binaries cannot spoof bundle IDs.
+            let isAppleSystemVault = vault.ownerMatcher.allowedBundleIDPrefixes.allSatisfy { $0.hasPrefix("com.apple.") }
+            if !vault.ownerMatcher.allowedBundleIDPrefixes.isEmpty && !isAppleSystemVault {
+                XCTAssertFalse(
+                    vault.ownerMatcher.allowedTeamIDs.isEmpty,
+                    "Third-party vault \(vault.id) must pin allowedTeamIDs alongside allowedBundleIDPrefixes (CWE-290)."
+                )
+                for team in vault.ownerMatcher.allowedTeamIDs {
+                    XCTAssertEqual(team.count, 10, "Invalid Apple Developer Team ID '\(team)' on \(vault.id).")
+                }
+            }
+        }
+
+        // 2. Verify presence of all Stage 5 application & toolchain vaults
+        let requiredStage5VaultIDs = [
+            "browser.firefox_channels", "browser.chrome_channels", "browser.brave_channels", "browser.edge_channels",
+            "browser.orion", "browser.duckduckgo", "browser.zen", "browser.tor",
+            "browser.mullvad", "browser.waterfox", "browser.floorp",
+            "mail.mimestream", "mail.canary", "mail.emclient",
+            "pm.protonauthenticator", "pm.bitwarden", "pm.keepassxc", "pm.dashlane", "pm.nordpass",
+            "pm.enpass", "pm.secretive", "pm.termius", "pm.sftp_clients",
+            "pm.signal", "pm.slack", "pm.whatsapp", "pm.teams", "pm.element",
+            "pm.claude", "pm.chatgpt", "pm.cursor", "pm.jetbrains",
+            "wallet.ledger", "wallet.trezor", "wallet.sparrow",
+            "shell.ai_agents", "shell.cloud_clis"
+        ]
+        let idSet = Set(ids)
+        for expectedID in requiredStage5VaultIDs {
+            XCTAssertTrue(idSet.contains(expectedID), "Missing Stage 5 catalog vault \(expectedID)")
+        }
+
+        // 3. Verify Team-pinned owner authorization and wrong-Team spoof rejection across new desktop vaults
+        let pinnedCases: [(vaultID: String, path: String, bundleID: String, teamID: String)] = [
+            ("browser.orion", "\(home)/Library/Application Support/Orion/Defaults/Cookies.binarycookies", "com.kagi.kagimacOS", "TFVG979488"),
+            ("browser.duckduckgo", "\(home)/Library/Containers/com.duckduckgo.macos.browser/Data/Library/Application Support/DuckDuckGo/Bookmarks.json", "com.duckduckgo.macos.browser", "HKE973VLUW"),
+            ("browser.zen", "\(home)/Library/Application Support/zen/Profiles/default/cookies.sqlite", "app.zen-browser.zen", "9V5K9TP787"),
+            ("browser.tor", "\(home)/Library/Application Support/TorBrowser-Data/Browser/profile.default/cookies.sqlite", "org.torproject.torbrowser", "MADPSAYN6T"),
+            ("pm.bitwarden", "\(home)/Library/Application Support/Bitwarden/data.json", "com.bitwarden.desktop", "LTZ2PFU5D6"),
+            ("pm.keepassxc", "\(home)/.config/keepassxc/keepassxc.ini", "org.keepassxc.keepassxc", "G2S7P7J672"),
+            ("pm.nordpass", "\(home)/Library/Application Support/NordPass/Cookies", "com.nordsec.nordpass", "W5W395V82Y"),
+            ("pm.enpass", "\(home)/Library/Containers/in.sinew.Enpass-Desktop/Data/Documents/vault.enpassdbsync", "in.sinew.Enpass-Desktop", "7ADB8CC6TF"),
+            ("pm.secretive", "\(home)/Library/Group Containers/Z72PRUAWF6.com.maxgoedjen.Secretive/keys.json", "com.maxgoedjen.Secretive", "Z72PRUAWF6"),
+            ("pm.termius", "\(home)/Library/Application Support/Termius/IndexedDB/hosts.ldb", "com.termius-desktop", "6KN952WR85"),
+            ("pm.signal", "\(home)/Library/Application Support/Signal/config.json", "org.whispersystems.signal-desktop", "U68MSDN6DR"),
+            ("pm.slack", "\(home)/Library/Application Support/Slack/Cookies", "com.tinyspeck.slackmacgap", "BQR82RBBHL"),
+            ("pm.whatsapp", "\(home)/Library/Group Containers/57T9237FN3.net.whatsapp.WhatsApp.shared/ChatStorage.sqlite", "net.whatsapp.WhatsApp", "57T9237FN3"),
+            ("pm.teams", "\(home)/Library/Containers/com.microsoft.teams2/Data/Library/Application Support/Microsoft/MSTeams/Cookies", "com.microsoft.teams2", "UBF8T346G9"),
+            ("pm.claude", "\(home)/Library/Application Support/Claude/Cookies", "com.anthropic.claudefordesktop", "Q6L2SF6YDW"),
+            ("pm.chatgpt", "\(home)/Library/Application Support/com.openai.chat/sessions.db", "com.openai.chat", "2DC432GLL2"),
+            ("pm.cursor", "\(home)/Library/Application Support/Cursor/User/globalStorage/state.vscdb", "com.todesktop.230313mzl4w4u92", "VDXQ22DGB9"),
+            ("pm.jetbrains", "\(home)/Library/Application Support/JetBrains/c.kdbx", "com.jetbrains.datagrip", "2ZEFAR8TH3"),
+            ("wallet.ledger", "\(home)/Library/Application Support/Ledger Live/app.json", "com.ledger.live", "X6LFS5BQKN"),
+            ("wallet.trezor", "\(home)/Library/Application Support/@trezor/suite-desktop/config.json", "io.trezor.TrezorSuite", "C3P22XVH2C")
+        ]
+
+        for tc in pinnedCases {
+            let genuine = ProcessInfoRecord(
+                pid: 62_100,
+                executablePath: "/Applications/VerifiedApp.app/Contents/MacOS/VerifiedApp",
+                processName: "VerifiedApp",
+                codeSignature: CodeSignatureSummary(
+                    isSigned: true,
+                    isValid: true,
+                    isAdHoc: false,
+                    bundleID: tc.bundleID,
+                    teamID: tc.teamID
+                )
+            )
+            let allowed = try XCTUnwrap(
+                engine.evaluateFileAccess(actor: genuine, touchedPath: tc.path, vaults: vaults, rules: [], homeDirectory: home),
+                tc.vaultID
+            )
+            XCTAssertEqual(allowed.vault.id, tc.vaultID)
+            XCTAssertEqual(allowed.verdict, .allowed, tc.vaultID)
+
+            var spoofedTeam = genuine
+            spoofedTeam.codeSignature.teamID = "EVILTEAM99"
+            let rejected = try XCTUnwrap(
+                engine.evaluateFileAccess(actor: spoofedTeam, touchedPath: tc.path, vaults: vaults, rules: [], homeDirectory: home),
+                tc.vaultID
+            )
+            XCTAssertEqual(rejected.verdict, .held, tc.vaultID)
+            XCTAssertEqual(rejected.threatKind, .hijackedOrTamperedApp, tc.vaultID)
+        }
+
+        // 4. Verify Secretive SSH agent socket continues routing to `shell.ssh` even with `pm.secretive` active
+        let secretiveSocket = "\(home)/Library/Containers/com.maxgoedjen.Secretive.SecretAgent/Data/socket.ssh"
+        XCTAssertEqual(engine.matchingVault(forPath: secretiveSocket, in: vaults, homeDirectory: home)?.id, "shell.ssh")
+
+        // 5. Verify strict per-tool credential scoping inside `shell.ai_agents` and `shell.cloud_clis` (`CWE-863`)
+        let opCLI = ProcessInfoRecord(
+            pid: 62_201,
+            executablePath: "/usr/local/bin/op",
+            processName: "op",
+            arguments: ["op", "account", "list"],
+            codeSignature: CodeSignatureSummary(
+                isSigned: true,
+                isValid: true,
+                isAdHoc: false,
+                bundleID: "com.1password.op",
+                teamID: "2BUA8C4S2C"
+            )
+        )
+        XCTAssertEqual(
+            engine.evaluateFileAccess(actor: opCLI, touchedPath: "\(home)/.config/op/config", vaults: vaults, rules: [], homeDirectory: home)?.verdict,
+            .allowed
+        )
+        XCTAssertEqual(
+            engine.evaluateFileAccess(actor: opCLI, touchedPath: "\(home)/.fly/config.yml", vaults: vaults, rules: [], homeDirectory: home)?.verdict,
+            .held,
+            "1Password CLI must NOT be granted automatic ownership of unrelated Fly.io tokens in shell.cloud_clis."
+        )
+
+        let claudeCLI = ProcessInfoRecord(
+            pid: 62_202,
+            executablePath: "/usr/local/bin/claude",
+            processName: "claude",
+            arguments: ["claude"],
+            codeSignature: CodeSignatureSummary(
+                isSigned: true,
+                isValid: true,
+                isAdHoc: false,
+                bundleID: "com.anthropic.claude-code",
+                teamID: "Q6L2SF6YDW"
+            )
+        )
+        XCTAssertEqual(
+            engine.evaluateFileAccess(actor: claudeCLI, touchedPath: "\(home)/.claude/.credentials.json", vaults: vaults, rules: [], homeDirectory: home)?.verdict,
+            .allowed
+        )
+        XCTAssertEqual(
+            engine.evaluateFileAccess(actor: claudeCLI, touchedPath: "\(home)/.codex/auth.json", vaults: vaults, rules: [], homeDirectory: home)?.verdict,
+            .held,
+            "Claude Code CLI must NOT be granted automatic ownership of OpenAI Codex credentials in shell.ai_agents."
+        )
+    }
+
+    @MainActor
+    func testBackgroundPresenceScanRespectsCancellationAndRefresh() async throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        var vault = try XCTUnwrap(VaultCatalog.defaultVaults(configurationDirectory: home.path).first)
+        vault.category = .custom
+        vault.monitoredPaths = ["~/test"]
+        let scanner = VaultPresenceScanner()
+        let before = try await scanner.scan([vault], home: home.path)
+        XCTAssertEqual(before[vault.id]?.kind, .customPathUnavailable)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        try Data().write(to: home.appendingPathComponent("test"))
+        let after = try await scanner.scan([vault], home: home.path)
+        XCTAssertEqual(after[vault.id]?.kind, .detectedPaths(count: 1))
+        let cancelled = Task { [vault] in
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await scanner.scan([vault], home: home.path)
+        }
+        do {
+            _ = try await cancelled.value
+            XCTFail("Cancelled scan published a snapshot")
+        } catch is CancellationError {}
+    }
+
+    @MainActor
+    func testVaultPresenceSeparationPreGuardedVsDetectedAndSymlinkSafety() throws {
+        let fm = FileManager.default
+        let sandbox = fm.temporaryDirectory.appendingPathComponent("tb-vault-presence-\(UUID().uuidString)", isDirectory: true)
+        let fakeHome = sandbox.appendingPathComponent("home", isDirectory: true)
+        let fakeSystemApps = sandbox.appendingPathComponent("Applications", isDirectory: true)
+        try fm.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+        try fm.createDirectory(at: fakeSystemApps, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: sandbox) }
+
+        let vaults = VaultCatalog.defaultVaults(
+            configurationDirectory: fakeHome.appendingPathComponent("Library/Application Support/ThieftBlock/Config").path
+        )
+
+        // 1. Uninstalled third-party app with no data store -> `.preGuarded` (bottom section)
+        let opera = try XCTUnwrap(vaults.first { $0.id == "browser.opera" })
+        let operaInitial = VaultPresenceInfo.evaluate(
+            for: opera,
+            homeDirectory: fakeHome.path,
+            systemApplicationsRoot: fakeSystemApps.path
+        )
+        XCTAssertEqual(operaInitial.kind, .preGuarded)
+        XCTAssertFalse(operaInitial.isPrimarySection)
+
+        // 2. Preinstalled macOS `/System/Applications/Mail.app` without `~/Library/Mail` stays `.preGuarded`
+        let appleMail = try XCTUnwrap(vaults.first { $0.id == "mail.apple" })
+        let appleMailUnused = VaultPresenceInfo.evaluate(
+            for: appleMail,
+            homeDirectory: fakeHome.path,
+            systemApplicationsRoot: fakeSystemApps.path
+        )
+        XCTAssertEqual(appleMailUnused.kind, .preGuarded)
+        XCTAssertFalse(appleMailUnused.isPrimarySection)
+
+        try fm.createDirectory(at: fakeHome.appendingPathComponent("Library/Mail"), withIntermediateDirectories: true)
+        let appleMailConfigured = VaultPresenceInfo.evaluate(
+            for: appleMail,
+            homeDirectory: fakeHome.path,
+            systemApplicationsRoot: fakeSystemApps.path
+        )
+        XCTAssertEqual(appleMailConfigured.kind, .detectedPaths(count: 1))
+        XCTAssertTrue(appleMailConfigured.isPrimarySection)
+
+        // 3. Third-party `.app` bundle installed in `/Applications` (before profile creation) -> `.installedApplication` (primary section)
+        let keepass = try XCTUnwrap(vaults.first { $0.id == "pm.keepassxc" })
+        try fm.createDirectory(
+            at: fakeSystemApps.appendingPathComponent("KeePassXC.app"),
+            withIntermediateDirectories: true
+        )
+        let keepassInstalled = VaultPresenceInfo.evaluate(
+            for: keepass,
+            homeDirectory: fakeHome.path,
+            systemApplicationsRoot: fakeSystemApps.path
+        )
+        XCTAssertEqual(keepassInstalled.kind, .installedApplication)
+        XCTAssertTrue(keepassInstalled.isPrimarySection)
+
+        // 4. User-created Custom Vault on an unmounted external drive stays in primary section as `.customPathUnavailable`
+        let offlineCustom = ProtectedVault(
+            id: "custom.EXTERNAL",
+            name: "External Archive",
+            vendor: "Custom Secret Path",
+            category: .custom,
+            iconSymbol: "lock.doc.fill",
+            accentHex: "#BF5AF2",
+            monitoredPaths: ["/Volumes/UnmountedDrive-\(UUID().uuidString)/secrets.sqlite"],
+            ownerMatcher: OwnerMatcher()
+        )
+        let offlinePresence = VaultPresenceInfo.evaluate(
+            for: offlineCustom,
+            homeDirectory: fakeHome.path,
+            systemApplicationsRoot: fakeSystemApps.path,
+            allowExternalVolumes: false
+        )
+        XCTAssertEqual(offlinePresence.kind, .customPathUnavailable)
+        XCTAssertTrue(offlinePresence.isPrimarySection)
+
+        // 5. Symlink safety (`CWE-59`, `CWE-400`): multi-hop automount/dangling/loop symlinks fail closed without blocking
+        let realSecret = sandbox.appendingPathComponent("dotfiles-npmrc")
+        try Data("//registry.npmjs.org/:_authToken=test".utf8).write(to: realSecret)
+        let validDotfileLink = fakeHome.appendingPathComponent(".npmrc")
+        try fm.createSymbolicLink(atPath: validDotfileLink.path, withDestinationPath: realSecret.path)
+        XCTAssertTrue(VaultPresenceInfo.pathExistsSafely(validDotfileLink.path, allowExternalVolumes: false))
+
+        let danglingLink = sandbox.appendingPathComponent("dangling")
+        try fm.createSymbolicLink(atPath: danglingLink.path, withDestinationPath: sandbox.appendingPathComponent("missing").path)
+        XCTAssertFalse(VaultPresenceInfo.pathExistsSafely(danglingLink.path, allowExternalVolumes: false))
+
+        let hop1 = sandbox.appendingPathComponent("hop1")
+        let hop2 = sandbox.appendingPathComponent("hop2")
+        try fm.createSymbolicLink(atPath: hop2.path, withDestinationPath: "/net/untrusted-automount/share")
+        try fm.createSymbolicLink(atPath: hop1.path, withDestinationPath: hop2.path)
+        XCTAssertFalse(VaultPresenceInfo.pathExistsSafely(hop1.path, allowExternalVolumes: true))
+
+        let loopA = sandbox.appendingPathComponent("loopA")
+        let loopB = sandbox.appendingPathComponent("loopB")
+        try fm.createSymbolicLink(atPath: loopA.path, withDestinationPath: loopB.path)
+        try fm.createSymbolicLink(atPath: loopB.path, withDestinationPath: loopA.path)
+        XCTAssertFalse(VaultPresenceInfo.pathExistsSafely(loopA.path, allowExternalVolumes: true))
+
+        // 6. Summary subtitle reflects honest effective protection (`CWE-451`) in both English and Polish
+        let pausedEN = VaultsView.formatSummarySubtitle(
+            detectedTotal: 14,
+            detectedProtected: 0,
+            preGuardedTotal: 52,
+            preGuardedProtected: 0,
+            globalMode: .disabled,
+            lang: .english
+        )
+        XCTAssertTrue(pausedEN.contains("protection paused"))
+        let partialPL = VaultsView.formatSummarySubtitle(
+            detectedTotal: 14,
+            detectedProtected: 12,
+            preGuardedTotal: 52,
+            preGuardedProtected: 52,
+            globalMode: .armedHold,
+            lang: .polish
+        )
+        XCTAssertEqual(partialPL, "Wykryte na tym Macu: 14 (chronione: 12, wył.: 2) · Prewencyjnie: 52")
+
+        // 7. Mode-only mutations must not trigger redundant filesystem scan requests, and newly added custom vaults stay primary
+        var armedSafari = try XCTUnwrap(vaults.first { $0.id == "browser.safari" })
+        armedSafari.mode = .armedHold
+        var watchedSafari = armedSafari
+        watchedSafari.mode = .watchOnly
+        XCTAssertEqual(
+            VaultsView.makeScanRequest(home: fakeHome.path, vaults: [armedSafari], canary: false, generation: 0),
+            VaultsView.makeScanRequest(home: fakeHome.path, vaults: [watchedSafari], canary: false, generation: 0)
+        )
+        XCTAssertTrue(VaultsView.fallbackPresence(for: offlineCustom).isPrimarySection)
+
+        // 8. Render VaultsView with populated presence snapshot in EN & PL without horizontal overflow
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: fakeHome.path,
+            storageDirectory: sandbox.appendingPathComponent("coord-storage", isDirectory: true),
+            autoStartMonitoring: false
+        )
+        var seededPresence: [String: VaultPresenceInfo] = [:]
+        for vault in coordinator.vaults where vault.category != .agentWorkspace {
+            seededPresence[vault.id] = VaultPresenceInfo.evaluate(
+                for: vault,
+                homeDirectory: fakeHome.path,
+                systemApplicationsRoot: fakeSystemApps.path,
+                allowExternalVolumes: false
+            )
+        }
+        for langPref in [AppLanguage.english, .polish] {
+            coordinator.appLanguage = langPref
+            let hosting = NSHostingController(rootView: VaultsView(coordinator: coordinator, initialPresence: seededPresence))
+            let minFit = hosting.sizeThatFits(in: .zero)
+            XCTAssertLessThanOrEqual(minFit.width, 920)
+        }
     }
 }

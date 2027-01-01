@@ -1135,4 +1135,137 @@ final class AgentProtectionTests: XCTestCase {
             XCTAssertEqual(payloadDecision.verdict, .held)
         }
     }
+
+    func testAntigravityWindsurfJunieNpxMCPAttributionAndIntegratedTerminalHelperSeparation() {
+        // 1. Dynamic package runners (`npx -y`, `uvx`, `bunx`, `pnpm dlx`) extract MCP server & coding-agent package names
+        XCTAssertEqual(
+            ProcessInspector.extractInterpreterEntrypoint(
+                from: ["node", "/opt/homebrew/bin/npx", "-y", "@modelcontextprotocol/server-github@0.6.2"]
+            ),
+            "pkg:@modelcontextprotocol/server-github"
+        )
+        XCTAssertEqual(
+            ProcessInspector.extractPackageRunnerTarget(
+                executableName: "uvx",
+                arguments: ["uvx", "--from", "mcp-server-sqlite", "mcp-server-sqlite", "--db-path", "/tmp/a.db"]
+            ),
+            "pkg:mcp-server-sqlite"
+        )
+        XCTAssertEqual(
+            ProcessInspector.extractInterpreterEntrypoint(
+                from: ["/opt/homebrew/bin/bun", "x", "-y", "@modelcontextprotocol/server-memory"]
+            ),
+            "pkg:@modelcontextprotocol/server-memory"
+        )
+
+        // Dynamic package runner `npx-cli.js` must NEVER qualify for permanent script pinning (CWE-863)
+        let npxActor = ProcessInfoRecord(
+            pid: 92_001,
+            executablePath: "/opt/homebrew/bin/node",
+            processName: "node",
+            arguments: ["node", "/opt/homebrew/lib/node_modules/npm/bin/npx-cli.js", "-y", "@modelcontextprotocol/server-github"],
+            codeSignature: adHocSigned("node-hash")
+        )
+        XCTAssertFalse(npxActor.canPinScriptForPermanentApproval)
+        XCTAssertEqual(npxActor.effectiveDisplayName, "node (@modelcontextprotocol/server-github)")
+
+        // 2. Google Antigravity (`Antigravity.app` -> `language_server` -> `language_server` -> `gh-2.103.3`) across >6 hops
+        let deepAntigravityAncestry: [AncestorProcess] = [
+            AncestorProcess(pid: 59_987, name: "Antigravity", executablePath: "/Applications/Antigravity.app/Contents/MacOS/Antigravity", startTimeMicroseconds: 100, bundleID: "com.google.antigravity"),
+            AncestorProcess(pid: 60_100, name: "language_server", executablePath: "/Applications/Antigravity.app/Contents/Resources/bin/language_server", startTimeMicroseconds: 200),
+            AncestorProcess(pid: 60_200, name: "language_server", executablePath: "/Applications/Antigravity.app/Contents/Resources/bin/language_server", startTimeMicroseconds: 300),
+            AncestorProcess(pid: 60_210, name: "zsh", executablePath: "/bin/zsh", startTimeMicroseconds: 400, isInteractiveShell: false),
+            AncestorProcess(pid: 60_220, name: "sh", executablePath: "/bin/sh", startTimeMicroseconds: 500, isInteractiveShell: false),
+            AncestorProcess(pid: 60_230, name: "git", executablePath: "/usr/bin/git", startTimeMicroseconds: 600),
+            AncestorProcess(pid: 60_240, name: "git-remote-https", executablePath: "/usr/libexec/git-core/git-remote-https", startTimeMicroseconds: 700)
+        ]
+        let agyLeaf = ProcessInfoRecord(
+            pid: 60_440,
+            ppid: 60_240,
+            executablePath: "/Users/tester/.gemini/antigravity/plugin_data/github/bin/gh-2.103.3",
+            processName: "gh-2.103.3",
+            arguments: ["gh-2.103.3", "pr", "list"],
+            ancestry: deepAntigravityAncestry,
+            codeSignature: appleSigned("gh"),
+            startTimeMicroseconds: 800
+        )
+        let agyAttr = AgentAttribution.analyze(agyLeaf)
+        XCTAssertEqual(agyAttr.application?.name, "Antigravity")
+        if case .identified(let cat, let name, let coord) = agyAttr.agentState {
+            XCTAssertEqual(cat, .ideAgent)
+            XCTAssertEqual(name, "Google Antigravity")
+            XCTAssertEqual(coord.pid, 60_200)
+        } else {
+            XCTFail("Expected Google Antigravity attribution, got \(agyAttr.agentState)")
+        }
+
+        // 3. `npx -y @modelcontextprotocol/server-github` MCP server child
+        let npxMCPChild = ProcessInfoRecord(
+            pid: 61_002,
+            ppid: 61_001,
+            executablePath: "/usr/bin/git",
+            processName: "git",
+            arguments: ["git", "status"],
+            ancestry: [
+                AncestorProcess(pid: 61_000, name: "Claude", executablePath: "/Applications/Claude.app/Contents/MacOS/Claude", startTimeMicroseconds: 100),
+                AncestorProcess(pid: 61_001, name: "node", executablePath: "/opt/homebrew/bin/node", scriptPath: "pkg:@modelcontextprotocol/server-github", startTimeMicroseconds: 200)
+            ],
+            codeSignature: appleSigned("com.apple.git"),
+            startTimeMicroseconds: 300
+        )
+        let mcpAttr = AgentAttribution.analyze(npxMCPChild)
+        if case .identified(let cat, let name, _) = mcpAttr.agentState {
+            XCTAssertEqual(cat, .mcpServer)
+            XCTAssertEqual(name, "MCP (github)")
+        } else {
+            XCTFail("Expected MCP (github) attribution, got \(mcpAttr.agentState)")
+        }
+
+        // 4. Windsurf `language_server_macos_arm`, Cursor `cursor-agent-exec`, JetBrains `junie`, and Antigravity `agy`
+        let agentFixtures: [(name: String, path: String, expectedCat: AgentCategory, expectedLabel: String)] = [
+            ("agy", "/Users/tester/.gemini/bin/agy", .codingAssistant, "Google Antigravity (agy)"),
+            ("language_server_macos_arm", "/Applications/Windsurf.app/Contents/Resources/app/extensions/windsurf/bin/language_server_macos_arm", .ideAgent, "Windsurf / Cascade"),
+            ("cursor-agent-exec", "/Applications/Cursor.app/Contents/Resources/app/bin/cursor-agent-exec", .ideAgent, "Cursor Agent"),
+            ("junie", "/Users/tester/Library/Application Support/JetBrains/IntelliJIdea2026.1/plugins/junie/bin/junie", .ideAgent, "JetBrains Junie"),
+            ("lldb-mcp", "/Applications/Xcode.app/Contents/Developer/usr/bin/lldb-mcp", .mcpServer, "Xcode LLDB MCP")
+        ]
+        for item in agentFixtures {
+            let rec = ProcessInfoRecord(
+                pid: 62_001,
+                ppid: 1,
+                executablePath: item.path,
+                processName: item.name,
+                codeSignature: adHocSigned("h"),
+                startTimeMicroseconds: 500
+            )
+            let attr = AgentAttribution.analyze(rec)
+            if case .identified(let cat, let label, _) = attr.agentState {
+                XCTAssertEqual(cat, item.expectedCat, item.path)
+                XCTAssertEqual(label, item.expectedLabel, item.path)
+            } else {
+                XCTFail("Expected \(item.expectedLabel) for \(item.path), got \(attr.agentState)")
+            }
+        }
+
+        // 5. Human command typed into an IDE integrated terminal (`Antigravity IDE -> Antigravity IDE Helper -> zsh [interactive] -> git`)
+        //    must NOT be misattributed as `unknownSharedHost`!
+        let humanIDETerminalGit = ProcessInfoRecord(
+            pid: 63_004,
+            ppid: 63_003,
+            executablePath: "/usr/bin/git",
+            processName: "git",
+            arguments: ["git", "status"],
+            ancestry: [
+                AncestorProcess(pid: 63_001, name: "Electron", executablePath: "/Applications/Antigravity IDE.app/Contents/MacOS/Electron", startTimeMicroseconds: 100),
+                AncestorProcess(pid: 63_002, name: "Antigravity IDE Helper", executablePath: "/Applications/Antigravity IDE.app/Contents/Frameworks/Antigravity IDE Helper.app/Contents/MacOS/Antigravity IDE Helper", startTimeMicroseconds: 200),
+                AncestorProcess(pid: 63_003, name: "zsh", executablePath: "/bin/zsh", startTimeMicroseconds: 300, isInteractiveShell: true)
+            ],
+            codeSignature: appleSigned("com.apple.git"),
+            startTimeMicroseconds: 400
+        )
+        let humanTermAttr = AgentAttribution.analyze(humanIDETerminalGit)
+        XCTAssertEqual(humanTermAttr.application?.name, "Antigravity IDE")
+        XCTAssertNil(humanTermAttr.pluginHost)
+        XCTAssertEqual(humanTermAttr.agentState, .unknown)
+    }
 }

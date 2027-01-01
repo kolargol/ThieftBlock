@@ -17,7 +17,8 @@ private struct PolicySnapshot: Sendable {
         rules: [TrustRule],
         globalMode: VaultProtectionMode,
         homeDirectory: String,
-        transferDestinations: TransferDestinationSnapshot
+        transferDestinations: TransferDestinationSnapshot,
+        reusingPrefixesFrom previous: PolicySnapshot? = nil
     ) {
         self.vaults = vaults
         // Pre-freeze checks consult the snapshot directly, before full rule matching.
@@ -25,10 +26,35 @@ private struct PolicySnapshot: Sendable {
         self.globalMode = globalMode
         self.homeDirectory = homeDirectory
         self.transferDestinations = transferDestinations
-        // Avoid normalizing the entire catalog between exec notification and SIGSTOP.
-        normalizedPrefixes = vaults.map { vault in
-            PolicyEngine.effectiveVaultPrefixes(for: vault, homeDirectory: homeDirectory)
+        if let prev = previous,
+           Self.canReuseNormalizedPrefixes(vaults: vaults, homeDirectory: homeDirectory, previous: prev) {
+            self.normalizedPrefixes = prev.normalizedPrefixes
+        } else {
+            // Avoid normalizing the entire catalog between exec notification and SIGSTOP.
+            self.normalizedPrefixes = vaults.map { vault in
+                PolicyEngine.effectiveVaultPrefixes(for: vault, homeDirectory: homeDirectory)
+            }
         }
+    }
+
+    private static func canReuseNormalizedPrefixes(
+        vaults: [ProtectedVault],
+        homeDirectory: String,
+        previous: PolicySnapshot
+    ) -> Bool {
+        guard previous.homeDirectory == homeDirectory,
+              previous.normalizedPrefixes.count == vaults.count,
+              previous.vaults.count == vaults.count else {
+            return false
+        }
+        for idx in vaults.indices {
+            if vaults[idx].id != previous.vaults[idx].id
+                || vaults[idx].category != previous.vaults[idx].category
+                || vaults[idx].monitoredPaths != previous.vaults[idx].monitoredPaths {
+                return false
+            }
+        }
+        return true
     }
 
     mutating func refreshNormalizedPrefixes() {
@@ -228,14 +254,37 @@ public final class ProtectionCoordinator: ObservableObject {
             persistConfiguration()
         }
     }
+    // A final use consumes permission for future opens, without revoking the current open.
+    private var consumingRuleID: UUID?
+
+    static func shouldInvalidateDescriptors(removing rule: TrustRule, consuming id: UUID?) -> Bool {
+        rule.action == .allow && rule.allowedPID == nil && !(rule.id == id && rule.remainingUses == 1)
+    }
+
     @Published public var trustRules: [TrustRule] {
         didSet {
-            for (id, source) in sessionExitSources where !trustRules.contains(where: { $0.id == id }) {
-                source.cancel()
-                sessionExitSources.removeValue(forKey: id)
+            let policyChanged = oldValue.count != trustRules.count
+                || !zip(oldValue, trustRules).allSatisfy { $0.hasSamePolicySemantics(as: $1) }
+            if policyChanged {
+                ruleTelemetrySaveTask?.cancel()
+                ruleTelemetrySaveTask = nil
+                for (id, source) in sessionExitSources where !trustRules.contains(where: { $0.id == id }) {
+                    source.cancel()
+                    sessionExitSources.removeValue(forKey: id)
+                }
+                let removedNonPIDAllowRule = oldValue.contains { prev in
+                    Self.shouldInvalidateDescriptors(removing: prev, consuming: consumingRuleID)
+                        && !trustRules.contains(where: { $0.id == prev.id })
+                }
+                syncSnapshot()
+                if removedNonPIDAllowRule {
+                    monitor.invalidateOpenDescriptorLatches()
+                }
+                scheduleNextRuleExpirationSweep()
+                persistConfiguration()
+            } else {
+                scheduleRuleTelemetrySave()
             }
-            syncSnapshot()
-            persistConfiguration()
         }
     }
     @Published public var mutedAlerts: [MutedAlertRule] = [] {
@@ -259,7 +308,7 @@ public final class ProtectionCoordinator: ObservableObject {
             LocalizationManager.shared.setPreference(appLanguage)
             syncLaunchAtLoginState()
             if selfGuardEnabled {
-                selfGuardStatus = selfGuardManager.queryDaemonStatus(selfGuardEnabled: true, lang: L10n.current)
+                refreshSelfGuardStatus()
             }
             if let lastErr = lastAutoUpdateError, case .error = autoUpdateStatus {
                 autoUpdateStatus = .error(message: lastErr.localizedMessage(lang: L10n.current))
@@ -272,6 +321,15 @@ public final class ProtectionCoordinator: ObservableObject {
             guard oldValue != activityLogRetention else { return }
             persistConfiguration()
             pruneAccessLog()
+        }
+    }
+    @Published public var unattendedHoldTimeout: UnattendedHoldTimeout = .indefinite {
+        didSet {
+            guard oldValue != unattendedHoldTimeout else { return }
+            persistConfiguration()
+            if unattendedHoldTimeout.timeoutSeconds != nil && !pendingHeldEvents.isEmpty {
+                checkHeldProcesses()
+            }
         }
     }
     @Published public private(set) var autoUpdateStatus: AutoUpdateStatus = .idle
@@ -378,13 +436,17 @@ public final class ProtectionCoordinator: ObservableObject {
     private var persistenceBaselineHashes: [String: String] = [:]
     private var baselineInitialized = false
     private var selfTestProcesses: [Int32: Process] = [:]
-    private var autoUpdateTimer: DispatchSourceTimer?
-    private var logRetentionTimer: DispatchSourceTimer?
-    private var holdTimer: DispatchSourceTimer?
-    private var sessionExitSources: [UUID: DispatchSourceProcess] = [:]
+    nonisolated(unsafe) private var autoUpdateTimer: DispatchSourceTimer?
+    nonisolated(unsafe) private var logRetentionTimer: DispatchSourceTimer?
+    nonisolated(unsafe) private var holdTimer: DispatchSourceTimer?
+    nonisolated(unsafe) private var sessionExitSources: [UUID: DispatchSourceProcess] = [:]
+    static let automaticPostureRefreshTTL: TimeInterval = 300
+
     private var configurationKey: SymmetricKey?
     private var wakeObserver: NSObjectProtocol?
+    private var powerObservers: [NSObjectProtocol] = []
     private var appActiveObserver: NSObjectProtocol?
+    private var lastAutomaticPostureRefreshAt: Date?
     private var mountObservers: [NSObjectProtocol] = []
     private var discoveringDestinations = false
     private var refreshDestinationsAgain = false
@@ -394,7 +456,10 @@ public final class ProtectionCoordinator: ObservableObject {
     private var activitySessionStarted = false
     private var historyStore: ActivityHistoryStore?
     private var historyNeedsClear = false
-    private var historySaveTask: Task<Void, Never>?
+    nonisolated(unsafe) private var historySaveTask: Task<Void, Never>?
+    private var ruleTelemetrySaveTask: Task<Void, Never>?
+    nonisolated(unsafe) private var ruleExpirationTask: Task<Void, Never>?
+    nonisolated(unsafe) private var selfGuardStatusRefreshTask: Task<Void, Never>?
     private var historySaveGeneration = 0
     private var historySaveInProgress = false
     private var historySaveNeeded = false
@@ -412,6 +477,7 @@ public final class ProtectionCoordinator: ObservableObject {
         var autoUpdateEnabled: Bool?
         var appLanguage: AppLanguage?
         var activityLogRetention: ActivityLogRetention?
+        var unattendedHoldTimeout: UnattendedHoldTimeout?
         var approvedTransferDrives: [ApprovedTransferDrive]?
     }
 
@@ -496,6 +562,20 @@ public final class ProtectionCoordinator: ObservableObject {
         signatureScan?.cancel()
         persistenceScan?.cancel()
         credentialScan?.cancel()
+        ruleTelemetrySaveTask?.cancel()
+        ruleExpirationTask?.cancel()
+        selfGuardStatusRefreshTask?.cancel()
+        historySaveTask?.cancel()
+        holdTimer?.cancel()
+        autoUpdateTimer?.cancel()
+        logRetentionTimer?.cancel()
+        for source in sessionExitSources.values {
+            source.cancel()
+        }
+    }
+
+    var activeSessionExitWatcherCount: Int {
+        sessionExitSources.count
     }
 
     // MARK: - Computed Dashboard Metrics
@@ -535,11 +615,13 @@ public final class ProtectionCoordinator: ObservableObject {
         interceptor.resumeSuspendedSystemDaemons()
 
         guard globalMode != .disabled else {
+            cancelAllSessionExitSources()
             monitor.stop()
             endpointSecurityStatus = .disabled
             return
         }
 
+        reconcileSessionExitWatchers()
         let preFreeze = makePreExecFreezeCallback()
         let handler = makeTransferAwareDetectionCallback()
         let box = self.snapshotBox
@@ -553,13 +635,29 @@ public final class ProtectionCoordinator: ObservableObject {
             homeDirectory: homeDirectory,
             transferDestinationCPrefixes: transferDestinationSnapshot.cPrefixes,
             shouldPreemptivelyFreeze: preFreeze,
+            isAuthorizedAtimeReader: { actor, touchedPath in
+                let snap = box.read()
+                let nonFiniteRules = snap.rules.filter { $0.remainingUses == nil }
+                return engine.evaluateFileAccess(
+                    actor: actor,
+                    touchedPath: touchedPath,
+                    operation: "reads",
+                    detectionLayer: "APFS Atime Sentinel",
+                    vaults: snap.vaults,
+                    rules: nonFiniteRules,
+                    globalMode: .armedHold,
+                    homeDirectory: snap.homeDirectory,
+                    normalizedPrefixes: snap.normalizedPrefixes
+                )?.verdict == .allowed
+            },
             allowUnidentifiedProtectedOpen: { path in
                 let snap = box.read()
                 return engine.allowsUnidentifiedOpen(
                     path: path,
                     vaults: snap.vaults,
                     globalMode: snap.globalMode,
-                    homeDirectory: snap.homeDirectory
+                    homeDirectory: snap.homeDirectory,
+                    normalizedPrefixes: snap.normalizedPrefixes
                 )
             },
             onWatchedTopologyChanged: {
@@ -580,6 +678,15 @@ public final class ProtectionCoordinator: ObservableObject {
         signatureScan?.cancel()
         persistenceScan?.cancel()
         credentialScan?.cancel()
+        if ruleTelemetrySaveTask != nil {
+            ruleTelemetrySaveTask?.cancel()
+            ruleTelemetrySaveTask = nil
+            persistConfiguration()
+        }
+        ruleExpirationTask?.cancel()
+        ruleExpirationTask = nil
+        selfGuardStatusRefreshTask?.cancel()
+        selfGuardStatusRefreshTask = nil
         autoUpdateTimer?.cancel()
         autoUpdateTimer = nil
         logRetentionTimer?.cancel()
@@ -588,6 +695,10 @@ public final class ProtectionCoordinator: ObservableObject {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
             wakeObserver = nil
         }
+        for obs in powerObservers {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+        }
+        powerObservers.removeAll()
         if let activeObs = appActiveObserver {
             NotificationCenter.default.removeObserver(activeObs)
             appActiveObserver = nil
@@ -596,9 +707,31 @@ public final class ProtectionCoordinator: ObservableObject {
         pauseProtection()
     }
 
+    private func cancelAllSessionExitSources() {
+        for source in sessionExitSources.values {
+            source.cancel()
+        }
+        sessionExitSources.removeAll()
+    }
+
+    private func reconcileSessionExitWatchers() {
+        for rule in trustRules where sessionExitSources[rule.id] == nil {
+            if let lookup = rule.keychainLookup, rule.expiresAt == nil, rule.allowedPID == nil {
+                watchSessionExit(ruleID: rule.id, caller: lookup.watchedSessionCaller)
+            } else if let ws = rule.workspaceScope, ws.isSessionBound, let coord = ws.coordinator {
+                watchSessionExit(ruleID: rule.id, caller: coord)
+            } else if let pid = rule.allowedPID,
+                      let startUs = rule.allowedPIDStartTimeMicroseconds,
+                      startUs > 0 {
+                watchResumedProcessExit(pid: pid, expectedStartMicroseconds: startUs, ruleIDs: [rule.id])
+            }
+        }
+    }
+
     private func pauseProtection() {
         holdTimer?.cancel()
         holdTimer = nil
+        cancelAllSessionExitSources()
         snapshotBox.clearOwnerLogCooldown()
         monitor.stop()
         let outcomes = interceptor.resumeAllHeldProcesses()
@@ -640,14 +773,28 @@ public final class ProtectionCoordinator: ObservableObject {
             }
             // The writable Data volume is not part of the sealed system volume.
             if executablePath.hasPrefix("/System/") && PolicyEngine.isAppleSystemBinaryPath(executablePath) {
-                // Only pre-freeze a system app for an explicit, enforcing ownerless custom target.
+                // Only pre-freeze a system app for an enforcing custom target that has not designated it as an owner.
                 guard executablePath.hasPrefix("/System/Applications/") else { return false }
                 return matchedVaultPaths.contains { path in
                     guard let vault = engine.matchingVault(
                         forPath: path, in: snap.vaults, homeDirectory: snap.homeDirectory,
                         normalizedPrefixes: snap.normalizedPrefixes
                     ) else { return false }
-                    return vault.isOwnerlessCustomVault && (vault.mode == .armedHold || vault.mode == .strictStop)
+                    let effective = PolicyEngine.resolveEffectiveMode(globalMode: snap.globalMode, vaultMode: vault.mode)
+                    guard vault.category == .custom, (effective == .armedHold || effective == .strictStop) else {
+                        return false
+                    }
+                    if vault.isOwnerlessCustomVault {
+                        return true
+                    }
+                    let ownsViaBundle = vault.appBundlePaths.contains { bundle in
+                        let expanded = bundle.hasPrefix("~/") ? snap.homeDirectory + String(bundle.dropFirst(1)) : bundle
+                        return executablePath.hasPrefix(expanded + "/")
+                    }
+                    return !ownsViaBundle
+                        && !vault.ownerMatcher.allowedAppleProcessNames.contains(processName)
+                        && !vault.ownerMatcher.allowedExecutableNames.contains(processName)
+                        && vault.ownerMatcher.pinnedExecutables[executablePath] == nil
                 }
             }
 
@@ -722,20 +869,26 @@ public final class ProtectionCoordinator: ObservableObject {
                 arguments: arguments,
                 isInlineShell: isInlineShell
             ) != nil
-            let isFakeDialog = lowerName == "osascript"
-                && joinedLower.contains("display dialog")
-                && joinedLower.contains("hidden answer")
+            let isFakeDialog = (lowerName == "osascript" || (isInlineShell && joinedLower.contains("osascript")))
+                && PolicyEngine.containsOsascriptHiddenAnswerPrompt(joinedLower)
+                || (lowerName == "osascript" && PolicyEngine.hasOsascriptFileHiddenAnswerPrompt(arguments: arguments, homeDirectory: snap.homeDirectory))
             let isGPGSecretExport = (lowerName == "gpg" || lowerName == "gpg2")
                 && joinedLower.contains("--export-secret")
-            let is1PasswordDump = lowerName == "op" && (
-                joinedLower.contains("op://")
-                || joinedLower.contains(" read ")
-                || (joinedLower.contains("item get") && joinedLower.contains("--reveal"))
-                || joinedLower.contains("document get")
+            let is1PasswordDump = PolicyEngine.is1PasswordSecretExtractionCommand(
+                processName: processName,
+                arguments: arguments,
+                isInlineShell: isInlineShell
             )
-            let isGitCredentialDump = (lowerName == "git" && joinedLower.contains("credential") && joinedLower.contains("fill"))
+            let canonName = PolicyEngine.canonicalVersionedCLIToolName(processName).lowercased()
+            let cmdTokens = arguments.count > 1 ? Array(arguments.dropFirst()) : []
+            let isGHTokenDump = canonName == "gh" && PolicyEngine.isGitHubCLITokenExportCommand(cmdTokens)
+            let isGCloudTokenDump = canonName == "gcloud" && PolicyEngine.isGCloudTokenExportCommand(cmdTokens)
+            let isAzTokenDump = canonName == "az" && PolicyEngine.isAzureTokenExportCommand(cmdTokens)
+            let isGitCredentialDump = (lowerName == "git" && PolicyEngine.isGitCredentialFillInvocation(arguments: arguments))
             let isSFTPStdinBatch = (lowerName == "sftp" && PolicyEngine.isSFTPStdinBatchMode(arguments))
-            let heuristicHit = (isSecDump || isFakeDialog || isGPGSecretExport || is1PasswordDump || isGitCredentialDump || isSFTPStdinBatch)
+            let hasDirectCLIDump = isSecDump || isFakeDialog || isGPGSecretExport || is1PasswordDump
+                || isGHTokenDump || isGCloudTokenDump || isAzTokenDump || isGitCredentialDump || isSFTPStdinBatch
+            let heuristicHit = hasDirectCLIDump
                 ? nil
                 : ExfiltrationHeuristicEngine.evaluateCommandHeuristics(
                     processName: processName,
@@ -743,16 +896,21 @@ public final class ProtectionCoordinator: ObservableObject {
                     displayChain: processName
                 )
 
-            if isSecDump || isFakeDialog || isGPGSecretExport || is1PasswordDump || isGitCredentialDump || isSFTPStdinBatch || heuristicHit != nil {
+            if hasDirectCLIDump || heuristicHit != nil {
                 let targetVaultID: String = {
                     if let h = heuristicHit { return h.preferredVaultID }
                     if isSFTPStdinBatch { return "shell.ssh" }
                     if isGPGSecretExport { return "shell.gnupg" }
                     if is1PasswordDump { return "pm.1password" }
-                    if isGitCredentialDump { return "shell.tokens" }
+                    if isGitCredentialDump || isGHTokenDump { return "shell.tokens" }
+                    if isGCloudTokenDump { return "shell.cloudkube" }
+                    if isAzTokenDump { return "shell.azure" }
                     if isSecDump,
+                       lowerName == "security",
+                       let query = PolicyEngine.parseSecurityPasswordQuery(arguments),
+                       !query.hasExtraOperands,
                        let matched = snap.vaults.first(where: { v in
-                           v.mode != .disabled && v.keychainServiceLabels.contains { joinedLower.contains($0.lowercased()) }
+                           v.mode != .disabled && v.keychainServiceLabels.contains(query.service)
                        }) {
                         return matched.id
                     }
@@ -829,7 +987,8 @@ public final class ProtectionCoordinator: ObservableObject {
                         vaults: snap.vaults,
                         rules: effectiveRules,
                         globalMode: snap.globalMode,
-                        homeDirectory: snap.homeDirectory
+                        homeDirectory: snap.homeDirectory,
+                        normalizedPrefixes: snap.normalizedPrefixes
                     )
                 } else {
                     candidateDecision = engine.evaluateFileAccess(
@@ -840,7 +999,8 @@ public final class ProtectionCoordinator: ObservableObject {
                         vaults: snap.vaults,
                         rules: effectiveRules,
                         globalMode: snap.globalMode,
-                        homeDirectory: snap.homeDirectory
+                        homeDirectory: snap.homeDirectory,
+                        normalizedPrefixes: snap.normalizedPrefixes
                     )
                 }
 
@@ -1036,11 +1196,12 @@ public final class ProtectionCoordinator: ObservableObject {
             if !isKernelPreOpen && !isTrustedShell && !isHeuristicAtimeOnly && !destinationOnly {
                 switch resolvedDecision.verdict {
                 case .held:
-                    if procInterceptor.isHeldGeneration(
+                    if procInterceptor.isConfirmedSuspendedGeneration(
                         pid: actor.pid,
                         expectedStartTimeMicroseconds: actor.startTimeMicroseconds
                     ) {
-                        intervention = .stopSent
+                        intervention = .suspended
+                        holdEvidence = procInterceptor.holdEvidence(pid: actor.pid)
                     } else {
                         let outcome = procInterceptor.holdProcess(
                             pid: actor.pid,
@@ -1049,10 +1210,10 @@ public final class ProtectionCoordinator: ObservableObject {
                             expectedStartTimeMicroseconds: actor.startTimeMicroseconds
                         )
                         intervention = InterventionOutcome(outcome)
-                    }
-                    if intervention == .stopSent {
-                        holdEvidence = procInterceptor.holdEvidence(pid: actor.pid)
-                        if holdEvidence?.observedState == "SSTOP" { intervention = .suspended }
+                        if intervention == .stopSent {
+                            holdEvidence = procInterceptor.holdEvidence(pid: actor.pid)
+                            if holdEvidence?.observedState == "SSTOP" { intervention = .suspended }
+                        }
                     }
                 case .stopped:
                     let outcome = procInterceptor.terminateProcess(
@@ -1093,7 +1254,9 @@ public final class ProtectionCoordinator: ObservableObject {
                 intervention: intervention,
                 observedOnInitialScan: initialScan ? true : nil,
                 isFirstWorkspaceAccess: firstWorkspaceAccess,
-                transferObservation: observedTransfer
+                transferObservation: observedTransfer,
+                requiresVaultScopedApproval: (resolvedDecision.vault.isOwnerlessCustomVault
+                    || resolvedDecision.vault.category == .canaryTrap) ? true : nil
             )
             event.holdEvidence = holdEvidence
 
@@ -1107,13 +1270,21 @@ public final class ProtectionCoordinator: ObservableObject {
 
     /// Direct entry point used by live callbacks and deterministic unit tests.
     public func ingestDetectedEvent(_ event: AccessEvent, matchedRuleID: UUID? = nil) {
-        if let ruleID = matchedRuleID,
+        let effectiveRuleID = matchedRuleID ?? event.matchedRuleID
+        var recordedFiniteHit = false
+        if let ruleID = effectiveRuleID,
            let idx = trustRules.firstIndex(where: { $0.id == ruleID }),
            let remaining = trustRules[idx].remainingUses {
             if remaining <= 1 {
+                consumingRuleID = ruleID
+                defer { consumingRuleID = nil }
                 trustRules.remove(at: idx)
+                recordedFiniteHit = true
             } else {
                 trustRules[idx].remainingUses = remaining - 1
+                trustRules[idx].hitCount += 1
+                trustRules[idx].lastMatchedAt = event.timestamp
+                recordedFiniteHit = true
             }
         }
 
@@ -1144,7 +1315,23 @@ public final class ProtectionCoordinator: ObservableObject {
             }
         }
 
+        if !recordedFiniteHit,
+           let ruleID = effectiveRuleID,
+           let idx = trustRules.firstIndex(where: { $0.id == ruleID }) {
+            trustRules[idx].hitCount += 1
+            trustRules[idx].lastMatchedAt = event.timestamp
+        }
+
         var event = event
+        if event.matchedRuleID == nil {
+            event.matchedRuleID = effectiveRuleID
+        }
+        if event.requiresVaultScopedApproval == nil {
+            if event.vaultCategory == .canaryTrap
+                || vaults.first(where: { $0.id == event.vaultID })?.isOwnerlessCustomVault == true {
+                event.requiresVaultScopedApproval = true
+            }
+        }
         let isMutedAlertOnly = isEventMuted(event)
         if isMutedAlertOnly {
             // Mute affects notification delivery. Activity groups repeated observations
@@ -1181,14 +1368,54 @@ public final class ProtectionCoordinator: ObservableObject {
         timer.resume()
     }
 
-    private func checkHeldProcesses() {
+    static func timeoutResolution(_ outcome: InterceptOutcome, duration: String) -> (verdict: AccessVerdict, note: String) {
+        let verdict: AccessVerdict
+        switch outcome {
+        case .stopped: verdict = .stopped
+        case .processAlreadyExited, .targetProcessRecycled, .resumed: verdict = .watched
+        case .held, .protectedSystemProcess, .permissionDenied, .activeInputEventTap: verdict = .alertOnly
+        }
+        let label = InterventionOutcome(outcome).label(.english)
+        return (verdict, "Unattended hold timed out (\(duration)) — \(label)")
+    }
+
+    func checkHeldProcesses(now: Date = Date()) {
+        if let timeoutSec = unattendedHoldTimeout.timeoutSeconds {
+            let timedOutSnapshot = pendingHeldEvents.filter {
+                $0.isProcessCurrentlyHeld
+                    && now.timeIntervalSince($0.timestamp) >= timeoutSec
+                    && !($0.resolutionNote?.hasPrefix("Unattended hold timed out (") == true
+                        && ($0.intervention == .failed || $0.intervention == .protectedSystemProcess))
+            }
+            var timedOutPIDs = Set<Int32>()
+            for expired in timedOutSnapshot where timedOutPIDs.insert(expired.actor.pid).inserted {
+                let outcome = interceptor.terminateHeldProcess(
+                    pid: expired.actor.pid, expectedStart: expired.actor.startTimeMicroseconds)
+                let resolution = Self.timeoutResolution(outcome, duration: unattendedHoldTimeout.canonicalDurationTag)
+                if outcome == .stopped || outcome == .processAlreadyExited {
+                    selfTestProcesses.removeValue(forKey: expired.actor.pid)
+                }
+                updateEventState(
+                    eventID: expired.id,
+                    pid: expired.actor.pid,
+                    expectedStart: expired.actor.startTimeMicroseconds,
+                    newVerdict: resolution.verdict,
+                    note: resolution.note,
+                    outcome: outcome
+                )
+            }
+        }
+
         var checked = Set<Int32>()
-        for event in accessLog where event.isProcessCurrentlyHeld {
+        let candidateHolds = pendingHeldEvents.isEmpty
+            ? accessLog.filter(\.isProcessCurrentlyHeld)
+            : pendingHeldEvents.filter(\.isProcessCurrentlyHeld)
+        for event in candidateHolds {
             let pid = event.actor.pid
             guard checked.insert(pid).inserted else { continue }
             let (outcome, evidence) = interceptor.checkHold(pid: pid)
             // Do not republish and persist the entire log on every unchanged watchdog tick.
-            if let evidence, outcome != .held || event.holdEvidence?.observedState != evidence.observedState {
+            if let evidence, outcome != .held || event.holdEvidence?.observedState != evidence.observedState || (evidence.observedState == "SSTOP" && event.intervention != .suspended) {
                 for index in accessLog.indices where accessLog[index].actor.pid == pid && accessLog[index].isProcessCurrentlyHeld {
                     accessLog[index].recordHoldObservation(evidence, outcome: outcome)
                 }
@@ -1197,11 +1424,16 @@ public final class ProtectionCoordinator: ObservableObject {
                 }
             }
             let note: String
+            var updatedVerdict: AccessVerdict = .watched
             switch outcome {
             case .held:
                 continue
             case .stopped:
                 note = evidence?.watchdogKillNote ?? L10n.tr("Watchdog sent SIGKILL.", "Strażnik wysłał SIGKILL.")
+                updatedVerdict = .stopped
+            case .activeInputEventTap:
+                note = "Resumed — active macOS input tap detected"
+                updatedVerdict = .alertOnly
             case .protectedSystemProcess, .permissionDenied:
                 if case .permissionDenied(let code) = outcome {
                     note = L10n.tr("Watchdog could not verify or enforce hold (\(code)).",
@@ -1218,13 +1450,20 @@ public final class ProtectionCoordinator: ObservableObject {
             case .processAlreadyExited, .targetProcessRecycled, .resumed:
                 note = L10n.tr("Original process no longer held.", "Pierwotny proces nie jest już wstrzymany.")
             }
-            updateEventState(eventID: event.id, pid: pid, newVerdict: outcome == .stopped ? .stopped : .watched,
-                             note: note, outcome: outcome)
-            if outcome == .stopped, let updated = accessLog.first(where: { $0.id == event.id }) {
+            updateEventState(
+                eventID: event.id,
+                pid: pid,
+                expectedStart: event.actor.startTimeMicroseconds,
+                newVerdict: updatedVerdict,
+                note: note,
+                outcome: outcome
+            )
+            if (outcome == .stopped || outcome == .activeInputEventTap),
+               let updated = accessLog.first(where: { $0.id == event.id }) {
                 onCriticalAlert?(updated)
             }
         }
-        if !accessLog.contains(where: \.isProcessCurrentlyHeld) {
+        if pendingHeldEvents.isEmpty && !accessLog.contains(where: \.isProcessCurrentlyHeld) {
             holdTimer?.cancel()
             holdTimer = nil
         }
@@ -1232,18 +1471,229 @@ public final class ProtectionCoordinator: ObservableObject {
 
     // MARK: - Alert & Held Process Resolution
 
+    // A group links alerts for review only. It deliberately omits the account
+    // and must never be used in place of KeychainLookupScope.matches.
+    private struct GitHubAlertGroup {
+        let agent: AncestorProcess
+        let callerPath: String
+        let service: String
+        let vaultID: String
+
+        init?(_ event: AccessEvent) {
+            guard event.detectionLayer == "CLI Guard",
+                  let query = KeychainLookupScope.gitHubQuery(event.actor),
+                  let caller = event.actor.keychainCaller,
+                  let candidate = KeychainLookupScope.gitHubSessionCandidate(event.actor) else { return nil }
+            agent = candidate
+            callerPath = caller.executablePath
+            service = query.service
+            vaultID = event.vaultID
+        }
+
+        // The reference caller path was already validated above. Compare
+        // directly rather than running the Homebrew path regex for each row.
+        func contains(_ entry: AccessEvent) -> Bool {
+            let actor = entry.actor
+            return entry.vaultID == vaultID && entry.detectionLayer == "CLI Guard"
+                && actor.ancestry.last?.executablePath == callerPath && actor.ancestry.last?.scriptPath == nil
+                && actor.suspiciousFlags.isEmpty && actor.supplyChainManager == nil
+                && actor.codeSignature.isValid && actor.codeSignature.isApplePlatformBinary
+                && KeychainLookupScope.gitHubQuery(actor)?.service == service
+                && KeychainLookupScope.gitHubAgent(actor) == agent
+        }
+    }
+
+    func nextRelatedLookup(for event: AccessEvent) -> UUID? {
+        nextRelatedLookup(for: event, in: pendingHeldEvents)
+    }
+
+    func nextRelatedLookup(for event: AccessEvent, in pendingHeldEvents: [AccessEvent]) -> UUID? {
+        guard pendingHeldEvents.count > 1, event.requiresLiveDecision,
+              let group = GitHubAlertGroup(event) else { return nil }
+        var first: UUID?
+        var found = false
+        for pending in pendingHeldEvents {
+            if pending.id == event.id { found = true; continue }
+            guard pending.requiresLiveDecision, group.contains(pending) else { continue }
+            if found { return pending.id }
+            if first == nil { first = pending.id }
+        }
+        return found ? first : nil
+    }
+
+    // Display only. Never inspect a live process or use this group to authorize
+    // a request. The log is newest first, so stop at the edge of the window.
     func recentLookupCount(for event: AccessEvent, now: Date = Date()) -> Int {
-        guard let lookup = KeychainLookupScope(event.actor) else { return 0 }
-        let cutoff = now.addingTimeInterval(-60)
-        return accessLog.reduce(into: 0) { count, entry in
-            guard !restoredEventIDs.contains(entry.id), entry.timestamp > cutoff, entry.timestamp <= now,
-                  entry.vaultID == event.vaultID, entry.detectionLayer == "CLI Guard",
-                  entry.actor.ppid == event.actor.ppid, KeychainLookupScope(entry.actor) == lookup else { return }
+        let actor = event.actor
+        guard event.detectionLayer == "CLI Guard", let caller = actor.keychainCaller else { return 0 }
+        let group = GitHubAlertGroup(event)
+        let cutoff = now.addingTimeInterval(group == nil ? -60 : -120)
+        var count = 0
+        for entry in accessLog {
+            if entry.timestamp <= cutoff { break }
+            guard entry.timestamp <= now, entry.vaultID == event.vaultID, entry.detectionLayer == "CLI Guard",
+                  !restoredEventIDs.contains(entry.id) else { continue }
+            if let group {
+                guard group.contains(entry) else { continue }
+            } else {
+                guard entry.actor.keychainCaller == caller, entry.actor.arguments == actor.arguments else { continue }
+            }
             count += 1
+        }
+        return count
+    }
+
+    public struct PendingSiblingBatch: Equatable, Sendable {
+        public let coordinatorPID: Int32
+        public let coordinatorStartTimeMicroseconds: UInt64
+        public let coordinatorName: String
+        public let vaultID: String
+        public let denyEventIDs: [UUID]
+        public let allowOnceEventIDs: [UUID]
+
+        public var denyCount: Int { denyEventIDs.count }
+        public var allowOnceCount: Int { allowOnceEventIDs.count }
+    }
+
+    private func siblingCoordinatorAnchor(for event: AccessEvent) -> AncestorProcess? {
+        guard let parent = event.actor.ancestry.last,
+              parent.pid == event.actor.ppid, parent.pid > 1,
+              (parent.startTimeMicroseconds ?? 0) > 0,
+              parent.isInteractiveShell != true,
+              (event.actor.startTimeMicroseconds ?? 0) > 0 else { return nil }
+
+        // A terminal or IDE session may contain many unrelated tasks. Only group direct
+        // children of an identified agent or a short-lived build coordinator.
+        switch event.agentAttribution.agentState {
+        case .identified(_, _, let coordinator):
+            return coordinator == parent ? parent : nil
+        case .unknown:
+            let tool = ProcessInspector.fastLastPathComponent(parent.executablePath)
+            return ["cargo", "make", "gmake", "ninja", "xcodebuild", "swift-build"].contains(tool) ? parent : nil
+        case .unknownSharedHost, .unknownAmbiguousAncestry:
+            return nil
+        }
+    }
+
+    public func pendingSiblingBatch(for event: AccessEvent) -> PendingSiblingBatch? {
+        pendingSiblingBatch(for: event, in: pendingHeldEvents)
+    }
+
+    func pendingSiblingBatch(for event: AccessEvent, in pendingHeldEvents: [AccessEvent]) -> PendingSiblingBatch? {
+        guard event.requiresLiveDecision,
+              pendingHeldEvents.count > 1,
+              let anchor = siblingCoordinatorAnchor(for: event),
+              let anchorStart = anchor.startTimeMicroseconds else {
+            return nil
+        }
+
+        let matchingSiblings = pendingHeldEvents.filter { pending in
+            pending.requiresLiveDecision
+                && pending.vaultID == event.vaultID
+                && pending.threatKind == event.threatKind
+                && pending.actor.uid == event.actor.uid
+                && pending.actor.executablePath == event.actor.executablePath
+                && pending.actor.codeSignature.cdHash == event.actor.codeSignature.cdHash
+                && abs(pending.timestamp.timeIntervalSince(event.timestamp)) <= 5
+                && siblingCoordinatorAnchor(for: pending) == anchor
+        }
+        guard matchingSiblings.count > 1, matchingSiblings.contains(where: { $0.id == event.id }) else { return nil }
+
+        let denyIDs = matchingSiblings.map(\.id)
+        let eventAttribution = event.agentAttribution
+        let canBatchAllowEvent = !event.actor.isKeychainPasswordLookup
+            && event.threatKind != .symlinkOrAliasBypass
+            && !event.actor.hasInjectionOrDebugAbuse
+
+        let allowIDs: [UUID]
+        if !canBatchAllowEvent {
+            allowIDs = []
+        } else {
+            allowIDs = matchingSiblings.compactMap { sibling in
+                guard sibling.actor.codeSignature.isValid,
+                      sibling.actor.codeSignature.cdHash?.isEmpty == false,
+                      sibling.actor.suspiciousFlags == event.actor.suspiciousFlags,
+                      !sibling.actor.isKeychainPasswordLookup,
+                      sibling.threatKind != .symlinkOrAliasBypass,
+                      !sibling.actor.hasInjectionOrDebugAbuse else {
+                    return nil
+                }
+                if sibling.actor.isScriptRunner || sibling.actor.isGenericReaderOrExfiltrationLOLBin {
+                    guard !event.actor.arguments.isEmpty, sibling.actor.arguments == event.actor.arguments else {
+                        return nil
+                    }
+                }
+                if event.vaultCategory == .agentWorkspace {
+                    let sibAttr = sibling.agentAttribution
+                    guard event.supportsWorkspaceTask(eventAttribution),
+                          sibling.supportsWorkspaceTask(sibAttr) else {
+                        return nil
+                    }
+                    return sibling.id
+                }
+                return sibling.id
+            }
+        }
+
+        return PendingSiblingBatch(
+            coordinatorPID: anchor.pid,
+            coordinatorStartTimeMicroseconds: anchorStart,
+            coordinatorName: anchor.name,
+            vaultID: event.vaultID,
+            denyEventIDs: denyIDs,
+            allowOnceEventIDs: allowIDs.count > 1 && allowIDs.contains(event.id) ? allowIDs : []
+        )
+    }
+
+    public func allowSiblingBatchOnce(for event: AccessEvent, displayed: PendingSiblingBatch, triggerEvent: NSEvent? = nil) {
+        guard !event.isSelfGuardNotice, !event.readerUnconfirmed,
+              let initialBatch = pendingSiblingBatch(for: event),
+              initialBatch == displayed, initialBatch.allowOnceCount > 1 else {
+            return
+        }
+        let executeBatch: @MainActor (ProtectionCoordinator) -> Void = { coordinator in
+            guard let current = coordinator.pendingHeldEvents.first(where: { $0.id == event.id }),
+                  let liveBatch = coordinator.pendingSiblingBatch(for: current),
+                  liveBatch == displayed else {
+                return
+            }
+            let targetIDs = Set(liveBatch.allowOnceEventIDs)
+            let snapshot = coordinator.pendingHeldEvents.filter { targetIDs.contains($0.id) }
+            for sibling in snapshot {
+                guard coordinator.interceptor.canApproveHold(
+                    pid: sibling.actor.pid, expectedStartTimeMicroseconds: sibling.actor.startTimeMicroseconds
+                ) else { continue }
+                coordinator.applyApproval(sibling, duration: .once, applyToAllVaults: false, expectedSession: nil)
+            }
+        }
+        guard selfGuardEnabled else {
+            executeBatch(self)
+            return
+        }
+        let lang = L10n.current
+        let reason = L10n.tr(
+            "resume \(initialBatch.allowOnceCount) held processes from “\(initialBatch.coordinatorName)” once",
+            "wznowić jednorazowo \(initialBatch.allowOnceCount) wstrzymane procesy z „\(initialBatch.coordinatorName)”",
+            lang: lang
+        )
+        performGuardedAction("Approve access", triggerEvent: triggerEvent, reason: reason, requireOwner: false, perform: executeBatch)
+    }
+
+    public func denyAndKillSiblingBatch(for event: AccessEvent, displayed: PendingSiblingBatch) {
+        guard !event.isSelfGuardNotice, !event.readerUnconfirmed,
+              let batch = pendingSiblingBatch(for: event),
+              batch == displayed, batch.denyCount > 1 else {
+            return
+        }
+        let targetIDs = Set(batch.denyEventIDs)
+        let snapshot = pendingHeldEvents.filter { targetIDs.contains($0.id) }
+        for sibling in snapshot {
+            denyAndKillEvent(sibling, createPermanentBlockRule: false)
         }
     }
 
     private func watchSessionExit(ruleID: UUID, caller: AncestorProcess) {
+        sessionExitSources[ruleID]?.cancel()
         let source = DispatchSource.makeProcessSource(identifier: caller.pid, eventMask: .exit, queue: .main)
         source.setEventHandler { [weak self] in
             self?.removeTrustRule(id: ruleID)
@@ -1318,22 +1768,58 @@ public final class ProtectionCoordinator: ObservableObject {
         return workspaceSessionCoordinator(for: event, attribution: attribution)
     }
 
+    static func approvalReason(_ event: AccessEvent, duration: RuleDuration, allVaults: Bool,
+                               session: AncestorProcess?, lang: ResolvedLanguage) -> String {
+        // Process and service names are untrusted. Keep the system prompt on one
+        // line and never include the command line, account name or query values.
+        func label(_ value: String) -> String {
+            let text = value.unicodeScalars.prefix(64).map { scalar -> String in
+                switch scalar.properties.generalCategory {
+                case .control, .format, .lineSeparator, .paragraphSeparator, .initialPunctuation, .finalPunctuation:
+                    return "�"
+                default: return String(scalar)
+                }
+            }.joined()
+            return text + (value.unicodeScalars.dropFirst(64).isEmpty ? "" : "…")
+        }
+        let period = duration.localizedTitle(lang: lang).lowercased()
+        if !allVaults, let caller = event.actor.keychainCaller {
+            let name = label(ProcessInspector.fastLastPathComponent(caller.executablePath))
+            let query = PolicyEngine.parseSecurityPasswordQuery(event.actor.arguments)
+            let service = query.flatMap { $0.hasExtraOperands ? nil : $0.service }
+            let target = service.map { " “\(label($0))”" } ?? ""
+            let limit: String
+            if duration == .session, let session {
+                let owner = label(ProcessInspector.fastLastPathComponent(session.executablePath))
+                limit = L10n.tr("until \(owner) exits", "do zakończenia procesu \(owner)", lang: lang)
+            } else {
+                limit = period
+            }
+            return L10n.tr("approve a Keychain lookup\(target) by “\(name)” (\(limit))",
+                           "zatwierdzić zapytanie do Pęku kluczy\(target) z programu „\(name)” (\(limit))", lang: lang)
+        }
+        let scope = allVaults ? L10n.tr("all vaults", "wszystkich sejfów", lang: lang)
+            : label(event.localizedVaultDisplayName(lang: lang))
+        let name = label(event.actor.processName)
+        return L10n.tr("allow “\(name)” to access \(scope) (\(period))",
+                       "zezwolić aplikacji „\(name)” na dostęp do \(scope) (\(period))", lang: lang)
+    }
+
     public func allowEvent(
         _ event: AccessEvent,
         duration: RuleDuration,
         applyToAllVaults: Bool = false,
-        triggerEvent: NSEvent? = nil
+        triggerEvent: NSEvent? = nil,
+        expectedSession: AncestorProcess? = nil
     ) {
         guard !event.isSelfGuardNotice, !event.readerUnconfirmed else { return }
         guard selfGuardEnabled else {
-            applyApproval(event, duration: duration, applyToAllVaults: applyToAllVaults)
+            applyApproval(event, duration: duration, applyToAllVaults: applyToAllVaults, expectedSession: expectedSession)
             return
         }
-        let scope = applyToAllVaults ? L10n.tr("all vaults", "wszystkich sejfów") : event.vaultName
-        let period = duration.localizedTitle(lang: L10n.current)
-        performGuardedAction("Approve access", triggerEvent: triggerEvent, reason: L10n.tr(
-            "Allow \(event.actor.processName) to access \(scope) (\(period)).",
-            "Zezwól aplikacji \(event.actor.processName) na dostęp do \(scope) (\(period))."),
+        let reason = Self.approvalReason(event, duration: duration, allVaults: applyToAllVaults,
+                                         session: expectedSession, lang: L10n.current)
+        performGuardedAction("Approve access", triggerEvent: triggerEvent, reason: reason,
             requireOwner: duration != .once || applyToAllVaults) { coordinator in
             // The original hold may have expired or been resolved during authentication.
             guard let current = coordinator.accessLog.first(where: { $0.id == event.id }),
@@ -1347,33 +1833,80 @@ public final class ProtectionCoordinator: ObservableObject {
             } else {
                 guard current.canManageFutureAccess else { return }
             }
-            coordinator.applyApproval(current, duration: duration, applyToAllVaults: applyToAllVaults)
+            coordinator.applyApproval(current, duration: duration, applyToAllVaults: applyToAllVaults, expectedSession: expectedSession)
         }
     }
 
-    private func applyApproval(_ event: AccessEvent, duration: RuleDuration, applyToAllVaults: Bool) {
+    private func applyApproval(_ event: AccessEvent, duration: RuleDuration, applyToAllVaults: Bool,
+                               expectedSession: AncestorProcess?) {
         guard !event.isSelfGuardNotice else { return }
         guard !event.readerUnconfirmed else {
             NSLog("Cannot grant trust based on an access timestamp")
             return
         }
+        let targetVault = vaults.first(where: { $0.id == event.vaultID })
+        let isCanaryEvent = (event.vaultCategory == .canaryTrap) || (targetVault?.category == .canaryTrap)
+        if isCanaryEvent {
+            guard duration != .forever, !applyToAllVaults else {
+                NSLog("Rejected permanent or unscoped approval for canary tripwire %@", event.vaultID)
+                return
+            }
+        }
+        let requiresVaultScope = (event.requiresVaultScopedApproval == true) || (targetVault?.isOwnerlessCustomVault == true)
+        if requiresVaultScope {
+            guard !applyToAllVaults else {
+                NSLog("Rejected unscoped all-vaults approval for vault-scoped custom vault %@", event.vaultID)
+                return
+            }
+        }
         let isWorkspaceEvent = (event.vaultCategory == .agentWorkspace)
-            || vaults.contains(where: { $0.id == event.vaultID && $0.category == .agentWorkspace })
+            || (targetVault?.category == .agentWorkspace)
+        var resolvedScriptPin: (canonicalPath: String, sha256: String)? = nil
         if isWorkspaceEvent {
             guard duration != .forever, !applyToAllVaults else {
                 NSLog("Rejected permanent or unscoped approval for agent workspace %@", event.vaultID)
                 return
             }
-        } else {
-            guard duration != .forever || !event.actor.isScriptRunner else {
-                NSLog("Rejected permanent interpreter approval for PID %d", event.actor.pid)
+        } else if event.actor.isGenericReaderOrExfiltrationLOLBin {
+            guard duration != .forever, !applyToAllVaults else {
+                NSLog("Rejected permanent or unscoped approval for generic system utility %@", event.actor.processName)
                 return
+            }
+        } else if event.actor.isScriptRunner {
+            guard !applyToAllVaults else {
+                NSLog("Rejected unscoped all-vaults interpreter approval for PID %d", event.actor.pid)
+                return
+            }
+            if duration == .forever {
+                guard event.actor.approvalHash != nil,
+                      let scriptPin = event.actor.resolveVerifiableScriptFile(homeDirectory: homeDirectory) else {
+                    NSLog("Rejected permanent interpreter approval for PID %d", event.actor.pid)
+                    return
+                }
+                resolvedScriptPin = scriptPin
+            } else if let scriptPin = event.actor.resolveVerifiableScriptFile(homeDirectory: homeDirectory) {
+                resolvedScriptPin = scriptPin
             }
         }
         let now = Date()
         // A historical PID can already belong to a different pending decision.
         let isResumingFrozenPID = event.requiresLiveDecision
-        let lookup = KeychainLookupScope(event.actor, isSessionBound: duration == .session)
+        let isTimedMultiProcessApproval = (duration != .once || !isResumingFrozenPID)
+        let isSingleNextRunApproval = (duration == .once && !isResumingFrozenPID)
+        let lookup = KeychainLookupScope(
+            event.actor,
+            isSessionBound: duration == .session,
+            allowsTimedCallerRespawn: duration != .session && isTimedMultiProcessApproval,
+            allowsSingleNextRunRespawn: isSingleNextRunApproval,
+            exitedCallerDiskInspector: isResumingFrozenPID ? nil : { path in
+                CodeSignatureInspector.shared.inspect(executableOrBundlePath: path)
+            }
+        )
+        if let expectedSession {
+            guard duration == .session, lookup?.watchedSessionCaller == expectedSession,
+                  let start = expectedSession.startTimeMicroseconds,
+                  ProcessInspector.birthTimestampMicroseconds(for: expectedSession.pid) == start else { return }
+        }
 
         var resolvedWorkspaceScope: AgentWorkspaceScope? = nil
         var workspaceSessionTarget: AncestorProcess? = nil
@@ -1472,7 +2005,7 @@ public final class ProtectionCoordinator: ObservableObject {
 
         // Validate before replacing existing grants or suppressing notifications. A next-run
         // approval crosses process boundaries too, even though it has only one use.
-        let requiresPin = isWorkspaceEvent || !event.actor.hasBoundApprovalIdentity
+        let requiresPin = isWorkspaceEvent || resolvedScriptPin != nil || !event.actor.hasBoundApprovalIdentity
         let codeIdentityPin = requiresPin ? event.actor.approvalHash : nil
         guard !requiresPin || codeIdentityPin != nil || (duration == .once && event.isProcessCurrentlyHeld) else {
             NSLog("Rejected approval without a code identity for PID %d", event.actor.pid)
@@ -1483,6 +2016,12 @@ public final class ProtectionCoordinator: ObservableObject {
         if isResumingFrozenPID { monitor.recordAllowedPathAccess(event.touchedPath) }
 
         let pinnedPID: Int32? = (duration == .once && isResumingFrozenPID) ? event.actor.pid : nil
+        let pinnedPIDStartUs: UInt64? = pinnedPID.flatMap { pid in
+            if let recorded = event.actor.startTimeMicroseconds, recorded > 0 {
+                return recorded
+            }
+            return ProcessInspector.birthTimestampMicroseconds(for: pid)
+        }
         let remainingUses: Int? = (duration == .once && !isResumingFrozenPID) ? 1 : nil
         let expiresAt: Date? = (duration == .once)
             ? (isResumingFrozenPID ? nil : now.addingTimeInterval(30))
@@ -1496,6 +2035,7 @@ public final class ProtectionCoordinator: ObservableObject {
                 && existing.allowedPID == nil
                 && existing.keychainLookup == lookup
                 && existing.workspaceScope == resolvedWorkspaceScope
+                && existing.pinnedScriptPath == resolvedScriptPin?.canonicalPath
                 && (resolvedWorkspaceScope?.allowDescendantToolsOfIdentifiedAgent == true || existing.executablePath == event.actor.executablePath)
                 && (applyToAllVaults || existing.vaultID == targetVaultScope) {
                 approvedFlags.formUnion(existing.allowedSuspiciousFlags)
@@ -1505,6 +2045,7 @@ public final class ProtectionCoordinator: ObservableObject {
                     && existing.allowedPID == nil
                     && existing.keychainLookup == lookup
                     && existing.workspaceScope == resolvedWorkspaceScope
+                    && existing.pinnedScriptPath == resolvedScriptPin?.canonicalPath
                     && (resolvedWorkspaceScope?.allowDescendantToolsOfIdentifiedAgent == true || existing.executablePath == event.actor.executablePath)
                     && (applyToAllVaults || existing.vaultID == targetVaultScope)
             }
@@ -1522,11 +2063,14 @@ public final class ProtectionCoordinator: ObservableObject {
             expiresAt: expiresAt,
             remainingUses: remainingUses,
             allowedPID: pinnedPID,
+            allowedPIDStartTimeMicroseconds: pinnedPIDStartUs,
             allowedSuspiciousFlags: approvedFlags,
             note: isWorkspaceEvent
                 ? "Workspace task approved (\(duration.rawValue))"
                 : "Approved from alert (\(duration.rawValue))",
             executableCDHash: codeIdentityPin,
+            pinnedScriptPath: resolvedScriptPin?.canonicalPath,
+            pinnedScriptSHA256: resolvedScriptPin?.sha256,
             workspaceScope: resolvedWorkspaceScope
         )
         rule.keychainLookup = lookup
@@ -1587,6 +2131,7 @@ public final class ProtectionCoordinator: ObservableObject {
         updateEventState(
             eventID: event.id,
             pid: event.actor.pid,
+            expectedStart: event.actor.startTimeMicroseconds,
             vaultID: event.vaultID,
             resolveAllVaultsForPID: false,
             newVerdict: .allowed,
@@ -1598,6 +2143,7 @@ public final class ProtectionCoordinator: ObservableObject {
             updateEventState(
                 eventID: extra.id,
                 pid: extra.actor.pid,
+                expectedStart: extra.actor.startTimeMicroseconds,
                 vaultID: extra.vaultID,
                 resolveAllVaultsForPID: false,
                 newVerdict: .allowed,
@@ -1638,6 +2184,7 @@ public final class ProtectionCoordinator: ObservableObject {
                 updateEventState(
                     eventID: pending.id,
                     pid: pending.actor.pid,
+                    expectedStart: pending.actor.startTimeMicroseconds,
                     vaultID: pending.vaultID,
                     resolveAllVaultsForPID: false,
                     newVerdict: .allowed,
@@ -1656,6 +2203,10 @@ public final class ProtectionCoordinator: ObservableObject {
         guard var rules = deferredResumeRules.removeValue(forKey: pid) else {
             return interceptor.resumeProcess(pid: pid)
         }
+        let liveStart = ProcessInspector.birthTimestampMicroseconds(for: pid)
+        for index in rules.indices where rules[index].allowedPIDStartTimeMicroseconds == nil {
+            rules[index].allowedPIDStartTimeMicroseconds = liveStart
+        }
         // Publish together before SIGCONT so even the first open sees every approved vault.
         let deadline = Date().addingTimeInterval(15)
         for index in rules.indices { rules[index].expiresAt = deadline }
@@ -1666,14 +2217,36 @@ public final class ProtectionCoordinator: ObservableObject {
             trustRules.removeAll { ids.contains($0.id) }
             if case .permissionDenied = outcome { deferredResumeRules[pid] = rules }
         } else {
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 1_500_000_000)
-                if kill(pid, 0) != 0 && errno == ESRCH {
-                    self?.trustRules.removeAll { ids.contains($0.id) }
-                }
-            }
+            let expectedStart = rules.compactMap(\.allowedPIDStartTimeMicroseconds).first { $0 > 0 }
+            watchResumedProcessExit(pid: pid, expectedStartMicroseconds: expectedStart, ruleIDs: ids)
         }
         return outcome
+    }
+
+    private func watchResumedProcessExit(pid: Int32, expectedStartMicroseconds: UInt64?, ruleIDs: Set<UUID>) {
+        guard let anchorID = ruleIDs.first else { return }
+        guard let expectedStart = expectedStartMicroseconds, expectedStart > 0 else {
+            trustRules.removeAll { ruleIDs.contains($0.id) }
+            return
+        }
+        let source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: .main)
+        source.setEventHandler { [weak self] in
+            self?.trustRules.removeAll { ruleIDs.contains($0.id) }
+        }
+        source.setRegistrationHandler { [weak self] in
+            guard ProcessInspector.birthTimestampMicroseconds(for: pid) == expectedStart else {
+                self?.trustRules.removeAll { ruleIDs.contains($0.id) }
+                return
+            }
+        }
+        sessionExitSources[anchorID]?.cancel()
+        sessionExitSources[anchorID] = source
+        source.resume()
+
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 15_250_000_000)
+            self?.trustRules.removeAll { ruleIDs.contains($0.id) }
+        }
     }
 
     private func pendingEventMatchesRule(
@@ -1720,11 +2293,12 @@ public final class ProtectionCoordinator: ObservableObject {
                     && existing.executablePath == event.actor.executablePath
                     && existing.vaultID == event.vaultID
             }
+            let verifiedDenyID = event.actor.codeSignature.verifiedDenyRuleIdentity
             let rule = TrustRule(
                 executablePath: event.actor.executablePath,
                 processName: event.actor.processName,
-                bundleID: event.actor.codeSignature.bundleID,
-                teamID: event.actor.codeSignature.teamID,
+                bundleID: verifiedDenyID.bundleID,
+                teamID: verifiedDenyID.teamID,
                 vaultID: event.vaultID,
                 action: .deny,
                 note: "Blocked permanently by user"
@@ -1755,10 +2329,18 @@ public final class ProtectionCoordinator: ObservableObject {
     private func denyHeldProcess(_ event: AccessEvent) {
         guard event.isProcessCurrentlyHeld else { return }
         let pid = event.actor.pid
-        let outcome = interceptor.terminateHeldProcess(pid: pid)
-        selfTestProcesses.removeValue(forKey: pid)
-        updateEventState(eventID: event.id, pid: pid, newVerdict: .stopped,
-                         note: InterventionOutcome(outcome).label(L10n.current), outcome: outcome)
+        let outcome = interceptor.terminateHeldProcess(pid: pid, expectedStart: event.actor.startTimeMicroseconds)
+        if outcome == .stopped || outcome == .processAlreadyExited {
+            selfTestProcesses.removeValue(forKey: pid)
+        }
+        updateEventState(
+            eventID: event.id,
+            pid: pid,
+            expectedStart: event.actor.startTimeMicroseconds,
+            newVerdict: .stopped,
+            note: InterventionOutcome(outcome).label(L10n.current),
+            outcome: outcome
+        )
     }
 
     func reopenPendingAlert(id: UUID) {
@@ -1780,6 +2362,7 @@ public final class ProtectionCoordinator: ObservableObject {
     private func updateEventState(
         eventID: UUID,
         pid: Int32,
+        expectedStart: UInt64? = nil,
         vaultID: String? = nil,
         resolveAllVaultsForPID: Bool = true,
         newVerdict: AccessVerdict,
@@ -1789,31 +2372,45 @@ public final class ProtectionCoordinator: ObservableObject {
         let matchesTarget: (AccessEvent) -> Bool = { entry in
             if entry.id == eventID { return true }
             guard entry.actor.pid == pid else { return false }
+            if let expectedStart, expectedStart > 0,
+               let entryStart = entry.actor.startTimeMicroseconds, entryStart > 0,
+               entryStart != expectedStart {
+                return false
+            }
             if resolveAllVaultsForPID { return true }
             if let vaultID { return entry.vaultID == vaultID }
             return false
         }
 
         if let outcome, outcome == .protectedSystemProcess || InterventionOutcome(outcome) == .failed,
-           interceptor.currentlyHeldPIDs().contains(pid) {
+           interceptor.isCurrentlyHolding(pid: pid, expectedStart: expectedStart) {
             let intervention = InterventionOutcome(outcome)
             let pendingNote: String
-            if case .permissionDenied(let code) = outcome {
+            if note.hasPrefix("Unattended hold timed out (") {
+                pendingNote = note
+            } else if case .permissionDenied(let code) = outcome {
                 pendingNote = L10n.tr("Signal failed (\(code)). Decision still pending.",
                                       "Błąd sygnału (\(code)). Sprawa nadal oczekuje na decyzję.")
             } else {
                 pendingNote = intervention.label(L10n.current)
             }
             for idx in accessLog.indices where matchesTarget(accessLog[idx]) && accessLog[idx].isProcessCurrentlyHeld {
-                accessLog[idx].intervention = intervention
-                accessLog[idx].resolutionNote = pendingNote
+                if accessLog[idx].intervention != intervention || accessLog[idx].resolutionNote != pendingNote {
+                    accessLog[idx].intervention = intervention
+                    accessLog[idx].resolutionNote = pendingNote
+                }
             }
             for idx in pendingHeldEvents.indices where matchesTarget(pendingHeldEvents[idx]) {
-                pendingHeldEvents[idx].intervention = intervention
+                if pendingHeldEvents[idx].intervention != intervention || pendingHeldEvents[idx].resolutionNote != pendingNote {
+                    pendingHeldEvents[idx].intervention = intervention
+                    pendingHeldEvents[idx].resolutionNote = pendingNote
+                }
             }
             return
         }
-        if resolveAllVaultsForPID { deferredResumeRules.removeValue(forKey: pid) }
+        if resolveAllVaultsForPID && outcome != .targetProcessRecycled {
+            deferredResumeRules.removeValue(forKey: pid)
+        }
         pendingHeldEvents.removeAll { matchesTarget($0) }
         for idx in accessLog.indices where accessLog[idx].id == eventID || (matchesTarget(accessLog[idx]) && accessLog[idx].isProcessCurrentlyHeld) {
             accessLog[idx].verdict = newVerdict
@@ -1851,6 +2448,7 @@ public final class ProtectionCoordinator: ObservableObject {
     private func performGuardedAction(
         _ action: String, triggerEvent: NSEvent?, reason: String, requireOwner: Bool = true,
         allowVerifiedMenuSession: Bool = false,
+        onRejected: (@MainActor () -> Void)? = nil,
         perform: @escaping @MainActor (ProtectionCoordinator) -> Void
     ) {
         guard selfGuardEnabled else { perform(self); return }
@@ -1862,22 +2460,124 @@ public final class ProtectionCoordinator: ObservableObject {
         #endif
         guard verified else {
             recordSelfGuardTamperEvent(.syntheticUIInteraction(action: action, senderPID: input.syntheticSenderPID))
+            onRejected?()
             return
         }
         guard requireOwner else { perform(self); return }
-        guard !authorizingGuardedAction else { return }
+        guard !authorizingGuardedAction else { onRejected?(); return }
         authorizingGuardedAction = true
         lastSelfGuardError = nil
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self else { onRejected?(); return }
             defer { self.authorizingGuardedAction = false }
             switch await self.selfGuardManager.authenticateDeviceOwner(reason: reason) {
             case .success:
-                guard self.selfGuardEnabled else { return }
+                guard self.selfGuardEnabled else { onRejected?(); return }
                 perform(self)
-            case .failure(.userCancelled): break
-            case .failure(let err): self.lastSelfGuardError = err
+            case .failure(.userCancelled):
+                onRejected?()
+            case .failure(let err):
+                self.lastSelfGuardError = err
+                onRejected?()
             }
+        }
+    }
+
+    /// Reconciles `pendingHeldEvents` whenever global mode, per-vault mode, or custom vault ownership/existence changes
+    /// so processes are never left frozen in `SIGSTOP` on a vault that is now `Watch Only`, `Disabled`, deleted,
+    /// or newly authorized — while preserving holds if the same PID still has an active hold on another armed vault.
+    private func reconcilePendingHoldsWithActivePolicy() {
+        guard !pendingHeldEvents.isEmpty else { return }
+
+        struct ReleasedHold {
+            let event: AccessEvent
+            let newVerdict: AccessVerdict
+            let note: String
+        }
+
+        var toRelease: [ReleasedHold] = []
+        var remainingActive: [AccessEvent] = []
+
+        for pending in pendingHeldEvents {
+            guard let vault = vaults.first(where: { $0.id == pending.vaultID }) else {
+                toRelease.append(ReleasedHold(event: pending, newVerdict: .watched, note: "Resumed — vault removed"))
+                continue
+            }
+            let effective = PolicyEngine.resolveEffectiveMode(globalMode: globalMode, vaultMode: vault.mode)
+            if effective == .disabled {
+                toRelease.append(ReleasedHold(event: pending, newVerdict: .watched, note: "Resumed — protection disabled"))
+                continue
+            }
+            if effective == .watchOnly {
+                toRelease.append(ReleasedHold(event: pending, newVerdict: .watched, note: "Resumed — switched to Watch Only"))
+                continue
+            }
+            if vault.category == .custom {
+                let reEvaluated = policyEngine.evaluateFileAccess(
+                    actor: pending.actor,
+                    touchedPath: pending.touchedPath,
+                    operation: pending.operation,
+                    detectionLayer: pending.detectionLayer,
+                    vaults: [vault],
+                    rules: trustRules,
+                    globalMode: globalMode,
+                    homeDirectory: homeDirectory
+                )
+                if reEvaluated == nil || reEvaluated?.verdict == .allowed || reEvaluated?.verdict == .watched {
+                    let verdict: AccessVerdict = (reEvaluated?.verdict == .allowed) ? .allowed : .watched
+                    toRelease.append(
+                        ReleasedHold(
+                            event: pending,
+                            newVerdict: verdict,
+                            note: "Resumed — authorized by updated vault policy"
+                        )
+                    )
+                    continue
+                }
+            }
+            remainingActive.append(pending)
+        }
+
+        guard !toRelease.isEmpty else { return }
+        let remainingPIDs = Set(remainingActive.map { $0.actor.pid })
+        var resumedPIDs = Set<Int32>()
+
+        for released in toRelease {
+            let pid = released.event.actor.pid
+            let vid = released.event.vaultID
+            deferredResumeRules[pid]?.removeAll { $0.vaultID == vid }
+            if deferredResumeRules[pid]?.isEmpty == true {
+                deferredResumeRules.removeValue(forKey: pid)
+            }
+
+            let outcome: InterceptOutcome?
+            if !remainingPIDs.contains(pid) && resumedPIDs.insert(pid).inserted {
+                outcome = resumeApprovedProcess(pid: pid)
+                if let testProc = selfTestProcesses.removeValue(forKey: pid) {
+                    Task {
+                        try? await Task.sleep(nanoseconds: 250_000_000)
+                        if testProc.isRunning { testProc.terminate() }
+                    }
+                }
+            } else {
+                outcome = nil
+            }
+
+            updateEventState(
+                eventID: released.event.id,
+                pid: pid,
+                expectedStart: released.event.actor.startTimeMicroseconds,
+                vaultID: vid,
+                resolveAllVaultsForPID: false,
+                newVerdict: released.newVerdict,
+                note: released.note,
+                outcome: outcome
+            )
+        }
+
+        if pendingHeldEvents.isEmpty && !accessLog.contains(where: \.isProcessCurrentlyHeld) {
+            holdTimer?.cancel()
+            holdTimer = nil
         }
     }
 
@@ -1886,6 +2586,7 @@ public final class ProtectionCoordinator: ObservableObject {
         let apply: @MainActor (ProtectionCoordinator) -> Void = { coordinator in
             guard let idx = coordinator.vaults.firstIndex(of: vault) else { return }
             coordinator.vaults[idx].mode = mode
+            coordinator.reconcilePendingHoldsWithActivePolicy()
             coordinator.monitor.updateVaults(coordinator.vaults, homeDirectory: coordinator.homeDirectory,
                                             onDetection: coordinator.makeTransferAwareDetectionCallback())
         }
@@ -1908,6 +2609,7 @@ public final class ProtectionCoordinator: ObservableObject {
         if mode == .disabled {
             pauseProtection()
         } else {
+            reconcilePendingHoldsWithActivePolicy()
             startMonitoring()
         }
     }
@@ -1942,19 +2644,238 @@ public final class ProtectionCoordinator: ObservableObject {
         }
     }
 
-    static func isSupportedCustomVaultPath(_ path: String) -> Bool {
+    nonisolated static func isSupportedCustomVaultPath(
+        _ path: String,
+        homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
+    ) -> Bool {
         guard !path.isEmpty, !path.utf8.contains(0) else { return false }
         // Directory separators must not hide a trailing space in the final component.
         var candidate = path[...]
         while candidate.count > 1 && candidate.last == "/" { candidate.removeLast() }
-        return candidate == candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard candidate == candidate.trimmingCharacters(in: .whitespacesAndNewlines) else {
+            return false
+        }
+        let rawTrimmed = String(candidate)
+        let normHome = PolicyEngine.normalizePath(homeDirectory, homeDirectory: homeDirectory)
+        let expanded: String
+        if rawTrimmed == "~" {
+            expanded = normHome
+        } else if rawTrimmed.hasPrefix("~/") {
+            expanded = normHome + String(rawTrimmed.dropFirst(1))
+        } else {
+            expanded = rawTrimmed
+        }
+        guard expanded.hasPrefix("/") else { return false }
+        let normalized = PolicyEngine.normalizePath(expanded, homeDirectory: normHome)
+        let canonical: String = {
+            if let ptr = Darwin.realpath(normalized, nil) {
+                defer { free(ptr) }
+                return PolicyEngine.normalizePath(String(cString: ptr), homeDirectory: normHome)
+            }
+            return normalized
+        }()
+        let forbiddenBroadRoots: Set<String> = [
+            "/", "/Users", "/System", "/Library", "/Applications",
+            "/usr", "/bin", "/sbin", "/var", "/private", "/private/var",
+            "/tmp", "/private/tmp", "/Volumes",
+            normHome,
+            "\(normHome)/Library",
+            "\(normHome)/Library/Application Support",
+            "\(normHome)/Applications"
+        ]
+        let selfConfigRoot = "\(normHome)/Library/Application Support/ThieftBlock"
+        for checkPath in [normalized, canonical] {
+            if forbiddenBroadRoots.contains(checkPath) {
+                return false
+            }
+            if checkPath == selfConfigRoot || checkPath.hasPrefix(selfConfigRoot + "/") {
+                return false
+            }
+        }
+        return true
+    }
+
+    public struct CustomOwnerInspection: Equatable, Sendable {
+        public let rawPath: String
+        public let displayName: String
+        public let badge: String
+        public let isAppBundle: Bool
+    }
+
+    public func inspectCustomOwnerCandidate(at rawPath: String, lang: ResolvedLanguage = L10n.current) -> CustomOwnerInspection {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let expanded = trimmed.hasPrefix("~/") ? homeDirectory + String(trimmed.dropFirst(1)) : trimmed
+        let norm = PolicyEngine.normalizePath(expanded, homeDirectory: homeDirectory)
+        let isBundle = norm.hasSuffix(".app")
+        let baseName = ((norm as NSString).lastPathComponent as NSString).deletingPathExtension
+        let displayName = baseName.isEmpty ? (norm as NSString).lastPathComponent : baseName
+        let sig = CodeSignatureInspector.shared.inspect(executableOrBundlePath: norm)
+
+        let badge: String
+        if sig.isValid && !sig.isAdHoc && sig.isApplePlatformBinary {
+            badge = L10n.tr("Apple Platform", "Platforma Apple", lang: lang)
+        } else if sig.hasVerifiedDeveloperTeam, let team = sig.teamID {
+            badge = "Team \(team)"
+        } else if let hash = sig.cdHash ?? CodeSignatureInspector.shared.inspect(
+            executableOrBundlePath: CodeSignatureInspector.resolveMainExecutable(for: norm)
+        ).cdHash {
+            let shortHash = hash.hasPrefix("sha256:") ? String(hash.dropFirst(7).prefix(10)) : String(hash.prefix(10))
+            badge = L10n.tr("Pinned (\(shortHash)…)", "Przypięty (\(shortHash)…)", lang: lang)
+        } else {
+            badge = L10n.tr("Unverified", "Niezweryfikowany", lang: lang)
+        }
+
+        let storedPath = (norm as NSString).abbreviatingWithTildeInPath
+        return CustomOwnerInspection(
+            rawPath: storedPath.hasPrefix("~") ? storedPath : norm,
+            displayName: displayName,
+            badge: badge,
+            isAppBundle: isBundle
+        )
+    }
+
+    private func buildCustomVaultComponents(
+        allowedExecutables: [String],
+        ownerApplications: [String]
+    ) -> (appBundlePaths: [String], matcher: OwnerMatcher) {
+        var bundlePaths: [String] = []
+        var bundleIDPrefixes: [String] = []
+        var teamIDs: Set<String> = []
+        var appleProcessNames: Set<String> = []
+        var executableNames: Set<String> = []
+        var pinnedExecutables: [String: String] = [:]
+
+        func recordPinnedExecutable(_ rawExecPath: String, hash: String) {
+            let normExec = PolicyEngine.normalizePath(rawExecPath, homeDirectory: homeDirectory)
+            guard !normExec.isEmpty, !hash.isEmpty else { return }
+            pinnedExecutables[normExec] = hash
+            if normExec.hasPrefix("/"), let resolvedPtr = Darwin.realpath(normExec, nil) {
+                defer { free(resolvedPtr) }
+                let canon = PolicyEngine.normalizePath(String(cString: resolvedPtr), homeDirectory: homeDirectory)
+                if !canon.isEmpty {
+                    pinnedExecutables[canon] = hash
+                }
+            }
+        }
+
+        func ingestPathOwner(_ rawCandidate: String) {
+            let expanded = rawCandidate.hasPrefix("~/")
+                ? homeDirectory + String(rawCandidate.dropFirst(1))
+                : rawCandidate
+            let norm = PolicyEngine.normalizePath(expanded, homeDirectory: homeDirectory)
+            guard norm.hasPrefix("/") else { return }
+
+            if norm.hasSuffix(".app") {
+                let stored = (norm as NSString).abbreviatingWithTildeInPath
+                let displayBundle = stored.hasPrefix("~") ? stored : norm
+                if !bundlePaths.contains(displayBundle) {
+                    bundlePaths.append(displayBundle)
+                }
+                let sig = CodeSignatureInspector.shared.inspect(executableOrBundlePath: norm)
+                if sig.isValid && !sig.isAdHoc && sig.isApplePlatformBinary,
+                   let bid = sig.bundleID, !bid.isEmpty {
+                    if !bundleIDPrefixes.contains(bid) {
+                        bundleIDPrefixes.append(bid)
+                    }
+                } else if sig.hasVerifiedDeveloperTeam,
+                          let bid = sig.bundleID, !bid.isEmpty,
+                          let tid = sig.teamID, !tid.isEmpty {
+                    if !bundleIDPrefixes.contains(bid) {
+                        bundleIDPrefixes.append(bid)
+                    }
+                    teamIDs.insert(tid)
+                } else {
+                    let mainExec = CodeSignatureInspector.resolveMainExecutable(for: norm)
+                    let execSig = (sig.cdHash != nil) ? sig : CodeSignatureInspector.shared.inspect(executableOrBundlePath: mainExec)
+                    if let hash = execSig.cdHash {
+                        recordPinnedExecutable(mainExec, hash: hash)
+                    }
+                }
+                return
+            }
+
+            let base = ProcessInspector.fastLastPathComponent(norm)
+            let sig = CodeSignatureInspector.shared.inspect(executableOrBundlePath: norm)
+            if ProcessInfoRecord.isGenericReaderOrExfiltrationLOLBin(
+                executablePath: norm,
+                processName: base,
+                signingIdentifier: sig.bundleID
+            ) {
+                return
+            }
+            if PolicyEngine.isApplePlatformInstallLocation(norm, processName: base),
+               sig.isValid && !sig.isAdHoc && sig.isApplePlatformBinary {
+                appleProcessNames.insert(base)
+            } else if sig.hasVerifiedDeveloperTeam,
+                      let bid = sig.bundleID, !bid.isEmpty,
+                      let tid = sig.teamID, !tid.isEmpty,
+                      norm.contains(".app/Contents/") {
+                if !bundleIDPrefixes.contains(bid) {
+                    bundleIDPrefixes.append(bid)
+                }
+                teamIDs.insert(tid)
+                if let range = norm.range(of: ".app/Contents/") {
+                    let outerApp = String(norm[..<range.lowerBound]) + ".app"
+                    let stored = (outerApp as NSString).abbreviatingWithTildeInPath
+                    let displayBundle = stored.hasPrefix("~") ? stored : outerApp
+                    if !bundlePaths.contains(displayBundle) {
+                        bundlePaths.append(displayBundle)
+                    }
+                }
+            } else if let hash = sig.cdHash {
+                recordPinnedExecutable(norm, hash: hash)
+            } else if !base.isEmpty {
+                executableNames.insert(base)
+            }
+        }
+
+        for appEntry in ownerApplications {
+            let trimmed = appEntry.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            ingestPathOwner(trimmed)
+        }
+
+        for execEntry in allowedExecutables {
+            let trimmed = execEntry.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            if trimmed.hasPrefix("/") || trimmed.hasPrefix("~/") {
+                ingestPathOwner(trimmed)
+            } else if !ProcessInfoRecord.isGenericReaderOrExfiltrationLOLBin(executablePath: "", processName: trimmed) {
+                executableNames.insert(trimmed)
+            }
+        }
+
+        let matcher = OwnerMatcher(
+            allowedBundleIDPrefixes: bundleIDPrefixes,
+            allowedTeamIDs: teamIDs,
+            allowedAppleProcessNames: appleProcessNames,
+            allowedExecutableNames: executableNames,
+            pinnedExecutables: pinnedExecutables,
+            requireValidCodeSignatureForApps: !bundleIDPrefixes.isEmpty
+        )
+        return (bundlePaths, matcher)
     }
 
     @discardableResult
-    public func addCustomVault(name: String, path: String, allowedExecutables: [String]) -> Bool {
+    public func addCustomVault(
+        name: String,
+        path: String,
+        allowedExecutables: [String],
+        ownerApplications: [String] = [],
+        allowsSystemMetadataIndexing: Bool = false,
+        triggerEvent: NSEvent? = nil,
+        onCompletion: (@MainActor (Bool) -> Void)? = nil
+    ) -> Bool {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedName.isEmpty, Self.isSupportedCustomVaultPath(path) else { return false }
+        guard !trimmedName.isEmpty, Self.isSupportedCustomVaultPath(path, homeDirectory: homeDirectory) else {
+            onCompletion?(false)
+            return false
+        }
 
+        let built = buildCustomVaultComponents(
+            allowedExecutables: allowedExecutables,
+            ownerApplications: ownerApplications
+        )
         let custom = ProtectedVault(
             id: "custom.\(UUID().uuidString.prefix(8))",
             name: trimmedName,
@@ -1963,16 +2884,118 @@ public final class ProtectionCoordinator: ObservableObject {
             iconSymbol: "lock.doc.fill",
             accentHex: "#BF5AF2",
             monitoredPaths: [path],
-            ownerMatcher: OwnerMatcher(
-                allowedExecutableNames: Set(allowedExecutables.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }),
-                requireValidCodeSignatureForApps: false
-            ),
-            mode: .armedHold
+            appBundlePaths: built.appBundlePaths,
+            ownerMatcher: built.matcher,
+            mode: .armedHold,
+            allowsSystemMetadataIndexing: allowsSystemMetadataIndexing ? true : nil
         )
-        vaults.append(custom)
-        refreshCredentialAudit()
-        monitor.updateVaults(vaults, homeDirectory: homeDirectory, onDetection: makeTransferAwareDetectionCallback())
+        let commitAdd: @MainActor (ProtectionCoordinator) -> Void = { coordinator in
+            coordinator.vaults.append(custom)
+            coordinator.reconcilePendingHoldsWithActivePolicy()
+            coordinator.refreshCredentialAudit()
+            coordinator.monitor.updateVaults(
+                coordinator.vaults,
+                homeDirectory: coordinator.homeDirectory,
+                onDetection: coordinator.makeTransferAwareDetectionCallback()
+            )
+        }
+        let grantsAutomaticAccess = !custom.isOwnerlessCustomVault || allowsSystemMetadataIndexing
+        if grantsAutomaticAccess && selfGuardEnabled {
+            performGuardedAction(
+                "Add vault",
+                triggerEvent: triggerEvent,
+                reason: L10n.tr(
+                    "Add custom vault \(trimmedName) with designated authorized owners.",
+                    "Dodaj własny sejf \(trimmedName) z wyznaczonymi właścicielami."
+                ),
+                onRejected: { onCompletion?(false) },
+                perform: { coordinator in
+                    commitAdd(coordinator)
+                    onCompletion?(true)
+                }
+            )
+            return vaults.contains(where: { $0.id == custom.id })
+        }
+        commitAdd(self)
+        onCompletion?(true)
         return true
+    }
+
+    @discardableResult
+    public func updateCustomVault(
+        id: String,
+        name: String,
+        path: String,
+        allowedExecutables: [String],
+        ownerApplications: [String] = [],
+        allowsSystemMetadataIndexing: Bool = false,
+        triggerEvent: NSEvent? = nil,
+        onCompletion: (@MainActor (Bool) -> Void)? = nil
+    ) -> Bool {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty,
+              Self.isSupportedCustomVaultPath(path, homeDirectory: homeDirectory),
+              let existing = vaults.first(where: { $0.id == id && $0.category == .custom }) else {
+            onCompletion?(false)
+            return false
+        }
+
+        let built = buildCustomVaultComponents(
+            allowedExecutables: allowedExecutables,
+            ownerApplications: ownerApplications
+        )
+        let newIndexing: Bool? = allowsSystemMetadataIndexing ? true : nil
+
+        let oldMatcher = existing.ownerMatcher
+        let newMatcher = built.matcher
+        let expandsOwners = !newMatcher.allowedExecutableNames.isSubset(of: oldMatcher.allowedExecutableNames)
+            || !newMatcher.allowedAppleProcessNames.isSubset(of: oldMatcher.allowedAppleProcessNames)
+            || !Set(newMatcher.allowedBundleIDPrefixes).isSubset(of: Set(oldMatcher.allowedBundleIDPrefixes))
+            || !newMatcher.allowedTeamIDs.isSubset(of: oldMatcher.allowedTeamIDs)
+            || newMatcher.pinnedExecutables.contains(where: { oldMatcher.pinnedExecutables[$0.key] != $0.value })
+            || !Set(built.appBundlePaths).isSubset(of: Set(existing.appBundlePaths))
+        let changesBoundary = existing.monitoredPaths != [path]
+        let enablesIndexing = (existing.allowsSystemMetadataIndexing != true) && (newIndexing == true)
+        let weakensProtection = expandsOwners || changesBoundary || enablesIndexing
+
+        let applyUpdate: @MainActor (ProtectionCoordinator) -> Void = { coordinator in
+            guard let idx = coordinator.vaults.firstIndex(where: { $0.id == id && $0.category == .custom }) else {
+                return
+            }
+            coordinator.vaults[idx].name = trimmedName
+            coordinator.vaults[idx].monitoredPaths = [path]
+            coordinator.vaults[idx].appBundlePaths = built.appBundlePaths
+            coordinator.vaults[idx].ownerMatcher = newMatcher
+            coordinator.vaults[idx].allowsSystemMetadataIndexing = newIndexing
+            coordinator.reconcilePendingHoldsWithActivePolicy()
+            coordinator.refreshCredentialAudit()
+            coordinator.monitor.updateVaults(
+                coordinator.vaults,
+                homeDirectory: coordinator.homeDirectory,
+                onDetection: coordinator.makeTransferAwareDetectionCallback()
+            )
+        }
+
+        if weakensProtection && selfGuardEnabled {
+            performGuardedAction(
+                "Update vault",
+                triggerEvent: triggerEvent,
+                reason: L10n.tr(
+                    "Modify protected paths or authorized owners for \(existing.name).",
+                    "Zmień chronioną ścieżkę lub dozwolonych właścicieli sejfu \(existing.name)."
+                ),
+                onRejected: { onCompletion?(false) },
+                perform: { coordinator in
+                    applyUpdate(coordinator)
+                    onCompletion?(true)
+                }
+            )
+            return false
+        } else {
+            applyUpdate(self)
+            onCompletion?(true)
+            return true
+        }
     }
 
     public func removeCustomVault(id: String, triggerEvent: NSEvent? = nil) {
@@ -1982,7 +3005,15 @@ public final class ProtectionCoordinator: ObservableObject {
 
     private func deleteCustomVault(id: String) {
         vaults.removeAll { $0.id == id && ($0.category == .custom || $0.category == .canaryTrap) }
+        trustRules.removeAll { $0.vaultID == id }
         mutedAlerts.removeAll { $0.vaultID == id }
+        for pid in Array(deferredResumeRules.keys) {
+            deferredResumeRules[pid]?.removeAll { $0.vaultID == id }
+            if deferredResumeRules[pid]?.isEmpty == true {
+                deferredResumeRules.removeValue(forKey: pid)
+            }
+        }
+        reconcilePendingHoldsWithActivePolicy()
         refreshCredentialAudit()
         monitor.updateVaults(vaults, homeDirectory: homeDirectory, onDetection: makeTransferAwareDetectionCallback())
     }
@@ -2109,37 +3140,59 @@ public final class ProtectionCoordinator: ObservableObject {
         approvedTransferDrives.contains { $0.id == id }
     }
 
-    public func approveTransferDrive(_ destination: DetectedTransferDestination) {
+    public func approveTransferDrive(_ destination: DetectedTransferDestination, triggerEvent: NSEvent? = nil) {
         guard destination.kind == .removableMedia,
               let driveID = destination.volumeIdentifier, !driveID.isEmpty else { return }
-        var updated = approvedTransferDrives.filter { $0.id != driveID }
-        updated.insert(
-            ApprovedTransferDrive(
-                id: driveID,
-                displayName: destination.displayName,
-                lastMountPath: destination.rootPath,
-                filesystemType: destination.providerOrFilesystem
+        let applyApprove: @MainActor (ProtectionCoordinator) -> Void = { coordinator in
+            var updated = coordinator.approvedTransferDrives.filter { $0.id != driveID }
+            updated.insert(
+                ApprovedTransferDrive(
+                    id: driveID,
+                    displayName: destination.displayName,
+                    lastMountPath: destination.rootPath,
+                    filesystemType: destination.providerOrFilesystem
+                ),
+                at: 0
+            )
+            coordinator.approvedTransferDrives = updated
+        }
+        performGuardedAction(
+            "Approve drive",
+            triggerEvent: triggerEvent,
+            reason: L10n.tr(
+                "Approve removable drive \(destination.displayName) for transfer audits.",
+                "Zatwierdź dysk wymienny \(destination.displayName) w audycie transferów."
             ),
-            at: 0
+            perform: applyApprove
         )
-        approvedTransferDrives = updated
     }
 
-    public func approveTransferDrive(from observation: TransferObservation) {
+    public func approveTransferDrive(from observation: TransferObservation, triggerEvent: NSEvent? = nil) {
         guard observation.destinationKind == .removableMedia,
               let driveID = observation.volumeIdentifier,
               !driveID.isEmpty else { return }
-        var updated = approvedTransferDrives.filter { $0.id != driveID }
-        updated.insert(
-            ApprovedTransferDrive(
-                id: driveID,
-                displayName: observation.destinationLabel,
-                lastMountPath: observation.destinationRootPath,
-                filesystemType: observation.providerOrFilesystem
+        let applyApprove: @MainActor (ProtectionCoordinator) -> Void = { coordinator in
+            var updated = coordinator.approvedTransferDrives.filter { $0.id != driveID }
+            updated.insert(
+                ApprovedTransferDrive(
+                    id: driveID,
+                    displayName: observation.destinationLabel,
+                    lastMountPath: observation.destinationRootPath,
+                    filesystemType: observation.providerOrFilesystem
+                ),
+                at: 0
+            )
+            coordinator.approvedTransferDrives = updated
+        }
+        performGuardedAction(
+            "Approve drive",
+            triggerEvent: triggerEvent,
+            reason: L10n.tr(
+                "Approve removable drive \(observation.destinationLabel) for transfer audits.",
+                "Zatwierdź dysk wymienny \(observation.destinationLabel) w audycie transferów."
             ),
-            at: 0
+            perform: applyApprove
         )
-        approvedTransferDrives = updated
     }
 
     public func revokeApprovedTransferDrive(id: String) {
@@ -2174,8 +3227,392 @@ public final class ProtectionCoordinator: ObservableObject {
         mountObservers.removeAll()
     }
 
-    public func removeTrustRule(id: UUID) {
-        trustRules.removeAll { $0.id == id }
+    public func removeTrustRule(id: UUID, triggerEvent: NSEvent? = nil) {
+        guard let target = trustRules.first(where: { $0.id == id }) else { return }
+        // Removing an `.allow` rule tightens protection (and is invoked automatically when a watched session exits).
+        // Removing a `.deny` block rule weakens protection and must pass Self-Guard physical HID + owner verification (`CWE-863`).
+        guard target.action == .deny, selfGuardEnabled else {
+            trustRules.removeAll { $0.id == id }
+            return
+        }
+        let subject: String = {
+            if !target.processName.isEmpty { return target.processName }
+            if !target.executablePath.isEmpty { return target.executablePath }
+            return L10n.tr("blocked process", "zablokowanego procesu")
+        }()
+        performGuardedAction(
+            "Remove block rule",
+            triggerEvent: triggerEvent,
+            reason: L10n.tr(
+                "Remove permanent block rule for \(subject).",
+                "Usuń stałą regułę blokowania dla \(subject)."
+            ),
+            requireOwner: true
+        ) { coordinator in
+            coordinator.trustRules.removeAll { $0.id == id }
+        }
+    }
+
+    public struct ManualRuleCandidateInspection: Equatable, Sendable {
+        public let resolvedExecutablePath: String
+        public let processName: String
+        public let signature: CodeSignatureSummary
+        public let pinnedScriptPath: String?
+        public let pinnedScriptSHA256: String?
+        public let isBareInterpreter: Bool
+        public let isGenericSystemUtility: Bool
+
+        public var canCreatePermanentAllow: Bool {
+            if isGenericSystemUtility {
+                return false
+            }
+            if isBareInterpreter && pinnedScriptPath == nil {
+                return false
+            }
+            if pinnedScriptPath != nil {
+                return !(signature.cdHash ?? "").isEmpty && !(pinnedScriptSHA256 ?? "").isEmpty
+            }
+            let hasBoundIdentity = (signature.isApplePlatformBinary && signature.isValid && !signature.isAdHoc)
+                || signature.hasVerifiedDeveloperTeam
+            return hasBoundIdentity || !(signature.cdHash ?? "").isEmpty
+        }
+
+        public var canAllowAllVaults: Bool {
+            canCreatePermanentAllow && pinnedScriptPath == nil && !isBareInterpreter && !isGenericSystemUtility
+        }
+    }
+
+    public func inspectManualRuleCandidate(rawPath: String) -> ManualRuleCandidateInspection? {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.hasPrefix("/") || trimmed.hasPrefix("~/") else {
+            return nil
+        }
+        let expanded = trimmed.hasPrefix("~/")
+            ? homeDirectory + String(trimmed.dropFirst(1))
+            : trimmed
+        let normInput = PolicyEngine.normalizePath(expanded, homeDirectory: homeDirectory)
+        guard normInput.hasPrefix("/") else { return nil }
+
+        var st = stat()
+        guard stat(normInput, &st) == 0 else { return nil }
+        let fileMode = st.st_mode & S_IFMT
+
+        // 1. `.app` bundle -> resolve main executable + bundle signature
+        if normInput.hasSuffix(".app") && fileMode == S_IFDIR {
+            let bundleSig = CodeSignatureInspector.shared.inspect(executableOrBundlePath: normInput)
+            let mainExec = PolicyEngine.normalizePath(
+                CodeSignatureInspector.resolveMainExecutable(for: normInput),
+                homeDirectory: homeDirectory
+            )
+            let execSig = (bundleSig.cdHash != nil)
+                ? bundleSig
+                : CodeSignatureInspector.shared.inspect(executableOrBundlePath: mainExec)
+            var mergedSig = bundleSig.isSigned ? bundleSig : execSig
+            if mergedSig.cdHash == nil {
+                mergedSig.cdHash = execSig.cdHash
+            }
+            let procName = ProcessInspector.fastLastPathComponent(mainExec)
+            let resolvedName = procName.isEmpty ? ProcessInspector.fastLastPathComponent(normInput) : procName
+            return ManualRuleCandidateInspection(
+                resolvedExecutablePath: mainExec,
+                processName: resolvedName,
+                signature: mergedSig,
+                pinnedScriptPath: nil,
+                pinnedScriptSHA256: nil,
+                isBareInterpreter: ProcessInfoRecord.isScriptRunner(executablePath: mainExec, processName: procName),
+                isGenericSystemUtility: ProcessInfoRecord.isGenericReaderOrExfiltrationLOLBin(
+                    executablePath: mainExec,
+                    processName: resolvedName,
+                    signingIdentifier: mergedSig.bundleID
+                )
+            )
+        }
+
+        guard fileMode == S_IFREG else { return nil }
+        guard let realPtr = Darwin.realpath(normInput, nil) else { return nil }
+        defer { free(realPtr) }
+        let canonTarget = PolicyEngine.normalizePath(String(cString: realPtr), homeDirectory: homeDirectory)
+
+        // 2. Check if `canonTarget` is a `#!` script file; if so, resolve its interpreter + script SHA-256
+        if let shebangInterp = Self.resolveShebangInterpreterPath(forFileAt: canonTarget, homeDirectory: homeDirectory),
+           let scriptHash = CodeSignatureInspector.shared.cachedSHA256Hex(forRegularFileAt: canonTarget) {
+            let interpSig = CodeSignatureInspector.shared.inspect(executableOrBundlePath: shebangInterp)
+            let interpName = ProcessInspector.fastLastPathComponent(shebangInterp)
+            return ManualRuleCandidateInspection(
+                resolvedExecutablePath: shebangInterp,
+                processName: interpName,
+                signature: interpSig,
+                pinnedScriptPath: canonTarget,
+                pinnedScriptSHA256: scriptHash,
+                isBareInterpreter: false,
+                isGenericSystemUtility: false
+            )
+        }
+
+        // 3. Native Mach-O binary
+        let sig = CodeSignatureInspector.shared.inspect(executableOrBundlePath: canonTarget)
+        let procName = ProcessInspector.fastLastPathComponent(canonTarget)
+        return ManualRuleCandidateInspection(
+            resolvedExecutablePath: canonTarget,
+            processName: procName,
+            signature: sig,
+            pinnedScriptPath: nil,
+            pinnedScriptSHA256: nil,
+            isBareInterpreter: ProcessInfoRecord.isScriptRunner(executablePath: canonTarget, processName: procName),
+            isGenericSystemUtility: ProcessInfoRecord.isGenericReaderOrExfiltrationLOLBin(
+                executablePath: canonTarget,
+                processName: procName,
+                signingIdentifier: sig.bundleID
+            )
+        )
+    }
+
+    private static func resolveShebangInterpreterPath(forFileAt path: String, homeDirectory: String) -> String? {
+        let fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var st = stat()
+        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_size >= 4 else { return nil }
+        var head = [UInt8](repeating: 0, count: 256)
+        let n = Darwin.read(fd, &head, head.count)
+        guard n >= 4, head[0] == 0x23, head[1] == 0x21 else { return nil } // `#!`
+        let lineBytes = head.prefix(n).prefix { $0 != 0x0A && $0 != 0x0D && $0 != 0x00 }
+        guard let line = String(bytes: lineBytes.dropFirst(2), encoding: .utf8)?
+            .trimmingCharacters(in: .whitespaces) else {
+            return nil
+        }
+        let parts = line.split(whereSeparator: \.isWhitespace).map(String.init)
+        guard let first = parts.first, first.hasPrefix("/") else { return nil }
+
+        let candidateInterp: String
+        if first == "/usr/bin/env" {
+            guard let tool = parts.dropFirst().first(where: { !$0.hasPrefix("-") && !$0.contains("/") && !$0.isEmpty }) else {
+                return nil
+            }
+            let searchPaths = [
+                "/opt/homebrew/bin/\(tool)",
+                "/usr/local/bin/\(tool)",
+                "/usr/bin/\(tool)",
+                "/bin/\(tool)"
+            ]
+            guard let found = searchPaths.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+                return nil
+            }
+            candidateInterp = found
+        } else {
+            candidateInterp = first
+        }
+
+        let dynamicLaunchers: Set<String> = ["npx", "npx-cli.js", "pnpx", "bunx", "uvx"]
+        if dynamicLaunchers.contains(ProcessInspector.fastLastPathComponent(path).lowercased()) {
+            return nil
+        }
+        guard let realPtr = Darwin.realpath(candidateInterp, nil) else { return nil }
+        defer { free(realPtr) }
+        let normalizedInterp = PolicyEngine.normalizePath(String(cString: realPtr), homeDirectory: homeDirectory)
+        return resolveMacOSFrameworkPythonRuntimeExecutable(normalizedInterp, homeDirectory: homeDirectory)
+    }
+
+    /// On macOS framework builds of CPython (Homebrew, python.org, Apple CommandLineTools/Xcode), `bin/python3.x`
+    /// is a `pythonw` trampoline stub that immediately `posix_spawn(..., POSIX_SPAWN_SETEXEC)`s into the actual
+    /// `Python.app/Contents/MacOS/Python` Mach-O before opening files. Resolve that post-exec runtime binary when present
+    /// on disk so manually added `#!` Python rules match the live executing process image and CDHash.
+    nonisolated static func resolveMacOSFrameworkPythonRuntimeExecutable(
+        _ canonicalInterp: String,
+        homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
+    ) -> String {
+        let base = ProcessInspector.fastLastPathComponent(canonicalInterp).lowercased()
+        let isPythonName = base == "python"
+            || base == "python3"
+            || (base.hasPrefix("python3.") && base.dropFirst("python3.".count).allSatisfy({ $0.isNumber || $0 == "t" }))
+        guard isPythonName else { return canonicalInterp }
+
+        func verifiedRegularExec(_ candidate: String) -> String? {
+            var st = stat()
+            guard stat(candidate, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, (st.st_mode & 0o111) != 0 else {
+                return nil
+            }
+            if let ptr = Darwin.realpath(candidate, nil) {
+                defer { free(ptr) }
+                return PolicyEngine.normalizePath(String(cString: ptr), homeDirectory: homeDirectory)
+            }
+            return PolicyEngine.normalizePath(candidate, homeDirectory: homeDirectory)
+        }
+
+        if canonicalInterp == "/usr/bin/python3" {
+            for cltCandidate in [
+                "/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/Current/Resources/Python.app/Contents/MacOS/Python3",
+                "/Applications/Xcode.app/Contents/Developer/Library/Frameworks/Python3.framework/Versions/Current/Resources/Python.app/Contents/MacOS/Python3"
+            ] {
+                if let hit = verifiedRegularExec(cltCandidate) {
+                    return hit
+                }
+            }
+            return canonicalInterp
+        }
+
+        let binDir = (canonicalInterp as NSString).deletingLastPathComponent
+        guard (binDir as NSString).lastPathComponent == "bin" else { return canonicalInterp }
+        let prefixDir = (binDir as NSString).deletingLastPathComponent
+
+        // Layout A: `<framework>/Versions/<ver>/bin/python3.x` -> `<framework>/Versions/<ver>/Resources/Python.app/Contents/MacOS/Python`
+        for appExec in ["Python", "Python3"] {
+            let directApp = (prefixDir as NSString).appendingPathComponent("Resources/Python.app/Contents/MacOS/\(appExec)")
+            if let hit = verifiedRegularExec(directApp) {
+                return hit
+            }
+        }
+
+        // Layout B: `<cellar_prefix>/bin/python3.x` -> `<cellar_prefix>/Frameworks/Python.framework/Versions/<ver>/Resources/Python.app/Contents/MacOS/Python`
+        let versionsDir = (prefixDir as NSString).appendingPathComponent("Frameworks/Python.framework/Versions")
+        let versionHint = base.hasPrefix("python3.") ? String(base.dropFirst("python".count)) : ""
+        var versionCandidates: [String] = []
+        if !versionHint.isEmpty { versionCandidates.append(versionHint) }
+        versionCandidates.append("Current")
+        if let entries = try? FileManager.default.contentsOfDirectory(atPath: versionsDir) {
+            for entry in entries.sorted() where entry != "Current" && !versionCandidates.contains(entry) {
+                versionCandidates.append(entry)
+            }
+        }
+        for ver in versionCandidates {
+            for appExec in ["Python", "Python3"] {
+                let candidate = ((versionsDir as NSString).appendingPathComponent(ver) as NSString)
+                    .appendingPathComponent("Resources/Python.app/Contents/MacOS/\(appExec)")
+                if let hit = verifiedRegularExec(candidate) {
+                    return hit
+                }
+            }
+        }
+        return canonicalInterp
+    }
+
+    @discardableResult
+    public func addManualTrustRule(
+        rawPath: String,
+        action: RuleAction,
+        vaultID: String?,
+        duration: RuleDuration = .forever,
+        triggerEvent: NSEvent? = nil,
+        onCompletion: (@MainActor (Bool) -> Void)? = nil
+    ) -> Bool {
+        guard let candidate = inspectManualRuleCandidate(rawPath: rawPath) else {
+            onCompletion?(false)
+            return false
+        }
+        if let vid = vaultID {
+            guard let targetVault = vaults.first(where: { $0.id == vid }) else {
+                onCompletion?(false)
+                return false
+            }
+            if targetVault.category == .agentWorkspace {
+                onCompletion?(false)
+                return false
+            }
+            if action == .allow && targetVault.category == .canaryTrap && duration == .forever {
+                onCompletion?(false)
+                return false
+            }
+        }
+        if action == .allow {
+            if duration == .session || duration == .once {
+                onCompletion?(false)
+                return false
+            }
+            if duration == .forever && !candidate.canCreatePermanentAllow {
+                onCompletion?(false)
+                return false
+            }
+            if vaultID == nil && !candidate.canAllowAllVaults {
+                onCompletion?(false)
+                return false
+            }
+            let hasBoundIdentity = (candidate.signature.isApplePlatformBinary
+                && candidate.signature.isValid
+                && !candidate.signature.isAdHoc)
+                || candidate.signature.hasVerifiedDeveloperTeam
+            let requiresHashPin = candidate.pinnedScriptPath != nil || candidate.isBareInterpreter || !hasBoundIdentity
+            if requiresHashPin && (candidate.signature.cdHash ?? "").isEmpty {
+                onCompletion?(false)
+                return false
+            }
+        }
+
+        let commitRule: @MainActor (ProtectionCoordinator) -> Void = { coordinator in
+            let now = Date()
+            let sig = candidate.signature
+            let hasBoundIdentity = (sig.isApplePlatformBinary && sig.isValid && !sig.isAdHoc)
+                || sig.hasVerifiedDeveloperTeam
+            let codePin: String? = (action == .allow && (candidate.pinnedScriptPath != nil || candidate.isBareInterpreter || !hasBoundIdentity))
+                ? sig.cdHash
+                : nil
+            let expiresAt: Date? = (action == .allow) ? duration.expirationDate(from: now) : nil
+
+            coordinator.trustRules.removeAll { existing in
+                existing.action == action
+                    && existing.allowedPID == nil
+                    && existing.keychainLookup == nil
+                    && existing.workspaceScope == nil
+                    && existing.executablePath == candidate.resolvedExecutablePath
+                    && existing.pinnedScriptPath == candidate.pinnedScriptPath
+                    && existing.vaultID == vaultID
+            }
+
+            let denyIdentity = sig.verifiedDenyRuleIdentity
+            let ruleBundleID: String? = (action == .deny) ? denyIdentity.bundleID : sig.bundleID
+            let ruleTeamID: String? = (action == .deny) ? denyIdentity.teamID : sig.teamID
+            let rule = TrustRule(
+                executablePath: candidate.resolvedExecutablePath,
+                processName: candidate.processName,
+                bundleID: ruleBundleID,
+                teamID: ruleTeamID,
+                requireValidSignature: action == .allow && sig.isValid && !sig.isAdHoc,
+                vaultID: vaultID,
+                action: action,
+                createdAt: now,
+                expiresAt: expiresAt,
+                note: action == .allow
+                    ? "Added manually in Rules (\(duration.rawValue))"
+                    : "Blocked permanently in Rules",
+                executableCDHash: codePin,
+                pinnedScriptPath: action == .allow ? candidate.pinnedScriptPath : nil,
+                pinnedScriptSHA256: action == .allow ? candidate.pinnedScriptSHA256 : nil
+            )
+            coordinator.trustRules.insert(rule, at: 0)
+        }
+
+        if action == .allow && selfGuardEnabled {
+            let lang = L10n.current
+            let scopeLabel: String = {
+                guard let vid = vaultID else {
+                    return L10n.tr("all vaults", "wszystkich sejfów", lang: lang)
+                }
+                let raw = vaults.first(where: { $0.id == vid })?.name ?? vid
+                return L10n.localizedVaultName(id: vid, fallbackName: raw, lang: lang)
+            }()
+            let subject = candidate.pinnedScriptPath.map {
+                "\(candidate.processName) (\(ProcessInspector.fastLastPathComponent($0)))"
+            } ?? candidate.processName
+            let reason = L10n.tr(
+                "allow “\(subject)” to access \(scopeLabel) (\(duration.localizedTitle(lang: lang).lowercased()))",
+                "zezwolić „\(subject)” na dostęp do \(scopeLabel) (\(duration.localizedTitle(lang: lang).lowercased()))",
+                lang: lang
+            )
+            performGuardedAction(
+                "Approve access",
+                triggerEvent: triggerEvent,
+                reason: reason,
+                requireOwner: true,
+                onRejected: { onCompletion?(false) }
+            ) { coordinator in
+                commitRule(coordinator)
+                onCompletion?(true)
+            }
+            return false
+        }
+
+        commitRule(self)
+        onCompletion?(true)
+        return true
     }
 
     public func isEventMuted(_ event: AccessEvent) -> Bool {
@@ -2184,53 +3621,306 @@ public final class ProtectionCoordinator: ObservableObject {
     }
 
     @discardableResult
-    public func muteAlert(for event: AccessEvent, scope: MutedAlertScope) -> MutedAlertRule? {
+    public func muteAlert(
+        for event: AccessEvent,
+        scope: MutedAlertScope,
+        triggerEvent: NSEvent? = nil
+    ) -> MutedAlertRule? {
         guard event.canMuteAlert else { return nil }
         let normalizedPath = scope == .targetPath
             ? MutedAlertRule.normalizedTargetPath(event.touchedPath, homeDirectory: homeDirectory)
             : nil
         let effectiveScope: MutedAlertScope = (scope == .targetPath && (normalizedPath?.isEmpty ?? true)) ? .vault : scope
 
-        mutedAlerts.removeAll { existing in
-            guard existing.vaultID == event.vaultID else { return false }
-            if effectiveScope == .vault {
-                // Vault-wide mute supersedes narrower per-file mutes in the same vault
-                return true
-            }
-            return existing.scope == .targetPath && existing.targetPath == normalizedPath
-        }
-
-        if effectiveScope == .targetPath,
-           let existingVaultWide = mutedAlerts.first(where: { $0.vaultID == event.vaultID && $0.scope == .vault }) {
-            for idx in accessLog.indices where existingVaultWide.matchesAlertOnlyEvent(accessLog[idx], homeDirectory: homeDirectory) {
-                accessLog[idx].isMuted = true
-                if accessLog[idx].resolutionNote == nil {
-                    accessLog[idx].resolutionNote = "Muted by alert rule"
+        let commitMute: @MainActor (ProtectionCoordinator) -> MutedAlertRule = { coordinator in
+            coordinator.mutedAlerts.removeAll { existing in
+                guard existing.vaultID == event.vaultID else { return false }
+                if effectiveScope == .vault {
+                    // Vault-wide mute supersedes narrower per-file mutes in the same vault
+                    return true
                 }
+                return existing.scope == .targetPath && existing.targetPath == normalizedPath
             }
-            return existingVaultWide
+
+            if effectiveScope == .targetPath,
+               let existingVaultWide = coordinator.mutedAlerts.first(where: { $0.vaultID == event.vaultID && $0.scope == .vault }) {
+                coordinator.reconcileAccessLogMuteStates()
+                return existingVaultWide
+            }
+
+            let rule = MutedAlertRule(
+                vaultID: event.vaultID,
+                vaultName: event.vaultName,
+                scope: effectiveScope,
+                targetPath: effectiveScope == .targetPath ? normalizedPath : nil,
+                note: event.evidenceLabel(.english)
+            )
+            coordinator.mutedAlerts.insert(rule, at: 0)
+            coordinator.reconcileAccessLogMuteStates()
+            return rule
         }
 
-        let rule = MutedAlertRule(
-            vaultID: event.vaultID,
-            vaultName: event.vaultName,
-            scope: effectiveScope,
-            targetPath: effectiveScope == .targetPath ? normalizedPath : nil,
-            note: event.evidenceLabel(.english)
-        )
-        mutedAlerts.insert(rule, at: 0)
-
-        for idx in accessLog.indices where rule.matchesAlertOnlyEvent(accessLog[idx], homeDirectory: homeDirectory) {
-            accessLog[idx].isMuted = true
-            if accessLog[idx].resolutionNote == nil {
-                accessLog[idx].resolutionNote = "Muted by alert rule"
+        if selfGuardEnabled {
+            performGuardedAction(
+                "Mute alert",
+                triggerEvent: triggerEvent,
+                reason: L10n.tr(
+                    "Mute alert-only notifications for \(event.vaultName).",
+                    "Wycisz powiadomienia 'tylko alert' dla sejfu \(event.vaultName)."
+                ),
+                requireOwner: false
+            ) { coordinator in
+                _ = commitMute(coordinator)
             }
+            return mutedAlerts.first(where: { $0.vaultID == event.vaultID })
         }
-        return rule
+        return commitMute(self)
     }
 
     public func removeMutedAlert(id: UUID) {
         mutedAlerts.removeAll { $0.id == id }
+        reconcileAccessLogMuteStates()
+    }
+
+    private func reconcileAccessLogMuteStates() {
+        var updated = accessLog
+        var didChange = false
+        for idx in updated.indices where updated[idx].canMuteAlert {
+            let currentlyMuted = mutedAlerts.contains {
+                $0.matchesAlertOnlyEvent(updated[idx], homeDirectory: homeDirectory)
+            }
+            if currentlyMuted {
+                if updated[idx].isMuted != true {
+                    updated[idx].isMuted = true
+                    didChange = true
+                }
+                if updated[idx].resolutionNote == nil {
+                    updated[idx].resolutionNote = "Muted by alert rule"
+                    didChange = true
+                }
+            } else if updated[idx].isMuted == true {
+                updated[idx].isMuted = nil
+                if updated[idx].resolutionNote == "Muted by alert rule" {
+                    updated[idx].resolutionNote = nil
+                }
+                didChange = true
+            }
+        }
+        if didChange {
+            accessLog = updated
+        }
+    }
+
+    private func scheduleRuleTelemetrySave() {
+        guard ruleTelemetrySaveTask == nil else { return }
+        ruleTelemetrySaveTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 15_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.ruleTelemetrySaveTask = nil
+            self.persistConfiguration()
+        }
+    }
+
+    public struct RuleNearMissDiagnostic: Identifiable, Equatable, Sendable {
+        public let id: UUID
+        public let ruleSubject: String
+        public let explanation: String
+    }
+
+    /// Diagnoses why one or more existing `Allow` rules for the same process, executable, bundle ID, or workspace/Keychain caller
+    /// failed to authorize `event` (e.g. updated binary `cdHash`, changed Cellar path, modified script SHA-256, expired rule, or vault mismatch).
+    public func diagnoseNearMissRules(
+        for event: AccessEvent,
+        lang: ResolvedLanguage = L10n.current,
+        now: Date = Date()
+    ) -> [RuleNearMissDiagnostic] {
+        guard event.verdict != .allowed,
+              event.matchedRuleID == nil,
+              !event.isSelfGuardNotice,
+              !event.readerUnconfirmed else {
+            return []
+        }
+
+        let actor = event.actor
+        let eventVaultName = event.localizedVaultDisplayName(lang: lang)
+        var results: [RuleNearMissDiagnostic] = []
+
+        for rule in trustRules where rule.action == .allow && rule.allowedPID == nil {
+            let sameExec = !actor.executablePath.isEmpty && rule.executablePath == actor.executablePath
+            let sameName = !actor.processName.isEmpty
+                && rule.processName.caseInsensitiveCompare(actor.processName) == .orderedSame
+            let sameBundle = (rule.bundleID?.isEmpty == false)
+                && rule.bundleID == actor.codeSignature.bundleID
+            let sameKeychainCaller = actor.isKeychainPasswordLookup
+                && rule.keychainLookup != nil
+                && rule.keychainLookup?.caller.name == actor.keychainCaller?.name
+            let sameWorkspace = event.vaultCategory == .agentWorkspace
+                && rule.workspaceScope != nil
+                && rule.vaultID == event.vaultID
+
+            guard sameExec || sameName || sameBundle || sameKeychainCaller || sameWorkspace else {
+                continue
+            }
+            if rule.matches(actor: actor, targetVaultID: event.vaultID, touchedPath: event.touchedPath, homeDirectory: homeDirectory, now: now),
+               !(event.requiresVaultScopedApproval == true && rule.vaultID == nil) {
+                continue
+            }
+
+            let subject: String = {
+                if let script = rule.pinnedScriptPath, !script.isEmpty {
+                    return "\(rule.processName) (\(ProcessInspector.fastLastPathComponent(script)))"
+                }
+                if let lookup = rule.keychainLookup {
+                    return "\(lookup.caller.name) → security"
+                }
+                return rule.processName
+            }()
+
+            let reason: String? = {
+                if rule.isExpired(at: now) {
+                    return L10n.tr(
+                        "Rule for \(subject) has expired.",
+                        "Reguła dla \(subject) wygasła.",
+                        lang: lang
+                    )
+                }
+                if rule.isBlockedInterpreterAllow {
+                    return L10n.tr(
+                        "Permanent rule for interpreter \(rule.processName) is inactive without a pinned script file.",
+                        "Stała reguła dla interpretera \(rule.processName) jest nieaktywna bez przypiętego skryptu.",
+                        lang: lang
+                    )
+                }
+                if let scopedVault = rule.vaultID, scopedVault != event.vaultID {
+                    guard sameExec || sameBundle else { return nil }
+                    let otherRaw = vaults.first(where: { $0.id == scopedVault })?.name ?? scopedVault
+                    let otherVault = L10n.localizedVaultName(id: scopedVault, fallbackName: otherRaw, lang: lang)
+                    return L10n.tr(
+                        "Rule for \(subject) covers \(otherVault), not \(eventVaultName).",
+                        "Reguła dla \(subject) obejmuje sejf \(otherVault), a nie \(eventVaultName).",
+                        lang: lang
+                    )
+                }
+                if rule.vaultID == nil && event.requiresVaultScopedApproval == true {
+                    return L10n.tr(
+                        "All-Vaults rule for \(subject) does not apply to ownerless custom vault \(eventVaultName).",
+                        "Reguła dla wszystkich sejfów (\(subject)) nie obejmuje własnego sejfu bez właściciela (\(eventVaultName)).",
+                        lang: lang
+                    )
+                }
+                if !rule.permitsSuspiciousFlags(actor.suspiciousFlags) {
+                    let flags = actor.suspiciousFlags.joined(separator: ", ")
+                    return L10n.tr(
+                        "Process carries unapproved runtime flag(s): \(flags).",
+                        "Proces posiada niezatwierdzone flagi uruchomieniowe: \(flags).",
+                        lang: lang
+                    )
+                }
+                if let lookup = rule.keychainLookup {
+                    if !lookup.matches(actor) {
+                        return L10n.tr(
+                            "Keychain rule for \(lookup.caller.name) is bound to another parent session, caller hash, or account/service.",
+                            "Reguła Pęku kluczy dla \(lookup.caller.name) dotyczy innej sesji nadrzędnej, skrótu programu lub konta/usługi.",
+                            lang: lang
+                        )
+                    }
+                }
+                if rule.workspaceScope != nil {
+                    return L10n.tr(
+                        "Workspace task grant belongs to another agent session or tool binary.",
+                        "Zgoda obszaru roboczego dotyczy innej sesji agenta lub innego pliku wykonywalnego.",
+                        lang: lang
+                    )
+                }
+                if let expectedScript = rule.pinnedScriptPath, !expectedScript.isEmpty {
+                    guard let liveScript = actor.resolveVerifiableScriptFile(homeDirectory: homeDirectory) else {
+                        return L10n.tr(
+                            "Rule for \(subject) requires pinned script \((expectedScript as NSString).abbreviatingWithTildeInPath).",
+                            "Reguła dla \(subject) wymaga przypiętego skryptu \((expectedScript as NSString).abbreviatingWithTildeInPath).",
+                            lang: lang
+                        )
+                    }
+                    if liveScript.canonicalPath != expectedScript {
+                        return L10n.tr(
+                            "Executed script differs from pinned script \((expectedScript as NSString).abbreviatingWithTildeInPath).",
+                            "Uruchomiony skrypt różni się od przypiętego skryptu \((expectedScript as NSString).abbreviatingWithTildeInPath).",
+                            lang: lang
+                        )
+                    }
+                    if liveScript.sha256 != rule.pinnedScriptSHA256 {
+                        return L10n.tr(
+                            "Pinned script \(ProcessInspector.fastLastPathComponent(expectedScript)) was modified on disk (SHA-256 changed).",
+                            "Przypięty skrypt \(ProcessInspector.fastLastPathComponent(expectedScript)) został zmodyfikowany na dysku (zmiana SHA-256).",
+                            lang: lang
+                        )
+                    }
+                }
+                let bundlePinned = rule.pinnedScriptPath == nil
+                    && rule.bundleID?.isEmpty == false
+                    && rule.teamID?.isEmpty == false
+                if !bundlePinned && rule.executablePath != actor.executablePath {
+                    return L10n.tr(
+                        "Executable path changed from \((rule.executablePath as NSString).abbreviatingWithTildeInPath).",
+                        "Ścieżka programu zmieniła się z \((rule.executablePath as NSString).abbreviatingWithTildeInPath).",
+                        lang: lang
+                    )
+                }
+                if let pinnedHash = rule.executableCDHash, !pinnedHash.isEmpty,
+                   actor.codeSignature.cdHash != pinnedHash {
+                    return L10n.tr(
+                        "Code hash (CDHash) of \(subject) changed (binary was updated or modified).",
+                        "Skrót kodu (CDHash) programu \(subject) uległ zmianie (aktualizacja lub modyfikacja pliku).",
+                        lang: lang
+                    )
+                }
+                if rule.requireValidSignature && (!actor.codeSignature.isValid || actor.codeSignature.isAdHoc) {
+                    return L10n.tr(
+                        "Rule for \(subject) requires a valid Developer ID / Apple signature.",
+                        "Reguła dla \(subject) wymaga ważnego podpisu Developer ID / Apple.",
+                        lang: lang
+                    )
+                }
+                if let expectedTeam = rule.teamID, !expectedTeam.isEmpty,
+                   actor.codeSignature.teamID != expectedTeam {
+                    return L10n.tr(
+                        "Signing Team ID changed from \(expectedTeam) to \(actor.codeSignature.teamID ?? "none").",
+                        "Identyfikator Team ID podpisu zmienił się z \(expectedTeam) na \(actor.codeSignature.teamID ?? "brak").",
+                        lang: lang
+                    )
+                }
+                if let expectedBundle = rule.bundleID, !expectedBundle.isEmpty,
+                   actor.codeSignature.bundleID != expectedBundle {
+                    return L10n.tr(
+                        "Signing Bundle ID changed from \(expectedBundle) to \(actor.codeSignature.bundleID ?? "none").",
+                        "Identyfikator Bundle ID podpisu zmienił się z \(expectedBundle) na \(actor.codeSignature.bundleID ?? "brak").",
+                        lang: lang
+                    )
+                }
+                return nil
+            }()
+
+            if let reason {
+                results.append(RuleNearMissDiagnostic(id: rule.id, ruleSubject: subject, explanation: reason))
+            }
+            if results.count >= 3 { break }
+        }
+        return results
+    }
+
+    private func scheduleNextRuleExpirationSweep() {
+        ruleExpirationTask?.cancel()
+        ruleExpirationTask = nil
+        let now = Date()
+        guard let earliestExpiry = trustRules.compactMap(\.expiresAt).min() else {
+            return
+        }
+        let delaySec = max(0.05, earliestExpiry.timeIntervalSince(now) + 0.05)
+        let nanos = UInt64(min(delaySec, 86_400) * 1_000_000_000)
+        ruleExpirationTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: nanos)
+            guard !Task.isCancelled, let self else { return }
+            self.purgeExpiredRules()
+        }
     }
 
     public func purgeExpiredRules() {
@@ -2238,16 +3928,77 @@ public final class ProtectionCoordinator: ObservableObject {
         trustRules.removeAll { $0.isExpired(at: now) }
     }
 
-    public func purgeActivityLog() {
-        snapshotBox.clearOwnerLogCooldown()
-        accessLog.removeAll { !$0.isProcessCurrentlyHeld }
-        activityMarkers.removeAll()
-        if !resolvedIncidentEvents.isEmpty {
-            resolvedIncidentEvents.removeAll()
+    public func requestActivityLogRetentionChange(_ newRetention: ActivityLogRetention, triggerEvent: NSEvent? = nil) {
+        let current = activityLogRetention
+        guard newRetention != current else { return }
+        let shortensRetention: Bool = {
+            switch (current.maxAge, newRetention.maxAge) {
+            case (nil, .some): return true
+            case (.some(let oldAge), .some(let newAge)): return newAge < oldAge
+            default: return false
+            }
+        }()
+        if shortensRetention && selfGuardEnabled {
+            performGuardedAction(
+                "Shorten log retention",
+                triggerEvent: triggerEvent,
+                reason: L10n.tr(
+                    "Shorten activity log retention to \(newRetention.title(lang: .english)).",
+                    "Skróć okres przechowywania dziennika aktywności do \(newRetention.title(lang: .polish))."
+                )
+            ) { coordinator in
+                coordinator.activityLogRetention = newRetention
+            }
+            return
         }
-        recoveryChecks.removeAll()
-        historyNeedsClear = false
-        flushActivityHistory()
+        activityLogRetention = newRetention
+    }
+
+    public func requestUnattendedHoldTimeoutChange(_ newTimeout: UnattendedHoldTimeout, triggerEvent: NSEvent? = nil) {
+        guard newTimeout != unattendedHoldTimeout else { return }
+        if selfGuardEnabled {
+            performGuardedAction(
+                "Change hold timeout",
+                triggerEvent: triggerEvent,
+                reason: L10n.tr(
+                    "Change unattended held-process timeout to \(newTimeout.localizedTitle(lang: .english)).",
+                    "Zmień limit czasu nierozstrzygniętego wstrzymania na \(newTimeout.localizedTitle(lang: .polish))."
+                ),
+                requireOwner: false
+            ) { coordinator in
+                coordinator.unattendedHoldTimeout = newTimeout
+            }
+            return
+        }
+        unattendedHoldTimeout = newTimeout
+    }
+
+    public func purgeActivityLog(triggerEvent: NSEvent? = nil) {
+        let performPurge: @MainActor (ProtectionCoordinator) -> Void = { coordinator in
+            coordinator.snapshotBox.clearOwnerLogCooldown()
+            coordinator.accessLog.removeAll { !$0.isProcessCurrentlyHeld }
+            coordinator.activityMarkers.removeAll()
+            if !coordinator.resolvedIncidentEvents.isEmpty {
+                coordinator.resolvedIncidentEvents.removeAll()
+            }
+            coordinator.recoveryChecks.removeAll()
+            coordinator.historyNeedsClear = false
+            coordinator.flushActivityHistory()
+        }
+        if selfGuardEnabled {
+            performGuardedAction(
+                "Purge activity log",
+                triggerEvent: triggerEvent,
+                reason: L10n.tr(
+                    "Permanently purge the forensic activity log.",
+                    "Trwale wyczyść dziennik aktywności."
+                )
+            ) { coordinator in
+                performPurge(coordinator)
+            }
+            return
+        }
+        performPurge(self)
     }
 
     public func pruneAccessLog(now: Date = Date()) {
@@ -2265,8 +4016,25 @@ public final class ProtectionCoordinator: ObservableObject {
         if held.count != expired.count {
             let droppedIDs = Set(expired.lazy.filter { !$0.isProcessCurrentlyHeld }.map(\.id))
             accessLog.replaceSubrange(firstExpired..., with: held)
-            if !recoveryChecks.isEmpty {
-                recoveryChecks = recoveryChecks.filter { !droppedIDs.contains($0.key) }
+            if !recoveryChecks.isEmpty,
+               recoveryChecks.keys.contains(where: { droppedIDs.contains($0) }) {
+                let survivingIncidents = IncidentCorrelator.correlate(events: accessLog)
+                var migrated = recoveryChecks
+                for inc in survivingIncidents {
+                    let targetKey = inc.stableChecklistKey
+                    if migrated[targetKey] == nil {
+                        for ev in inc.events {
+                            if let saved = recoveryChecks[ev.id] {
+                                migrated[targetKey] = saved
+                                break
+                            }
+                        }
+                    }
+                }
+                let validIncidentKeys = Set(survivingIncidents.map(\.stableChecklistKey))
+                recoveryChecks = migrated.filter { key, _ in
+                    !droppedIDs.contains(key) || validIncidentKeys.contains(key)
+                }
             }
             if !resolvedIncidentEvents.isEmpty, resolvedIncidentEvents.keys.contains(where: { droppedIDs.contains($0) }) {
                 resolvedIncidentEvents = resolvedIncidentEvents.filter { !droppedIDs.contains($0.key) }
@@ -2283,12 +4051,21 @@ public final class ProtectionCoordinator: ObservableObject {
         return false
     }
 
+    public func checkedRecoverySteps(for incident: BehavioralIncident) -> Set<String> {
+        incident.checkedRecoverySteps(in: recoveryChecks)
+    }
+
     func setRecoveryCheck(_ step: String, completed: Bool, for incident: BehavioralIncident) {
         guard retains(incident) else { return }
-        let key = incident.latestEvent.id
-        var checks = recoveryChecks[key] ?? []
+        let key = incident.stableChecklistKey
+        var checks = incident.checkedRecoverySteps(in: recoveryChecks)
         if completed { checks.insert(step) } else { checks.remove(step) }
-        recoveryChecks[key] = checks.isEmpty ? nil : checks
+        var updated = recoveryChecks
+        for ev in incident.events where ev.id != key {
+            updated.removeValue(forKey: ev.id)
+        }
+        updated[key] = checks.isEmpty ? nil : checks
+        recoveryChecks = updated
     }
 
     /// Marks the supporting observations in `incident` as reviewed/resolved for investigation tracking
@@ -2344,9 +4121,12 @@ public final class ProtectionCoordinator: ObservableObject {
                     viewedVaultAlertID = history.viewedVaultAlertID
                     pruneAccessLog()
                     let survivingIDs = Set(accessLog.map(\.id))
+                    let correlatedSurvivingKeys = Set(IncidentCorrelator.correlate(events: accessLog).map(\.stableChecklistKey))
                     resolvedIncidentEvents = (history.resolvedIncidentEvents ?? [:])
                         .filter { survivingIDs.contains($0.key) }
-                    recoveryChecks = (history.recoveryChecks ?? [:]).filter { survivingIDs.contains($0.key) }
+                    recoveryChecks = (history.recoveryChecks ?? [:]).filter {
+                        survivingIDs.contains($0.key) || correlatedSurvivingKeys.contains($0.key)
+                    }
                     restoredEventIDs = survivingIDs
                 }
             } catch {
@@ -2441,6 +4221,10 @@ public final class ProtectionCoordinator: ObservableObject {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
             wakeObserver = nil
         }
+        for obs in powerObservers {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+        }
+        powerObservers.removeAll()
         if let activeObs = appActiveObserver {
             NotificationCenter.default.removeObserver(activeObs)
             appActiveObserver = nil
@@ -2461,7 +4245,8 @@ public final class ProtectionCoordinator: ObservableObject {
             }
         }
 
-        // Live Full Disk Access sync whenever user switches back from System Settings -> Privacy & Security
+        // Live Full Disk Access sync whenever user switches back from System Settings -> Privacy & Security,
+        // with a 5-minute TTL debounce on heavy `SecStaticCode` / SHA-256 posture scans across routine `Cmd-Tab` switches.
         self.appActiveObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification,
             object: nil,
@@ -2469,13 +4254,17 @@ public final class ProtectionCoordinator: ObservableObject {
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.refreshSelectedCheck()
                 let fda = self.monitor.refreshFullDiskAccessStatus()
-                if fda != self.hasFullDiskAccess {
+                let fdaChanged = (fda != self.hasFullDiskAccess)
+                if fdaChanged {
                     self.hasFullDiskAccess = fda
                     if fda && self.globalMode != .disabled {
                         self.monitor.updateVaults(self.vaults, homeDirectory: self.homeDirectory, onDetection: self.makeTransferAwareDetectionCallback())
                     }
+                }
+                if fdaChanged || self.shouldRunAutomaticPostureRefresh() {
+                    self.lastAutomaticPostureRefreshAt = Date()
+                    self.refreshSelectedCheck()
                 }
             }
         }
@@ -2492,20 +4281,55 @@ public final class ProtectionCoordinator: ObservableObject {
         self.logRetentionTimer = timer
         timer.resume()
 
-        self.wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        self.wakeObserver = wsCenter.addObserver(
             forName: NSWorkspace.didWakeNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.pruneAccessLog()
-                self?.purgeExpiredRules()
-                self?.refreshSecurityPosture()
+                guard let self else { return }
+                self.monitor.setPowerSaveThrottled(false)
+                self.pruneAccessLog()
+                self.purgeExpiredRules()
+                self.refreshSecurityPosture()
             }
         }
+
+        let sleepNames: [Notification.Name] = [
+            NSWorkspace.screensDidSleepNotification,
+            NSWorkspace.willSleepNotification
+        ]
+        for name in sleepNames {
+            let obs = wsCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.monitor.setPowerSaveThrottled(true)
+                }
+            }
+            powerObservers.append(obs)
+        }
+        let screenWakeObs = wsCenter.addObserver(
+            forName: NSWorkspace.screensDidWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.monitor.setPowerSaveThrottled(false)
+            }
+        }
+        powerObservers.append(screenWakeObs)
     }
 
     // MARK: - Hardening, Canary & Persistence Controls
+
+    func shouldRunAutomaticPostureRefresh(now: Date = Date()) -> Bool {
+        guard let last = lastAutomaticPostureRefreshAt else { return true }
+        return now.timeIntervalSince(last) >= Self.automaticPostureRefreshTTL
+    }
+
+    func recordAutomaticPostureRefreshForTesting(at date: Date?) {
+        lastAutomaticPostureRefreshAt = date
+    }
 
     func refreshSelectedCheck() {
         switch selectedTab {
@@ -2519,6 +4343,7 @@ public final class ProtectionCoordinator: ObservableObject {
     }
 
     public func refreshSecurityPosture() {
+        lastAutomaticPostureRefreshAt = Date()
         refreshTransferDestinations()
         refreshCredentialAudit()
         refreshPersistence()
@@ -2617,13 +4442,28 @@ public final class ProtectionCoordinator: ObservableObject {
         return result.count
     }
 
-    public func toggleImmutableLock(for item: CredentialAuditItem) {
-        let changed = hardener.setImmutableLock(atPath: item.path, locked: !item.isImmutableLocked)
-        credentialActionError = changed ? nil : L10n.tr(
-            "Could not change the immutable lock: \(item.path)",
-            "Nie udało się zmienić blokady niezmienności: \(item.path)"
-        )
-        refreshCredentialAudit()
+    public func toggleImmutableLock(for item: CredentialAuditItem, triggerEvent: NSEvent? = nil) {
+        let applyToggle: @MainActor (ProtectionCoordinator) -> Void = { coordinator in
+            let changed = coordinator.hardener.setImmutableLock(atPath: item.path, locked: !item.isImmutableLocked)
+            coordinator.credentialActionError = changed ? nil : L10n.tr(
+                "Could not change the immutable lock: \(item.path)",
+                "Nie udało się zmienić blokady niezmienności: \(item.path)"
+            )
+            coordinator.refreshCredentialAudit()
+        }
+        if item.isImmutableLocked && selfGuardEnabled {
+            performGuardedAction(
+                "Unlock immutable credential",
+                triggerEvent: triggerEvent,
+                reason: L10n.tr(
+                    "Remove immutable (uchg) lock from \(item.path).",
+                    "Zdejmij blokadę niezmienności (uchg) z pliku \(item.path)."
+                ),
+                perform: applyToggle
+            )
+            return
+        }
+        applyToggle(self)
     }
 
     public func setCanaryTrapEnabled(_ enabled: Bool, triggerEvent: NSEvent? = nil) {
@@ -2652,18 +4492,33 @@ public final class ProtectionCoordinator: ObservableObject {
         monitor.updateVaults(vaults, homeDirectory: homeDirectory, onDetection: makeTransferAwareDetectionCallback())
     }
 
-    public func acknowledgePersistenceChanges() {
-        var updated: [String: String] = [:]
-        for entry in persistenceEntries where entry.availability != .missing && !entry.sha256.isEmpty {
-            updated[entry.path] = entry.sha256
+    public func acknowledgePersistenceChanges(triggerEvent: NSEvent? = nil) {
+        let applyAck: @MainActor (ProtectionCoordinator) -> Void = { coordinator in
+            var updated: [String: String] = [:]
+            for entry in coordinator.persistenceEntries where entry.availability != .missing && !entry.sha256.isEmpty {
+                updated[entry.path] = entry.sha256
+            }
+            coordinator.baselineInitialized = true
+            coordinator.persistenceBaselineHashes = updated
+            coordinator.persistConfiguration()
+            coordinator.persistenceEntries = coordinator.hardener.scanPersistenceEntries(
+                homeDirectory: coordinator.homeDirectory,
+                baselineHashes: coordinator.persistenceBaselineHashes
+            )
         }
-        baselineInitialized = true
-        persistenceBaselineHashes = updated
-        persistConfiguration()
-        persistenceEntries = hardener.scanPersistenceEntries(
-            homeDirectory: homeDirectory,
-            baselineHashes: persistenceBaselineHashes
-        )
+        if selfGuardEnabled {
+            performGuardedAction(
+                "Approve startup baseline",
+                triggerEvent: triggerEvent,
+                reason: L10n.tr(
+                    "Accept modified LaunchAgent or shell startup files into the verified baseline.",
+                    "Zatwierdź zmienione agenty uruchamiania lub profile powłoki w bazie odniesienia."
+                ),
+                perform: applyAck
+            )
+            return
+        }
+        applyAck(self)
     }
 
     // MARK: - Live Benign Protection Self-Test
@@ -2750,7 +4605,8 @@ public final class ProtectionCoordinator: ObservableObject {
         guard !event.actor.arguments.isEmpty else { return event }
         var copy = event
         var redactedArgs = event.actor.arguments
-        let secretValueFlags: Set<String> = ["-p", "-w", "--password", "--passphrase", "--token", "--secret", "--api-key"]
+        let secretValueFlags: Set<String> = ["-p", "-w", "--password", "--passphrase", "--passwd", "--token", "--secret", "--api-key", "--apikey"]
+        let secretOptionSubstrings = ["password", "passphrase", "passwd", "token", "secret", "api-key", "api_key", "apikey"]
 
         let nonPasswordShortPBinaries: Set<String> = [
             "mkdir", "cp", "mv", "rm", "ln", "chmod", "chown",
@@ -2763,7 +4619,20 @@ public final class ProtectionCoordinator: ObservableObject {
             let arg = redactedArgs[idx]
             let lower = arg.lowercased()
 
-            if secretValueFlags.contains(lower), (idx + 1) < redactedArgs.count {
+            // Space-separated `-u user:pass` / `--user user:pass` basic-auth credentials (`curl`, `git`, etc.)
+            if (lower == "-u" || lower == "--user"), (idx + 1) < redactedArgs.count {
+                let creds = redactedArgs[idx + 1]
+                if !creds.hasPrefix("-"), let colonIdx = creds.firstIndex(of: ":") {
+                    redactedArgs[idx + 1] = String(creds[...colonIdx]) + "<REDACTED>"
+                    idx += 2
+                    continue
+                }
+            }
+
+            let isSpaceSeparatedSecretLongFlag = lower.hasPrefix("--")
+                && !lower.contains("=")
+                && secretOptionSubstrings.contains(where: { lower.contains($0) })
+            if (secretValueFlags.contains(lower) || isSpaceSeparatedSecretLongFlag), (idx + 1) < redactedArgs.count {
                 if lower == "-p" && nonPasswordShortPBinaries.contains(lowerProcName) {
                     idx += 1
                     continue
@@ -2777,26 +4646,72 @@ public final class ProtectionCoordinator: ObservableObject {
                 }
             }
 
-            if let eqIdx = arg.firstIndex(of: "=") {
-                let key = String(arg[..<eqIdx]).lowercased()
-                if secretValueFlags.contains(key) || key.contains("password") || key.contains("passphrase") || key.contains("token") || key.contains("secret") || key.contains("apikey") || key.contains("api_key") || key.contains("api-key") {
-                    redactedArgs[idx] = String(arg[...eqIdx]) + "<REDACTED>"
+            var updated = arg
+
+            // 1. URL userinfo credentials (`https://oauth2:glpat-secret@gitlab.com/...`, `postgres://user:pass@host/db`)
+            if updated.contains("://") && updated.contains("@") {
+                updated = updated.replacingOccurrences(
+                    of: #"(?i)\b([a-z][a-z0-9+.-]*://[^/\s:@]+:)([^@\s/]+)(@)"#,
+                    with: "$1<REDACTED>$3",
+                    options: .regularExpression
+                )
+            }
+
+            // 2. Direct `--flag=value` secret options (`--api-key=...`, `--client-secret=...`, `-p=...`)
+            if let eqIdx = updated.firstIndex(of: "=") {
+                let headKey = String(updated[..<eqIdx]).lowercased()
+                if (headKey.hasPrefix("-") && !headKey.contains(" ") && !headKey.contains("?"))
+                    && (secretValueFlags.contains(headKey) || secretOptionSubstrings.contains(where: { headKey.contains($0) })) {
+                    redactedArgs[idx] = String(updated[...eqIdx]) + "<REDACTED>"
                     idx += 1
                     continue
                 }
             }
 
-            if lower.contains("bearer ") {
-                redactedArgs[idx] = "<REDACTED>"
-            } else if arg.contains("-----BEGIN ") && arg.contains("PRIVATE KEY-----") {
-                redactedArgs[idx] = "<REDACTED_PRIVATE_KEY>"
-            } else if arg.range(of: #"(AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{16,})"#, options: .regularExpression) != nil {
-                redactedArgs[idx] = arg.replacingOccurrences(
+            // 3. Multi-parameter URL query strings (`?format=json&access_token=Secret`) and inline assignments (`ENV=prod API_TOKEN=Secret`)
+            if updated.contains("=") {
+                updated = updated.replacingOccurrences(
+                    of: #"(?i)((?:^|[?&;\s"']|--)[a-z0-9_.-]*(?:password|passphrase|passwd|token|secret|api[_-]?key)\s*=\s*)(?:"[^"]*"|'[^']*'|[^\s&;'"\])}]+)"#,
+                    with: "$1<REDACTED>",
+                    options: .regularExpression
+                )
+            }
+
+            // 4. HTTP Authorization & API-key headers (`Authorization: Bearer/Basic/Token/Digest ...`, `X-API-Key: ...`, `Private-Token: ...`)
+            if updated.range(of: #"(?i)\b(?:authorization|proxy-authorization|x-api-key|api-key|private-token|x-auth-token)\s*:"#, options: .regularExpression) != nil {
+                updated = updated.replacingOccurrences(
+                    of: #"(?i)(\b(?:authorization|proxy-authorization)\s*:\s*(?:bearer|basic|token|digest)\s+)(?:"[^"]*"|'[^']*'|[^\s'"&;,\]})]+)"#,
+                    with: "$1<REDACTED_TOKEN>",
+                    options: .regularExpression
+                )
+                updated = updated.replacingOccurrences(
+                    of: #"(?i)(\b(?:x-api-key|api-key|private-token|x-auth-token)\s*:\s*)(?:"[^"]*"|'[^']*'|[^\s'"&;,\]})]+)"#,
+                    with: "$1<REDACTED_TOKEN>",
+                    options: .regularExpression
+                )
+            }
+            if updated.range(of: #"(?i)\bbearer\s+"#, options: .regularExpression) != nil {
+                // Redact standalone bearer token values (including tab whitespace) while preserving header names, URLs, and touched paths
+                updated = updated.replacingOccurrences(
+                    of: #"(?i)(\bbearer\s+)(?!<REDACTED_TOKEN>)(?:"[^"]*"|'[^']*'|[^\s'"&;,\]})]+)"#,
+                    with: "$1<REDACTED_TOKEN>",
+                    options: .regularExpression
+                )
+            }
+            if updated.contains("-----BEGIN ") && updated.contains("PRIVATE KEY-----") {
+                updated = "<REDACTED_PRIVATE_KEY>"
+            }
+            if updated.range(
+                of: #"(AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{16,})"#,
+                options: .regularExpression
+            ) != nil {
+                updated = updated.replacingOccurrences(
                     of: #"(AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{16,})"#,
                     with: "<REDACTED_TOKEN>",
                     options: .regularExpression
                 )
             }
+            redactedArgs[idx] = updated
             idx += 1
         }
         copy.actor.arguments = redactedArgs
@@ -2805,30 +4720,49 @@ public final class ProtectionCoordinator: ObservableObject {
 
     // MARK: - Autostart at macOS Login & Quit Confirmation
 
-    public func setLaunchAtLoginEnabled(_ enabled: Bool, executablePathOverride: String? = nil) {
-        let plistURL = autoStartManager.launchAgentPlistURL(homeDirectory: homeDirectory)
-        do {
-            try autoStartManager.setEnabled(
-                enabled,
-                executablePath: executablePathOverride ?? Bundle.main.executablePath,
-                homeDirectory: homeDirectory
-            )
-            if enabled, let hash = CodeSignatureInspector.sha256Hex(forFileAt: plistURL.path) {
-                persistenceBaselineHashes[plistURL.path] = hash
-                persistConfiguration()
-            } else if !enabled {
-                persistenceBaselineHashes.removeValue(forKey: plistURL.path)
-                persistConfiguration()
+    public func setLaunchAtLoginEnabled(
+        _ enabled: Bool,
+        executablePathOverride: String? = nil,
+        triggerEvent: NSEvent? = nil
+    ) {
+        let applyChange: @MainActor (ProtectionCoordinator) -> Void = { coordinator in
+            let plistURL = coordinator.autoStartManager.launchAgentPlistURL(homeDirectory: coordinator.homeDirectory)
+            do {
+                try coordinator.autoStartManager.setEnabled(
+                    enabled,
+                    executablePath: executablePathOverride ?? Bundle.main.executablePath,
+                    homeDirectory: coordinator.homeDirectory
+                )
+                if enabled, let hash = CodeSignatureInspector.sha256Hex(forFileAt: plistURL.path) {
+                    coordinator.persistenceBaselineHashes[plistURL.path] = hash
+                    coordinator.persistConfiguration()
+                } else if !enabled {
+                    coordinator.persistenceBaselineHashes.removeValue(forKey: plistURL.path)
+                    coordinator.persistConfiguration()
+                }
+                coordinator.syncLaunchAtLoginState()
+                coordinator.refreshSecurityPosture()
+            } catch {
+                coordinator.launchAtLoginEnabled = coordinator.autoStartManager.isEnabled(homeDirectory: coordinator.homeDirectory)
+                coordinator.launchAtLoginStatusNote = L10n.tr(
+                    "Failed to update LaunchAgent: \(error.localizedDescription)",
+                    "Nie udało się zaktualizować LaunchAgent: \(error.localizedDescription)"
+                )
             }
-            syncLaunchAtLoginState()
-            refreshSecurityPosture()
-        } catch {
-            launchAtLoginEnabled = autoStartManager.isEnabled(homeDirectory: homeDirectory)
-            launchAtLoginStatusNote = L10n.tr(
-                "Failed to update LaunchAgent: \(error.localizedDescription)",
-                "Nie udało się zaktualizować LaunchAgent: \(error.localizedDescription)"
-            )
         }
+        if !enabled && launchAtLoginEnabled && selfGuardEnabled {
+            performGuardedAction(
+                "Disable Launch at Login",
+                triggerEvent: triggerEvent,
+                reason: L10n.tr(
+                    "Disable ThieftBlock automatic launch at macOS login.",
+                    "Wyłącz automatyczne uruchamianie ThieftBlock przy logowaniu."
+                ),
+                perform: applyChange
+            )
+            return
+        }
+        applyChange(self)
     }
 
     private func syncLaunchAtLoginState() {
@@ -2899,7 +4833,7 @@ public final class ProtectionCoordinator: ObservableObject {
         syncSelfGuardPersistenceBaselineHash()
 
         guard allowBackgroundUpdateSchedule else {
-            selfGuardStatus = selfGuardManager.queryDaemonStatus(selfGuardEnabled: true)
+            refreshSelfGuardStatus()
             return
         }
 
@@ -2962,18 +4896,22 @@ public final class ProtectionCoordinator: ObservableObject {
     }
 
     public func refreshSelfGuardStatus() {
+        selfGuardStatusRefreshTask?.cancel()
+        selfGuardStatusRefreshTask = nil
         guard selfGuardEnabled else {
             selfGuardStatus = .disabled
             return
         }
-        if let resp = selfGuardManager.sendIPCRequest(SelfGuardProtocol.IPCRequest(command: .status)),
-           resp.ok,
-           resp.lastUnexpectedExit == nil,
-           resp.unfrozenStopAttempts > 0 {
-            _ = selfGuardManager.acknowledgeUnexpectedExit()
-            recordSelfGuardTamperEvent(.externalSigstopUnfrozen(count: resp.unfrozenStopAttempts))
+        let manager = selfGuardManager
+        let lang = L10n.current
+        selfGuardStatusRefreshTask = Task { @MainActor [weak self] in
+            let polled = await manager.pollDaemonStatusAndTamperCountersAsync(selfGuardEnabled: true, lang: lang)
+            guard !Task.isCancelled, let self, self.selfGuardEnabled else { return }
+            if polled.unfrozenStopAttempts > 0 {
+                self.recordSelfGuardTamperEvent(.externalSigstopUnfrozen(count: polled.unfrozenStopAttempts))
+            }
+            self.selfGuardStatus = polled.status
         }
-        selfGuardStatus = selfGuardManager.queryDaemonStatus(selfGuardEnabled: true)
     }
 
     public func approveSystemLogoutOrShutdown() {
@@ -3032,10 +4970,10 @@ public final class ProtectionCoordinator: ObservableObject {
                 persistConfiguration()
                 refreshSecurityPosture()
             case .failure(.userCancelled):
-                selfGuardStatus = selfGuardManager.queryDaemonStatus(selfGuardEnabled: selfGuardEnabled)
+                selfGuardStatus = await selfGuardManager.queryDaemonStatusAsync(selfGuardEnabled: selfGuardEnabled)
             case .failure(let err):
                 lastSelfGuardError = err
-                selfGuardStatus = selfGuardManager.queryDaemonStatus(selfGuardEnabled: selfGuardEnabled)
+                selfGuardStatus = await selfGuardManager.queryDaemonStatusAsync(selfGuardEnabled: selfGuardEnabled)
             }
             return
         }
@@ -3069,12 +5007,12 @@ public final class ProtectionCoordinator: ObservableObject {
 
         case .failure(.userCancelled):
             selfGuardStatus = selfGuardEnabled
-                ? selfGuardManager.queryDaemonStatus(selfGuardEnabled: true)
+                ? await selfGuardManager.queryDaemonStatusAsync(selfGuardEnabled: true)
                 : .disabled
         case .failure(let err):
             lastSelfGuardError = err
             selfGuardStatus = selfGuardEnabled
-                ? selfGuardManager.queryDaemonStatus(selfGuardEnabled: true)
+                ? await selfGuardManager.queryDaemonStatusAsync(selfGuardEnabled: true)
                 : .disabled
         }
     }
@@ -3108,10 +5046,10 @@ public final class ProtectionCoordinator: ObservableObject {
             }.value
             selfGuardStatus = status
         case .failure(.userCancelled):
-            selfGuardStatus = selfGuardManager.queryDaemonStatus(selfGuardEnabled: selfGuardEnabled)
+            selfGuardStatus = await selfGuardManager.queryDaemonStatusAsync(selfGuardEnabled: selfGuardEnabled)
         case .failure(let err):
             lastSelfGuardError = err
-            selfGuardStatus = selfGuardManager.queryDaemonStatus(selfGuardEnabled: selfGuardEnabled)
+            selfGuardStatus = await selfGuardManager.queryDaemonStatusAsync(selfGuardEnabled: selfGuardEnabled)
         }
     }
 
@@ -3187,15 +5125,21 @@ public final class ProtectionCoordinator: ObservableObject {
     }
 
     // The sender PID is a hint. It can inform the message but never authorizes input.
-    static func blockedInputMessage(action: String, actor: ProcessInfoRecord, lang: ResolvedLanguage) -> String {
+    nonisolated static func blockedInputMessage(action: String, actor: ProcessInfoRecord, lang: ResolvedLanguage) -> String {
         let sig = actor.codeSignature
         if actor.executablePath == "/System/Library/CoreServices/RemoteManagement/ScreensharingAgent.bundle/Contents/MacOS/ScreensharingAgent",
            actor.ppid == 1, sig.isSigned, sig.isValid, sig.isApplePlatformBinary, !sig.isAdHoc,
            sig.bundleID == "com.apple.screensharing.agent", !actor.hasInjectionOrDebugAbuse,
            actor.supplyChainManager == nil {
+            if action == "Approve access" {
+                return L10n.tr("Self-Guard blocked approval over Screen Sharing. Approve directly on this Mac.",
+                               "Self-Guard zablokował zgodę przez Udostępnianie ekranu. Zatwierdź dostęp bezpośrednio na Macu.", lang: lang)
+            }
             let localizedAction: String
             switch action {
             case "Reduce protection": localizedAction = L10n.tr(action, "Zmniejsz ochronę", lang: lang)
+            case "Remove vault": localizedAction = L10n.tr(action, "Usuń sejf", lang: lang)
+            case "Remove block rule": localizedAction = L10n.tr(action, "Usuń regułę blokowania", lang: lang)
             case "Disable Self-Guard": localizedAction = L10n.tr(action, "Wyłącz Self-Guard", lang: lang)
             case "Quit ThieftBlock": localizedAction = L10n.tr(action, "Zakończ ThieftBlock", lang: lang)
             default: localizedAction = action
@@ -3204,6 +5148,10 @@ public final class ProtectionCoordinator: ObservableObject {
                 "Self-Guard blocked “\(localizedAction)”. The input appears to have come through macOS Screen Sharing. To continue, use the Mac’s local controls and authenticate.",
                 "Self-Guard zablokował akcję „\(localizedAction)”. Prawdopodobnym źródłem jest funkcja Udostępnianie ekranu w macOS. Wykonaj tę czynność lokalnie na Macu i potwierdź swoją tożsamość.",
                 lang: lang)
+        }
+        if action == "Approve access" {
+            return L10n.tr("Self-Guard couldn’t verify local input. Approve using this Mac’s keyboard or mouse.",
+                           "Self-Guard nie potwierdził lokalnego działania. Użyj klawiatury lub myszy tego Maca.", lang: lang)
         }
         return L10n.tr(
             "Self-Guard blocked non-hardware Accessibility or synthetic input attempting '\(action)'.",
@@ -3225,15 +5173,12 @@ public final class ProtectionCoordinator: ObservableObject {
             actor = ProcessInfoRecord(
                 pid: 0,
                 executablePath: "",
-                processName: L10n.tr("External signal sender", "Zewnętrzny nadawca sygnału")
+                processName: "External signal sender"
             )
             operation = "signals (\(sigName))"
             verdict = .stopped
             intervention = .terminationBlocked
-            reason = L10n.tr(
-                "Self-Guard intercepted and ignored external termination signal \(sigName).",
-                "Self-Guard przechwycił i zignorował zewnętrzny sygnał zakończenia \(sigName)."
-            )
+            reason = "Self-Guard intercepted and ignored external termination signal \(sigName)."
 
         case .externalAppleEventQuit(let senderPID):
             if let pid = senderPID, pid > 0, let inspected = ProcessInspector.shared.inspectProcess(pid: pid) {
@@ -3248,10 +5193,7 @@ public final class ProtectionCoordinator: ObservableObject {
             operation = "quit AppleEvent"
             verdict = .stopped
             intervention = .terminationBlocked
-            reason = L10n.tr(
-                "\(actor.displayChain) attempted to terminate ThieftBlock via AppleEvent (kAEQuitApplication) — blocked by Self-Guard.",
-                "\(actor.displayChain) próbował zamknąć ThieftBlock przez AppleEvent (kAEQuitApplication) — zablokowano przez Self-Guard."
-            )
+            reason = "\(actor.displayChain) attempted to terminate ThieftBlock via AppleEvent (kAEQuitApplication) — blocked by Self-Guard."
 
         case .syntheticUIInteraction(let action, let senderPID):
             if let pid = senderPID, pid > 0, let inspected = ProcessInspector.shared.inspectProcess(pid: pid) {
@@ -3260,17 +5202,20 @@ public final class ProtectionCoordinator: ObservableObject {
                 actor = ProcessInfoRecord(
                     pid: senderPID ?? 0,
                     executablePath: "",
-                    processName: L10n.tr("Synthetic UI / Accessibility client", "Klient Dostępności / sztuczne kliknięcie")
+                    processName: "Synthetic UI / Accessibility client"
                 )
             }
             operation = "synthetic UI (\(action))"
             verdict = .stopped
             intervention = .terminationBlocked
-            reason = Self.blockedInputMessage(action: action, actor: actor, lang: L10n.current)
+            reason = Self.blockedInputMessage(action: action, actor: actor, lang: .english)
 
         case .unexpectedTerminationRecovery(let previousPID, _, let restoredFromBackup):
-            actor = ProcessInfoRecord(pid: 0, executablePath: "",
-                                      processName: L10n.tr("Unknown cause", "Nieznana przyczyna"))
+            actor = ProcessInfoRecord(
+                pid: 0,
+                executablePath: "",
+                processName: "Unknown cause"
+            )
             operation = restoredFromBackup ? "restarted using verified backup" : "restarted after unexpected exit"
             verdict = .alertOnly
             intervention = .alertOnly
@@ -3279,21 +5224,18 @@ public final class ProtectionCoordinator: ObservableObject {
                 exitObservedAt: exitObservedAt, checkedAt: Date(), monitoring: recoveryMonitoring
             )
             recovery = report
-            reason = report.description(L10n.current)
+            reason = report.description(.english)
 
         case .externalSigstopUnfrozen(let count):
             actor = ProcessInfoRecord(
                 pid: 0,
                 executablePath: "",
-                processName: L10n.tr("External SIGSTOP sender", "Zewnętrzny nadawca SIGSTOP")
+                processName: "External SIGSTOP sender"
             )
             operation = "unfrozen via SIGCONT"
             verdict = .stopped
             intervention = .terminationBlocked
-            reason = L10n.tr(
-                "Self-Guard root daemon detected \(count) external SIGSTOP suspension attempt(s) against ThieftBlock and immediately resumed protection via SIGCONT.",
-                "Demon root Self-Guard wykrył próbę zamrożenia ThieftBlock sygnałem SIGSTOP (\(count)×) i natychmiast wznowił ochronę sygnałem SIGCONT."
-            )
+            reason = "Self-Guard root daemon detected \(count) external SIGSTOP suspension attempt(s) against ThieftBlock and immediately resumed protection via SIGCONT."
         }
 
         var event = AccessEvent(
@@ -3541,6 +5483,9 @@ public final class ProtectionCoordinator: ObservableObject {
             )
         } catch {
             self.isRestartingForVerifiedUpdate = false
+            if self.selfGuardEnabled {
+                _ = self.selfGuardManager.registerActiveInstance()
+            }
             self.scheduleActivityHistorySave()
             if self.allowBackgroundUpdateSchedule {
                 if wasMonitoringBeforeInstall { self.startMonitoring() }
@@ -3564,13 +5509,15 @@ public final class ProtectionCoordinator: ObservableObject {
     }
 
     private func syncSnapshot() {
+        let prior = snapshotBox.read()
         snapshotBox.write(
             PolicySnapshot(
                 vaults: vaults,
                 rules: trustRules,
                 globalMode: globalMode,
                 homeDirectory: homeDirectory,
-                transferDestinations: transferDestinationSnapshot
+                transferDestinations: transferDestinationSnapshot,
+                reusingPrefixesFrom: prior
             )
         )
     }
@@ -3582,7 +5529,7 @@ public final class ProtectionCoordinator: ObservableObject {
     var legacySettingsURL: URL { storageDirectory.appendingPathComponent("config.json") }
 
     func refreshLegacySettingsWarning() {
-        let exists = FileManager.default.fileExists(atPath: legacySettingsURL.path)
+        let exists = SecureFileIO.pathEntryExistsNoFollow(legacySettingsURL.path)
         if exists != hasUnsignedLegacySettings { hasUnsignedLegacySettings = exists }
     }
 
@@ -3650,7 +5597,7 @@ public final class ProtectionCoordinator: ObservableObject {
             return (SymmetricKey(data: data), false)
         }
         guard status == errSecItemNotFound else { throw NSError(domain: NSOSStatusErrorDomain, code: Int(status)) }
-        guard !FileManager.default.fileExists(atPath: configFileURL.path) else { throw CocoaError(.fileReadNoPermission) }
+        guard !SecureFileIO.pathEntryExistsNoFollow(configFileURL.path) else { throw CocoaError(.fileReadNoPermission) }
         let key = SymmetricKey(size: .bits256)
         var item = identity
         item[kSecValueData as String] = key.withUnsafeBytes { Data($0) }
@@ -3679,12 +5626,18 @@ public final class ProtectionCoordinator: ObservableObject {
             autoUpdateEnabled: autoUpdateEnabled,
             appLanguage: appLanguage,
             activityLogRetention: activityLogRetention,
+            unattendedHoldTimeout: unattendedHoldTimeout == .indefinite ? nil : unattendedHoldTimeout,
             approvedTransferDrives: approvedTransferDrives.isEmpty ? nil : approvedTransferDrives
         )
         do {
             let data = try JSONEncoder().encode(payload)
             let signed = SignedConfiguration(payload: data, mac: Data(HMAC<SHA256>.authenticationCode(for: data, using: key)))
-            try JSONEncoder().encode(signed).write(to: configFileURL, options: .atomic)
+            try SecureFileIO.writeOwnedRegularFileAtomically(
+                data: try JSONEncoder().encode(signed),
+                to: configFileURL,
+                mode: 0o600,
+                enforceSecureParentMode: 0o700
+            )
             configurationError = nil
         } catch {
             reportConfigurationError(L10n.tr("Cannot save configuration: ", "Nie można zapisać konfiguracji: ") + error.localizedDescription)
@@ -3694,13 +5647,19 @@ public final class ProtectionCoordinator: ObservableObject {
     private func loadConfigurationIfPresent() {
         do {
             let directory = configFileURL.deletingLastPathComponent()
-            let fm = FileManager.default
-            try fm.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            for url in [storageDirectory, directory] {
-                let attributes = try fm.attributesOfItem(atPath: url.path)
-                guard attributes[.type] as? FileAttributeType == .typeDirectory,
-                      attributes[.ownerAccountID] as? UInt32 == getuid() else { throw CocoaError(.fileReadNoPermission) }
-            }
+            let storageFD = try SecureFileIO.openVerifiedOwnedDirectory(
+                at: storageDirectory,
+                createIfMissing: true,
+                enforceMode: nil
+            )
+            close(storageFD)
+            let configDirFD = try SecureFileIO.openVerifiedOwnedDirectory(
+                at: directory,
+                createIfMissing: true,
+                enforceMode: 0o700
+            )
+            close(configDirFD)
+
             let (key, created) = try loadKey()
             // A new key proves nothing about pre-existing settings. Leave the old file
             // untouched for manual review and sign only the built-in defaults on first use.
@@ -3709,10 +5668,15 @@ public final class ProtectionCoordinator: ObservableObject {
                 configurationKey = key
                 persistConfiguration()
             } else {
-                guard try fm.attributesOfItem(atPath: configFileURL.path)[.type] as? FileAttributeType == .typeRegular else {
-                    throw CocoaError(.fileReadNoPermission)
+                guard let rawData = try SecureFileIO.readOwnedRegularFile(
+                    at: configFileURL,
+                    maxBytes: 16 * 1024 * 1024,
+                    requireCurrentUID: true,
+                    tightenModeTo0600: true
+                ) else {
+                    throw CocoaError(.fileReadNoSuchFile)
                 }
-                let signed = try JSONDecoder().decode(SignedConfiguration.self, from: Data(contentsOf: configFileURL))
+                let signed = try JSONDecoder().decode(SignedConfiguration.self, from: rawData)
                 guard HMAC<SHA256>.isValidAuthenticationCode(signed.mac, authenticating: signed.payload, using: key) else {
                     throw CocoaError(.fileReadCorruptFile)
                 }
@@ -3757,6 +5721,7 @@ public final class ProtectionCoordinator: ObservableObject {
         self.autoUpdateEnabled = decoded.autoUpdateEnabled ?? true
         self.appLanguage = decoded.appLanguage ?? .system
         self.activityLogRetention = decoded.activityLogRetention ?? .threeDays
+        self.unattendedHoldTimeout = decoded.unattendedHoldTimeout ?? .indefinite
         self.approvedTransferDrives = decoded.approvedTransferDrives ?? []
     }
 }

@@ -167,6 +167,7 @@ struct EngineStatusView: View {
 public struct RulesAndSettingsView: View {
     @ObservedObject var coordinator: ProtectionCoordinator
     @ObservedObject private var l10n = LocalizationManager.shared
+    @State private var showingAddRuleSheet = false
 
     public init(coordinator: ProtectionCoordinator) {
         self.coordinator = coordinator
@@ -194,6 +195,9 @@ public struct RulesAndSettingsView: View {
             }
             .frame(maxWidth: rules ? .infinity : 780, alignment: .leading)
             .padding(24)
+        }
+        .sheet(isPresented: $showingAddRuleSheet) {
+            ManualTrustRuleSheet(coordinator: coordinator, isPresented: $showingAddRuleSheet)
         }
     }
 
@@ -255,7 +259,10 @@ public struct RulesAndSettingsView: View {
 
                 VStack(alignment: .trailing, spacing: 6) {
                     Picker(L10n.tr("Activity retention", "Okres przechowywania aktywności", lang: lang),
-                           selection: $coordinator.activityLogRetention) {
+                           selection: Binding(
+                               get: { coordinator.activityLogRetention },
+                               set: { coordinator.requestActivityLogRetentionChange($0, triggerEvent: NSApp.currentEvent) }
+                           )) {
                         ForEach(ActivityLogRetention.allCases, id: \.self) { retention in
                             Text(retention.title(lang: lang)).tag(retention)
                         }
@@ -263,6 +270,43 @@ public struct RulesAndSettingsView: View {
                     .labelsHidden()
                     ActivityLogPurgeButton(coordinator: coordinator, lang: lang)
                 }
+                .frame(width: 265)
+                .layoutPriority(1)
+            }
+
+            Divider().overlay(TBTheme.hairline)
+
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(L10n.tr("Unattended Held Processes", "Nierozstrzygnięte wstrzymane procesy", lang: lang))
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(TBTheme.textPrimary)
+                    Text(
+                        L10n.tr(
+                            "Keep suspended processes waiting indefinitely, or automatically terminate (SIGKILL) unanswered holds so background locks are released.",
+                            "Pozostaw wstrzymane procesy do decyzji bez limitu czasu lub automatycznie kończ (SIGKILL) nierozstrzygnięte wstrzymania, zwalniając blokady plików.",
+                            lang: lang
+                        )
+                    )
+                        .font(.callout)
+                        .foregroundStyle(TBTheme.textSecondary)
+                        .lineLimit(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                Picker(
+                    L10n.tr("Unattended hold timeout", "Limit czasu wstrzymania", lang: lang),
+                    selection: Binding(
+                        get: { coordinator.unattendedHoldTimeout },
+                        set: { coordinator.requestUnattendedHoldTimeoutChange($0, triggerEvent: NSApp.currentEvent) }
+                    )
+                ) {
+                    ForEach(UnattendedHoldTimeout.allCases) { option in
+                        Text(option.localizedTitle(lang: lang)).tag(option)
+                    }
+                }
+                .labelsHidden()
                 .frame(width: 265)
                 .layoutPriority(1)
             }
@@ -291,7 +335,7 @@ public struct RulesAndSettingsView: View {
 
                 Toggle(L10n.tr("Launch at Login", "Uruchamiaj przy logowaniu", lang: lang), isOn: Binding(
                     get: { coordinator.launchAtLoginEnabled },
-                    set: { coordinator.setLaunchAtLoginEnabled($0) }
+                    set: { coordinator.setLaunchAtLoginEnabled($0, triggerEvent: NSApp.currentEvent) }
                 ))
                 .toggleStyle(.switch)
                 .labelsHidden()
@@ -549,6 +593,13 @@ public struct RulesAndSettingsView: View {
                     .fixedSize(horizontal: true, vertical: false)
                     .foregroundStyle(TBTheme.accent)
                 }
+                Button {
+                    showingAddRuleSheet = true
+                } label: {
+                    Label(L10n.tr("Add Rule…", "Dodaj regułę…", lang: lang), systemImage: "plus")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
             }
 
             if displayRules.isEmpty {
@@ -589,6 +640,9 @@ public struct RulesAndSettingsView: View {
                                    let agentName = ws.attributedAgentName {
                                     return "\(agentName) → \(targetVaultDisplay)"
                                 }
+                                if let script = rule.pinnedScriptPath, !script.isEmpty {
+                                    return "\(rule.processName) (\(ProcessInspector.fastLastPathComponent(script))) → \(targetVaultDisplay)"
+                                }
                                 return "\(rule.processName) → \(targetVaultDisplay)"
                             }()
                             Text(primaryTitle)
@@ -608,6 +662,10 @@ public struct RulesAndSettingsView: View {
                                     }
                                     return "\(lookup.caller.name) (PID \(lookup.caller.pid)) → \(rule.executablePath)"
                                 }
+                                if let script = rule.pinnedScriptPath, !script.isEmpty {
+                                    let shortScript = (script as NSString).abbreviatingWithTildeInPath
+                                    return "\(rule.executablePath) · \(shortScript)"
+                                }
                                 return rule.executablePath
                             }()
                             Text(subtitleText)
@@ -615,6 +673,21 @@ public struct RulesAndSettingsView: View {
                                 .foregroundStyle(TBTheme.textSecondary)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
+                            if rule.hitCount > 0 {
+                                let lastText = rule.lastMatchedAt.map {
+                                    $0.formatted(date: .abbreviated, time: .shortened)
+                                } ?? "—"
+                                Text(
+                                    L10n.tr(
+                                        "Matches: \(rule.hitCount) · Last: \(lastText)",
+                                        "Dopasowania: \(rule.hitCount) · Ostatnio: \(lastText)",
+                                        lang: lang
+                                    )
+                                )
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(TBTheme.textMuted)
+                                .lineLimit(1)
+                            }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -647,7 +720,7 @@ public struct RulesAndSettingsView: View {
                         }
 
                         Button {
-                            coordinator.removeTrustRule(id: rule.id)
+                            coordinator.removeTrustRule(id: rule.id, triggerEvent: NSApp.currentEvent)
                         } label: {
                             Image(systemName: "trash")
                                 .foregroundStyle(TBTheme.critical)
@@ -775,5 +848,250 @@ public struct RulesAndSettingsView: View {
         }
         .padding(18)
         .tbGlassCard(cornerRadius: 14)
+    }
+}
+
+private struct ManualTrustRuleSheet: View {
+    @ObservedObject var coordinator: ProtectionCoordinator
+    @Binding var isPresented: Bool
+    @ObservedObject private var l10n = LocalizationManager.shared
+
+    @State private var targetPath = ""
+    @State private var cachedCandidate: ProtectionCoordinator.ManualRuleCandidateInspection?
+    @State private var selectedAction: RuleAction = .allow
+    @State private var selectedVaultID = "__all__"
+    @State private var selectedDuration: RuleDuration = .forever
+    @State private var errorMessage: String?
+
+    private var eligibleVaults: [ProtectedVault] {
+        coordinator.vaults.filter { $0.category != .agentWorkspace }
+    }
+
+    var body: some View {
+        let lang = l10n.activeLanguage
+        let candidate = cachedCandidate
+        let selectedVaultIsCanary = coordinator.vaults.first(where: { $0.id == selectedVaultID })?.category == .canaryTrap
+        let allowsAllVaults = selectedAction == .deny || (candidate?.canAllowAllVaults ?? true)
+        let allowsPermanent = selectedAction == .deny || (!selectedVaultIsCanary && (candidate?.canCreatePermanentAllow ?? true))
+
+        VStack(alignment: .leading, spacing: 14) {
+            Text(L10n.tr("Add Custom Access Rule", "Dodaj własną regułę dostępu", lang: lang))
+                .font(.title3.bold())
+                .foregroundStyle(TBTheme.textPrimary)
+
+            Text(
+                L10n.tr(
+                    "Choose a macOS application (.app), CLI executable, or #! script file to pre-authorize or permanently block.",
+                    "Wybierz aplikację macOS (.app), program CLI lub skrypt #!, aby z góry zezwolić na dostęp lub trwale go zablokować.",
+                    lang: lang
+                )
+            )
+            .font(.callout)
+            .foregroundStyle(TBTheme.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text(L10n.tr("Application or Executable", "Aplikacja lub plik wykonywalny", lang: lang))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(TBTheme.textSecondary)
+                HStack(spacing: 8) {
+                    TextField("/Applications/App.app or /opt/homebrew/bin/tool", text: $targetPath)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12, design: .monospaced))
+                        .onChange(of: targetPath) { _, _ in
+                            errorMessage = nil
+                            reconcileOptionsWithCandidate()
+                        }
+                    Button(L10n.tr("Browse…", "Wybierz…", lang: lang)) {
+                        chooseTargetViaOpenPanel(lang: lang)
+                    }
+                    .buttonStyle(.bordered)
+                }
+
+                if let candidate {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("\(candidate.processName) · \(candidate.signature.localizedStatusBadge(lang: lang))")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(TBTheme.textPrimary)
+                        Text(candidate.resolvedExecutablePath)
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(TBTheme.textSecondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        if let script = candidate.pinnedScriptPath {
+                            Text(
+                                L10n.tr(
+                                    "Pinned script: \((script as NSString).abbreviatingWithTildeInPath) (SHA-256 verified)",
+                                    "Przypięty skrypt: \((script as NSString).abbreviatingWithTildeInPath) (weryfikacja SHA-256)",
+                                    lang: lang
+                                )
+                            )
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(TBTheme.accent)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        } else if candidate.isBareInterpreter && selectedAction == .allow {
+                            Text(
+                                L10n.tr(
+                                    "Interpreter runtime: select a specific #! script file for permanent trust, or use a timed rule.",
+                                    "Interpreter: wybierz konkretny plik skryptu #! dla stałego zaufania lub użyj reguły czasowej.",
+                                    lang: lang
+                                )
+                            )
+                            .font(.caption)
+                            .foregroundStyle(TBTheme.warning)
+                            .fixedSize(horizontal: false, vertical: true)
+                        } else if candidate.isGenericSystemUtility && selectedAction == .allow {
+                            Text(
+                                L10n.tr(
+                                    "Generic system file/network utility: permanent or All Vaults trust is disabled; use a timed vault-scoped rule.",
+                                    "Ogólne narzędzie systemowe/sieciowe: stałe zaufanie i zakres 'Wszystkie sejfy' są wyłączone; użyj reguły czasowej dla konkretnego sejfu.",
+                                    lang: lang
+                                )
+                            )
+                            .font(.caption)
+                            .foregroundStyle(TBTheme.warning)
+                            .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(TBTheme.panel, in: RoundedRectangle(cornerRadius: 8))
+                }
+            }
+
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(L10n.tr("Action", "Działanie", lang: lang))
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(TBTheme.textSecondary)
+                    Picker("", selection: $selectedAction) {
+                        ForEach(RuleAction.allCases, id: \.self) { action in
+                            Text(action.localizedTitle(lang: lang)).tag(action)
+                        }
+                    }
+                    .labelsHidden()
+                    .onChange(of: selectedAction) { _, _ in reconcileOptionsWithCandidate() }
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(L10n.tr("Vault Scope", "Zakres sejfu", lang: lang))
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(TBTheme.textSecondary)
+                    Picker("", selection: $selectedVaultID) {
+                        if allowsAllVaults {
+                            Text(L10n.tr("All Vaults", "Wszystkie sejfy", lang: lang)).tag("__all__")
+                        }
+                        ForEach(eligibleVaults) { vault in
+                            Text(L10n.localizedVaultName(id: vault.id, fallbackName: vault.name, lang: lang))
+                                .tag(vault.id)
+                        }
+                    }
+                    .labelsHidden()
+                    .onChange(of: selectedVaultID) { _, newID in
+                        if selectedAction == .allow,
+                           selectedDuration == .forever,
+                           coordinator.vaults.first(where: { $0.id == newID })?.category == .canaryTrap {
+                            selectedDuration = .oneHour
+                        }
+                    }
+                }
+
+                if selectedAction == .allow {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(L10n.tr("Duration", "Czas trwania", lang: lang))
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(TBTheme.textSecondary)
+                        Picker("", selection: $selectedDuration) {
+                            if allowsPermanent {
+                                Text(RuleDuration.forever.localizedTitle(lang: lang)).tag(RuleDuration.forever)
+                            }
+                            Text(RuleDuration.oneHour.localizedTitle(lang: lang)).tag(RuleDuration.oneHour)
+                            Text(RuleDuration.fifteenMinutes.localizedTitle(lang: lang)).tag(RuleDuration.fifteenMinutes)
+                            Text(RuleDuration.fiveMinutes.localizedTitle(lang: lang)).tag(RuleDuration.fiveMinutes)
+                        }
+                        .labelsHidden()
+                    }
+                }
+            }
+
+            if let errorMessage {
+                Text(errorMessage)
+                    .font(.caption)
+                    .foregroundStyle(TBTheme.critical)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack {
+                Spacer()
+                Button(L10n.tr("Cancel", "Anuluj", lang: lang)) {
+                    isPresented = false
+                }
+                .buttonStyle(.bordered)
+
+                Button(L10n.tr("Add Rule", "Dodaj regułę", lang: lang)) {
+                    errorMessage = nil
+                    let vaultParam: String? = (selectedVaultID == "__all__") ? nil : selectedVaultID
+                    _ = coordinator.addManualTrustRule(
+                        rawPath: targetPath,
+                        action: selectedAction,
+                        vaultID: vaultParam,
+                        duration: selectedAction == .allow ? selectedDuration : .forever,
+                        triggerEvent: NSApp.currentEvent,
+                        onCompletion: { ok in
+                            if ok {
+                                isPresented = false
+                            } else {
+                                errorMessage = L10n.tr(
+                                    "Could not add rule. Verify the selected executable path, scope, and Self-Guard authorization.",
+                                    "Nie udało się dodać reguły. Sprawdź ścieżkę programu, wybrany sejf oraz autoryzację Self-Guard.",
+                                    lang: lang
+                                )
+                            }
+                        }
+                    )
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(candidate == nil)
+            }
+        }
+        .padding(20)
+        .frame(width: 520)
+        .onAppear {
+            if selectedVaultID == "__all__", let first = eligibleVaults.first {
+                selectedVaultID = first.id
+            }
+            if !targetPath.isEmpty {
+                reconcileOptionsWithCandidate()
+            }
+        }
+    }
+
+    private func reconcileOptionsWithCandidate() {
+        cachedCandidate = coordinator.inspectManualRuleCandidate(rawPath: targetPath)
+        guard let candidate = cachedCandidate else { return }
+        if selectedAction == .allow {
+            if !candidate.canAllowAllVaults && selectedVaultID == "__all__",
+               let first = eligibleVaults.first {
+                selectedVaultID = first.id
+            }
+            if !candidate.canCreatePermanentAllow && selectedDuration == .forever {
+                selectedDuration = .oneHour
+            }
+        }
+    }
+
+    private func chooseTargetViaOpenPanel(lang: ResolvedLanguage) {
+        let panel = NSOpenPanel()
+        panel.title = L10n.tr("Choose Application or Executable", "Wybierz aplikację lub plik wykonywalny", lang: lang)
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.treatsFilePackagesAsDirectories = false
+        panel.directoryURL = URL(fileURLWithPath: "/Applications", isDirectory: true)
+        if panel.runModal() == .OK, let url = panel.url {
+            targetPath = url.path
+            reconcileOptionsWithCandidate()
+        }
     }
 }

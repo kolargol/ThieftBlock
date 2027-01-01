@@ -1,3 +1,4 @@
+import CoreGraphics
 import Darwin
 import Foundation
 
@@ -8,6 +9,7 @@ public enum InterceptOutcome: Equatable, Sendable {
     case processAlreadyExited
     case targetProcessRecycled
     case protectedSystemProcess
+    case activeInputEventTap
     case permissionDenied(Int32)
 }
 
@@ -15,6 +17,7 @@ public enum InterceptOutcome: Equatable, Sendable {
 /// or terminates (`SIGKILL`) unauthorized processes touching protected vaults.
 public final class ProcessInterceptor: @unchecked Sendable {
     public static let shared = ProcessInterceptor()
+    public typealias ActiveInputTapChecker = @Sendable (Int32) -> Bool
 
     private struct HeldProcessIdentity: Equatable {
         let startSec: UInt64
@@ -30,6 +33,7 @@ public final class ProcessInterceptor: @unchecked Sendable {
 
     private let lock = NSLock()
     private var heldProcesses: [Int32: HeldProcessIdentity] = [:]
+    private let activeInputTapChecker: ActiveInputTapChecker
 
     /// Critical system processes that must never be signaled when running from verified macOS system locations.
     private static let protectedSystemNames: Set<String> = [
@@ -82,7 +86,58 @@ public final class ProcessInterceptor: @unchecked Sendable {
         return paths
     }()
 
-    public init() {}
+    public init(
+        activeInputTapChecker: @escaping ActiveInputTapChecker = { ProcessInterceptor.holdsActiveSystemInputEventTap(pid: $0) }
+    ) {
+        self.activeInputTapChecker = activeInputTapChecker
+    }
+
+    private static let tapCacheLock = NSLock()
+    private static var cachedActiveTapPIDs: Set<Int32> = []
+    private static var cachedTapSnapshotUptime: TimeInterval = -1000
+
+    /// Queries WindowServer via `CGGetEventTapList` (cached for 200 ms) to detect whether `pid` owns an enabled,
+    /// synchronous filtering (`kCGEventTapOptionDefault`) `CGEventTap` intercepting global or ThieftBlock HID/session input.
+    /// Checked immediately *after* `SIGSTOP` so sub-millisecond `NOTE_EXEC` pre-freeze keeps zero WindowServer IPC
+    /// before `kill(pid, SIGSTOP)`, while any active input tap holder is resumed via `SIGCONT` within `< 0.5 ms`.
+    public static func holdsActiveSystemInputEventTap(pid: Int32) -> Bool {
+        guard pid > 1 else { return false }
+        let now = ProcessInfo.processInfo.systemUptime
+        tapCacheLock.lock()
+        if (now - cachedTapSnapshotUptime) <= 0.20 {
+            let hit = cachedActiveTapPIDs.contains(pid)
+            tapCacheLock.unlock()
+            return hit
+        }
+        tapCacheLock.unlock()
+
+        var activePIDs = Set<Int32>()
+        var tapCount: UInt32 = 0
+        if CGGetEventTapList(0, nil, &tapCount) == .success, tapCount > 0 {
+            let capacity = min(Int(tapCount) + 8, 512)
+            let buffer = UnsafeMutablePointer<CGEventTapInformation>.allocate(capacity: capacity)
+            defer { buffer.deallocate() }
+            var actualCount: UInt32 = 0
+            if CGGetEventTapList(UInt32(capacity), buffer, &actualCount) == .success {
+                let selfPID = getpid()
+                for idx in 0..<min(Int(actualCount), capacity) {
+                    let tap = buffer[idx]
+                    if tap.tappingProcess > 1,
+                       tap.enabled,
+                       tap.options == .defaultTap,
+                       (tap.processBeingTapped == 0 || tap.processBeingTapped == selfPID) {
+                        activePIDs.insert(tap.tappingProcess)
+                    }
+                }
+            }
+        }
+
+        tapCacheLock.lock()
+        cachedActiveTapPIDs = activePIDs
+        cachedTapSnapshotUptime = now
+        tapCacheLock.unlock()
+        return activePIDs.contains(pid)
+    }
 
     /// Verifies that `execPath` is BOTH a protected system daemon name AND resides on a genuine macOS system path
     /// (never trusting a basename in writable locations like `/tmp/Finder`, `/Users/Shared/secd`, `/opt/homebrew/bin/gpg-agent`,
@@ -184,23 +239,369 @@ public final class ProcessInterceptor: @unchecked Sendable {
             host = launcher
         }
         let signature = host.codeSignature
-        switch host.executablePath {
+        let path = host.executablePath
+
+        // 1. Sealed Apple Terminal & root-owned OpenSSH session daemons
+        switch path {
         case "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal":
             return signature.isApplePlatformBinary && signature.bundleID == "com.apple.Terminal"
         case "/usr/sbin/sshd", "/usr/libexec/sshd-session":
             return signature.isApplePlatformBinary && host.uid == 0
-        case "/Applications/iTerm.app/Contents/MacOS/iTerm2":
-            return signature.teamID == "H7V7XYVQ7D" && signature.bundleID == "com.googlecode.iterm2"
-        case "/Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper.app/Contents/MacOS/Code Helper":
-            // Exclude extension hosts and standalone invocations of the helper.
-            guard signature.teamID == "UBF8T346G9", signature.bundleID == "com.microsoft.VSCode.helper",
-                  let editor = verified(host.ppid) else { return false }
-            return editor.executablePath == "/Applications/Visual Studio Code.app/Contents/MacOS/Code"
-                && editor.codeSignature.teamID == "UBF8T346G9"
-                && editor.codeSignature.bundleID == "com.microsoft.VSCode"
         default:
+            break
+        }
+
+        // Parse `/Applications/<App>.app/Contents/<tail>` or `/Users/<user>/Applications/<App>.app/Contents/<tail>`
+        guard let parsedApp = parseInstalledAppExecutablePath(path) else {
             return false
         }
+        let appFolder = parsedApp.appFolder
+        let innerPath = parsedApp.contentsRelativePath
+        let bundleRoot = parsedApp.bundleRoot
+
+        // 2. Standalone verified macOS terminal emulators
+        if appFolder == "iTerm.app",
+           ["MacOS/iTerm2", "MacOS/iTermServer", "MacOS/ShellLauncher"].contains(innerPath) {
+            return signature.teamID == "H7V7XYVQ7D"
+                && (signature.bundleID == "com.googlecode.iterm2"
+                    || signature.bundleID?.hasPrefix("com.googlecode.iterm2.") == true
+                    || signature.bundleID == "iTermServer"
+                    || signature.bundleID == "ShellLauncher")
+        }
+        if (appFolder == "Warp.app" || appFolder == "WarpPreview.app"),
+           ["MacOS/stable", "MacOS/preview", "MacOS/warp"].contains(innerPath) {
+            return signature.teamID == "2BBY89MBSN"
+                && signature.bundleID?.hasPrefix("dev.warp.Warp") == true
+        }
+        if appFolder == "Ghostty.app", innerPath == "MacOS/ghostty" {
+            return signature.teamID == "24VZTF6M5V" && signature.bundleID == "com.mitchellh.ghostty"
+        }
+        if appFolder.caseInsensitiveCompare("kitty.app") == .orderedSame, innerPath == "MacOS/kitty" {
+            return signature.teamID == "NTY7FVCEKP" && signature.bundleID == "net.kovidgoyal.kitty"
+        }
+        if appFolder == "WezTerm.app",
+           (innerPath == "MacOS/wezterm-gui" || innerPath == "MacOS/wezterm") {
+            return signature.teamID == "P4A6FU9KZ3" && signature.bundleID == "com.github.wez.wezterm"
+        }
+
+        // 3. Verified native IDEs spawning integrated PTY shells directly
+        if (appFolder == "Zed.app" || appFolder == "Zed Preview.app"), innerPath == "MacOS/zed" {
+            return signature.teamID == "MQ55VZLNZQ"
+                && (signature.bundleID == "dev.zed.Zed" || signature.bundleID == "dev.zed.Zed-Preview")
+        }
+        if appFolder.hasPrefix("Xcode") && appFolder.hasSuffix(".app"),
+           bundleRoot.hasPrefix("/Applications/"),
+           innerPath == "MacOS/Xcode" {
+            return (signature.isApplePlatformBinary || signature.teamID == "59GAB85EFG")
+                && signature.bundleID == "com.apple.dt.Xcode"
+        }
+        if innerPath.hasPrefix("MacOS/"),
+           !innerPath.dropFirst("MacOS/".count).contains("/"),
+           signature.teamID == "2ZEFAR8TH3",
+           signature.bundleID?.hasPrefix("com.jetbrains.") == true {
+            return true
+        }
+        if appFolder == "Antigravity.app" {
+            if innerPath == "MacOS/Antigravity" {
+                return signature.teamID == "EQHXZ8M8AV" && signature.bundleID == "com.google.antigravity"
+            }
+            if innerPath == "Resources/bin/language_server" {
+                guard signature.teamID == "EQHXZ8M8AV", let editor = verified(host.ppid) else { return false }
+                return editor.executablePath == "\(bundleRoot)/Contents/MacOS/Antigravity"
+                    && editor.codeSignature.teamID == "EQHXZ8M8AV"
+                    && editor.codeSignature.bundleID == "com.google.antigravity"
+            }
+        }
+        if appFolder == "Cursor.app", innerPath == "MacOS/Cursor" {
+            return signature.teamID == "VDXQ22DGB9" && signature.bundleID == "com.todesktop.230313mzl4w4u92"
+        }
+        if appFolder == "Windsurf.app",
+           (innerPath == "MacOS/Electron" || innerPath == "MacOS/Windsurf") {
+            return signature.teamID == "83Z2LHX6XW" && signature.bundleID?.hasPrefix("com.exafunction.windsurf") == true
+        }
+
+        // 4. Electron IDE PTY helpers (excluding `Helper (Plugin).app` extension hosts & standalone invocations)
+        if (appFolder == "Visual Studio Code.app" || appFolder == "Visual Studio Code - Insiders.app"),
+           (innerPath == "Frameworks/Code Helper.app/Contents/MacOS/Code Helper"
+            || innerPath == "Frameworks/Code - Insiders Helper.app/Contents/MacOS/Code - Insiders Helper") {
+            guard signature.teamID == "UBF8T346G9",
+                  (signature.bundleID == "com.microsoft.VSCode.helper"
+                   || signature.bundleID == "com.microsoft.VSCodeInsiders.helper"),
+                  let editor = verified(host.ppid) else { return false }
+            let validMainPaths: Set<String> = [
+                "\(bundleRoot)/Contents/MacOS/Code",
+                "\(bundleRoot)/Contents/MacOS/Code - Insiders",
+                "\(bundleRoot)/Contents/MacOS/Electron"
+            ]
+            return validMainPaths.contains(editor.executablePath)
+                && editor.codeSignature.teamID == "UBF8T346G9"
+                && (editor.codeSignature.bundleID == "com.microsoft.VSCode"
+                    || editor.codeSignature.bundleID == "com.microsoft.VSCodeInsiders")
+        }
+        if appFolder == "Antigravity IDE.app",
+           innerPath == "Frameworks/Antigravity IDE Helper.app/Contents/MacOS/Antigravity IDE Helper" {
+            guard signature.teamID == "EQHXZ8M8AV",
+                  signature.bundleID == "com.google.antigravity-ide.helper",
+                  let editor = verified(host.ppid) else { return false }
+            let validMainPaths: Set<String> = [
+                "\(bundleRoot)/Contents/MacOS/Electron",
+                "\(bundleRoot)/Contents/MacOS/Antigravity IDE"
+            ]
+            return validMainPaths.contains(editor.executablePath)
+                && editor.codeSignature.teamID == "EQHXZ8M8AV"
+                && editor.codeSignature.bundleID == "com.google.antigravity-ide"
+        }
+        if appFolder == "Cursor.app",
+           innerPath == "Frameworks/Cursor Helper.app/Contents/MacOS/Cursor Helper" {
+            guard signature.teamID == "VDXQ22DGB9",
+                  signature.bundleID?.hasPrefix("com.todesktop.230313mzl4w4u92") == true,
+                  let editor = verified(host.ppid) else { return false }
+            return editor.executablePath == "\(bundleRoot)/Contents/MacOS/Cursor"
+                && editor.codeSignature.teamID == "VDXQ22DGB9"
+                && editor.codeSignature.bundleID == "com.todesktop.230313mzl4w4u92"
+        }
+        if appFolder == "Windsurf.app",
+           innerPath == "Frameworks/Windsurf Helper.app/Contents/MacOS/Windsurf Helper" {
+            guard signature.teamID == "83Z2LHX6XW",
+                  signature.bundleID?.hasPrefix("com.exafunction.windsurf") == true,
+                  let editor = verified(host.ppid) else { return false }
+            let validMainPaths: Set<String> = [
+                "\(bundleRoot)/Contents/MacOS/Electron",
+                "\(bundleRoot)/Contents/MacOS/Windsurf"
+            ]
+            return validMainPaths.contains(editor.executablePath)
+                && editor.codeSignature.teamID == "83Z2LHX6XW"
+                && editor.codeSignature.bundleID?.hasPrefix("com.exafunction.windsurf") == true
+        }
+
+        return false
+    }
+
+    private static func parseInstalledAppExecutablePath(
+        _ path: String
+    ) -> (bundleRoot: String, appFolder: String, contentsRelativePath: String)? {
+        guard !path.contains("/../"), !path.hasSuffix("/..") else { return nil }
+        let appsDirEnd: String.Index
+        if path.hasPrefix("/Applications/") {
+            appsDirEnd = path.index(path.startIndex, offsetBy: "/Applications/".count)
+        } else if path.hasPrefix("/Users/") {
+            let afterUsers = path.dropFirst("/Users/".count)
+            guard let userSlash = afterUsers.firstIndex(of: "/") else { return nil }
+            let userName = afterUsers[..<userSlash]
+            guard !userName.isEmpty, userName != "Shared" else { return nil }
+            let tail = afterUsers[userSlash...]
+            let expected = "/Applications/"
+            guard tail.hasPrefix(expected) else { return nil }
+            appsDirEnd = path.index(userSlash, offsetBy: expected.count)
+        } else {
+            return nil
+        }
+
+        let afterApps = path[appsDirEnd...]
+        guard let contentsRange = afterApps.range(of: "/Contents/") else { return nil }
+        let appFolder = String(afterApps[..<contentsRange.lowerBound])
+        guard appFolder.hasSuffix(".app"), !appFolder.contains("/") else { return nil }
+        let bundleRoot = String(path[..<contentsRange.lowerBound])
+        let innerPath = String(afterApps[contentsRange.upperBound...])
+        guard !innerPath.isEmpty else { return nil }
+        return (bundleRoot, appFolder, innerPath)
+    }
+
+    private static func isTrustedMultiplexerExecutablePath(_ execPath: String) -> String? {
+        if execPath == "/usr/bin/screen" || execPath == "/opt/local/bin/screen"
+            || execPath == "/opt/homebrew/bin/screen" || execPath == "/usr/local/bin/screen"
+            || (execPath.hasPrefix("/opt/homebrew/Cellar/screen/") && execPath.hasSuffix("/bin/screen"))
+            || (execPath.hasPrefix("/usr/local/Cellar/screen/") && execPath.hasSuffix("/bin/screen")) {
+            return "screen"
+        }
+        if execPath == "/opt/local/bin/tmux"
+            || execPath == "/opt/homebrew/bin/tmux" || execPath == "/usr/local/bin/tmux"
+            || (execPath.hasPrefix("/opt/homebrew/Cellar/tmux/") && execPath.hasSuffix("/bin/tmux"))
+            || (execPath.hasPrefix("/usr/local/Cellar/tmux/") && execPath.hasSuffix("/bin/tmux")) {
+            return "tmux"
+        }
+        return nil
+    }
+
+    /// Recognizes `/Applications/Alacritty.app` strictly for interactive `shell.history` access (never `SIGSTOP` immunity,
+    /// `CWE-290` / `CWE-345`), since upstream Alacritty does not distribute under a pinned Apple Developer Team ID.
+    static func isHistoryOnlyInstalledTerminalHost(
+        parentPID: Int32,
+        inspect: (Int32) -> ProcessInfoRecord?
+    ) -> Bool {
+        guard parentPID > 1,
+              let host = inspect(parentPID),
+              host.pid == parentPID,
+              host.executablePath == "/Applications/Alacritty.app/Contents/MacOS/alacritty",
+              host.codeSignature.isSigned,
+              host.codeSignature.isValid,
+              host.codeSignature.bundleID == "org.alacritty",
+              !host.hasInjectionOrDebugAbuse,
+              host.supplyChainManager == nil else {
+            return false
+        }
+        return true
+    }
+
+    /// Authorizes interactive `shell.history` access (never `SIGSTOP` immunity, `CWE-863`) when a shell runs either directly
+    /// under a verified terminal host OR inside a `tmux`/`screen` pane while the user has an active TTY-attached `tmux`/`screen`
+    /// client running inside a verified terminal host.
+    static func hasTrustedTerminalOrAttachedMultiplexerHost(
+        pid: Int32,
+        listPIDs: () -> [Int32] = { ProcessInspector.listUserPIDs() },
+        hasTTY: (Int32) -> Bool = hasInteractiveTerminal(pid:),
+        inspect: (Int32) -> ProcessInfoRecord? = { ProcessInspector.shared.inspectProcess(pid: $0) }
+    ) -> Bool {
+        var shell = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard pid > 1, proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &shell, size) == size,
+              shell.pbi_ppid > 1 else { return false }
+        let parentPID = Int32(shell.pbi_ppid)
+        if isTrustedTerminalHost(parentPID: parentPID, inspect: inspect)
+            || isHistoryOnlyInstalledTerminalHost(parentPID: parentPID, inspect: inspect) {
+            var current = proc_bsdinfo()
+            return proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &current, size) == size
+                && current.pbi_ppid == shell.pbi_ppid
+                && current.pbi_start_tvsec == shell.pbi_start_tvsec
+                && current.pbi_start_tvusec == shell.pbi_start_tvusec
+        }
+        return isVerifiedAttachedMultiplexerServer(
+            serverPID: parentPID,
+            listPIDs: listPIDs,
+            hasTTY: hasTTY,
+            inspect: inspect
+        )
+    }
+
+    private static func extractMultiplexerSocketTag(kind: String, arguments: [String]) -> String {
+        guard arguments.count > 1 else { return "default" }
+        var idx = 1
+        while idx < arguments.count {
+            let arg = arguments[idx]
+            if arg == "--" || !arg.hasPrefix("-") {
+                break
+            }
+            if kind == "tmux" {
+                if arg == "-S", (idx + 1) < arguments.count {
+                    return "path:" + PolicyEngine.normalizePath(arguments[idx + 1], homeDirectory: "")
+                }
+                if arg.hasPrefix("-S"), arg.count > 2 {
+                    return "path:" + PolicyEngine.normalizePath(String(arg.dropFirst(2)), homeDirectory: "")
+                }
+                if arg == "-L", (idx + 1) < arguments.count {
+                    return "label:" + arguments[idx + 1]
+                }
+                if arg.hasPrefix("-L"), arg.count > 2 {
+                    return "label:" + String(arg.dropFirst(2))
+                }
+                if ["-f", "-c", "-t", "-F"].contains(arg) {
+                    idx += 2
+                    continue
+                }
+            } else if kind == "screen" {
+                if arg == "-S", (idx + 1) < arguments.count {
+                    return "session:" + arguments[idx + 1]
+                }
+                if arg.hasPrefix("-S"), arg.count > 2 {
+                    return "session:" + String(arg.dropFirst(2))
+                }
+            }
+            idx += 1
+        }
+        return "default"
+    }
+
+    private static func liveUnixDomainSocketPaths(for pid: Int32) -> Set<String> {
+        guard pid > 1 else { return [] }
+        let byteSize = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
+        guard byteSize > 0 else { return [] }
+        var fds = [proc_fdinfo](repeating: proc_fdinfo(), count: max(Int(byteSize) / MemoryLayout<proc_fdinfo>.size, 8))
+        let actualBytes = fds.withUnsafeMutableBytes { rawBuf in
+            proc_pidinfo(pid, PROC_PIDLISTFDS, 0, rawBuf.baseAddress, Int32(rawBuf.count))
+        }
+        guard actualBytes > 0 else { return [] }
+        let fdCount = Int(actualBytes) / MemoryLayout<proc_fdinfo>.size
+        let sockInfoSize = Int32(MemoryLayout<socket_fdinfo>.size)
+        var paths = Set<String>()
+
+        for idx in 0..<min(fdCount, 128) where fds[idx].proc_fdtype == 2 {
+            var sockInfo = socket_fdinfo()
+            let sz = proc_pidfdinfo(pid, fds[idx].proc_fd, PROC_PIDFDSOCKETINFO, &sockInfo, sockInfoSize)
+            guard sz == sockInfoSize, sockInfo.psi.soi_kind == 3 else { continue }
+            let bound = withUnsafePointer(to: &sockInfo.psi.soi_proto.pri_un.unsi_addr.ua_sun.sun_path) { ptr in
+                ptr.withMemoryRebound(to: CChar.self, capacity: 104) { String(cString: $0) }
+            }
+            let connected = withUnsafePointer(to: &sockInfo.psi.soi_proto.pri_un.unsi_caddr.ua_sun.sun_path) { ptr in
+                ptr.withMemoryRebound(to: CChar.self, capacity: 104) { String(cString: $0) }
+            }
+            for raw in [bound, connected] where !raw.isEmpty {
+                let norm = PolicyEngine.normalizePath(raw, homeDirectory: "")
+                if !norm.isEmpty { paths.insert(norm) }
+            }
+        }
+        return paths
+    }
+
+    private static func multiplexersShareSessionSocket(
+        kind: String,
+        server: ProcessInfoRecord,
+        client: ProcessInfoRecord
+    ) -> Bool {
+        let serverSockets = liveUnixDomainSocketPaths(for: server.pid)
+        let clientSockets = liveUnixDomainSocketPaths(for: client.pid)
+        if !serverSockets.isEmpty && !clientSockets.isEmpty {
+            return !serverSockets.isDisjoint(with: clientSockets)
+        }
+        return extractMultiplexerSocketTag(kind: kind, arguments: server.arguments)
+            == extractMultiplexerSocketTag(kind: kind, arguments: client.arguments)
+    }
+
+    static func isVerifiedAttachedMultiplexerServer(
+        serverPID: Int32,
+        listPIDs: () -> [Int32] = { ProcessInspector.listUserPIDs() },
+        hasTTY: (Int32) -> Bool = hasInteractiveTerminal(pid:),
+        inspect: (Int32) -> ProcessInfoRecord?
+    ) -> Bool {
+        guard serverPID > 1,
+              let server = inspect(serverPID),
+              server.pid == serverPID,
+              let muxKind = isTrustedMultiplexerExecutablePath(server.executablePath),
+              server.codeSignature.isSigned,
+              server.codeSignature.isValid,
+              !server.hasInjectionOrDebugAbuse,
+              server.supplyChainManager == nil else {
+            return false
+        }
+        func isValidTerminalParent(_ pid: Int32) -> Bool {
+            isTrustedTerminalHost(parentPID: pid, inspect: inspect)
+                || isHistoryOnlyInstalledTerminalHost(parentPID: pid, inspect: inspect)
+        }
+        if server.ppid > 1 && isValidTerminalParent(server.ppid) {
+            return true
+        }
+        // Daemonized `tmux` / `screen` server (`ppid == 1`): require at least one live TTY-attached client of the same
+        // multiplexer connected to the same socket and running inside a shell/launcher parented by a verified GUI terminal host.
+        for candidatePID in listPIDs() where candidatePID > 1 && candidatePID != serverPID {
+            guard hasTTY(candidatePID),
+                  let client = inspect(candidatePID),
+                  isTrustedMultiplexerExecutablePath(client.executablePath) == muxKind,
+                  client.codeSignature.isSigned,
+                  client.codeSignature.isValid,
+                  !client.hasInjectionOrDebugAbuse,
+                  multiplexersShareSessionSocket(kind: muxKind, server: server, client: client) else {
+                continue
+            }
+            if isValidTerminalParent(client.ppid) {
+                return true
+            }
+            if client.ppid > 1,
+               let clientParent = inspect(client.ppid),
+               isKnownLoginShellPath(clientParent.executablePath),
+               isValidTerminalParent(clientParent.ppid) {
+                return true
+            }
+        }
+        return false
     }
 
     static func isTrustedInteractiveShell(
@@ -382,7 +783,7 @@ public final class ProcessInterceptor: @unchecked Sendable {
 
         if kill(pid, SIGSTOP) == 0 {
             let sentAt = HoldEvidence.nowMs
-            guard let stamp = Self.queryBirthIdentity(for: pid, fallbackPath: "", stopSentAtMs: sentAt),
+            guard var stamp = Self.queryBirthIdentity(for: pid, fallbackPath: "", stopSentAtMs: sentAt),
                   stamp.startSec > 0 else {
                 if kill(pid, SIGCONT) == -1 && errno == ESRCH { return .processAlreadyExited }
                 return .permissionDenied(EPERM)
@@ -398,6 +799,54 @@ public final class ProcessInterceptor: @unchecked Sendable {
             guard stamp.startTimeMicroseconds == targetBirthUs else {
                 _ = kill(pid, SIGCONT)
                 return .targetProcessRecycled
+            }
+            if activeInputTapChecker(pid) {
+                _ = kill(pid, SIGCONT)
+                return .activeInputEventTap
+            }
+            // XNU `POSIX_SPAWN_SETEXEC` trampolines (e.g. `/bin/sh` -> `/bin/bash`) swap `proc->task` during
+            // `exec_mach_imgact`, which can discard a `SIGSTOP` delivered to the outgoing Mach task while keeping
+            // the same PID and birth timestamp. If `pbi_status` is not yet `SSTOP (4)`, perform up to 3 bounded
+            // micro-confirmations (40 µs each) and re-assert `SIGSTOP` once the post-exec task settles.
+            if stamp.evidence?.observedState != "SSTOP" {
+                let infoSize = Int32(MemoryLayout<proc_bsdinfo>.size)
+                for attempt in 0..<3 {
+                    usleep(40)
+                    var bsd = proc_bsdinfo()
+                    guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, infoSize) == infoSize else {
+                        if errno == ESRCH { return .processAlreadyExited }
+                        break
+                    }
+                    let liveBirthUs = bsd.pbi_start_tvsec &* 1_000_000 &+ bsd.pbi_start_tvusec
+                    guard liveBirthUs == targetBirthUs else {
+                        _ = kill(pid, SIGCONT)
+                        return .targetProcessRecycled
+                    }
+                    if let postPath = ProcessInspector.executablePath(for: pid), !postPath.isEmpty {
+                        if Self.isProtectedSystemExecutable(postPath) {
+                            _ = kill(pid, SIGCONT)
+                            return .protectedSystemProcess
+                        }
+                        if postPath != stamp.executablePath {
+                            stamp = HeldProcessIdentity(
+                                startSec: stamp.startSec,
+                                startUsec: stamp.startUsec,
+                                executablePath: postPath,
+                                evidence: stamp.evidence
+                            )
+                        }
+                    }
+                    stamp.evidence?.observe(status: bsd.pbi_status)
+                    if bsd.pbi_status == 4 {
+                        break
+                    }
+                    if bsd.pbi_status == 5 {
+                        return .processAlreadyExited
+                    }
+                    if attempt < 2 {
+                        _ = kill(pid, SIGSTOP)
+                    }
+                }
             }
             let resolvedStamp = stamp.executablePath.isEmpty
                 ? HeldProcessIdentity(
@@ -467,16 +916,29 @@ public final class ProcessInterceptor: @unchecked Sendable {
         )
     }
 
-    func terminateHeldProcess(pid: Int32) -> InterceptOutcome {
+    func terminateHeldProcess(pid: Int32, expectedStart: UInt64? = nil) -> InterceptOutcome {
         lock.lock()
         defer { lock.unlock() }
         guard let expected = heldProcesses[pid] else { return .processAlreadyExited }
+        if let expectedStart, expectedStart > 0, expectedStart != expected.startTimeMicroseconds {
+            return .targetProcessRecycled
+        }
         return terminateLocked(
             pid: pid,
             processName: "",
             executablePath: expected.executablePath,
             expectedStartTimeMicroseconds: expected.startTimeMicroseconds
         )
+    }
+
+    func isCurrentlyHolding(pid: Int32, expectedStart: UInt64?) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let held = heldProcesses[pid] else { return false }
+        if let expectedStart, expectedStart > 0, held.startTimeMicroseconds > 0 {
+            return held.startTimeMicroseconds == expectedStart
+        }
+        return true
     }
 
     func holdEvidence(pid: Int32) -> HoldEvidence? {
@@ -502,6 +964,11 @@ public final class ProcessInterceptor: @unchecked Sendable {
         guard expected.startSec == info.pbi_start_tvsec, expected.startUsec == info.pbi_start_tvusec else {
             heldProcesses.removeValue(forKey: pid)
             return (.targetProcessRecycled, evidence)
+        }
+        if activeInputTapChecker(pid) {
+            _ = kill(pid, SIGCONT)
+            heldProcesses.removeValue(forKey: pid)
+            return (.activeInputEventTap, evidence)
         }
         evidence.observe(status: info.pbi_status)
         heldProcesses[pid]?.evidence = evidence
@@ -586,6 +1053,24 @@ public final class ProcessInterceptor: @unchecked Sendable {
             heldProcesses.removeValue(forKey: pid)
             return false
         }
+        return true
+    }
+
+    /// Returns `true` only when `pid` is recorded in `heldProcesses` for that exact birth generation AND XNU confirms
+    /// the current Mach task is actually in BSD `SSTOP (4)` (preventing `POSIX_SPAWN_SETEXEC` task-swap bypasses).
+    public func isConfirmedSuspendedGeneration(pid: Int32, expectedStartTimeMicroseconds: UInt64?) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard var held = heldProcesses[pid] else { return false }
+        if let expectedUs = expectedStartTimeMicroseconds, expectedUs > 0, held.startTimeMicroseconds != expectedUs {
+            heldProcesses.removeValue(forKey: pid)
+            return false
+        }
+        guard Self.suspendedBirthTimestamp(pid: pid) == held.startTimeMicroseconds else {
+            return false
+        }
+        held.evidence?.observe(status: 4)
+        heldProcesses[pid] = held
         return true
     }
 

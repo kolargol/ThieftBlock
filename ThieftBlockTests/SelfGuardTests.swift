@@ -1213,4 +1213,374 @@ final class SelfGuardTests: XCTestCase {
             "Installed thieftblock-guardd binary must be atomically upgraded from the verified Backup/ bundle"
         )
     }
+
+    // MARK: - 5. Self-Guard `.deny` Rule Deletion Gate & Active `NSMenu` Session Binding (`CWE-863`)
+
+    func testVerifiedMenuSessionRequiresActivePhysicalMenuTrackingAndSingleUseConsumptionCWE863() throws {
+        SelfGuardManager.resetHIDTrackingForTesting()
+        defer { SelfGuardManager.resetHIDTrackingForTesting() }
+
+        // 1. A physical click that did NOT open an NSMenu must NEVER authorize `allowVerifiedMenuSession` (no 12s piggyback window)
+        SelfGuardManager.simulatePhysicalHIDClickForTesting(uptime: 100.0)
+        XCTAssertFalse(
+            SelfGuardManager.verifyPhysicalUserEvent(nil, allowVerifiedMenuSession: true, nowUptime: 100.01).authentic,
+            "Accessibility AXPress must not piggyback on a recent physical click when no NSMenu was opened"
+        )
+
+        // 2. An NSMenu opened via Accessibility AXPress (no recent physical HID click) must not become a verified menu session
+        SelfGuardManager.resetHIDTrackingForTesting()
+        SelfGuardManager.handleMenuDidBeginTracking(nowUptime: 200.0, currentEvent: nil)
+        XCTAssertFalse(
+            SelfGuardManager.verifyPhysicalUserEvent(nil, allowVerifiedMenuSession: true, nowUptime: 200.05).authentic,
+            "Menu opened without physical HID provenance must not authorize guarded actions"
+        )
+        SelfGuardManager.handleMenuDidEndTracking(nowUptime: 200.1)
+
+        // 3. Physical click opening an NSMenu authorizes at most ONE guarded selection while tracking
+        SelfGuardManager.simulatePhysicalHIDClickForTesting(uptime: 300.0)
+        SelfGuardManager.handleMenuDidBeginTracking(nowUptime: 300.02, currentEvent: nil)
+        XCTAssertTrue(
+            SelfGuardManager.verifyPhysicalUserEvent(nil, allowVerifiedMenuSession: true, nowUptime: 304.0).authentic,
+            "Active NSMenu opened by physical HID click must authorize the user's menu selection"
+        )
+        XCTAssertFalse(
+            SelfGuardManager.verifyPhysicalUserEvent(nil, allowVerifiedMenuSession: true, nowUptime: 304.01).authentic,
+            "Verified menu session token must be single-use so a second injected action cannot piggyback"
+        )
+        SelfGuardManager.handleMenuDidEndTracking(nowUptime: 304.02)
+
+        // 4. Explicit `endVerifiedMenuSession()` (status-bar context menu close) invalidates immediately with zero lingering window
+        SelfGuardManager.simulatePhysicalHIDClickForTesting(uptime: 400.0)
+        SelfGuardManager.handleMenuDidBeginTracking(nowUptime: 400.01, currentEvent: nil)
+        SelfGuardManager.endVerifiedMenuSession()
+        XCTAssertFalse(
+            SelfGuardManager.verifyPhysicalUserEvent(nil, allowVerifiedMenuSession: true, nowUptime: 400.02).authentic,
+            "Closed context menu must leave zero lingering post-menu authorization window"
+        )
+
+        // 5. Same-turn AppKit/SwiftUI Picker post-tracking action dispatch (`<= 250ms`) works once, then expires cleanly
+        SelfGuardManager.simulatePhysicalHIDClickForTesting(uptime: 500.0)
+        SelfGuardManager.handleMenuDidBeginTracking(nowUptime: 500.01, currentEvent: nil)
+        SelfGuardManager.handleMenuDidEndTracking(nowUptime: 501.0)
+        XCTAssertTrue(
+            SelfGuardManager.verifyPhysicalUserEvent(nil, allowVerifiedMenuSession: true, nowUptime: 501.05).authentic,
+            "Same-turn SwiftUI Picker dispatch right after NSMenu.didEndTrackingNotification must succeed once"
+        )
+        XCTAssertFalse(
+            SelfGuardManager.verifyPhysicalUserEvent(nil, allowVerifiedMenuSession: true, nowUptime: 501.06).authentic
+        )
+
+        SelfGuardManager.simulatePhysicalHIDClickForTesting(uptime: 600.0)
+        SelfGuardManager.handleMenuDidBeginTracking(nowUptime: 600.01, currentEvent: nil)
+        SelfGuardManager.handleMenuDidEndTracking(nowUptime: 601.0)
+        XCTAssertFalse(
+            SelfGuardManager.verifyPhysicalUserEvent(nil, allowVerifiedMenuSession: true, nowUptime: 601.30).authentic,
+            "Dismissed menu without selection must expire after the 250ms post-tracking dispatch grace"
+        )
+    }
+
+    @MainActor
+    func testSelfGuardProtectsDenyRuleDeletionWhileAllowingAllowRuleRemovalCWE863() async throws {
+        let fakePlist = tempRoot.appendingPathComponent("pro.thieftblock.selfguard-deny.plist")
+        let fakeBundle = tempRoot.appendingPathComponent("ThieftBlock.app", isDirectory: true)
+        let fakeMacOS = fakeBundle.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        try FileManager.default.createDirectory(at: fakeMacOS, withIntermediateDirectories: true)
+        let fakeHelper = fakeMacOS.appendingPathComponent("thieftblock-guardd")
+        try FileManager.default.copyItem(atPath: "/usr/bin/true", toPath: fakeHelper.path)
+
+        final class AuthState: @unchecked Sendable {
+            var allowOwnerAuth = false
+        }
+        let authState = AuthState()
+
+        let manager = SelfGuardManager(
+            socketPath: tempRoot.appendingPathComponent("missing-deny.sock").path,
+            daemonPlistPath: fakePlist.path,
+            ownerAuthenticator: { _ in
+                authState.allowOwnerAuth
+                    ? .success(())
+                    : .failure(.authenticationFailed("Biometric check rejected"))
+            },
+            privilegedRunner: { _ in .success(()) }
+        )
+        defer { manager.deactivateInProcessShields() }
+
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: tempRoot.path,
+            storageDirectory: tempRoot.appendingPathComponent("storage-deny", isDirectory: true),
+            selfGuardManager: manager,
+            autoStartMonitoring: false
+        )
+        await coordinator.setSelfGuardEnabled(
+            true,
+            requirePhysicalHID: false,
+            appBundleURL: fakeBundle,
+            helperExecutableURL: fakeHelper
+        )
+        XCTAssertTrue(coordinator.selfGuardEnabled)
+
+        let allowRule = TrustRule(
+            executablePath: "/usr/bin/curl",
+            processName: "curl",
+            vaultID: "shell.ssh",
+            action: .allow
+        )
+        let denyRule = TrustRule(
+            executablePath: "/tmp/stealer",
+            processName: "stealer",
+            vaultID: "shell.ssh",
+            action: .deny
+        )
+        coordinator.trustRules = [denyRule, allowRule]
+
+        // 1. Removing an `.allow` rule tightens protection and succeeds immediately without Touch ID or HID prompt
+        coordinator.removeTrustRule(id: allowRule.id, triggerEvent: nil)
+        XCTAssertFalse(coordinator.trustRules.contains(where: { $0.id == allowRule.id }))
+        XCTAssertTrue(coordinator.trustRules.contains(where: { $0.id == denyRule.id }))
+
+        // 2. Synthetic CGEvent / nil AXPress attempting to delete `.deny` rule is blocked and logged as Self-Guard tamper
+        let cgClick = try XCTUnwrap(
+            CGEvent(
+                mouseEventSource: nil,
+                mouseType: .leftMouseUp,
+                mouseCursorPosition: CGPoint(x: 20, y: 20),
+                mouseButton: .left
+            )
+        )
+        let syntheticEvent = try XCTUnwrap(NSEvent(cgEvent: cgClick))
+        authState.allowOwnerAuth = true
+        coordinator.removeTrustRule(id: denyRule.id, triggerEvent: nil)
+        coordinator.removeTrustRule(id: denyRule.id, triggerEvent: syntheticEvent)
+        XCTAssertTrue(coordinator.trustRules.contains(where: { $0.id == denyRule.id }))
+        XCTAssertTrue(coordinator.accessLog.contains {
+            $0.detectionLayer == "Self-Guard"
+                && $0.intervention == .terminationBlocked
+                && $0.operation == "synthetic UI (Remove block rule)"
+        })
+
+        // 3. Verified physical HID with failed Touch ID keeps `.deny` rule intact
+        coordinator.testPhysicalInputVerified = true
+        authState.allowOwnerAuth = false
+        coordinator.removeTrustRule(id: denyRule.id, triggerEvent: nil)
+        for _ in 0..<50 where coordinator.lastSelfGuardError == nil {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertNotNil(coordinator.lastSelfGuardError)
+        XCTAssertTrue(coordinator.trustRules.contains(where: { $0.id == denyRule.id }))
+
+        // 4. Verified physical HID + successful Touch ID removes `.deny` rule cleanly
+        authState.allowOwnerAuth = true
+        coordinator.removeTrustRule(id: denyRule.id, triggerEvent: nil)
+        for _ in 0..<50 where coordinator.trustRules.contains(where: { $0.id == denyRule.id }) {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertFalse(coordinator.trustRules.contains(where: { $0.id == denyRule.id }))
+    }
+
+    func testGuardBundleVersionFailsClosedOnMissingOrMalformedCFBundleVersionCWE494() {
+        XCTAssertNil(SelfGuardProtocol.GuardBundleVersion(infoPlist: [
+            "CFBundleShortVersionString": "1.8.0"
+        ]))
+        XCTAssertNil(SelfGuardProtocol.GuardBundleVersion(infoPlist: [
+            "CFBundleShortVersionString": "1.8.0",
+            "CFBundleVersion": ""
+        ]))
+        XCTAssertNil(SelfGuardProtocol.GuardBundleVersion(infoPlist: [
+            "CFBundleShortVersionString": "1.8.0",
+            "CFBundleVersion": "0"
+        ]))
+        XCTAssertNil(SelfGuardProtocol.GuardBundleVersion(infoPlist: [
+            "CFBundleShortVersionString": "1.8.0",
+            "CFBundleVersion": "-5"
+        ]))
+        XCTAssertNil(SelfGuardProtocol.GuardBundleVersion(infoPlist: [
+            "CFBundleShortVersionString": "1.8.0",
+            "CFBundleVersion": "140-rc1"
+        ]))
+    }
+
+    @MainActor
+    func testSweepCommit4SelfGuardGatesOwnerCustomVaultsLogPurgeBaselineRedactionAndPythonShebang() async throws {
+        // 1. Framework CPython `bin/python3.x` trampoline resolves to `Python.app/Contents/MacOS/Python`
+        let cellarPrefix = tempRoot.appendingPathComponent("Cellar/python@3.13/3.13.2", isDirectory: true)
+        let cellarBin = cellarPrefix.appendingPathComponent("bin", isDirectory: true)
+        let frameworkAppMacOS = cellarPrefix
+            .appendingPathComponent("Frameworks/Python.framework/Versions/3.13/Resources/Python.app/Contents/MacOS", isDirectory: true)
+        try FileManager.default.createDirectory(at: cellarBin, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: frameworkAppMacOS, withIntermediateDirectories: true)
+        let cellarStub = cellarBin.appendingPathComponent("python3.13")
+        let frameworkExec = frameworkAppMacOS.appendingPathComponent("Python")
+        try FileManager.default.copyItem(atPath: "/usr/bin/true", toPath: cellarStub.path)
+        try FileManager.default.copyItem(atPath: "/usr/bin/true", toPath: frameworkExec.path)
+
+        let expectedFrameworkPath = PolicyEngine.normalizePath(
+            (try? URL(fileURLWithPath: frameworkExec.path).resourceValues(forKeys: [.canonicalPathKey]).canonicalPath) ?? frameworkExec.path,
+            homeDirectory: tempRoot.path
+        )
+        XCTAssertEqual(
+            ProtectionCoordinator.resolveMacOSFrameworkPythonRuntimeExecutable(cellarStub.path, homeDirectory: tempRoot.path),
+            expectedFrameworkPath
+        )
+
+        let standaloneBin = tempRoot.appendingPathComponent("standalone/bin", isDirectory: true)
+        try FileManager.default.createDirectory(at: standaloneBin, withIntermediateDirectories: true)
+        let standalonePy = standaloneBin.appendingPathComponent("python3")
+        try FileManager.default.copyItem(atPath: "/usr/bin/true", toPath: standalonePy.path)
+        XCTAssertTrue(
+            ProtectionCoordinator.resolveMacOSFrameworkPythonRuntimeExecutable(standalonePy.path, homeDirectory: tempRoot.path)
+                .hasSuffix("/standalone/bin/python3")
+        )
+
+        // 2. Expanded CWE-200 export redaction covers URL userinfo, multi-param queries, inline vars, auth headers, and `-u user:pass`
+        let rawEvent = AccessEvent(
+            actor: ProcessInfoRecord(
+                pid: 4242,
+                executablePath: "/usr/bin/curl",
+                processName: "curl",
+                arguments: [
+                    "/usr/bin/curl",
+                    "https://oauth2:MySecretPat123@gitlab.com/org/repo.git",
+                    "https://api.example.com/v1?format=json&access_token=QuerySecret999&limit=10",
+                    "ENV=prod API_TOKEN=InlineSecret888 ./deploy.sh",
+                    "-H", "Authorization: Basic dXNlcjpwYXNz",
+                    "-H", "X-API-Key: HeaderSecret777",
+                    "-u", "admin:BasicPass666",
+                    "--client-secret", "SpaceSecret555"
+                ]
+            ),
+            vaultID: "shell.ssh",
+            vaultName: "SSH Keys",
+            vaultCategory: .shellCredential,
+            touchedPath: "/tmp/test",
+            verdict: .held,
+            threatKind: .unauthorizedVaultAccess,
+            reason: "Test"
+        )
+        let redacted = ProtectionCoordinator.redactExportedEventSecrets(rawEvent)
+        let joinedRedacted = redacted.actor.arguments.joined(separator: " | ")
+        for secret in ["MySecretPat123", "QuerySecret999", "InlineSecret888", "dXNlcjpwYXNz", "HeaderSecret777", "BasicPass666", "SpaceSecret555"] {
+            XCTAssertFalse(joinedRedacted.contains(secret), "Exported command arguments leaked secret \(secret): \(joinedRedacted)")
+        }
+        XCTAssertTrue(joinedRedacted.contains("https://oauth2:<REDACTED>@gitlab.com/org/repo.git"))
+        XCTAssertTrue(joinedRedacted.contains("access_token=<REDACTED>&limit=10"))
+        XCTAssertTrue(joinedRedacted.contains("admin:<REDACTED>"))
+
+        // 3. Self-Guard gates owner-granting custom vaults, log purge, persistence baseline approval, and async manual rule callback
+        let fakePlist = tempRoot.appendingPathComponent("pro.thieftblock.selfguard-sweep4.plist")
+        let fakeBundle = tempRoot.appendingPathComponent("ThieftBlockSweep4.app", isDirectory: true)
+        let fakeMacOS = fakeBundle.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        try FileManager.default.createDirectory(at: fakeMacOS, withIntermediateDirectories: true)
+        let fakeHelper = fakeMacOS.appendingPathComponent("thieftblock-guardd")
+        try FileManager.default.copyItem(atPath: "/usr/bin/true", toPath: fakeHelper.path)
+
+        final class AuthState: @unchecked Sendable {
+            var allowOwnerAuth = true
+        }
+        let authState = AuthState()
+        let manager = SelfGuardManager(
+            socketPath: tempRoot.appendingPathComponent("missing-sweep4.sock").path,
+            daemonPlistPath: fakePlist.path,
+            ownerAuthenticator: { _ in
+                authState.allowOwnerAuth
+                    ? .success(())
+                    : .failure(.authenticationFailed("Rejected"))
+            },
+            privilegedRunner: { _ in .success(()) }
+        )
+        defer { manager.deactivateInProcessShields() }
+
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: tempRoot.path,
+            storageDirectory: tempRoot.appendingPathComponent("storage-sweep4", isDirectory: true),
+            selfGuardManager: manager,
+            autoStartMonitoring: false
+        )
+        await coordinator.setSelfGuardEnabled(
+            true,
+            requirePhysicalHID: false,
+            appBundleURL: fakeBundle,
+            helperExecutableURL: fakeHelper
+        )
+        XCTAssertTrue(coordinator.selfGuardEnabled)
+
+        let seededEvent = AccessEvent(
+            actor: ProcessInfoRecord(pid: 9001, executablePath: "/usr/bin/curl", processName: "curl"),
+            vaultID: "shell.ssh",
+            vaultName: "SSH Keys",
+            vaultCategory: .shellCredential,
+            touchedPath: "/tmp/key",
+            verdict: .held,
+            threatKind: .unauthorizedVaultAccess,
+            reason: "Seeded forensic entry",
+            isProcessCurrentlyHeld: false,
+            intervention: .killSent
+        )
+        coordinator.ingestDetectedEvent(seededEvent)
+
+        let customSecretDir = tempRoot.appendingPathComponent("ProtectedTeamSecrets", isDirectory: true)
+        try FileManager.default.createDirectory(at: customSecretDir, withIntermediateDirectories: true)
+
+        var ownerVaultCallbacks: [Bool] = []
+        coordinator.addCustomVault(
+            name: "OwnerGrantedVault",
+            path: customSecretDir.path,
+            allowedExecutables: ["/usr/bin/git"],
+            triggerEvent: nil,
+            onCompletion: { ownerVaultCallbacks.append($0) }
+        )
+        XCTAssertEqual(ownerVaultCallbacks, [false])
+        XCTAssertFalse(coordinator.vaults.contains(where: { $0.name == "OwnerGrantedVault" }))
+        XCTAssertTrue(coordinator.accessLog.contains(where: { $0.operation == "synthetic UI (Add vault)" }))
+
+        coordinator.purgeActivityLog(triggerEvent: nil)
+        XCTAssertTrue(coordinator.accessLog.contains(where: { $0.id == seededEvent.id }))
+        XCTAssertTrue(coordinator.accessLog.contains(where: { $0.operation == "synthetic UI (Purge activity log)" }))
+
+        // Establish initial baseline, then add a user LaunchAgent so `startupChangeCount > 0`, and verify unverified approval is blocked
+        let launchAgentsDir = tempRoot.appendingPathComponent("Library/LaunchAgents", isDirectory: true)
+        try FileManager.default.createDirectory(at: launchAgentsDir, withIntermediateDirectories: true)
+        coordinator.selectedTab = .startup
+        for _ in 0..<50 where coordinator.persistenceEntries.isEmpty {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        try Data("<plist/>".utf8).write(to: launchAgentsDir.appendingPathComponent("com.test.sweep4.plist"))
+        coordinator.refreshSecurityPosture()
+        for _ in 0..<50 where coordinator.startupChangeCount == 0 {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertGreaterThan(coordinator.startupChangeCount, 0)
+
+        coordinator.acknowledgePersistenceChanges(triggerEvent: nil)
+        XCTAssertGreaterThan(coordinator.startupChangeCount, 0)
+        XCTAssertTrue(coordinator.accessLog.contains(where: { $0.operation == "synthetic UI (Approve startup baseline)" }))
+
+        var manualRuleCallbacks: [Bool] = []
+        coordinator.addManualTrustRule(
+            rawPath: "/usr/bin/git",
+            action: .allow,
+            vaultID: "shell.ssh",
+            duration: .fiveMinutes,
+            triggerEvent: nil,
+            onCompletion: { manualRuleCallbacks.append($0) }
+        )
+        XCTAssertEqual(manualRuleCallbacks, [false])
+        XCTAssertFalse(coordinator.trustRules.contains(where: { $0.processName == "git" && $0.action == .allow }))
+
+        coordinator.testPhysicalInputVerified = true
+        authState.allowOwnerAuth = true
+        var verifiedCallback: Bool?
+        coordinator.addManualTrustRule(
+            rawPath: "/usr/bin/git",
+            action: .allow,
+            vaultID: "shell.ssh",
+            duration: .fiveMinutes,
+            triggerEvent: nil,
+            onCompletion: { verifiedCallback = $0 }
+        )
+        for _ in 0..<50 where verifiedCallback == nil {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(verifiedCallback, true)
+        XCTAssertTrue(coordinator.trustRules.contains(where: { $0.processName == "git" && $0.action == .allow }))
+    }
 }

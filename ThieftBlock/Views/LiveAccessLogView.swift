@@ -10,6 +10,7 @@ public enum LogFilterKind: String, CaseIterable, Identifiable, Sendable {
     case resolved = "Resolved incidents"
     case newActivity = "New activity since review"
     case threats = "Alerts"
+    case watched = "Watched"
     case allowed = "Allowed"
     case browsers = "Browsers"
     case mailClients = "Mail Clients"
@@ -36,6 +37,7 @@ public enum LogFilterKind: String, CaseIterable, Identifiable, Sendable {
         case .resolved: return "Rozwiązane incydenty"
         case .newActivity: return "Nowa aktywność po przeglądzie"
         case .threats: return "Alerty"
+        case .watched: return "Nadzór"
         case .allowed: return "Dozwolone"
         case .browsers: return "Przeglądarki"
         case .mailClients: return "Poczta"
@@ -133,7 +135,7 @@ struct ActivityLogPurgeButton: View {
                   && coordinator.activityHistoryError == nil)
         .alert(title, isPresented: $confirmsPurge) {
             Button(L10n.tr("Purge", "Wyczyść", lang: lang), role: .destructive) {
-                coordinator.purgeActivityLog()
+                coordinator.purgeActivityLog(triggerEvent: NSApp.currentEvent)
                 onPurge()
             }
             Button(L10n.tr("Cancel", "Anuluj", lang: lang), role: .cancel) {}
@@ -182,6 +184,8 @@ struct ActivityQuery: Equatable, Sendable {
                 }
             case .threats:
                 matchesFilter = entry.wasAlerted
+            case .watched:
+                matchesFilter = (entry.verdict == .watched)
             case .allowed:
                 matchesFilter = (entry.verdict == .allowed)
             case .browsers:
@@ -231,6 +235,16 @@ struct ActivityQuery: Equatable, Sendable {
 
 }
 
+struct WatchBaselineSuggestion: Identifiable, Equatable, Sendable {
+    let id: String
+    let latestEvent: AccessEvent
+    let displaySubject: String
+    let vaultID: String
+    let vaultName: String
+    let observedCount: Int
+    let isVerifiedVendorOrApple: Bool
+}
+
 struct ActivityPage: Sendable {
     var query: ActivityQuery?
     var items: [AccessLogDisplayItem] = []
@@ -242,6 +256,7 @@ struct ActivityPage: Sendable {
     var folders = Set<String>()
     var incidents = Set<String>()
     var statuses: [String: IncidentResolutionStatus] = [:]
+    var watchSuggestions: [WatchBaselineSuggestion] = []
 
     func matches(_ incident: BehavioralIncident) -> [AccessEvent] {
         guard let matchingIDs else { return incident.events }
@@ -260,7 +275,7 @@ actor ActivityTimeline {
     private var agentSearchRevision: UInt64?
 
     func page(for query: ActivityQuery, events: [AccessEvent], markers: [ActivityMarker],
-              resolved: [UUID: Date] = [:]) -> ActivityPage {
+              resolved: [UUID: Date] = [:], rules: [TrustRule] = []) -> ActivityPage {
         guard !Task.isCancelled else { return ActivityPage() }
         if revision != query.revision {
             let added = events.count - eventCount
@@ -320,7 +335,73 @@ actor ActivityTimeline {
             default: break
             }
         }
+        page.watchSuggestions = Self.computeWatchBaselineSuggestions(events: events, rules: rules, lang: query.lang)
         return page
+    }
+
+    static func computeWatchBaselineSuggestions(
+        events: [AccessEvent],
+        rules: [TrustRule],
+        lang: ResolvedLanguage
+    ) -> [WatchBaselineSuggestion] {
+        var buckets: [String: (latest: AccessEvent, subject: String, count: Int, verified: Bool)] = [:]
+        let now = Date()
+        let activeRules = rules.filter { !$0.isExpired(at: now) && $0.allowedPID == nil }
+
+        for entry in events.prefix(500) {
+            guard entry.verdict == .watched,
+                  entry.resolutionNote == nil,
+                  entry.canManageFutureAccess,
+                  entry.vaultCategory != .agentWorkspace,
+                  entry.vaultCategory != .canaryTrap,
+                  !entry.actor.isKeychainPasswordLookup else {
+                continue
+            }
+            let subject = entry.actor.isScriptRunner
+                ? entry.actor.effectiveDisplayName
+                : entry.actor.processName
+            let key = "\(entry.vaultID)::\(entry.actor.executablePath)::\(subject)"
+            if var existing = buckets[key] {
+                existing.count += 1
+                buckets[key] = existing
+                continue
+            }
+            let actionState = AlertActionState(event: entry, lang: lang)
+            guard actionState.canAllowAlways else { continue }
+            let alreadyCovered = activeRules.contains { rule in
+                (rule.vaultID == nil || rule.vaultID == entry.vaultID)
+                    && rule.executablePath == entry.actor.executablePath
+                    && (!entry.actor.isScriptRunner || rule.matches(actor: entry.actor, targetVaultID: entry.vaultID, now: now))
+            }
+            guard !alreadyCovered else { continue }
+
+            let sig = entry.actor.codeSignature
+            let verified = (sig.isApplePlatformBinary && sig.isValid && !sig.isAdHoc) || sig.hasVerifiedDeveloperTeam
+            buckets[key] = (entry, subject, 1, verified)
+        }
+
+        return buckets.map { key, value in
+            WatchBaselineSuggestion(
+                id: key,
+                latestEvent: value.latest,
+                displaySubject: value.subject,
+                vaultID: value.latest.vaultID,
+                vaultName: value.latest.vaultName,
+                observedCount: value.count,
+                isVerifiedVendorOrApple: value.verified
+            )
+        }
+        .sorted { lhs, rhs in
+            if lhs.isVerifiedVendorOrApple != rhs.isVerifiedVendorOrApple {
+                return lhs.isVerifiedVendorOrApple && !rhs.isVerifiedVendorOrApple
+            }
+            if lhs.observedCount != rhs.observedCount {
+                return lhs.observedCount > rhs.observedCount
+            }
+            return lhs.latestEvent.timestamp > rhs.latestEvent.timestamp
+        }
+        .prefix(8)
+        .map { $0 }
     }
 }
 
@@ -350,6 +431,7 @@ public struct LiveAccessLogView: View {
     @State private var searchQuery = ""
     @State private var filter: LogFilterKind = .all
     @State private var selectedEventID: UUID?
+    @State private var sessionPreview: KeychainSessionPreview?
     @State private var expandedFolderIDs: Set<String> = []
     @State private var expandedIncidentIDs: Set<String> = []
     @AppStorage("activity.groupAllowedFolders") private var groupAllowedFolders = true
@@ -367,6 +449,7 @@ public struct LiveAccessLogView: View {
     @State private var rows: [AccessLogFeedRow] = []
     @State private var pendingQuery: ActivityQuery?
     @State private var refreshCycle: UInt64 = 0
+    @State private var showWatchSuggestions = false
 
     public init(coordinator: ProtectionCoordinator) {
         self.coordinator = coordinator
@@ -568,6 +651,10 @@ public struct LiveAccessLogView: View {
                 .fixedSize(horizontal: true, vertical: false)
             }
 
+            if !page.watchSuggestions.isEmpty {
+                watchBaselineBanner(page.watchSuggestions, lang: lang)
+            }
+
             // Split Main Feed + Forensic Detail Drawer
             HStack(spacing: 0) {
                 // Left: Live Feed Panel (.aw-panel--log)
@@ -609,7 +696,8 @@ public struct LiveAccessLogView: View {
                                 return
                             }
                             let updated = await timeline.page(for: request, events: coordinator.accessLog,
-                                                              markers: coordinator.activityMarkers, resolved: coordinator.resolvedIncidentEvents)
+                                                              markers: coordinator.activityMarkers, resolved: coordinator.resolvedIncidentEvents,
+                                                              rules: coordinator.trustRules)
                             guard !Task.isCancelled, pendingQuery != nil else { return }
                             page = updated
                             if let snapshot = investigatedIncident, liveIncident(for: snapshot) == nil {
@@ -1322,6 +1410,7 @@ public struct LiveAccessLogView: View {
 
     private func accessInspector(for event: AccessEvent, incident: BehavioralIncident?) -> some View {
         let lang = l10n.activeLanguage
+        let session = sessionPreview?.eventID == event.id ? sessionPreview?.caller : nil
         return ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 HStack(spacing: 8) {
@@ -1390,7 +1479,7 @@ public struct LiveAccessLogView: View {
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
 
-                Text(event.reason)
+                Text(event.localizedReason(lang: lang))
                     .font(.system(size: 11.5))
                     .foregroundStyle(TBTheme.textSecondary)
                     .lineLimit(4)
@@ -1448,10 +1537,9 @@ public struct LiveAccessLogView: View {
                             .buttonStyle(.bordered)
                             .disabled(!canTimedWorkspace)
                         } else if event.hasRepeatApprovalIdentity {
-                            if let caller = event.actor.keychainCaller, event.detectionLayer == "CLI Guard" {
-                                let session = KeychainLookupScope.gitHubSessionCandidate(event.actor) ?? caller
+                            if let session {
                                 Button {
-                                    coordinator.allowEvent(event, duration: .session, triggerEvent: NSApp.currentEvent)
+                                    coordinator.allowEvent(event, duration: .session, triggerEvent: NSApp.currentEvent, expectedSession: session)
                                 } label: {
                                     Label(L10n.tr("Allow for This Session (\(session.name))", "Zezwól na tę sesję (\(session.name))", lang: lang),
                                           systemImage: "clock")
@@ -1507,11 +1595,11 @@ public struct LiveAccessLogView: View {
                         Menu {
                             if hasDistinctTarget {
                                 Button(L10n.tr("Mute Alert for \(shortTarget)", "Wycisz alert dla \(shortTarget)", lang: lang)) {
-                                    coordinator.muteAlert(for: event, scope: .targetPath)
+                                    coordinator.muteAlert(for: event, scope: .targetPath, triggerEvent: NSApp.currentEvent)
                                 }
                             }
                             Button(L10n.tr("Mute All Alert-Only for \(localizedVault)", "Wycisz 'tylko alert' dla \(localizedVault)", lang: lang)) {
-                                coordinator.muteAlert(for: event, scope: .vault)
+                                coordinator.muteAlert(for: event, scope: .vault, triggerEvent: NSApp.currentEvent)
                             }
                         } label: {
                             Label(L10n.tr("Mute Alert-Only Notification", "Wycisz powiadomienie 'tylko alert'", lang: lang),
@@ -1529,7 +1617,13 @@ public struct LiveAccessLogView: View {
                         let actions = AlertActionState(event: event, lang: lang)
                         if actions.canAllowRepeat {
                             Menu {
-                                ApprovalMenuItems(event: event, lang: lang, actionState: actions) { duration, allVaults in
+                                ApprovalMenuItems(event: event, lang: lang, actionState: actions, session: session,
+                                                  onSession: { expected in
+                                    guard let current = coordinator.accessLog.first(where: { $0.id == event.id }),
+                                          current.canManageFutureAccess, !current.requiresLiveDecision else { return }
+                                    coordinator.allowEvent(current, duration: .session, triggerEvent: NSApp.currentEvent,
+                                                           expectedSession: expected)
+                                }) { duration, allVaults in
                                     guard let current = coordinator.accessLog.first(where: { $0.id == event.id }),
                                           current.canManageFutureAccess, !current.requiresLiveDecision else { return }
                                     coordinator.allowEvent(current, duration: duration, applyToAllVaults: allVaults, triggerEvent: NSApp.currentEvent)
@@ -1551,12 +1645,55 @@ public struct LiveAccessLogView: View {
                     Divider().overlay(TBTheme.hairline)
                     incidentInspectorSection(incident, lang: lang)
                 }
+
+                let nearMisses = coordinator.diagnoseNearMissRules(for: event, lang: lang)
+                if !nearMisses.isEmpty {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Label(
+                            L10n.tr("Why existing rule didn't match", "Dlaczego istniejąca reguła nie zadziałała", lang: lang),
+                            systemImage: "exclamationmark.shield"
+                        )
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(TBTheme.warning)
+                        ForEach(nearMisses) { diag in
+                            Text("• \(diag.explanation)")
+                                .font(.caption)
+                                .foregroundStyle(TBTheme.textPrimary)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .textSelection(.enabled)
+                        }
+                    }
+                    .padding(9)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(TBTheme.warning.opacity(0.11), in: RoundedRectangle(cornerRadius: 8))
+                }
+
                 Divider().overlay(TBTheme.hairline)
 
                 inspectorField(
                     L10n.tr("VAULT", "SEJF", lang: lang),
                     "\(event.localizedVaultDisplayName(lang: lang)) (\(event.vaultCategory.localizedTitle(lang: lang)))"
                 )
+                if let matchedRuleID = event.matchedRuleID {
+                    let matchedSummary: String = {
+                        if let rule = coordinator.trustRules.first(where: { $0.id == matchedRuleID }) {
+                            let scope = rule.vaultID == nil
+                                ? L10n.tr("All Vaults", "Wszystkie sejfy", lang: lang)
+                                : event.localizedVaultDisplayName(lang: lang)
+                            return L10n.tr(
+                                "\(rule.action.localizedTitle(lang: lang)) · \(rule.processName) → \(scope) (hits: \(rule.hitCount))",
+                                "\(rule.action.localizedTitle(lang: lang)) · \(rule.processName) → \(scope) (dopasowania: \(rule.hitCount))",
+                                lang: lang
+                            )
+                        }
+                        return L10n.tr(
+                            "Single-use or expired rule (\(matchedRuleID.uuidString.prefix(8)))",
+                            "Reguła jednorazowa lub wygasła (\(matchedRuleID.uuidString.prefix(8)))",
+                            lang: lang
+                        )
+                    }()
+                    inspectorField(L10n.tr("MATCHED RULE", "DOPASOWANA REGUŁA", lang: lang), matchedSummary)
+                }
                 inspectorField(L10n.tr("TOUCHED PATH", "ŚCIEŻKA ZASOBU", lang: lang), event.touchedPath)
                 inspectorField(L10n.tr("EVIDENCE", "OBSERWACJA", lang: lang), event.evidenceLabel(lang))
                 if event.intervention != nil {
@@ -1596,7 +1733,7 @@ public struct LiveAccessLogView: View {
                 }
                 inspectorField(L10n.tr("PROCESS", "PROCES", lang: lang), "\(event.actor.processName) (PID \(event.actor.pid), PPID \(event.actor.ppid))")
                 inspectorField(L10n.tr("EXECUTABLE", "PLIK WYKONYWALNY", lang: lang), event.actor.executablePath)
-                inspectorField(L10n.tr("PROCESS TREE", "DRZEWO PROCESÓW", lang: lang), event.actor.displayChain)
+                inspectorField(L10n.tr("PROCESS TREE", "DRZEWO PROCESÓW", lang: lang), event.actor.fullDisplayChainWithPIDs)
                 if !event.actor.arguments.isEmpty {
                     inspectorField(L10n.tr("COMMAND LINE", "WIERSZ POLECEŃ", lang: lang), event.redactedCommandLine)
                 }
@@ -1615,6 +1752,10 @@ public struct LiveAccessLogView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .clipped()
+        .task(id: event.id) {
+            let preview = await KeychainSessionPreview.resolve(event)
+            if !Task.isCancelled { sessionPreview = preview }
+        }
     }
 
     private func exportReport(_ incident: BehavioralIncident, _ format: InvestigationExport) {
@@ -1674,7 +1815,7 @@ public struct LiveAccessLogView: View {
                     .controlSize(.small)
                 } else {
                     Button {
-                        coordinator.approveTransferDrive(from: transfer)
+                        coordinator.approveTransferDrive(from: transfer, triggerEvent: NSApp.currentEvent)
                     } label: {
                         Label(
                             L10n.tr("Approve Drive (\(transfer.destinationLabel))",
@@ -1835,7 +1976,8 @@ public struct LiveAccessLogView: View {
     }
 
     private func inspectorField(_ label: String, _ value: String) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
+        let safeValue = L10n.sanitizeDisplayText(value, allowNewlines: true)
+        return VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 6) {
                 Text(label)
                     .font(.system(size: 9.5, weight: .bold, design: .monospaced))
@@ -1844,7 +1986,7 @@ public struct LiveAccessLogView: View {
                     .lineLimit(1)
                 Spacer()
                 Button {
-                    copyToPasteboard(value, feedback: L10n.tr("Copied!", "Skopiowano!", lang: l10n.activeLanguage))
+                    copyToPasteboard(safeValue, feedback: L10n.tr("Copied!", "Skopiowano!", lang: l10n.activeLanguage))
                 } label: {
                     Image(systemName: "doc.on.doc")
                         .font(.system(size: 9))
@@ -1853,10 +1995,10 @@ public struct LiveAccessLogView: View {
                 .buttonStyle(.plain)
                 .help(L10n.tr("Copy \(label.lowercased())", "Kopiuj: \(label.lowercased())", lang: l10n.activeLanguage))
             }
-            Text(value)
+            Text(safeValue)
                 .font(.system(size: 11, design: .monospaced))
                 .foregroundStyle(TBTheme.textPrimary)
-                .lineLimit(6)
+                .lineLimit(10)
                 .truncationMode(.middle)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .fixedSize(horizontal: false, vertical: true)
@@ -1894,7 +2036,14 @@ public struct LiveAccessLogView: View {
         panel.allowedContentTypes = [.json]
         panel.nameFieldStringValue = "thieftblock-access-log.json"
         if panel.runModal() == .OK, let url = panel.url {
-            try? data.write(to: url, options: .atomic)
+            try? SecureFileIO.writeOwnedRegularFileAtomically(
+                data: data,
+                to: url,
+                mode: 0o600,
+                enforceSecureParentMode: nil,
+                createParentIfMissing: false,
+                allowRootOwnedParent: true
+            )
         }
     }
 
@@ -1923,6 +2072,97 @@ public struct LiveAccessLogView: View {
         .foregroundStyle(TBTheme.textSecondary)
         .frame(width: widths.timestamp, alignment: .leading)
         .accessibilityElement(children: .combine)
+    }
+
+    @ViewBuilder
+    private func watchBaselineBanner(_ suggestions: [WatchBaselineSuggestion], lang: ResolvedLanguage) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                Image(systemName: "eye.circle.fill")
+                    .foregroundStyle(TBTheme.accent)
+                    .font(.system(size: 15))
+                Text(
+                    L10n.tr(
+                        "Suggested owners from Watch Only activity (\(suggestions.count))",
+                        "Sugerowani właściciele z trybu Nadzoru (\(suggestions.count))",
+                        lang: lang
+                    )
+                )
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(TBTheme.textPrimary)
+                .lineLimit(1)
+
+                Spacer(minLength: 8)
+
+                if filter != .watched {
+                    Button(L10n.tr("Filter Watched", "Filtruj Nadzór", lang: lang)) {
+                        filter = .watched
+                    }
+                    .buttonStyle(.link)
+                    .font(.caption.weight(.medium))
+                }
+
+                Button {
+                    showWatchSuggestions.toggle()
+                } label: {
+                    Label(
+                        showWatchSuggestions
+                            ? L10n.tr("Hide", "Ukryj", lang: lang)
+                            : L10n.tr("Review", "Przejrzyj", lang: lang),
+                        systemImage: showWatchSuggestions ? "chevron.up" : "chevron.down"
+                    )
+                    .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+
+            if showWatchSuggestions {
+                Divider().overlay(TBTheme.hairline)
+                ForEach(suggestions.prefix(4)) { item in
+                    let localizedVault = L10n.localizedVaultName(id: item.vaultID, fallbackName: item.vaultName, lang: lang)
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text("\(item.displaySubject) → \(localizedVault)")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(TBTheme.textPrimary)
+                                    .lineLimit(1)
+                                if item.observedCount > 1 {
+                                    Text("×\(item.observedCount)")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(TBTheme.textMuted)
+                                }
+                            }
+                            Text("\(item.latestEvent.actor.executablePath) · \(item.latestEvent.actor.codeSignature.localizedStatusBadge(lang: lang))")
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(TBTheme.textSecondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                        Button(L10n.tr("Inspect", "Pokaż", lang: lang)) {
+                            selectedEventID = item.latestEvent.id
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Button(L10n.tr("Trust for \(localizedVault)", "Zaufaj dla \(localizedVault)", lang: lang)) {
+                            guard let current = coordinator.accessLog.first(where: { $0.id == item.latestEvent.id }),
+                                  current.canManageFutureAccess, !current.requiresLiveDecision else { return }
+                            coordinator.allowEvent(current, duration: .forever, applyToAllVaults: false, triggerEvent: NSApp.currentEvent)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .tbGlassCard(cornerRadius: 11)
     }
 }
 

@@ -165,6 +165,7 @@ public final class SelfGuardManager: @unchecked Sendable {
 
     private let lock = NSLock()
     private let shieldQueue = DispatchQueue(label: "pro.thieftblock.selfguard.shields")
+    private let ipcQueue = DispatchQueue(label: "pro.thieftblock.selfguard.ipc", qos: .utility)
     private var signalSources: [Int32: DispatchSourceSignal] = [:]
     private var lastSignalLogByNumber: [Int32: Date] = [:]
     private var didApplyDenyAttach = false
@@ -172,8 +173,14 @@ public final class SelfGuardManager: @unchecked Sendable {
 
     private static let hidTrackerLock = NSLock()
     private static var localEventMonitorToken: Any?
+    private static var menuBeginTrackingObserver: NSObjectProtocol?
+    private static var menuEndTrackingObserver: NSObjectProtocol?
     private static var lastPhysicalHIDUptime: TimeInterval = -1000
     private static var lastSyntheticEvent: (pid: Int32, uptime: TimeInterval)?
+    private static var appKitMenuTrackingDepth: Int = 0
+    private static var explicitMenuSessionActive: Bool = false
+    private static var verifiedMenuOpenedUptime: TimeInterval?
+    private static var verifiedMenuEndedUptime: TimeInterval?
 
     public var onTamperDetected: (@Sendable (SelfGuardTamperKind) -> Void)?
 
@@ -198,13 +205,13 @@ public final class SelfGuardManager: @unchecked Sendable {
     /// Verifies that a security-sensitive UI click originated from genuine hardware HID input (`eventSourceUnixProcessID == 0`)
     /// rather than Accessibility automation (`AXUIElementPerformAction` where `currentEvent == nil`) or synthetic `CGEventPost`
     /// clicks/keystrokes (where WindowServer stamps the posting user-space process's non-zero UNIX PID).
-    /// Supports native Carbon/AppKit `NSMenu` callbacks (`allowVerifiedMenuSession`) ONLY when a physical HID click opened the menu.
+    /// Supports native Carbon/AppKit `NSMenu` callbacks (`allowVerifiedMenuSession`) ONLY while an `NSMenu` opened by a
+    /// genuine physical HID event is actively tracking (or dispatching its selected item action on the same turn).
     public static func verifyPhysicalUserEvent(
         _ event: NSEvent?,
-        allowVerifiedMenuSession: Bool = false
+        allowVerifiedMenuSession: Bool = false,
+        nowUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
     ) -> (authentic: Bool, syntheticSenderPID: Int32?) {
-        let nowUptime = ProcessInfo.processInfo.systemUptime
-
         if let event {
             if let cgEvent = event.cgEvent {
                 let senderPID = Int32(cgEvent.getIntegerValueField(.eventSourceUnixProcessID))
@@ -214,7 +221,7 @@ public final class SelfGuardManager: @unchecked Sendable {
                 }
                 switch event.type {
                 case .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp, .keyDown, .keyUp:
-                    recordAuthenticPhysicalHIDEvent(uptime: nowUptime)
+                    recordAuthenticPhysicalHIDEvent(uptime: nowUptime, consumeMenuSession: allowVerifiedMenuSession)
                     return (true, nil)
                 default:
                     break
@@ -235,38 +242,161 @@ public final class SelfGuardManager: @unchecked Sendable {
         return (false, nil)
     }
 
-    public static func recordVerifiedMenuOpenEvent(_ event: NSEvent?) -> Bool {
-        let check = verifyPhysicalUserEvent(event, allowVerifiedMenuSession: false)
+    @discardableResult
+    public static func beginVerifiedMenuSession(_ event: NSEvent?) -> Bool {
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        let check = verifyPhysicalUserEvent(event, allowVerifiedMenuSession: false, nowUptime: nowUptime)
+        hidTrackerLock.lock()
         if check.authentic {
-            recordAuthenticPhysicalHIDEvent(uptime: ProcessInfo.processInfo.systemUptime)
+            explicitMenuSessionActive = true
+            verifiedMenuOpenedUptime = nowUptime
+            verifiedMenuEndedUptime = nil
+            lastPhysicalHIDUptime = -1000
+        } else {
+            explicitMenuSessionActive = false
+            verifiedMenuOpenedUptime = nil
+            verifiedMenuEndedUptime = nil
         }
+        hidTrackerLock.unlock()
         return check.authentic
     }
 
-    private static func recordAuthenticPhysicalHIDEvent(uptime: TimeInterval) {
+    public static func endVerifiedMenuSession() {
+        hidTrackerLock.lock()
+        explicitMenuSessionActive = false
+        appKitMenuTrackingDepth = 0
+        verifiedMenuOpenedUptime = nil
+        verifiedMenuEndedUptime = nil
+        hidTrackerLock.unlock()
+    }
+
+    public static func recordVerifiedMenuOpenEvent(_ event: NSEvent?) -> Bool {
+        beginVerifiedMenuSession(event)
+    }
+
+    static func handleMenuDidBeginTracking(
+        nowUptime: TimeInterval = ProcessInfo.processInfo.systemUptime,
+        currentEvent: NSEvent? = nil
+    ) {
+        var directPhysical = false
+        if let currentEvent, let cgEvent = currentEvent.cgEvent {
+            let senderPID = Int32(cgEvent.getIntegerValueField(.eventSourceUnixProcessID))
+            if senderPID != 0 {
+                recordSyntheticHIDEvent(pid: senderPID, uptime: nowUptime)
+                hidTrackerLock.lock()
+                appKitMenuTrackingDepth += 1
+                verifiedMenuOpenedUptime = nil
+                verifiedMenuEndedUptime = nil
+                hidTrackerLock.unlock()
+                return
+            }
+            switch currentEvent.type {
+            case .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp, .keyDown, .keyUp:
+                directPhysical = true
+            default:
+                break
+            }
+        }
+
+        hidTrackerLock.lock()
+        let wasIdle = (appKitMenuTrackingDepth == 0) && !explicitMenuSessionActive
+        appKitMenuTrackingDepth += 1
+        let noRecentSynth = lastSyntheticEvent.map { (nowUptime - $0.uptime) >= 3.0 } ?? true
+        if wasIdle {
+            if noRecentSynth && (directPhysical || (nowUptime - lastPhysicalHIDUptime) <= 0.5) {
+                verifiedMenuOpenedUptime = nowUptime
+                verifiedMenuEndedUptime = nil
+                lastPhysicalHIDUptime = -1000
+            } else {
+                verifiedMenuOpenedUptime = nil
+                verifiedMenuEndedUptime = nil
+            }
+        }
+        hidTrackerLock.unlock()
+    }
+
+    static func handleMenuDidEndTracking(nowUptime: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        hidTrackerLock.lock()
+        if appKitMenuTrackingDepth > 0 {
+            appKitMenuTrackingDepth -= 1
+        }
+        if appKitMenuTrackingDepth == 0 && !explicitMenuSessionActive {
+            if verifiedMenuOpenedUptime != nil {
+                verifiedMenuEndedUptime = nowUptime
+            } else {
+                verifiedMenuEndedUptime = nil
+            }
+        }
+        hidTrackerLock.unlock()
+    }
+
+    private static func recordAuthenticPhysicalHIDEvent(uptime: TimeInterval, consumeMenuSession: Bool = false) {
         hidTrackerLock.lock()
         lastPhysicalHIDUptime = uptime
+        verifiedMenuEndedUptime = nil
+        if consumeMenuSession {
+            verifiedMenuOpenedUptime = nil
+        }
         hidTrackerLock.unlock()
     }
 
     private static func recordSyntheticHIDEvent(pid: Int32, uptime: TimeInterval) {
         hidTrackerLock.lock()
         lastSyntheticEvent = (pid, uptime)
+        verifiedMenuOpenedUptime = nil
+        verifiedMenuEndedUptime = nil
         hidTrackerLock.unlock()
     }
 
+    #if DEBUG
+    static func resetHIDTrackingForTesting() {
+        hidTrackerLock.lock()
+        lastPhysicalHIDUptime = -1000
+        lastSyntheticEvent = nil
+        appKitMenuTrackingDepth = 0
+        explicitMenuSessionActive = false
+        verifiedMenuOpenedUptime = nil
+        verifiedMenuEndedUptime = nil
+        hidTrackerLock.unlock()
+    }
+
+    static func simulatePhysicalHIDClickForTesting(uptime: TimeInterval) {
+        recordAuthenticPhysicalHIDEvent(uptime: uptime)
+    }
+    #endif
+
     private static func evaluateRecentPhysicalMenuSession(nowUptime: TimeInterval) -> (authentic: Bool, syntheticSenderPID: Int32?) {
         hidTrackerLock.lock()
-        let lastPhys = lastPhysicalHIDUptime
-        let lastSynth = lastSyntheticEvent
-        hidTrackerLock.unlock()
+        defer { hidTrackerLock.unlock() }
 
-        if let synth = lastSynth, (nowUptime - synth.uptime) < 3.0 {
+        if let synth = lastSyntheticEvent, (nowUptime - synth.uptime) < 3.0 {
+            verifiedMenuOpenedUptime = nil
+            verifiedMenuEndedUptime = nil
             return (false, synth.pid)
         }
-        if (nowUptime - lastPhys) <= 12.0 {
+        guard let openedAt = verifiedMenuOpenedUptime else {
+            return (false, nil)
+        }
+        // Bound open menu tracking session lifetime (60s max while actively open)
+        guard (nowUptime - openedAt) <= 60.0 else {
+            verifiedMenuOpenedUptime = nil
+            verifiedMenuEndedUptime = nil
+            return (false, nil)
+        }
+        let isActivelyTracking = (appKitMenuTrackingDepth > 0) || explicitMenuSessionActive
+        if isActivelyTracking {
+            verifiedMenuOpenedUptime = nil
+            verifiedMenuEndedUptime = nil
             return (true, nil)
         }
+        // Allow same-turn AppKit/SwiftUI menu action dispatch immediately following `NSMenu.didEndTrackingNotification`
+        if let endedAt = verifiedMenuEndedUptime, (nowUptime - endedAt) >= 0, (nowUptime - endedAt) <= 0.25 {
+            verifiedMenuOpenedUptime = nil
+            verifiedMenuEndedUptime = nil
+            return (true, nil)
+        }
+        verifiedMenuOpenedUptime = nil
+        verifiedMenuEndedUptime = nil
         return (false, nil)
     }
 
@@ -293,8 +423,27 @@ public final class SelfGuardManager: @unchecked Sendable {
                 }
                 return event
             }
+            let beginObs = NotificationCenter.default.addObserver(
+                forName: NSMenu.didBeginTrackingNotification,
+                object: nil,
+                queue: .main
+            ) { _ in
+                Self.handleMenuDidBeginTracking(
+                    nowUptime: ProcessInfo.processInfo.systemUptime,
+                    currentEvent: NSApp.currentEvent
+                )
+            }
+            let endObs = NotificationCenter.default.addObserver(
+                forName: NSMenu.didEndTrackingNotification,
+                object: nil,
+                queue: .main
+            ) { _ in
+                Self.handleMenuDidEndTracking(nowUptime: ProcessInfo.processInfo.systemUptime)
+            }
             hidTrackerLock.lock()
             localEventMonitorToken = token
+            menuBeginTrackingObserver = beginObs
+            menuEndTrackingObserver = endObs
             hidTrackerLock.unlock()
         }
         if Thread.isMainThread {
@@ -632,6 +781,48 @@ public final class SelfGuardManager: @unchecked Sendable {
         return Self.health(for: resp, expectedPID: getpid(), lang: lang)
     }
 
+    public func queryDaemonStatusAsync(
+        selfGuardEnabled: Bool,
+        lang: ResolvedLanguage = L10n.current
+    ) async -> SelfGuardDaemonStatus {
+        guard selfGuardEnabled else {
+            return .disabled
+        }
+        return await withCheckedContinuation { continuation in
+            ipcQueue.async { [self] in
+                continuation.resume(returning: self.queryDaemonStatus(selfGuardEnabled: true, lang: lang))
+            }
+        }
+    }
+
+    /// Queries the Self-Guard root watchdog entirely off `@MainActor` (`CWE-400`), returning both the current
+    /// health status and any unacknowledged `SIGSTOP` unfreeze counter observed since the last check.
+    func pollDaemonStatusAndTamperCountersAsync(
+        selfGuardEnabled: Bool,
+        lang: ResolvedLanguage = L10n.current
+    ) async -> (status: SelfGuardDaemonStatus, unfrozenStopAttempts: Int) {
+        guard selfGuardEnabled else {
+            return (.disabled, 0)
+        }
+        return await withCheckedContinuation { continuation in
+            ipcQueue.async { [self] in
+                var unfrozenStops = 0
+                if let resp = self.sendIPCRequest(SelfGuardProtocol.IPCRequest(command: .status)),
+                   resp.ok {
+                    if resp.lastUnexpectedExit == nil && resp.unfrozenStopAttempts > 0 {
+                        _ = self.acknowledgeUnexpectedExit()
+                        unfrozenStops = resp.unfrozenStopAttempts
+                    }
+                    let computed = Self.health(for: resp, expectedPID: getpid(), lang: lang)
+                    continuation.resume(returning: (computed, unfrozenStops))
+                    return
+                }
+                let fallback = self.queryDaemonStatus(selfGuardEnabled: true, lang: lang)
+                continuation.resume(returning: (fallback, 0))
+            }
+        }
+    }
+
     static func health(for resp: SelfGuardProtocol.IPCResponse, expectedPID: pid_t,
                        lang: ResolvedLanguage = L10n.current) -> SelfGuardDaemonStatus {
         if resp.pausedUntilNextLaunch && resp.ok {
@@ -662,12 +853,17 @@ public final class SelfGuardManager: @unchecked Sendable {
 
     func registerAndCheckHealth(appBundlePath: String) async -> SelfGuardDaemonStatus {
         for _ in 0..<20 {
-            if let resp = registerActiveInstance(appBundlePath: appBundlePath), resp.ok {
+            let resp: SelfGuardProtocol.IPCResponse? = await withCheckedContinuation { continuation in
+                ipcQueue.async { [self] in
+                    continuation.resume(returning: self.registerActiveInstance(appBundlePath: appBundlePath))
+                }
+            }
+            if let resp, resp.ok {
                 return Self.health(for: resp, expectedPID: getpid())
             }
             try? await Task.sleep(nanoseconds: 120_000_000)
         }
-        return queryDaemonStatus(selfGuardEnabled: true)
+        return await queryDaemonStatusAsync(selfGuardEnabled: true)
     }
 
     public func sendIPCRequest(_ request: SelfGuardProtocol.IPCRequest) -> SelfGuardProtocol.IPCResponse? {

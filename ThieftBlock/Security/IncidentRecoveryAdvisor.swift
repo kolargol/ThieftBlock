@@ -108,7 +108,10 @@ enum IncidentRecoveryAdvisor {
             )
         }
 
-        let cloudTokenIDs: Set<String> = ["shell.aws", "shell.azure", "shell.gcloud", "shell.kube", "shell.tokens", "shell.gnupg"]
+        let cloudTokenIDs: Set<String> = [
+            "shell.aws", "shell.azure", "shell.cloudkube", "shell.gcloud", "shell.kube",
+            "shell.tokens", "shell.ai_agents", "shell.cloud_clis", "shell.gnupg"
+        ]
         let hitCloudVaults = exposedVaults.filter { cloudTokenIDs.contains($0.vaultID) }
         if !hitCloudVaults.isEmpty {
             let enList = hitCloudVaults.map { $0.localizedName(lang: .english) }.joined(separator: ", ")

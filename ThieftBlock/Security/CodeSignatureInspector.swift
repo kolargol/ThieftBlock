@@ -53,6 +53,105 @@ public final class CodeSignatureInspector: @unchecked Sendable {
 
     private let lock = NSLock()
     private var cache: [String: (stamp: InodeStamp, summary: CodeSignatureSummary)] = [:]
+    private var fileDigestCache: [String: (stamp: StatStamp, sha256: String)] = [:]
+    private var bundlePlistIDCache: [String: (stamp: StatStamp, bundleID: String)] = [:]
+
+    /// Reads a regular file without following symlinks or blocking on FIFOs/device nodes (`CWE-59`, `CWE-367`, `CWE-400`).
+    private static func readBoundedRegularFileNoFollow(at path: String, maxBytes: Int) -> (data: Data, stamp: StatStamp)? {
+        guard !path.isEmpty, path.hasPrefix("/"), maxBytes > 0 else { return nil }
+        var lst = stat()
+        guard lstat(path, &lst) == 0,
+              (lst.st_mode & S_IFMT) == S_IFREG,
+              lst.st_size >= 0,
+              lst.st_size <= off_t(maxBytes) else {
+            return nil
+        }
+        let fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+
+        var fst = stat()
+        guard fstat(fd, &fst) == 0,
+              fst.st_dev == lst.st_dev,
+              fst.st_ino == lst.st_ino,
+              (fst.st_mode & S_IFMT) == S_IFREG,
+              fst.st_size >= 0,
+              fst.st_size <= off_t(maxBytes) else {
+            return nil
+        }
+        let expected = Int(fst.st_size)
+        if expected == 0 {
+            return (Data(), StatStamp(fst))
+        }
+        var data = Data(capacity: expected)
+        var chunk = [UInt8](repeating: 0, count: min(max(expected, 4096), 65_536))
+        while data.count <= maxBytes {
+            let n = chunk.withUnsafeMutableBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                return Darwin.read(fd, base, raw.count)
+            }
+            if n > 0 {
+                if data.count + n > maxBytes {
+                    return nil
+                }
+                data.append(chunk, count: n)
+            } else if n == 0 {
+                break
+            } else if errno == EINTR {
+                continue
+            } else {
+                return nil
+            }
+        }
+        return (data, StatStamp(fst))
+    }
+
+    /// Fast, non-blocking `CFBundleIdentifier` lookup for ancestry attribution (`< 1 µs` on cache hit, zero `SecStaticCode` calls).
+    public func cachedOrBundlePlistIdentifier(forExecutablePath executablePath: String) -> String? {
+        guard executablePath.hasPrefix("/") else { return nil }
+        lock.lock()
+        if let sigID = cache[executablePath]?.summary.bundleID, !sigID.isEmpty {
+            lock.unlock()
+            return sigID
+        }
+        lock.unlock()
+
+        guard let appRange = executablePath.range(of: ".app/Contents/", options: .backwards) else {
+            return nil
+        }
+        let infoPlistPath = String(executablePath[..<appRange.upperBound]) + "Info.plist"
+        var lst = stat()
+        guard lstat(infoPlistPath, &lst) == 0,
+              (lst.st_mode & S_IFMT) == S_IFREG,
+              lst.st_size > 0,
+              lst.st_size <= 1_048_576 else {
+            return nil
+        }
+        let probeStamp = StatStamp(lst)
+        lock.lock()
+        if let cachedEntry = bundlePlistIDCache[infoPlistPath], cachedEntry.stamp == probeStamp {
+            lock.unlock()
+            return cachedEntry.bundleID.isEmpty ? nil : cachedEntry.bundleID
+        }
+        lock.unlock()
+
+        guard let loaded = Self.readBoundedRegularFileNoFollow(at: infoPlistPath, maxBytes: 1_048_576) else {
+            return nil
+        }
+        var resolvedID = ""
+        if let plist = try? PropertyListSerialization.propertyList(from: loaded.data, options: [], format: nil) as? [String: Any],
+           let rawID = plist["CFBundleIdentifier"] as? String {
+            resolvedID = rawID.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        lock.lock()
+        if bundlePlistIDCache.count >= 512 {
+            bundlePlistIDCache.removeAll(keepingCapacity: true)
+        }
+        bundlePlistIDCache[infoPlistPath] = (loaded.stamp, resolvedID)
+        lock.unlock()
+        return resolvedID.isEmpty ? nil : resolvedID
+    }
 
     // SecCodeSignatureFlags / <sys/codesign.h> bitmask & csops constants
     private static let csOpsStatus: UInt32 = 0
@@ -289,10 +388,13 @@ public final class CodeSignatureInspector: @unchecked Sendable {
         return bsd.pbi_start_tvsec == startSec && bsd.pbi_start_tvusec == startUsec
     }
 
+    static let maxInspectedVMRegions = 2048
+
     private static func verifyLiveMappedExecutable(
         pid: Int32,
         executablePath: String,
-        precomputedTarget: StatStamp? = nil
+        precomputedTarget: StatStamp? = nil,
+        maxRegions: Int = maxInspectedVMRegions
     ) -> VMMappingMatch {
         guard pid > 0, !executablePath.isEmpty, executablePath.hasPrefix("/") else {
             return .unavailable
@@ -320,7 +422,7 @@ public final class CodeSignatureInspector: @unchecked Sendable {
         var address: UInt64 = 0
         var sawAnyRegion = false
 
-        for _ in 0..<32 {
+        for _ in 0..<max(1, maxRegions) {
             var reg = proc_regionwithpathinfo()
             let ret = proc_pidinfo(pid, PROC_PIDREGIONPATHINFO, address, &reg, regionSize)
             guard ret == regionSize else {
@@ -331,14 +433,68 @@ public final class CodeSignatureInspector: @unchecked Sendable {
             if vstat.vst_ino != 0 && vstat.vst_dev == expectedDev && vstat.vst_ino == expectedIno {
                 return .matched
             }
-            let nextAddr = reg.prp_prinfo.pri_address &+ reg.prp_prinfo.pri_size
-            if nextAddr <= address {
+            let (nextAddr, overflowed) = reg.prp_prinfo.pri_address.addingReportingOverflow(reg.prp_prinfo.pri_size)
+            if overflowed || nextAddr <= address {
                 break
             }
             address = nextAddr
         }
 
         return sawAnyRegion ? .mismatched : .unavailable
+    }
+
+    /// Walks live VM mappings past `__PAGEZERO` and anonymous regions to extract `<dev>:<ino>:<mtime>:<mtimensec>`
+    /// for the process's mapped executable image when `csops(CS_OPS_CDHASH)` is unavailable (e.g. unsigned Mach-O binaries).
+    static func queryLiveMappedExecutableVnodeToken(
+        pid: Int32,
+        executablePath: String,
+        maxRegions: Int = maxInspectedVMRegions
+    ) -> String? {
+        guard pid > 0 else { return nil }
+        let resolvedExec = !executablePath.isEmpty ? resolveMainExecutable(for: executablePath) : ""
+        var expectedDev: UInt32 = 0
+        var expectedIno: ino_t = 0
+        var hasExpectedInode = false
+        if !resolvedExec.isEmpty, resolvedExec.hasPrefix("/") {
+            var st = stat()
+            if stat(resolvedExec, &st) == 0 {
+                expectedDev = UInt32(bitPattern: st.st_dev)
+                expectedIno = st.st_ino
+                hasExpectedInode = st.st_ino != 0
+            }
+        }
+
+        let regionSize = Int32(MemoryLayout<proc_regionwithpathinfo>.size)
+        var address: UInt64 = 0
+        var firstExecutableFallback: String?
+
+        for _ in 0..<max(1, maxRegions) {
+            var reg = proc_regionwithpathinfo()
+            let ret = proc_pidinfo(pid, PROC_PIDREGIONPATHINFO, address, &reg, regionSize)
+            guard ret == regionSize else {
+                break
+            }
+            let vstat = reg.prp_vip.vip_vi.vi_stat
+            if vstat.vst_ino != 0 {
+                let token = "\(vstat.vst_dev):\(vstat.vst_ino):\(vstat.vst_mtime):\(vstat.vst_mtimensec)"
+                if hasExpectedInode && vstat.vst_dev == expectedDev && vstat.vst_ino == expectedIno {
+                    return token
+                }
+                if firstExecutableFallback == nil,
+                   (reg.prp_prinfo.pri_protection & UInt32(VM_PROT_EXECUTE)) != 0 {
+                    firstExecutableFallback = token
+                    if !hasExpectedInode {
+                        return token
+                    }
+                }
+            }
+            let (nextAddr, overflowed) = reg.prp_prinfo.pri_address.addingReportingOverflow(reg.prp_prinfo.pri_size)
+            if overflowed || nextAddr <= address {
+                break
+            }
+            address = nextAddr
+        }
+        return firstExecutableFallback
     }
 
     public func inspect(executableOrBundlePath path: String, computeHash: Bool = false) -> CodeSignatureSummary {
@@ -426,6 +582,15 @@ public final class CodeSignatureInspector: @unchecked Sendable {
             if lstat(plistPath, &plistStat) == 0 {
                 bundleInfoPlist = StatStamp(plistStat)
             }
+        } else {
+            let parentDir = (resolvedExec as NSString).deletingLastPathComponent
+            if parentDir.hasSuffix(".app") || parentDir.hasSuffix("/WrappedBundle") {
+                let plistPath = (parentDir as NSString).appendingPathComponent("Info.plist")
+                var plistStat = stat()
+                if lstat(plistPath, &plistStat) == 0 {
+                    bundleInfoPlist = StatStamp(plistStat)
+                }
+            }
         }
 
         return InodeStamp(
@@ -435,13 +600,22 @@ public final class CodeSignatureInspector: @unchecked Sendable {
         )
     }
 
-    // Never use a claimed Team ID as an authorization principal without verifying
-    // both the certificate chain and the leaf's organizational unit on this guest.
-    static func teamRequirement(_ team: String, developerIDOnly: Bool) -> SecRequirement? {
+    /// Constructs the Apple `SecRequirement` string verifying a third-party distribution certificate chain:
+    /// - Developer ID (`1.2.840.113635.100.6.1.13` under intermediate `.2.6`) binds the vendor Team ID in `certificate leaf[subject.OU]`.
+    /// - Mac App Store (`.1.9`), iOS-on-Mac App Store (`.1.3`), and TestFlight (`.1.25.1`) are signed by Apple's App Store HSM
+    ///   leaf certificate (whose `subject.OU` is Apple's, while the vendor Team ID is cryptographically authenticated inside
+    ///   the Apple-CMS-signed `CS_CodeDirectory` header returned via `kSecCodeInfoTeamIdentifier`).
+    /// Callers matching a specific `team` on App Store binaries must also verify `kSecCodeInfoTeamIdentifier == team` (as `buildSummary` does).
+    static func requirementString(forTeam team: String, developerIDOnly: Bool) -> String? {
         guard team.wholeMatch(of: #/[A-Z0-9]{10}/#) != nil else { return nil }
-        let developerID = "(certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists)"
-        let distribution = developerIDOnly ? developerID : "(\(developerID) or certificate leaf[field.1.2.840.113635.100.6.1.9] exists)"
-        let expression = "anchor apple generic and certificate leaf[subject.OU] = \"\(team)\" and \(distribution)"
+        let developerID = "(certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"\(team)\")"
+        let appStore = "(certificate leaf[field.1.2.840.113635.100.6.1.9] exists or certificate leaf[field.1.2.840.113635.100.6.1.3] exists or certificate leaf[field.1.2.840.113635.100.6.1.25.1] exists)"
+        let distribution = developerIDOnly ? developerID : "(\(developerID) or \(appStore))"
+        return "anchor apple generic and \(distribution)"
+    }
+
+    static func teamRequirement(_ team: String, developerIDOnly: Bool) -> SecRequirement? {
+        guard let expression = requirementString(forTeam: team, developerIDOnly: developerIDOnly) else { return nil }
         var requirement: SecRequirement?
         guard SecRequirementCreateWithString(expression as CFString, [], &requirement) == errSecSuccess else { return nil }
         return requirement
@@ -502,25 +676,159 @@ public final class CodeSignatureInspector: @unchecked Sendable {
         lock.unlock()
     }
 
+    private static func validBundleExecutableName(fromPlistAt plistPath: String) -> String? {
+        guard let loaded = readBoundedRegularFileNoFollow(at: plistPath, maxBytes: 1_048_576),
+              !loaded.data.isEmpty,
+              let plist = try? PropertyListSerialization.propertyList(from: loaded.data, options: [], format: nil) as? [String: Any],
+              let execName = plist["CFBundleExecutable"] as? String,
+              !execName.isEmpty,
+              !execName.utf8.contains(0),
+              !execName.contains("/"),
+              execName != ".",
+              execName != ".." else {
+            return nil
+        }
+        return execName
+    }
+
     public static func resolveMainExecutable(for path: String) -> String {
-        if path.hasSuffix(".app"), let bundle = Bundle(path: path), let exec = bundle.executablePath {
+        guard path.hasSuffix(".app") else { return path }
+
+        // Read Info.plist directly from disk so in-place bundle replacements never hit stale NSBundle caches,
+        // supporting both macOS (`Contents/MacOS/<Exec>`) and iOS-on-Mac (`WrappedBundle/<Exec>`) layouts.
+        let macPlist = (path as NSString).appendingPathComponent("Contents/Info.plist")
+        if let execName = validBundleExecutableName(fromPlistAt: macPlist) {
+            let candidate = ((path as NSString).appendingPathComponent("Contents/MacOS") as NSString)
+                .appendingPathComponent(execName)
+            var st = stat()
+            if stat(candidate, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG {
+                return candidate
+            }
+        }
+
+        for iosBundleDir in [(path as NSString).appendingPathComponent("WrappedBundle"), path] {
+            let iosPlist = (iosBundleDir as NSString).appendingPathComponent("Info.plist")
+            if let execName = validBundleExecutableName(fromPlistAt: iosPlist) {
+                let candidate = (iosBundleDir as NSString).appendingPathComponent(execName)
+                var st = stat()
+                if stat(candidate, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG {
+                    return candidate
+                }
+            }
+        }
+
+        if let bundle = Bundle(path: path), let exec = bundle.executablePath {
             return exec
         }
         return path
     }
 
     public static func sha256Hex(forFileAt path: String) -> String? {
-        guard let handle = FileHandle(forReadingAtPath: path) else { return nil }
-        defer { try? handle.close() }
+        guard !path.isEmpty, path.hasPrefix("/") else { return nil }
+        var lst = stat()
+        guard lstat(path, &lst) == 0,
+              (lst.st_mode & S_IFMT) == S_IFREG,
+              lst.st_size >= 0,
+              lst.st_size <= 134_217_728 else {
+            return nil
+        }
+        let fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+
+        var fst = stat()
+        guard fstat(fd, &fst) == 0,
+              fst.st_dev == lst.st_dev,
+              fst.st_ino == lst.st_ino,
+              (fst.st_mode & S_IFMT) == S_IFREG,
+              fst.st_size == lst.st_size else {
+            return nil
+        }
+
         var hasher = SHA256()
-        while autoreleasepool(invoking: {
-            guard let chunk = try? handle.read(upToCount: 64 * 1024), !chunk.isEmpty else {
-                return false
+        var buf = [UInt8](repeating: 0, count: 64 * 1024)
+        var remaining = Int(fst.st_size) + 1
+        while remaining > 0 {
+            let n = buf.withUnsafeMutableBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                return Darwin.read(fd, base, raw.count)
             }
-            hasher.update(data: chunk)
-            return true
-        }) {}
-        let digest = hasher.finalize()
-        return digest.map { String(format: "%02x", $0) }.joined()
+            if n > 0 {
+                remaining -= n
+                if remaining < 0 { return nil }
+                hasher.update(data: buf.prefix(n))
+            } else if n == 0 {
+                break
+            } else if errno == EINTR {
+                continue
+            } else {
+                return nil
+            }
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Returns the SHA-256 hex digest of a regular file (up to 16 MiB), caching the result against its nanosecond
+    /// `(dev, ino, mode, uid, size, mtimespec, ctimespec)` inode stamp so repeated script-rule checks avoid disk I/O
+    /// while immediately invalidating if the script is overwritten or replaced (`CWE-345`).
+    public func cachedSHA256Hex(forRegularFileAt path: String) -> String? {
+        guard !path.isEmpty, path.hasPrefix("/") else { return nil }
+        var st = stat()
+        guard lstat(path, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_size >= 0,
+              st.st_size <= 16_777_216 else {
+            return nil
+        }
+        let stamp = StatStamp(st)
+        let canCache = !(stamp.uid != 0 && stamp.ctimeNsec == 0 && stamp.mtimeNsec == 0)
+        if canCache {
+            lock.lock()
+            if let hit = fileDigestCache[path], hit.stamp == stamp {
+                lock.unlock()
+                return hit.sha256
+            }
+            lock.unlock()
+        }
+
+        let fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var fst = stat()
+        guard fstat(fd, &fst) == 0,
+              fst.st_dev == st.st_dev,
+              fst.st_ino == st.st_ino,
+              (fst.st_mode & S_IFMT) == S_IFREG,
+              fst.st_size == st.st_size else {
+            return nil
+        }
+
+        var hasher = SHA256()
+        var buf = [UInt8](repeating: 0, count: 64 * 1024)
+        while true {
+            let n = buf.withUnsafeMutableBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                return Darwin.read(fd, base, raw.count)
+            }
+            if n > 0 {
+                hasher.update(data: buf.prefix(n))
+            } else if n == 0 {
+                break
+            } else if errno == EINTR {
+                continue
+            } else {
+                return nil
+            }
+        }
+        let hex = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        if canCache {
+            lock.lock()
+            if fileDigestCache.count > 512 {
+                fileDigestCache.removeAll(keepingCapacity: true)
+            }
+            fileDigestCache[path] = (stamp, hex)
+            lock.unlock()
+        }
+        return hex
     }
 }

@@ -40,17 +40,18 @@ public enum IncidentAnchor: Equatable, Sendable {
     public var coordinatorTitle: String {
         switch self {
         case .sameProcessInstance(_, let processName, _, _):
-            return processName
+            return L10n.sanitizeDisplayText(processName)
         case .sharedCoordinatorAncestor(_, let name, _, let scriptPath, _):
+            let cleanName = L10n.sanitizeDisplayText(name)
             if let script = scriptPath, !script.isEmpty {
-                let base = ProcessInspector.fastLastPathComponent(script)
-                if !base.isEmpty && base.lowercased() != name.lowercased() {
-                    return "\(name) (\(base))"
+                let base = L10n.sanitizeDisplayText(ProcessInspector.fastLastPathComponent(script))
+                if !base.isEmpty && base.lowercased() != cleanName.lowercased() {
+                    return "\(cleanName) (\(base))"
                 }
             }
-            return name
+            return cleanName
         case .sharedHostHelper(_, let parentName, let helperName, _):
-            return "\(parentName) › \(helperName)"
+            return "\(L10n.sanitizeDisplayText(parentName)) › \(L10n.sanitizeDisplayText(helperName))"
         }
     }
 
@@ -175,6 +176,30 @@ public struct BehavioralIncident: Identifiable, Equatable, Sendable {
     public var earliestEvent: AccessEvent { events[events.count - 1] }
     public var latestTimestamp: Date { latestEvent.timestamp }
     public var earliestTimestamp: Date { earliestEvent.timestamp }
+
+    /// Stable UUID key for persisted recovery checklist items derived from `incident.id` (falling back to `earliestEvent.id`),
+    /// so new events joining an active incident never wipe out checked recovery steps.
+    public var stableChecklistKey: UUID {
+        UUID(uuidString: id) ?? earliestEvent.id
+    }
+
+    public func checkedRecoverySteps(in recoveryChecks: [UUID: Set<String>]) -> Set<String> {
+        if let direct = recoveryChecks[stableChecklistKey] {
+            return direct
+        }
+        if let earliest = recoveryChecks[earliestEvent.id] {
+            return earliest
+        }
+        if let legacyLatest = recoveryChecks[latestEvent.id] {
+            return legacyLatest
+        }
+        for ev in events {
+            if let existing = recoveryChecks[ev.id] {
+                return existing
+            }
+        }
+        return []
+    }
 
     public var durationSeconds: TimeInterval {
         max(0, latestTimestamp.timeIntervalSince(earliestTimestamp))
@@ -347,9 +372,14 @@ public enum IncidentCorrelator {
 
     private static let multiTenantIDEHostNames: Set<String> = [
         "xcode", "code", "code helper", "code helper (plugin)", "code helper (renderer)",
+        "code - insiders", "code - insiders helper", "code - insiders helper (plugin)",
         "cursor", "cursor helper", "cursor helper (plugin)", "cursor helper (renderer)",
+        "antigravity", "antigravity ide", "antigravity helper", "antigravity helper (plugin)",
+        "antigravity ide helper", "antigravity ide helper (plugin)", "antigravity ide helper (renderer)",
+        "windsurf", "windsurf helper", "windsurf helper (plugin)", "windsurf helper (renderer)",
         "zed", "idea", "pycharm", "webstorm", "goland", "clion", "rubymine",
-        "phpstorm", "rider", "fleet", "sublime text", "textmate", "bbedit", "nova"
+        "phpstorm", "rider", "datagrip", "rustrover", "studio", "fleet",
+        "sublime text", "textmate", "bbedit", "nova"
     ]
 
     private static let shellNames: Set<String> = [

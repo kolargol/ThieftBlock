@@ -623,4 +623,111 @@ final class AutoUpdateTests: XCTestCase {
             )
         )
     }
+
+    func testStagingRootSymlinkAndMalformedBuildNumberFailClosedCWE59CWE494() throws {
+        let fm = FileManager.default
+
+        // 1. Symlinked stagingRootDirectory MUST be rejected without altering target permissions (`CWE-59`, `CWE-367`)
+        let outsideTarget = tempDir.appendingPathComponent("OutsideTarget", isDirectory: true)
+        try fm.createDirectory(at: outsideTarget, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
+        _ = chmod(outsideTarget.path, 0o755)
+
+        let symlinkStaging = tempDir.appendingPathComponent("SymlinkUpdates")
+        try fm.createSymbolicLink(at: symlinkStaging, withDestinationURL: outsideTarget)
+
+        let symlinkUpdater = AutoUpdateManager(stagingRootDirectory: symlinkStaging)
+        XCTAssertThrowsError(try symlinkUpdater.createSecureStagingSessionDirectory()) { err in
+            guard case AutoUpdateError.stagingDirectoryInsecure = err else {
+                return XCTFail("Expected stagingDirectoryInsecure, got \(err)")
+            }
+        }
+        var targetStat = stat()
+        XCTAssertEqual(lstat(outsideTarget.path, &targetStat), 0)
+        XCTAssertEqual(targetStat.st_mode & 0o777, 0o755, "Symlink target permissions must NEVER be modified by staging chmod.")
+
+        // 2. Manifest buildNumber <= 0 MUST fail closed (`CWE-494`)
+        let badBuildManifest = UpdateManifest(
+            version: "2.0.0",
+            buildNumber: 0,
+            downloadURL: "https://saturn.onefellow.com/d/ThieftBlock-2.0.0.dmg",
+            sha256: String(repeating: "b", count: 64)
+        )
+        XCTAssertThrowsError(
+            try symlinkUpdater.parseAndValidateManifest(
+                data: try JSONEncoder().encode(badBuildManifest),
+                currentVersion: "1.0.0",
+                currentBuild: 1
+            )
+        )
+
+        // 3. Staged app bundle with missing, malformed, zero, or mismatched CFBundleVersion MUST fail closed (`CWE-494`)
+        func makeAdHocBundle(name: String, buildValue: Any?) throws -> URL {
+            let bundleURL = tempDir.appendingPathComponent("\(name).app", isDirectory: true)
+            let macOSURL = bundleURL.appendingPathComponent("Contents/MacOS", isDirectory: true)
+            try fm.createDirectory(at: macOSURL, withIntermediateDirectories: true)
+            try fm.copyItem(
+                at: URL(fileURLWithPath: "/usr/bin/true"),
+                to: macOSURL.appendingPathComponent("ThieftBlock")
+            )
+            var plist: [String: Any] = [
+                "CFBundleIdentifier": "pro.thieftblock.testbundle",
+                "CFBundleName": "ThieftBlock",
+                "CFBundleExecutable": "ThieftBlock",
+                "CFBundlePackageType": "APPL",
+                "CFBundleShortVersionString": "2.1.0"
+            ]
+            if let buildValue {
+                plist["CFBundleVersion"] = buildValue
+            }
+            let plistData = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+            try plistData.write(to: bundleURL.appendingPathComponent("Contents/Info.plist"))
+
+            let sign = Process()
+            sign.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+            sign.arguments = ["--force", "--sign", "-", "--identifier", "pro.thieftblock.testbundle", bundleURL.path]
+            sign.standardOutput = FileHandle.nullDevice
+            sign.standardError = FileHandle.nullDevice
+            try sign.run()
+            sign.waitUntilExit()
+            XCTAssertEqual(sign.terminationStatus, 0)
+            return bundleURL
+        }
+
+        let testReq = "identifier \"pro.thieftblock.testbundle\""
+        let validBundle = try makeAdHocBundle(name: "ValidBuild", buildValue: "42")
+        XCTAssertNoThrow(
+            try AutoUpdateManager.verifyStagedAppBundle(
+                at: validBundle,
+                expectedVersion: "2.1.0",
+                expectedBuildNumber: 42,
+                requirementString: testReq
+            )
+        )
+        XCTAssertThrowsError(
+            try AutoUpdateManager.verifyStagedAppBundle(
+                at: validBundle,
+                expectedVersion: "2.1.0",
+                expectedBuildNumber: 43,
+                requirementString: testReq
+            )
+        ) { err in
+            guard case AutoUpdateError.bundleMetadataReplayMismatch = err else {
+                return XCTFail("Expected bundleMetadataReplayMismatch, got \(err)")
+            }
+        }
+
+        let invalidBuilds: [Any?] = [nil, "", "0", "-3", "42beta"]
+        for (idx, badVal) in invalidBuilds.enumerated() {
+            let badBundle = try makeAdHocBundle(name: "BadBuild-\(idx)", buildValue: badVal)
+            XCTAssertThrowsError(
+                try AutoUpdateManager.verifyStagedAppBundle(
+                    at: badBundle,
+                    expectedVersion: "2.1.0",
+                    expectedBuildNumber: 42,
+                    requirementString: testReq
+                ),
+                "Malformed CFBundleVersion '\(String(describing: badVal))' must fail closed."
+            )
+        }
+    }
 }

@@ -20,11 +20,17 @@ public final class AutoStartManager: @unchecked Sendable {
             .appendingPathComponent(Self.plistFileName, isDirectory: false)
     }
 
+    private static let maxLaunchAgentPlistBytes = 256 * 1024
+
     public func isEnabled(
         homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
     ) -> Bool {
         let plistURL = launchAgentPlistURL(homeDirectory: homeDirectory)
-        if let data = try? Data(contentsOf: plistURL),
+        if let data = try? SecureFileIO.readOwnedRegularFile(
+               at: plistURL,
+               maxBytes: Self.maxLaunchAgentPlistBytes,
+               requireCurrentUID: true
+           ),
            let dict = (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any],
            let runAtLoad = dict["RunAtLoad"] as? Bool {
             return runAtLoad
@@ -36,7 +42,11 @@ public final class AutoStartManager: @unchecked Sendable {
         homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
     ) -> String? {
         let plistURL = launchAgentPlistURL(homeDirectory: homeDirectory)
-        guard let data = try? Data(contentsOf: plistURL),
+        guard let data = try? SecureFileIO.readOwnedRegularFile(
+                  at: plistURL,
+                  maxBytes: Self.maxLaunchAgentPlistBytes,
+                  requireCurrentUID: true
+              ),
               let dict = (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any],
               let args = dict["ProgramArguments"] as? [String] else {
             return nil
@@ -49,7 +59,6 @@ public final class AutoStartManager: @unchecked Sendable {
         executablePath: String? = Bundle.main.executablePath,
         homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
     ) throws {
-        let fm = FileManager.default
         let plistURL = launchAgentPlistURL(homeDirectory: homeDirectory)
 
         if enabled {
@@ -59,10 +68,6 @@ public final class AutoStartManager: @unchecked Sendable {
                     code: 1,
                     userInfo: [NSLocalizedDescriptionKey: "Could not resolve ThieftBlock executable path."]
                 )
-            }
-            let dirURL = plistURL.deletingLastPathComponent()
-            if !fm.fileExists(atPath: dirURL.path) {
-                try fm.createDirectory(at: dirURL, withIntermediateDirectories: true)
             }
 
             let plistDict: [String: Any] = [
@@ -78,12 +83,14 @@ public final class AutoStartManager: @unchecked Sendable {
                 format: .xml,
                 options: 0
             )
-            try data.write(to: plistURL, options: .atomic)
-            _ = chmod(plistURL.path, mode_t(0o644))
+            try SecureFileIO.writeOwnedRegularFileAtomically(
+                data: data,
+                to: plistURL,
+                mode: 0o600,
+                enforceSecureParentMode: nil
+            )
         } else {
-            if fm.fileExists(atPath: plistURL.path) {
-                try fm.removeItem(at: plistURL)
-            }
+            try SecureFileIO.unlinkOwnedRegularFileIfPresent(at: plistURL)
             if SMAppService.mainApp.status == .enabled {
                 try? SMAppService.mainApp.unregister()
             }

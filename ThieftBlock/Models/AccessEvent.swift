@@ -94,7 +94,7 @@ public enum ThreatKind: String, Codable, CaseIterable, Sendable {
 }
 
 public enum InterventionOutcome: String, Codable, Sendable {
-    case protectedSystemProcess
+    case protectedSystemProcess, activeInputEventTap
     case alertOnly, stopSent, suspended, killSent, exited, recycled, failed, resumeSent, openDenied, terminationBlocked, previousSession
 
     init(_ outcome: InterceptOutcome) {
@@ -105,6 +105,7 @@ public enum InterventionOutcome: String, Codable, Sendable {
         case .processAlreadyExited: self = .exited
         case .targetProcessRecycled: self = .recycled
         case .protectedSystemProcess: self = .protectedSystemProcess
+        case .activeInputEventTap: self = .activeInputEventTap
         case .permissionDenied: self = .failed
         }
     }
@@ -120,6 +121,8 @@ public enum InterventionOutcome: String, Codable, Sendable {
         case .recycled: return L10n.tr("PID reused", "PID zmieniony", lang: lang)
         case .protectedSystemProcess:
             return L10n.tr("Skipped — protected system process", "Pominięto — chroniony proces systemowy", lang: lang)
+        case .activeInputEventTap:
+            return L10n.tr("Skipped — active macOS input tap", "Pominięto — aktywny filtr wejścia macOS", lang: lang)
         case .failed: return L10n.tr("Action failed", "Błąd działania", lang: lang)
         case .openDenied: return L10n.tr("Open denied", "Odmowa otwarcia", lang: lang)
         case .terminationBlocked: return L10n.tr("Termination blocked", "Zablokowano zamknięcie", lang: lang)
@@ -260,6 +263,10 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
     public var isFirstWorkspaceAccess: Bool?
     public var transferObservation: TransferObservation?
     public var isMuted: Bool?
+    /// `true` when this event targets an ownerless hold-all Custom Vault or Canary Trap where unscoped `"All Vaults"`
+    /// (`vaultID == nil`) grants must never be offered or created (`CWE-863`).
+    public var requiresVaultScopedApproval: Bool?
+    public var matchedRuleID: UUID?
     var selfGuardRecovery: SelfGuardRecovery?
 
     mutating func recordHoldObservation(_ evidence: HoldEvidence, outcome: InterceptOutcome) {
@@ -293,7 +300,9 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
         observedOnInitialScan: Bool? = nil,
         isFirstWorkspaceAccess: Bool? = nil,
         transferObservation: TransferObservation? = nil,
-        isMuted: Bool? = nil
+        isMuted: Bool? = nil,
+        requiresVaultScopedApproval: Bool? = nil,
+        matchedRuleID: UUID? = nil
     ) {
         self.id = id
         self.timestamp = timestamp
@@ -308,7 +317,9 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
         self.isFirstWorkspaceAccess = isFirstWorkspaceAccess
         self.transferObservation = transferObservation
         self.isMuted = isMuted
-        let recordedVerdict: AccessVerdict = intervention == .alertOnly ? .alertOnly : verdict
+        self.requiresVaultScopedApproval = requiresVaultScopedApproval
+        self.matchedRuleID = matchedRuleID
+        let recordedVerdict: AccessVerdict = (intervention == .alertOnly || intervention == .activeInputEventTap) ? .alertOnly : verdict
         self.verdict = recordedVerdict
         self.initialVerdict = recordedVerdict
         self.threatKind = threatKind
@@ -332,8 +343,14 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
         return reason
     }
     var canManageFutureAccess: Bool {
-        verdict.isThreat && !isSelfGuardNotice && !readerUnconfirmed &&
-            actor.executablePath.hasPrefix("/") && !vaultID.isEmpty
+        let isActionableVerdict = verdict.isThreat
+            || (verdict == .watched && threatKind != .ownerAccess && threatKind != .trustedRule)
+        return isActionableVerdict
+            && !isSelfGuardNotice
+            && !readerUnconfirmed
+            && detectionLayer != FileAccessMonitor.transferOnlyLayer
+            && actor.executablePath.hasPrefix("/")
+            && !vaultID.isEmpty
     }
 
     func permanentBlockWarning(_ lang: ResolvedLanguage) -> String {
@@ -378,7 +395,7 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
         case .killSent:
             return L10n.tr("ThieftBlock sent SIGKILL. The process may already have accessed protected data.",
                            "ThieftBlock wysłał SIGKILL. Proces mógł wcześniej uzyskać dostęp do chronionych danych.", lang: lang)
-        case .protectedSystemProcess, .openDenied, .terminationBlocked:
+        case .protectedSystemProcess, .activeInputEventTap, .openDenied, .terminationBlocked:
             return interventionExplanation(lang)
         default:
             return L10n.tr("Review the recorded evidence in Activity. No decision is pending for this event.",
@@ -386,7 +403,7 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
         }
     }
 
-    var canMuteAlert: Bool { isAlertOnlyEvent && !isSelfGuardNotice }
+    var canMuteAlert: Bool { isAlertOnlyEvent && !isSelfGuardNotice && intervention != .activeInputEventTap }
     var readerUnconfirmed: Bool { detectionLayer == "APFS Atime Sentinel" }
     public var isAlertOnlyEvent: Bool {
         !isProcessCurrentlyHeld && (verdict == .alertOnly || intervention == .alertOnly || readerUnconfirmed)
@@ -464,6 +481,9 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
         case .protectedSystemProcess:
             return L10n.tr("ThieftBlock skipped intervention to preserve macOS stability. File access may have occurred.",
                            "ThieftBlock pominął interwencję dla zachowania stabilności macOS. Mogło dojść do odczytu pliku.", lang: lang)
+        case .activeInputEventTap:
+            return L10n.tr("ThieftBlock skipped SIGSTOP because this process holds an active macOS input tap (freezing it would lock mouse or keyboard input). File access may have occurred.",
+                           "ThieftBlock pominął SIGSTOP, ponieważ proces utrzymuje aktywny filtr wejścia macOS (wstrzymanie zablokowałoby mysz lub klawiaturę). Mogło dojść do odczytu pliku.", lang: lang)
         case .openDenied:
             return L10n.tr("Open denied before descriptor return", "Odmowa otwarcia przed zwróceniem deskryptora", lang: lang)
         case .terminationBlocked:
@@ -495,7 +515,55 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
     public var alertHeadline: String { localizedAlertHeadline(lang: .english) }
 
     public func localizedVaultDisplayName(lang: ResolvedLanguage = L10n.current) -> String {
-        L10n.localizedVaultName(id: vaultID, fallbackName: vaultName, lang: lang)
+        if isSelfGuardNotice {
+            return L10n.tr("ThieftBlock Self-Guard", "Ochrona własna ThieftBlock (Self-Guard)", lang: lang)
+        }
+        return L10n.localizedVaultName(id: vaultID, fallbackName: vaultName, lang: lang)
+    }
+
+    public func localizedReason(lang: ResolvedLanguage = L10n.current) -> String {
+        if let recovery = selfGuardRecovery {
+            return recovery.description(lang)
+        }
+        if isSelfGuardNotice {
+            if operation.hasPrefix("signals (") && operation.hasSuffix(")") {
+                let sigName = String(operation.dropFirst("signals (".count).dropLast())
+                return L10n.tr(
+                    "Self-Guard intercepted and ignored external termination signal \(sigName).",
+                    "Self-Guard przechwycił i zignorował zewnętrzny sygnał zakończenia \(sigName).",
+                    lang: lang
+                )
+            }
+            if operation == "quit AppleEvent" {
+                let caller = actor.pid > 0 ? actor.displayChain : L10n.localizedProcessActorName(actor.processName, lang: lang)
+                return L10n.tr(
+                    "\(caller) attempted to terminate ThieftBlock via AppleEvent (kAEQuitApplication) — blocked by Self-Guard.",
+                    "\(caller) próbował zamknąć ThieftBlock przez AppleEvent (kAEQuitApplication) — zablokowano przez Self-Guard.",
+                    lang: lang
+                )
+            }
+            if operation.hasPrefix("synthetic UI (") && operation.hasSuffix(")") {
+                let action = String(operation.dropFirst("synthetic UI (".count).dropLast())
+                return ProtectionCoordinator.blockedInputMessage(action: action, actor: actor, lang: lang)
+            }
+            if operation == "unfrozen via SIGCONT" {
+                if lang == .polish, reason.hasPrefix("Self-Guard root daemon detected ") {
+                    let digits = reason.split(separator: " ").compactMap { Int($0) }.first ?? 1
+                    return "Demon root Self-Guard wykrył próbę zamrożenia ThieftBlock sygnałem SIGSTOP (\(digits)×) i natychmiast wznowił ochronę sygnałem SIGCONT."
+                }
+                if lang == .english, reason.hasPrefix("Demon root Self-Guard") {
+                    let digits = reason.components(separatedBy: CharacterSet.decimalDigits.inverted).compactMap { Int($0) }.first ?? 1
+                    return "Self-Guard root daemon detected \(digits) external SIGSTOP suspension attempt(s) against ThieftBlock and immediately resumed protection via SIGCONT."
+                }
+            }
+            return reason
+        }
+        return L10n.localizedEventReason(
+            reason,
+            vaultName: vaultName,
+            localizedVault: localizedVaultDisplayName(lang: lang),
+            lang: lang
+        )
     }
 
     public func localizedTargetSummary(lang: ResolvedLanguage = L10n.current) -> String {
@@ -524,20 +592,43 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
         if isSelfGuardRecovery {
             return L10n.tr("Protection was interrupted", "Przerwa w ochronie", lang: lang)
         }
-        let target = localizedTargetSummary(lang: lang)
+        let target = L10n.sanitizeDisplayText(localizedTargetSummary(lang: lang))
         if readerUnconfirmed { return "\(evidenceLabel(lang)): \(target)" }
         if actor.isKeychainPasswordLookup {
-            let caller = actor.keychainCaller?.name ?? L10n.tr("Unknown caller", "Nieznany proces", lang: lang)
-            let service = actor.keychainService ?? localizedVaultDisplayName(lang: lang)
+            let caller = L10n.sanitizeDisplayText(
+                actor.keychainCaller?.name ?? L10n.tr("Unknown caller", "Nieznany proces", lang: lang)
+            )
+            let service = L10n.sanitizeDisplayText(actor.keychainService ?? localizedVaultDisplayName(lang: lang))
             return L10n.tr("\(caller) requested a Keychain lookup via security: \(service)",
                            "\(caller) żąda wyszukania w Pęku kluczy przez security: \(service)", lang: lang)
         }
-        let subject = "\(backgroundServiceName(lang) ?? actor.effectiveDisplayName) · \(target)"
+        let subjectLabel = backgroundServiceName(lang)
+            ?? (actor.pid <= 0 ? L10n.localizedProcessActorName(actor.processName, lang: lang) : actor.effectiveDisplayName)
+        let subject = "\(subjectLabel) · \(target)"
         return includeStatus ? "\(subject) — \(statusLabel(lang))" : subject
     }
 
     var redactedCommandLine: String {
         ProtectionCoordinator.redactExportedEventSecrets(self).actor.commandLineDisplay
+    }
+
+    /// Compact, secret-redacted, Bidi-sanitized command preview for live alert cards (`nil` when only `argv[0]` is present).
+    public var compactCommandPreview: String? {
+        guard !readerUnconfirmed, !isSelfGuardNotice, actor.arguments.count >= 2 else {
+            return nil
+        }
+        if actor.arguments.count == 2 && actor.arguments[1].hasPrefix("-psn_") {
+            return nil
+        }
+        var redacted = ProtectionCoordinator.redactExportedEventSecrets(self).actor.arguments
+        guard !redacted.isEmpty else { return nil }
+        let base = ProcessInspector.fastLastPathComponent(redacted[0])
+        if !base.isEmpty {
+            redacted[0] = base
+        }
+        let preview = L10n.sanitizeDisplayText(redacted.joined(separator: " "), allowNewlines: false)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return preview.isEmpty ? nil : preview
     }
 
     public func formattedForensicReport(lang: ResolvedLanguage = .english) -> String {
@@ -551,7 +642,7 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
                 "Wynik           : \(statusLabel(lang))",
                 "Obserwacja      : \(evidenceLabel(lang))",
                 "Podsumowanie    : \(localizedAlertHeadline(lang: .polish))",
-                "Powód           : \(reason)"
+                "Powód           : \(localizedReason(lang: .polish))"
             ]
             if let note = resolutionNote, !note.isEmpty {
                 lines.append("Rozstrzygnięcie : \(L10n.localizedResolutionNote(note, lang: .polish))")
@@ -562,9 +653,9 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
                 "Operacja        : \(L10n.localizedOperationVerb(operation, lang: .polish))",
                 "Warstwa detekcji: \(detectionLayer)",
                 "Klasa zagrożenia: \(threatKind.localizedTitle(lang: .polish))",
-                "Proces          : \(actor.processName) (PID \(actor.pid), PPID \(actor.ppid), UID \(actor.uid))",
-                "Plik wyk.       : \(actor.executablePath)",
-                "Drzewo procesów : \(actor.displayChain)"
+                "Proces          : \(L10n.sanitizeDisplayText(actor.processName)) (PID \(actor.pid), PPID \(actor.ppid), UID \(actor.uid))",
+                "Plik wyk.       : \(L10n.sanitizeDisplayText(actor.executablePath))",
+                "Drzewo procesów : \(actor.fullDisplayChain)"
             ])
             let attr = agentAttribution
             if vaultCategory == .agentWorkspace || attr.hasRoleSeparationContext {
@@ -613,20 +704,20 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
             "Outcome         : \(statusLabel(lang))",
             "Evidence        : \(evidenceLabel(lang))",
             "Headline        : \(alertHeadline)",
-            "Reason          : \(reason)"
+            "Reason          : \(localizedReason(lang: .english))"
         ]
         if let note = resolutionNote, !note.isEmpty {
-            lines.append("Resolution      : \(note)")
+            lines.append("Resolution      : \(L10n.localizedResolutionNote(note, lang: .english))")
         }
         lines.append(contentsOf: [
-            "Vault           : \(vaultName) [\(vaultID) · \(vaultCategory.rawValue)]",
-            "Touched Path    : \(touchedPath)",
+            "Vault           : \(L10n.sanitizeDisplayText(vaultName)) [\(vaultID) · \(vaultCategory.rawValue)]",
+            "Touched Path    : \(L10n.sanitizeDisplayText(touchedPath))",
             "Operation       : \(operation)",
             "Detection Layer : \(detectionLayer)",
             "Threat Class    : \(threatKind.rawValue)",
-            "Process         : \(actor.processName) (PID \(actor.pid), PPID \(actor.ppid), UID \(actor.uid))",
-            "Executable      : \(actor.executablePath)",
-            "Process Tree    : \(actor.displayChain)"
+            "Process         : \(L10n.sanitizeDisplayText(actor.processName)) (PID \(actor.pid), PPID \(actor.ppid), UID \(actor.uid))",
+            "Executable      : \(L10n.sanitizeDisplayText(actor.executablePath))",
+            "Process Tree    : \(actor.fullDisplayChain)"
         ])
         let attr = agentAttribution
         if vaultCategory == .agentWorkspace || attr.hasRoleSeparationContext {
@@ -676,7 +767,7 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
     }
 
     public static func shortTargetLabel(for rawPath: String) -> String {
-        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = L10n.sanitizeDisplayText(rawPath).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
 
         // Structured SSH agent labels such as `SSH_AUTH_SOCK (/private/tmp/.../Listeners)` or `... [ForwardAgent -A]`
@@ -1109,8 +1200,9 @@ public enum AccessLogGrouping {
         var seen = Set<String>()
         var names: [String] = []
         for ev in events {
-            if seen.insert(ev.actor.processName).inserted {
-                names.append(ev.actor.processName)
+            let cleanName = L10n.sanitizeDisplayText(ev.actor.processName)
+            if seen.insert(cleanName).inserted {
+                names.append(cleanName)
             }
         }
         // Put the exact vault main app name first if present (e.g. "Safari" before "com.apple.SafariPlatformSupport.Helper")

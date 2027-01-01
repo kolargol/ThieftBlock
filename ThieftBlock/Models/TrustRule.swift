@@ -161,6 +161,9 @@ struct KeychainLookupScope: Codable, Equatable, Sendable {
     var directCallerCDHash: String? = nil
     private var gitHubAgentCDHash: String? = nil
     var approvedService: String? = nil
+    /// `true` strictly for single-use 30s `"Allow Next Run Once"` grants on an already-exited top-level caller
+    /// (`sessionAnchor == nil`) whose `directCallerCDHash` is cryptographically pinned.
+    var allowsSingleNextRunRespawn: Bool? = nil
 
     var watchedSessionCaller: AncestorProcess {
         sessionAnchor ?? caller
@@ -174,60 +177,119 @@ struct KeychainLookupScope: Codable, Equatable, Sendable {
     init?(
         _ actor: ProcessInfoRecord,
         isSessionBound: Bool = false,
+        allowsTimedCallerRespawn: Bool = false,
+        allowsSingleNextRunRespawn: Bool = false,
         readArguments: (Int32) -> [String] = ProcessInspector.argumentsOnly(for:),
         callerInspector: (Int32, UInt64, UInt64, String) -> CodeSignatureSummary = { pid, sec, usec, path in
             CodeSignatureInspector.shared.inspectLiveProcess(pid: pid, startSec: sec, startUsec: usec, executablePath: path)
-        }
+        },
+        exitedCallerDiskInspector: ((String) -> CodeSignatureSummary)? = nil
     ) {
         guard let caller = actor.keychainCaller else { return nil }
         self.caller = caller
         self.argumentsDigest = Self.computeArgumentsDigest(actor.arguments)
 
-        guard isSessionBound else { return }
+        guard isSessionBound || allowsTimedCallerRespawn else { return }
 
         let startUs = caller.startTimeMicroseconds ?? 0
-        let callerSig = callerInspector(
+        var callerSig = callerInspector(
             caller.pid,
             startUs / 1_000_000,
             startUs % 1_000_000,
             caller.executablePath
         )
+        if (callerSig.cdHash ?? "").isEmpty,
+           let diskInspect = exitedCallerDiskInspector,
+           (startUs == 0 || ProcessInspector.birthTimestampMicroseconds(for: caller.pid) != startUs) {
+            callerSig = diskInspect(caller.executablePath)
+        }
 
-        // gh exits after each command. Never broaden its approval to an entire IDE or service.
-        if caller.executablePath.hasSuffix("/gh") {
-            guard let agent = Self.gitHubSessionCandidate(actor),
-                  callerSig.isSigned, callerSig.isValid,
-                  let hash = callerSig.cdHash, !hash.isEmpty,
-                  Self.supportedGitHubCommand(readArguments(caller.pid)),
-                  let start = agent.startTimeMicroseconds else { return }
-            let signature = callerInspector(agent.pid, start / 1_000_000, start % 1_000_000, agent.executablePath)
-            guard signature.hasVerifiedDeveloperTeam, signature.bundleID == agent.name,
-                  signature.teamID == (agent.name == "codex" ? "2DC432GLL2" : "UBF8T346G9"),
-                  let agentHash = signature.cdHash, !agentHash.isEmpty else { return }
-            sessionAnchor = agent
-            gitHubAgentCDHash = agentHash
-            directCallerCDHash = hash
+        if isSessionBound {
+            // gh exits after each command. Never broaden an unbounded session approval to an entire IDE or interactive terminal.
+            if Self.isGitHubCLIExecutable(caller) {
+                guard let agent = Self.gitHubSessionCandidate(actor),
+                      callerSig.isSigned, callerSig.isValid,
+                      let hash = callerSig.cdHash, !hash.isEmpty,
+                      Self.supportedGitHubCommand(readArguments(caller.pid)),
+                      let start = agent.startTimeMicroseconds else { return }
+                let signature = callerInspector(agent.pid, start / 1_000_000, start % 1_000_000, agent.executablePath)
+                guard Self.isVerifiedGitHubSessionAgentSignature(signature, agent: agent),
+                      let agentHash = signature.cdHash, !agentHash.isEmpty else { return }
+                sessionAnchor = agent
+                gitHubAgentCDHash = agentHash
+                directCallerCDHash = hash
+                return
+            }
+
+            let callerIsSharedPluginHost = AgentAttribution.isSharedPluginHost(
+                name: caller.name,
+                executablePath: caller.executablePath
+            )
+            if !callerIsSharedPluginHost,
+               let anchor = Self.resolveSessionAnchor(
+                for: actor,
+                directCaller: caller,
+                callerHasVerifiedTeam: callerSig.hasVerifiedDeveloperTeam
+            ), anchor != caller {
+                self.sessionAnchor = anchor
+            }
+
+            if !callerIsSharedPluginHost,
+               callerSig.hasVerifiedDeveloperTeam,
+               self.sessionAnchor != nil,
+               Self.outerAppBundlePath(of: caller.executablePath) != nil,
+               let cdHash = callerSig.cdHash,
+               !cdHash.isEmpty,
+               let parsed = PolicyEngine.parseSecurityPasswordQuery(actor.arguments),
+               !parsed.service.isEmpty,
+               !parsed.service.hasPrefix("gh:"),
+               !parsed.hasExtraOperands {
+                self.directCallerCDHash = cdHash
+                self.approvedService = "\(parsed.subcommand):\(parsed.service)"
+            } else if let cdHash = callerSig.cdHash, !cdHash.isEmpty, (!callerSig.isSigned || callerSig.isValid) {
+                self.directCallerCDHash = cdHash
+            }
             return
         }
 
-        if let anchor = Self.resolveSessionAnchor(
+        // Explicitly time-bounded grants (30s next-run `.once`, `.fiveMinutes`, `.fifteenMinutes`, `.oneHour`):
+        // populate `directCallerCDHash` and the active parent/enclosing `sessionAnchor` so short-lived CLI callers
+        // (`gh`, `git-credential-osxkeychain`, app helpers) match across new PIDs within the approved window while
+        // remaining strictly bound to caller binary hash, parent session generation, and exact lookup digest.
+        guard !callerSig.isSigned || callerSig.isValid,
+              let cdHash = callerSig.cdHash,
+              !cdHash.isEmpty else {
+            return
+        }
+        self.directCallerCDHash = cdHash
+
+        let callerIsSharedPluginHost = AgentAttribution.isSharedPluginHost(
+            name: caller.name,
+            executablePath: caller.executablePath
+        )
+        if !callerIsSharedPluginHost,
+           let appAnchor = Self.resolveSessionAnchor(
             for: actor,
             directCaller: caller,
             callerHasVerifiedTeam: callerSig.hasVerifiedDeveloperTeam
-        ), anchor != caller {
-            self.sessionAnchor = anchor
+        ), appAnchor != caller {
+            self.sessionAnchor = appAnchor
+        } else if !callerIsSharedPluginHost,
+                  let parentAnchor = Self.resolveTimedParentSessionAnchor(for: actor, directCaller: caller) {
+            self.sessionAnchor = parentAnchor
+        } else if allowsSingleNextRunRespawn {
+            self.allowsSingleNextRunRespawn = true
         }
 
-        if callerSig.hasVerifiedDeveloperTeam,
-           let cdHash = callerSig.cdHash,
-           !cdHash.isEmpty,
+        if !callerIsSharedPluginHost,
+           callerSig.hasVerifiedDeveloperTeam,
+           self.sessionAnchor != nil,
+           Self.outerAppBundlePath(of: caller.executablePath) != nil,
            let parsed = PolicyEngine.parseSecurityPasswordQuery(actor.arguments),
            !parsed.service.isEmpty,
+           !parsed.service.hasPrefix("gh:"),
            !parsed.hasExtraOperands {
-            self.directCallerCDHash = cdHash
             self.approvedService = "\(parsed.subcommand):\(parsed.service)"
-        } else if self.sessionAnchor != nil, let cdHash = callerSig.cdHash, !cdHash.isEmpty {
-            self.directCallerCDHash = cdHash
         }
     }
 
@@ -242,6 +304,9 @@ struct KeychainLookupScope: Codable, Equatable, Sendable {
               actualCaller.executablePath == caller.executablePath else {
             return false
         }
+        if actor.hasInjectionOrDebugAbuse || actor.supplyChainManager != nil {
+            return false
+        }
 
         if let agentHash = gitHubAgentCDHash {
             guard Self.computeArgumentsDigest(actor.arguments) == argumentsDigest,
@@ -252,12 +317,51 @@ struct KeychainLookupScope: Codable, Equatable, Sendable {
         }
 
         if let anchor = sessionAnchor {
-            let matchesAnchor = (actualCaller == anchor) || actor.ancestry.contains { anc in
-                anc.pid == anchor.pid
-                    && anc.startTimeMicroseconds == anchor.startTimeMicroseconds
-                    && anc.executablePath == anchor.executablePath
+            let untrustedPrefixes = ["/tmp/", "/private/tmp/", "/var/tmp/", "/private/var/tmp/"]
+            if actor.ancestry.contains(where: { anc in
+                untrustedPrefixes.contains(where: { anc.executablePath.hasPrefix($0) })
+            }) {
+                return false
             }
-            guard matchesAnchor else { return false }
+            if actualCaller != anchor {
+                guard let anchorIdx = actor.ancestry.firstIndex(where: { anc in
+                    anc.pid == anchor.pid
+                        && anc.startTimeMicroseconds == anchor.startTimeMicroseconds
+                        && anc.executablePath == anchor.executablePath
+                }) else {
+                    return false
+                }
+                let callerIdx = actor.ancestry.lastIndex(where: { $0 == actualCaller }) ?? actor.ancestry.endIndex
+                guard anchorIdx < callerIdx else { return false }
+                let intermediateHops = actor.ancestry[(anchorIdx + 1)..<callerIdx]
+                let shellNames: Set<String> = ["sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh"]
+                let allowedTransientHops: Set<String> = [
+                    "git", "git-remote-https", "git-remote-http", "git-credential-osxkeychain"
+                ]
+                let anchorBundle = Self.outerAppBundlePath(of: anchor.executablePath)
+                for hop in intermediateHops {
+                    if AgentAttribution.isSharedPluginHost(name: hop.name, executablePath: hop.executablePath) {
+                        return false
+                    }
+                    let lowerHop = hop.name.lowercased()
+                    if allowedTransientHops.contains(lowerHop) {
+                        continue
+                    }
+                    if hop.executablePath == anchor.executablePath || hop.executablePath == actualCaller.executablePath {
+                        continue
+                    }
+                    if let ab = anchorBundle, Self.outerAppBundlePath(of: hop.executablePath) == ab {
+                        continue
+                    }
+                    if anchor.isInteractiveShell != true && shellNames.contains(lowerHop) && hop.isInteractiveShell != true {
+                        continue
+                    }
+                    return false
+                }
+            }
+            guard let expectedHash = directCallerCDHash, !expectedHash.isEmpty else { return false }
+        } else if allowsSingleNextRunRespawn == true {
+            guard let expectedHash = directCallerCDHash, !expectedHash.isEmpty else { return false }
         } else {
             guard actualCaller == caller else { return false }
         }
@@ -270,6 +374,7 @@ struct KeychainLookupScope: Codable, Equatable, Sendable {
                 startUs % 1_000_000,
                 actualCaller.executablePath
             )
+            if sig.isSigned && !sig.isValid { return false }
             guard sig.cdHash == expectedHash else { return false }
         }
 
@@ -285,23 +390,102 @@ struct KeychainLookupScope: Codable, Equatable, Sendable {
         return Self.computeArgumentsDigest(actor.arguments) == argumentsDigest
     }
 
-    // Used for the prompt too. Live code identities are checked at approval and on each reuse.
-    static func gitHubSessionCandidate(_ actor: ProcessInfoRecord) -> AncestorProcess? {
+    private static func isGitHubCLIExecutable(_ caller: AncestorProcess) -> Bool {
+        let baseName = ProcessInspector.fastLastPathComponent(caller.executablePath)
+        return PolicyEngine.canonicalVersionedCLIToolName(baseName).lowercased() == "gh"
+    }
+
+    private static func isEligibleGitHubCLIInstallPath(_ path: String) -> Bool {
+        if path.wholeMatch(of: #/\/(opt\/homebrew|usr\/local)\/(bin\/gh|Cellar\/gh\/[0-9][0-9._]*\/bin\/gh)/#) != nil {
+            return true
+        }
+        if path == "/opt/local/bin/gh" {
+            return true
+        }
+        if path.contains("/.gemini/antigravity/plugin_data/github/bin/"),
+           PolicyEngine.canonicalVersionedCLIToolName(ProcessInspector.fastLastPathComponent(path)).lowercased() == "gh" {
+            return true
+        }
+        return false
+    }
+
+    private static func isHomebrewBinaryPath(_ path: String, binaryName: String) -> Bool {
+        path == "/opt/homebrew/bin/\(binaryName)"
+            || path == "/usr/local/bin/\(binaryName)"
+            || (path.hasPrefix("/opt/homebrew/Cellar/\(binaryName)/") && path.hasSuffix("/bin/\(binaryName)"))
+            || (path.hasPrefix("/usr/local/Cellar/\(binaryName)/") && path.hasSuffix("/bin/\(binaryName)"))
+    }
+
+    private static func isVerifiedGitHubSessionAgentSignature(
+        _ signature: CodeSignatureSummary,
+        agent: AncestorProcess
+    ) -> Bool {
+        guard signature.isSigned, signature.isValid, let hash = signature.cdHash, !hash.isEmpty else {
+            return false
+        }
+        switch agent.name {
+        case "codex":
+            if signature.hasVerifiedDeveloperTeam {
+                return signature.bundleID == "codex" && signature.teamID == "2DC432GLL2"
+            }
+            return signature.isAdHoc && isHomebrewBinaryPath(agent.executablePath, binaryName: "codex")
+        case "copilot-runtime":
+            return signature.hasVerifiedDeveloperTeam
+                && signature.bundleID == "copilot-runtime"
+                && signature.teamID == "UBF8T346G9"
+        case "claude":
+            return signature.hasVerifiedDeveloperTeam && signature.teamID == "Q6L2SF6YDW"
+        case "language_server", "language_server_macos_arm", "language_server_macos_x64", "agy":
+            return signature.hasVerifiedDeveloperTeam && signature.teamID == "EQHXZ8M8AV"
+        default:
+            return false
+        }
+    }
+
+    static func gitHubQuery(_ actor: ProcessInfoRecord) -> (service: String, named: Bool)? {
         let args = actor.arguments
-        guard actor.codeSignature.isValid, actor.codeSignature.isApplePlatformBinary,
+        // Preserve the five-argument Copilot form. The exact argv digest
+        // distinguishes omitted, explicitly empty and named account arguments.
+        guard (5...6).contains(args.count), args[0] == "/usr/bin/security",
+              args[1] == "find-generic-password", args[2] == "-s",
+              args[3].hasPrefix("gh:"), args[3].count > 3, args[4] == "-wa",
+              let caller = actor.keychainCaller,
+              isGitHubCLIExecutable(caller) else { return nil }
+        return (args[3], args.count == 6 && !args[5].isEmpty)
+    }
+
+    // Structural evidence for grouping only. Grant creation and reuse also
+    // require live identities and an eligible command.
+    static func gitHubSessionCandidate(_ actor: ProcessInfoRecord) -> AncestorProcess? {
+        guard gitHubQuery(actor) != nil,
+              actor.codeSignature.isValid, actor.codeSignature.isApplePlatformBinary,
               actor.suspiciousFlags.isEmpty, actor.supplyChainManager == nil,
               let gh = actor.keychainCaller, gh.scriptPath == nil,
-              gh.executablePath.wholeMatch(of: #/\/(opt\/homebrew|usr\/local)\/Cellar\/gh\/[0-9][0-9._]*\/bin\/gh/#) != nil,
-              (5...6).contains(args.count), args[0] == "/usr/bin/security",
-              args[1] == "find-generic-password", args[2] == "-s",
-              args[3].hasPrefix("gh:"), args[3].count > 3, args[4] == "-wa" else { return nil }
-        var parents = actor.ancestry.dropLast()
+              isEligibleGitHubCLIInstallPath(gh.executablePath) else { return nil }
+        return gitHubAgent(actor)
+    }
+
+    private static let supportedGitHubSessionAgentNames: Set<String> = [
+        "codex", "copilot-runtime", "claude",
+        "language_server", "language_server_macos_arm", "language_server_macos_x64", "agy"
+    ]
+
+    static func gitHubAgent(_ actor: ProcessInfoRecord) -> AncestorProcess? {
+        var parents = Array(actor.ancestry.dropLast())
         if let shell = parents.last, shell.executablePath == "/bin/zsh" {
             guard shell.isInteractiveShell == false, shell.scriptPath == nil else { return nil }
-            parents = parents.dropLast()
+            parents.removeLast()
+        }
+        // Climb past contiguous worker forks of the same agent executable (e.g. `language_server -> language_server`)
+        while parents.count >= 2,
+              let last = parents.last,
+              parents[parents.count - 2].executablePath == last.executablePath,
+              parents[parents.count - 2].pid > 1,
+              (parents[parents.count - 2].startTimeMicroseconds ?? 0) > 0 {
+            parents.removeLast()
         }
         guard let agent = parents.last, agent.pid > 1, (agent.startTimeMicroseconds ?? 0) > 0,
-              agent.scriptPath == nil, ["codex", "copilot-runtime"].contains(agent.name),
+              agent.scriptPath == nil, supportedGitHubSessionAgentNames.contains(agent.name),
               agent.executablePath.hasPrefix("/"), agent.executablePath.hasSuffix("/" + agent.name) else { return nil }
         return agent
     }
@@ -311,13 +495,69 @@ struct KeychainLookupScope: Codable, Equatable, Sendable {
         guard args.count >= 3 else { return false }
         switch args[1] {
         case "api":
-            // Fields or an explicit method can turn an API read into a write.
-            return args.count == 3 && !args[2].hasPrefix("-") && args[2] != "graphql"
+            return supportedAPIQuery(args)
         case "pr": return ["list", "view", "checks", "diff", "status"].contains(args[2])
         case "run", "issue": return ["list", "view"].contains(args[2])
+        case "release": return supportedReleaseQuery(args)
         case "repo": return args[2] == "view"
         default: return false
         }
+    }
+
+    // Read-only REST GET queries (`gh api <endpoint> [--paginate] [--slurp] [--jq/-q <filter>]`).
+    // Fields (`-f`/`-F`/`--field`/`--raw-field`), `--input`, explicit `-X`/`--method`, or `graphql` are rejected.
+    private static func supportedAPIQuery(_ args: [String]) -> Bool {
+        guard args.count >= 3 else { return false }
+        let endpoint = args[2]
+        let lowerEndpoint = endpoint.lowercased()
+        guard !endpoint.isEmpty,
+              !endpoint.hasPrefix("-"),
+              lowerEndpoint != "graphql",
+              !lowerEndpoint.hasSuffix("/graphql") else {
+            return false
+        }
+        var index = 3
+        while index < args.count {
+            let token = args[index]
+            index += 1
+            switch token {
+            case "--paginate", "--slurp":
+                continue
+            case "--jq", "-q":
+                guard index < args.count, !args[index].isEmpty else { return false }
+                index += 1
+            default:
+                return false
+            }
+        }
+        return true
+    }
+
+    // Only read-only release queries. In particular, do not allow aliases,
+    // shell extensions, browser launches or arbitrary output templates.
+    private static func supportedReleaseQuery(_ args: [String]) -> Bool {
+        let list = args[2] == "list"
+        guard list || args[2] == "view" else { return false }
+        var index = 3
+        var sawTag = false
+        while index < args.count {
+            let token = args[index]
+            index += 1
+            switch token {
+            case "--exclude-drafts", "--exclude-pre-releases":
+                guard list else { return false }
+            case "--json", "--jq", "-q", "--repo", "-R", "--limit", "-L":
+                guard index < args.count, !args[index].isEmpty, !args[index].hasPrefix("-") else { return false }
+                if token == "--limit" || token == "-L" {
+                    guard list, let count = Int(args[index]), count > 0 else { return false }
+                }
+                index += 1
+            default:
+                guard !list, !sawTag, token.wholeMatch(of: #/[a-zA-Z0-9_][a-zA-Z0-9._\/+-]*/#) != nil else { return false }
+                sawTag = true
+            }
+        }
+        return true
     }
 
     private static func outerAppBundlePath(of execPath: String) -> String? {
@@ -360,6 +600,59 @@ struct KeychainLookupScope: Codable, Equatable, Sendable {
         }
         return nil
     }
+
+    /// Resolves the tightest surviving parent session process above a short-lived CLI caller (`gh`, `git-credential-osxkeychain`, etc.)
+    /// for explicitly time-bounded approvals (`.once` 30s next-run, `.fiveMinutes`, `.fifteenMinutes`, `.oneHour`).
+    private static func resolveTimedParentSessionAnchor(
+        for actor: ProcessInfoRecord,
+        directCaller: AncestorProcess
+    ) -> AncestorProcess? {
+        let untrustedPrefixes = ["/tmp/", "/private/tmp/", "/var/tmp/", "/private/var/tmp/"]
+        if actor.ancestry.contains(where: { anc in
+            untrustedPrefixes.contains(where: { anc.executablePath.hasPrefix($0) })
+        }) {
+            return nil
+        }
+
+        let validParents = actor.ancestry.dropLast().filter { anc in
+            anc.pid > 1
+                && (anc.startTimeMicroseconds ?? 0) > 0
+                && anc.executablePath.hasPrefix("/")
+        }
+        guard !validParents.isEmpty else { return nil }
+
+        // 1. Prefer the nearest interactive terminal shell (`zsh`/`bash`/`fish` tab) when present so consecutive commands
+        //    typed in that exact terminal tab (`zsh -> gh`, `zsh -> git -> git-remote-https -> helper`) share the timed window
+        //    without authorizing any other terminal tab or background process.
+        if let interactiveShell = validParents.last(where: { $0.isInteractiveShell == true }),
+           interactiveShell != directCaller {
+            return interactiveShell
+        }
+
+        // 2. Otherwise walk upward past transient per-command wrappers (non-interactive subshells, ephemeral `git` transport
+        //    children, and contiguous duplicate worker forks of the same daemon such as `language_server -> language_server`).
+        let shellNames: Set<String> = ["sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh"]
+        let transientGitHelpers: Set<String> = [
+            "git", "git-remote-https", "git-remote-http", "git-credential-osxkeychain"
+        ]
+
+        var idx = validParents.count - 1
+        while idx > 0 {
+            let candidate = validParents[idx]
+            let lower = candidate.name.lowercased()
+            let isNonInteractiveShell = shellNames.contains(lower) && candidate.isInteractiveShell != true
+            let isTransientGit = transientGitHelpers.contains(lower)
+            let isContiguousDuplicateFork = validParents[idx - 1].executablePath == candidate.executablePath
+            if isNonInteractiveShell || isTransientGit || isContiguousDuplicateFork {
+                idx -= 1
+                continue
+            }
+            break
+        }
+
+        let chosen = validParents[idx]
+        return chosen != directCaller ? chosen : nil
+    }
 }
 
 public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
@@ -377,6 +670,9 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
     public var remainingUses: Int?
     /// Optional PID pin used when resuming a single frozen process ("Allow Once") so subsequent invocations by new PIDs remain protected.
     public var allowedPID: Int32?
+    /// Kernel birth timestamp (`pbi_start_tvsec * 1_000_000 + pbi_start_tvusec`) bound to `allowedPID` so PID reuse
+    /// during the resume grace window can never transfer a single-process approval to a new invocation (`CWE-863`).
+    public var allowedPIDStartTimeMicroseconds: UInt64?
     /// Runtime flags (e.g. `ELECTRON_RUN_AS_NODE`, `--headless`) explicitly approved by the user when creating this rule,
     /// while still blocking any newly introduced unapproved injection flags (such as `DYLD_INSERT_LIBRARIES`).
     public var allowedSuspiciousFlags: Set<String>
@@ -384,8 +680,14 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
     /// Optional code-identity pin (`CodeSignatureSummary.cdHash`). When set, an Allow rule only matches that exact binary,
     /// so replacing an approved unsigned/ad-hoc CLI in a user-writable directory invalidates the approval.
     public var executableCDHash: String?
+    /// Canonical `realpath` of the approved script file (or Python `-m` `__main__.py`) for script-pinned interpreter rules (`CWE-863`).
+    public var pinnedScriptPath: String?
+    /// SHA-256 hex digest of `pinnedScriptPath` verified against the live file on disk so modifying an approved script invalidates trust.
+    public var pinnedScriptSHA256: String?
     var keychainLookup: KeychainLookupScope?
     public var workspaceScope: AgentWorkspaceScope?
+    public var hitCount: Int
+    public var lastMatchedAt: Date?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -400,11 +702,16 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
         case expiresAt
         case remainingUses
         case allowedPID
+        case allowedPIDStartTimeMicroseconds
         case allowedSuspiciousFlags
         case note
         case executableCDHash
+        case pinnedScriptPath
+        case pinnedScriptSHA256
         case keychainLookup
         case workspaceScope
+        case hitCount
+        case lastMatchedAt
     }
 
     public init(
@@ -420,10 +727,15 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
         expiresAt: Date? = nil,
         remainingUses: Int? = nil,
         allowedPID: Int32? = nil,
+        allowedPIDStartTimeMicroseconds: UInt64? = nil,
         allowedSuspiciousFlags: Set<String> = [],
         note: String? = nil,
         executableCDHash: String? = nil,
-        workspaceScope: AgentWorkspaceScope? = nil
+        pinnedScriptPath: String? = nil,
+        pinnedScriptSHA256: String? = nil,
+        workspaceScope: AgentWorkspaceScope? = nil,
+        hitCount: Int = 0,
+        lastMatchedAt: Date? = nil
     ) {
         self.id = id
         self.executablePath = executablePath
@@ -437,10 +749,15 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
         self.expiresAt = expiresAt
         self.remainingUses = remainingUses
         self.allowedPID = allowedPID
+        self.allowedPIDStartTimeMicroseconds = allowedPIDStartTimeMicroseconds
         self.allowedSuspiciousFlags = allowedSuspiciousFlags
         self.note = note
         self.executableCDHash = executableCDHash
+        self.pinnedScriptPath = pinnedScriptPath
+        self.pinnedScriptSHA256 = pinnedScriptSHA256
         self.workspaceScope = workspaceScope
+        self.hitCount = hitCount
+        self.lastMatchedAt = lastMatchedAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -457,11 +774,27 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
         self.expiresAt = try c.decodeIfPresent(Date.self, forKey: .expiresAt)
         self.remainingUses = try c.decodeIfPresent(Int.self, forKey: .remainingUses)
         self.allowedPID = try c.decodeIfPresent(Int32.self, forKey: .allowedPID)
+        self.allowedPIDStartTimeMicroseconds = try c.decodeIfPresent(UInt64.self, forKey: .allowedPIDStartTimeMicroseconds)
         self.allowedSuspiciousFlags = try c.decodeIfPresent(Set<String>.self, forKey: .allowedSuspiciousFlags) ?? []
         self.note = try c.decodeIfPresent(String.self, forKey: .note)
         self.executableCDHash = try c.decodeIfPresent(String.self, forKey: .executableCDHash)
+        self.pinnedScriptPath = try c.decodeIfPresent(String.self, forKey: .pinnedScriptPath)
+        self.pinnedScriptSHA256 = try c.decodeIfPresent(String.self, forKey: .pinnedScriptSHA256)
         self.keychainLookup = try c.decodeIfPresent(KeychainLookupScope.self, forKey: .keychainLookup)
         self.workspaceScope = try c.decodeIfPresent(AgentWorkspaceScope.self, forKey: .workspaceScope)
+        self.hitCount = try c.decodeIfPresent(Int.self, forKey: .hitCount) ?? 0
+        self.lastMatchedAt = try c.decodeIfPresent(Date.self, forKey: .lastMatchedAt)
+    }
+
+    func strippingTelemetry() -> TrustRule {
+        var copy = self
+        copy.hitCount = 0
+        copy.lastMatchedAt = nil
+        return copy
+    }
+
+    func hasSamePolicySemantics(as other: TrustRule) -> Bool {
+        strippingTelemetry() == other.strippingTelemetry()
     }
 
     private var isPermanentAllow: Bool {
@@ -473,8 +806,37 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
             && workspaceScope == nil
     }
 
+    var hasCompleteScriptPin: Bool {
+        guard vaultID != nil,
+              let execHash = executableCDHash, !execHash.isEmpty,
+              let scriptPath = pinnedScriptPath, !scriptPath.isEmpty,
+              let scriptHash = pinnedScriptSHA256, !scriptHash.isEmpty else {
+            return false
+        }
+        return true
+    }
+
     var isBlockedInterpreterAllow: Bool {
-        isPermanentAllow && ProcessInfoRecord.isScriptRunner(executablePath: executablePath, processName: processName)
+        guard isPermanentAllow,
+              ProcessInfoRecord.isScriptRunner(executablePath: executablePath, processName: processName) else {
+            return false
+        }
+        return !hasCompleteScriptPin
+    }
+
+    var isBlockedGenericUtilityAllow: Bool {
+        guard action == .allow,
+              allowedPID == nil,
+              keychainLookup == nil,
+              workspaceScope == nil,
+              pinnedScriptPath == nil,
+              ProcessInfoRecord.isGenericReaderOrExfiltrationLOLBin(
+                  executablePath: executablePath,
+                  processName: processName
+              ) else {
+            return false
+        }
+        return (expiresAt == nil && remainingUses == nil) || vaultID == nil
     }
 
     public func isExpired(at now: Date = Date()) -> Bool {
@@ -509,8 +871,17 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
         actor: ProcessInfoRecord, targetVaultID: String, canonicalTarget: String?, now: Date
     ) -> Bool {
         guard !isExpired(at: now) else { return false }
-        if let pinnedPID = allowedPID, actor.pid != pinnedPID {
-            return false
+        if let pinnedPID = allowedPID {
+            guard actor.pid == pinnedPID else { return false }
+            if action == .allow {
+                guard let expectedStart = allowedPIDStartTimeMicroseconds, expectedStart > 0 else {
+                    return false
+                }
+                let actualStart = actor.startTimeMicroseconds ?? ProcessInspector.birthTimestampMicroseconds(for: actor.pid)
+                guard actualStart == expectedStart else {
+                    return false
+                }
+            }
         }
         if let scopedVault = vaultID, scopedVault != targetVaultID {
             return false
@@ -583,10 +954,38 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
             }
         }
 
+        if action == .deny {
+            if !executablePath.isEmpty && executablePath == actor.executablePath {
+                return true
+            }
+            if let expectedBundle = bundleID, !expectedBundle.isEmpty,
+               let expectedTeam = teamID, !expectedTeam.isEmpty,
+               !CodeSignatureSummary.isVolatileLinkerAdHocIdentifier(expectedBundle) {
+                return actor.codeSignature.isSigned
+                    && actor.codeSignature.isValid
+                    && !actor.codeSignature.isAdHoc
+                    && actor.codeSignature.bundleID == expectedBundle
+                    && actor.codeSignature.teamID == expectedTeam
+            }
+            return false
+        }
+
+        if isBlockedGenericUtilityAllow {
+            return false
+        }
+        if allowedPID == nil,
+           keychainLookup == nil,
+           workspaceScope == nil,
+           pinnedScriptPath == nil,
+           ((expiresAt == nil && remainingUses == nil) || vaultID == nil),
+           actor.isGenericReaderOrExfiltrationLOLBin {
+            return false
+        }
+
         if requireValidSignature && (!actor.codeSignature.isValid || actor.codeSignature.isAdHoc) {
             return false
         }
-        if action == .allow, let pinned = executableCDHash, !pinned.isEmpty {
+        if let pinned = executableCDHash, !pinned.isEmpty {
             guard let actual = actor.codeSignature.cdHash, actual == pinned else {
                 return false
             }
@@ -597,16 +996,28 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
             }
         }
         if let expectedBundle = bundleID, !expectedBundle.isEmpty {
-            guard let actualBundle = actor.codeSignature.bundleID else {
-                // Missing signer bundle ID cannot satisfy a bundle-pinned Allow rule; retain path-based Deny enforcement.
-                return action == .deny && executablePath == actor.executablePath
+            guard let actualBundle = actor.codeSignature.bundleID, expectedBundle == actualBundle else {
+                return false
             }
-            guard expectedBundle == actualBundle else { return false }
         }
-        // Team + bundle rules can also match a different executable path.
-        let bundlePinned = bundleID?.isEmpty == false && teamID?.isEmpty == false
+        if let expectedScript = pinnedScriptPath, !expectedScript.isEmpty {
+            guard let expectedScriptHash = pinnedScriptSHA256, !expectedScriptHash.isEmpty,
+                  let liveScript = actor.resolveVerifiableScriptFile(),
+                  liveScript.canonicalPath == expectedScript,
+                  liveScript.sha256 == expectedScriptHash else {
+                return false
+            }
+        }
+        // Team + bundle rules can also match a different executable path (never for script-pinned interpreter rules).
+        let bundlePinned = pinnedScriptPath == nil && bundleID?.isEmpty == false && teamID?.isEmpty == false
         guard bundlePinned || executablePath == actor.executablePath else { return false }
-        return !isPermanentAllow || (!isBlockedInterpreterAllow && !actor.isScriptRunner)
+        if isPermanentAllow {
+            guard !isBlockedInterpreterAllow else { return false }
+            if actor.isScriptRunner {
+                return hasCompleteScriptPin
+            }
+        }
+        return true
     }
 
     private static func actorChainContainsCoordinator(
