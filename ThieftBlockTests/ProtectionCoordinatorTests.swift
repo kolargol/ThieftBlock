@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Foundation
 import XCTest
 @testable import ThieftBlock
@@ -4158,6 +4159,110 @@ final class ProtectionCoordinatorTests: XCTestCase {
                 XCTAssertEqual(text.contains("SIGKILL"), outcome == .stopped)
             }
         }
+    }
+
+    func testRecycledPIDResolutionPreservesNewGenerationHoldAndFailedTimeoutStopsRetryLoop() throws {
+        let interceptor = ProcessInterceptor()
+        let storageDir = tempRoot.appendingPathComponent("recycled-pid-hold", isDirectory: true)
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: tempRoot.path,
+            storageDirectory: storageDir,
+            interceptor: interceptor,
+            autoStartMonitoring: false
+        )
+        defer { coordinator.stopMonitoring() }
+
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        child.arguments = ["30"]
+        try child.run()
+        let pid = child.processIdentifier
+        defer {
+            _ = interceptor.resumeProcess(pid: pid)
+            if child.isRunning { child.terminate() }
+            child.waitUntilExit()
+        }
+
+        let liveBirth = try XCTUnwrap(ProcessInspector.birthTimestampMicroseconds(for: pid))
+        XCTAssertEqual(
+            interceptor.holdProcess(
+                pid: pid,
+                processName: "sleep",
+                executablePath: "/bin/sleep",
+                expectedStartTimeMicroseconds: liveBirth
+            ),
+            .held
+        )
+
+        let oldTimestamp = Date().addingTimeInterval(-180)
+        let staleGenEvent = AccessEvent(
+            timestamp: oldTimestamp,
+            actor: ProcessInfoRecord(
+                pid: pid,
+                executablePath: "/bin/sleep",
+                processName: "sleep",
+                startTimeMicroseconds: liveBirth &- 5_000
+            ),
+            vaultID: "shell.ssh",
+            vaultName: "SSH Keys",
+            vaultCategory: .shellCredential,
+            touchedPath: "/tmp/id_ed25519",
+            verdict: .held,
+            threatKind: .unauthorizedVaultAccess,
+            reason: "Stale generation",
+            isProcessCurrentlyHeld: true,
+            intervention: .suspended
+        )
+        let liveGenEvent = AccessEvent(
+            timestamp: Date(),
+            actor: ProcessInfoRecord(
+                pid: pid,
+                executablePath: "/bin/sleep",
+                processName: "sleep",
+                startTimeMicroseconds: liveBirth
+            ),
+            vaultID: "shell.aws",
+            vaultName: "AWS Credentials",
+            vaultCategory: .shellCredential,
+            touchedPath: "/tmp/credentials",
+            verdict: .held,
+            threatKind: .unauthorizedVaultAccess,
+            reason: "Live generation",
+            isProcessCurrentlyHeld: true,
+            intervention: .suspended
+        )
+
+        coordinator.ingestDetectedEvent(staleGenEvent)
+        coordinator.ingestDetectedEvent(liveGenEvent)
+        XCTAssertEqual(coordinator.pendingHeldEvents.count, 2)
+
+        // 1. Denying the stale PID generation must resolve ONLY `staleGenEvent` without stranding `liveGenEvent`
+        coordinator.denyAndKillEvent(staleGenEvent)
+        XCTAssertEqual(coordinator.pendingHeldEvents.map(\.id), [liveGenEvent.id])
+        XCTAssertTrue(interceptor.isProcessSuspended(pid: pid))
+        let resolvedStale = try XCTUnwrap(coordinator.accessLog.first { $0.id == staleGenEvent.id })
+        XCTAssertFalse(resolvedStale.isProcessCurrentlyHeld)
+        XCTAssertEqual(resolvedStale.intervention, .recycled)
+
+        // 2. Once an expired hold has already recorded a failed unattended timeout attempt, subsequent 250ms ticks must not loop
+        coordinator.requestUnattendedHoldTimeoutChange(.denyAfter1Minute)
+        var failedExpired = liveGenEvent
+        failedExpired.id = UUID()
+        failedExpired.actor.pid = 999_991
+        failedExpired.timestamp = oldTimestamp
+        failedExpired.intervention = .failed
+        failedExpired.resolutionNote = "Unattended hold timed out (1m) — Action failed"
+        coordinator.ingestDetectedEvent(failedExpired)
+
+        var logPublishCount = 0
+        let sub = coordinator.$accessLog.dropFirst().sink { _ in logPublishCount += 1 }
+        defer { sub.cancel() }
+
+        // Resolve the unheld synthetic PID once, then verify a held failed-timeout entry is not retried on every tick
+        coordinator.checkHeldProcesses(now: Date())
+        let baselinePublishes = logPublishCount
+        coordinator.checkHeldProcesses(now: Date().addingTimeInterval(0.25))
+        XCTAssertEqual(logPublishCount, baselinePublishes)
     }
 
     func testActiveInputEventTapDegradesToUnmutableAlertOnlyAndUnattendedHoldTimeoutFailsClosed() async throws {

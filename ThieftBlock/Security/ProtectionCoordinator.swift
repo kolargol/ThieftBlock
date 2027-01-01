@@ -1382,19 +1382,23 @@ public final class ProtectionCoordinator: ObservableObject {
     func checkHeldProcesses(now: Date = Date()) {
         if let timeoutSec = unattendedHoldTimeout.timeoutSeconds {
             let timedOutSnapshot = pendingHeldEvents.filter {
-                $0.isProcessCurrentlyHeld && now.timeIntervalSince($0.timestamp) >= timeoutSec
+                $0.isProcessCurrentlyHeld
+                    && now.timeIntervalSince($0.timestamp) >= timeoutSec
+                    && !($0.resolutionNote?.hasPrefix("Unattended hold timed out (") == true
+                        && ($0.intervention == .failed || $0.intervention == .protectedSystemProcess))
             }
             var timedOutPIDs = Set<Int32>()
             for expired in timedOutSnapshot where timedOutPIDs.insert(expired.actor.pid).inserted {
                 let outcome = interceptor.terminateHeldProcess(
                     pid: expired.actor.pid, expectedStart: expired.actor.startTimeMicroseconds)
                 let resolution = Self.timeoutResolution(outcome, duration: unattendedHoldTimeout.canonicalDurationTag)
-                if outcome == .stopped || outcome == .processAlreadyExited || outcome == .targetProcessRecycled {
+                if outcome == .stopped || outcome == .processAlreadyExited {
                     selfTestProcesses.removeValue(forKey: expired.actor.pid)
                 }
                 updateEventState(
                     eventID: expired.id,
                     pid: expired.actor.pid,
+                    expectedStart: expired.actor.startTimeMicroseconds,
                     newVerdict: resolution.verdict,
                     note: resolution.note,
                     outcome: outcome
@@ -1446,8 +1450,14 @@ public final class ProtectionCoordinator: ObservableObject {
             case .processAlreadyExited, .targetProcessRecycled, .resumed:
                 note = L10n.tr("Original process no longer held.", "Pierwotny proces nie jest już wstrzymany.")
             }
-            updateEventState(eventID: event.id, pid: pid, newVerdict: updatedVerdict,
-                             note: note, outcome: outcome)
+            updateEventState(
+                eventID: event.id,
+                pid: pid,
+                expectedStart: event.actor.startTimeMicroseconds,
+                newVerdict: updatedVerdict,
+                note: note,
+                outcome: outcome
+            )
             if (outcome == .stopped || outcome == .activeInputEventTap),
                let updated = accessLog.first(where: { $0.id == event.id }) {
                 onCriticalAlert?(updated)
@@ -2121,6 +2131,7 @@ public final class ProtectionCoordinator: ObservableObject {
         updateEventState(
             eventID: event.id,
             pid: event.actor.pid,
+            expectedStart: event.actor.startTimeMicroseconds,
             vaultID: event.vaultID,
             resolveAllVaultsForPID: false,
             newVerdict: .allowed,
@@ -2132,6 +2143,7 @@ public final class ProtectionCoordinator: ObservableObject {
             updateEventState(
                 eventID: extra.id,
                 pid: extra.actor.pid,
+                expectedStart: extra.actor.startTimeMicroseconds,
                 vaultID: extra.vaultID,
                 resolveAllVaultsForPID: false,
                 newVerdict: .allowed,
@@ -2172,6 +2184,7 @@ public final class ProtectionCoordinator: ObservableObject {
                 updateEventState(
                     eventID: pending.id,
                     pid: pending.actor.pid,
+                    expectedStart: pending.actor.startTimeMicroseconds,
                     vaultID: pending.vaultID,
                     resolveAllVaultsForPID: false,
                     newVerdict: .allowed,
@@ -2317,9 +2330,17 @@ public final class ProtectionCoordinator: ObservableObject {
         guard event.isProcessCurrentlyHeld else { return }
         let pid = event.actor.pid
         let outcome = interceptor.terminateHeldProcess(pid: pid, expectedStart: event.actor.startTimeMicroseconds)
-        selfTestProcesses.removeValue(forKey: pid)
-        updateEventState(eventID: event.id, pid: pid, newVerdict: .stopped,
-                         note: InterventionOutcome(outcome).label(L10n.current), outcome: outcome)
+        if outcome == .stopped || outcome == .processAlreadyExited {
+            selfTestProcesses.removeValue(forKey: pid)
+        }
+        updateEventState(
+            eventID: event.id,
+            pid: pid,
+            expectedStart: event.actor.startTimeMicroseconds,
+            newVerdict: .stopped,
+            note: InterventionOutcome(outcome).label(L10n.current),
+            outcome: outcome
+        )
     }
 
     func reopenPendingAlert(id: UUID) {
@@ -2341,6 +2362,7 @@ public final class ProtectionCoordinator: ObservableObject {
     private func updateEventState(
         eventID: UUID,
         pid: Int32,
+        expectedStart: UInt64? = nil,
         vaultID: String? = nil,
         resolveAllVaultsForPID: Bool = true,
         newVerdict: AccessVerdict,
@@ -2350,31 +2372,45 @@ public final class ProtectionCoordinator: ObservableObject {
         let matchesTarget: (AccessEvent) -> Bool = { entry in
             if entry.id == eventID { return true }
             guard entry.actor.pid == pid else { return false }
+            if let expectedStart, expectedStart > 0,
+               let entryStart = entry.actor.startTimeMicroseconds, entryStart > 0,
+               entryStart != expectedStart {
+                return false
+            }
             if resolveAllVaultsForPID { return true }
             if let vaultID { return entry.vaultID == vaultID }
             return false
         }
 
         if let outcome, outcome == .protectedSystemProcess || InterventionOutcome(outcome) == .failed,
-           interceptor.currentlyHeldPIDs().contains(pid) {
+           interceptor.isCurrentlyHolding(pid: pid, expectedStart: expectedStart) {
             let intervention = InterventionOutcome(outcome)
             let pendingNote: String
-            if case .permissionDenied(let code) = outcome {
+            if note.hasPrefix("Unattended hold timed out (") {
+                pendingNote = note
+            } else if case .permissionDenied(let code) = outcome {
                 pendingNote = L10n.tr("Signal failed (\(code)). Decision still pending.",
                                       "Błąd sygnału (\(code)). Sprawa nadal oczekuje na decyzję.")
             } else {
                 pendingNote = intervention.label(L10n.current)
             }
             for idx in accessLog.indices where matchesTarget(accessLog[idx]) && accessLog[idx].isProcessCurrentlyHeld {
-                accessLog[idx].intervention = intervention
-                accessLog[idx].resolutionNote = pendingNote
+                if accessLog[idx].intervention != intervention || accessLog[idx].resolutionNote != pendingNote {
+                    accessLog[idx].intervention = intervention
+                    accessLog[idx].resolutionNote = pendingNote
+                }
             }
             for idx in pendingHeldEvents.indices where matchesTarget(pendingHeldEvents[idx]) {
-                pendingHeldEvents[idx].intervention = intervention
+                if pendingHeldEvents[idx].intervention != intervention || pendingHeldEvents[idx].resolutionNote != pendingNote {
+                    pendingHeldEvents[idx].intervention = intervention
+                    pendingHeldEvents[idx].resolutionNote = pendingNote
+                }
             }
             return
         }
-        if resolveAllVaultsForPID { deferredResumeRules.removeValue(forKey: pid) }
+        if resolveAllVaultsForPID && outcome != .targetProcessRecycled {
+            deferredResumeRules.removeValue(forKey: pid)
+        }
         pendingHeldEvents.removeAll { matchesTarget($0) }
         for idx in accessLog.indices where accessLog[idx].id == eventID || (matchesTarget(accessLog[idx]) && accessLog[idx].isProcessCurrentlyHeld) {
             accessLog[idx].verdict = newVerdict
@@ -2530,6 +2566,7 @@ public final class ProtectionCoordinator: ObservableObject {
             updateEventState(
                 eventID: released.event.id,
                 pid: pid,
+                expectedStart: released.event.actor.startTimeMicroseconds,
                 vaultID: vid,
                 resolveAllVaultsForPID: false,
                 newVerdict: released.newVerdict,

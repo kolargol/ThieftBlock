@@ -931,6 +931,16 @@ public final class ProcessInterceptor: @unchecked Sendable {
         )
     }
 
+    func isCurrentlyHolding(pid: Int32, expectedStart: UInt64?) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let held = heldProcesses[pid] else { return false }
+        if let expectedStart, expectedStart > 0, held.startTimeMicroseconds > 0 {
+            return held.startTimeMicroseconds == expectedStart
+        }
+        return true
+    }
+
     func holdEvidence(pid: Int32) -> HoldEvidence? {
         lock.lock()
         defer { lock.unlock() }
