@@ -230,12 +230,28 @@ public enum L10n {
     public static func localizedVaultName(id: String, fallbackName: String, lang: ResolvedLanguage = current) -> String {
         guard lang == .polish else { return fallbackName }
         switch id {
+        case "browser.firefox_channels":
+            return "Firefox (Developer Edition / Nightly)"
+        case "browser.chrome_channels":
+            return "Google Chrome (Beta / Dev / Canary)"
+        case "browser.brave_channels":
+            return "Brave Browser (Beta / Nightly)"
+        case "browser.edge_channels":
+            return "Microsoft Edge (Beta / Dev / Canary)"
         case "mail.apple":
             return "Poczta Apple (Mail)"
         case "pm.keychain":
             return "Pęk kluczy macOS"
         case "pm.applenotes":
             return "Notatki Apple"
+        case "pm.secretive":
+            return "Secretive (SSH w Secure Enclave)"
+        case "pm.sftp_clients":
+            return "Zakładki SFTP i FTP (Transmit / Cyberduck / FileZilla)"
+        case "pm.cursor":
+            return "Magazyn sesji Cursor IDE"
+        case "pm.jetbrains":
+            return "Magazyn KeePass i Toolbox JetBrains"
         case "system.messages":
             return "Wiadomości macOS i kody 2FA"
         case "wallet.bitcoin":
@@ -244,6 +260,12 @@ public enum L10n {
             return "Portfele Electrum"
         case "wallet.exodus":
             return "Portfel Exodus"
+        case "wallet.ledger":
+            return "Portfel Ledger Live"
+        case "wallet.trezor":
+            return "Portfel Trezor Suite"
+        case "wallet.sparrow":
+            return "Portfel Sparrow Wallet"
         case "shell.ssh":
             return "Klucze SSH (.ssh)"
         case "shell.aws":
@@ -256,6 +278,10 @@ public enum L10n {
             return "Klucze GnuPG (.gnupg)"
         case "shell.tokens":
             return "Tokeny rejestrów i Git (.npmrc / .netrc / gh)"
+        case "shell.ai_agents":
+            return "Tokeny agentów AI i modeli (Claude Code / Codex / HuggingFace)"
+        case "shell.cloud_clis":
+            return "Tokeny CLI chmury (1Password / Fly / Pulumi / Vercel / Supabase / Wrangler / Stripe)"
         case "shell.history":
             return "Historia poleceń powłoki (.zsh_history / .bash_history)"
         case "canary.honeypot":
@@ -271,6 +297,8 @@ public enum L10n {
         case "Apple System Vault": return "Sejf systemowy Apple"
         case "Cloud Infrastructure": return "Infrastruktura chmurowa"
         case "Developer Registries": return "Rejestry deweloperskie"
+        case "AI Developer Toolchains": return "Narzędzia deweloperskie AI"
+        case "File Transfer Clients": return "Klienty transferu plików"
         case "Interactive Shells": return "Powłoki interaktywne"
         case "ThieftBlock Decoy Sensor": return "Sensor-pułapka ThieftBlock"
         case "Custom Secret Path": return "Własna ścieżka sekretu"

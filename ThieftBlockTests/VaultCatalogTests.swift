@@ -152,7 +152,7 @@ final class VaultCatalogTests: XCTestCase {
                 cwd: home, watchedPrefixes: prefixes, homeDirectory: home
             ).map(\.matchedPath)
         }
-        for id in ["com.apple.mail", "com.microsoft.Outlook", "com.readdle.smartemail"] {
+        for id in ["com.apple.mail", "com.microsoft.Outlook", "com.readdle.smartemail", "com.mimestream.Mimestream", "io.canarymail.mac"] {
             XCTAssertTrue(matches("defaults read \(id)").isEmpty)
             XCTAssertTrue(matches("rg '\(id)' Sources").isEmpty)
         }
@@ -471,5 +471,153 @@ final class VaultCatalogTests: XCTestCase {
         let correlated = try XCTUnwrap(IncidentCorrelator.correlate(events: [unauthorizedMailEvent1, unauthorizedMailEvent2]).first)
         let investigation = IncidentInvestigation(incident: correlated)
         XCTAssertTrue(investigation.recoverySteps.contains { $0.kind == .reviewMailAccounts })
+    }
+
+    func testStage5ExpandedApplicationCatalogTeamIDInvariantsAndScopedCLIOwners() throws {
+        let home = "/Users/alice"
+        let engine = PolicyEngine()
+        let vaults = VaultCatalog.defaultVaults()
+        let ids = vaults.map(\.id)
+
+        // 1. Unique vault IDs and non-empty monitored paths across the expanded catalog
+        XCTAssertEqual(ids.count, Set(ids).count, "Every built-in vault ID must be unique.")
+        for vault in vaults {
+            XCTAssertFalse(vault.monitoredPaths.isEmpty, "Vault \(vault.id) must declare at least one monitored path.")
+            // CWE-290 / CWE-863 invariant: every non-Apple vault with `allowedBundleIDPrefixes` MUST pin at least one
+            // verified 10-character Apple Developer Team ID so third-party Developer ID binaries cannot spoof bundle IDs.
+            let isAppleSystemVault = vault.ownerMatcher.allowedBundleIDPrefixes.allSatisfy { $0.hasPrefix("com.apple.") }
+            if !vault.ownerMatcher.allowedBundleIDPrefixes.isEmpty && !isAppleSystemVault {
+                XCTAssertFalse(
+                    vault.ownerMatcher.allowedTeamIDs.isEmpty,
+                    "Third-party vault \(vault.id) must pin allowedTeamIDs alongside allowedBundleIDPrefixes (CWE-290)."
+                )
+                for team in vault.ownerMatcher.allowedTeamIDs {
+                    XCTAssertEqual(team.count, 10, "Invalid Apple Developer Team ID '\(team)' on \(vault.id).")
+                }
+            }
+        }
+
+        // 2. Verify presence of all Stage 5 application & toolchain vaults
+        let requiredStage5VaultIDs = [
+            "browser.firefox_channels", "browser.chrome_channels", "browser.brave_channels", "browser.edge_channels",
+            "browser.orion", "browser.duckduckgo", "browser.zen", "browser.tor",
+            "browser.mullvad", "browser.waterfox", "browser.floorp",
+            "mail.mimestream", "mail.canary", "mail.emclient",
+            "pm.protonauthenticator", "pm.bitwarden", "pm.keepassxc", "pm.dashlane", "pm.nordpass",
+            "pm.enpass", "pm.secretive", "pm.termius", "pm.sftp_clients",
+            "pm.signal", "pm.slack", "pm.whatsapp", "pm.teams", "pm.element",
+            "pm.claude", "pm.chatgpt", "pm.cursor", "pm.jetbrains",
+            "wallet.ledger", "wallet.trezor", "wallet.sparrow",
+            "shell.ai_agents", "shell.cloud_clis"
+        ]
+        let idSet = Set(ids)
+        for expectedID in requiredStage5VaultIDs {
+            XCTAssertTrue(idSet.contains(expectedID), "Missing Stage 5 catalog vault \(expectedID)")
+        }
+
+        // 3. Verify Team-pinned owner authorization and wrong-Team spoof rejection across new desktop vaults
+        let pinnedCases: [(vaultID: String, path: String, bundleID: String, teamID: String)] = [
+            ("browser.orion", "\(home)/Library/Application Support/Orion/Defaults/Cookies.binarycookies", "com.kagi.kagimacOS", "TFVG979488"),
+            ("browser.duckduckgo", "\(home)/Library/Containers/com.duckduckgo.macos.browser/Data/Library/Application Support/DuckDuckGo/Bookmarks.json", "com.duckduckgo.macos.browser", "HKE973VLUW"),
+            ("browser.zen", "\(home)/Library/Application Support/zen/Profiles/default/cookies.sqlite", "app.zen-browser.zen", "9V5K9TP787"),
+            ("browser.tor", "\(home)/Library/Application Support/TorBrowser-Data/Browser/profile.default/cookies.sqlite", "org.torproject.torbrowser", "MADPSAYN6T"),
+            ("pm.bitwarden", "\(home)/Library/Application Support/Bitwarden/data.json", "com.bitwarden.desktop", "LTZ2PFU5D6"),
+            ("pm.keepassxc", "\(home)/.config/keepassxc/keepassxc.ini", "org.keepassxc.keepassxc", "G2S7P7J672"),
+            ("pm.nordpass", "\(home)/Library/Application Support/NordPass/Cookies", "com.nordsec.nordpass", "W5W395V82Y"),
+            ("pm.enpass", "\(home)/Library/Containers/in.sinew.Enpass-Desktop/Data/Documents/vault.enpassdbsync", "in.sinew.Enpass-Desktop", "7ADB8CC6TF"),
+            ("pm.secretive", "\(home)/Library/Group Containers/Z72PRUAWF6.com.maxgoedjen.Secretive/keys.json", "com.maxgoedjen.Secretive", "Z72PRUAWF6"),
+            ("pm.termius", "\(home)/Library/Application Support/Termius/IndexedDB/hosts.ldb", "com.termius-desktop", "6KN952WR85"),
+            ("pm.signal", "\(home)/Library/Application Support/Signal/config.json", "org.whispersystems.signal-desktop", "U68MSDN6DR"),
+            ("pm.slack", "\(home)/Library/Application Support/Slack/Cookies", "com.tinyspeck.slackmacgap", "BQR82RBBHL"),
+            ("pm.whatsapp", "\(home)/Library/Group Containers/57T9237FN3.net.whatsapp.WhatsApp.shared/ChatStorage.sqlite", "net.whatsapp.WhatsApp", "57T9237FN3"),
+            ("pm.teams", "\(home)/Library/Containers/com.microsoft.teams2/Data/Library/Application Support/Microsoft/MSTeams/Cookies", "com.microsoft.teams2", "UBF8T346G9"),
+            ("pm.claude", "\(home)/Library/Application Support/Claude/Cookies", "com.anthropic.claudefordesktop", "Q6L2SF6YDW"),
+            ("pm.chatgpt", "\(home)/Library/Application Support/com.openai.chat/sessions.db", "com.openai.chat", "2DC432GLL2"),
+            ("pm.cursor", "\(home)/Library/Application Support/Cursor/User/globalStorage/state.vscdb", "com.todesktop.230313mzl4w4u92", "VDXQ22DGB9"),
+            ("pm.jetbrains", "\(home)/Library/Application Support/JetBrains/c.kdbx", "com.jetbrains.datagrip", "2ZEFAR8TH3"),
+            ("wallet.ledger", "\(home)/Library/Application Support/Ledger Live/app.json", "com.ledger.live", "X6LFS5BQKN"),
+            ("wallet.trezor", "\(home)/Library/Application Support/@trezor/suite-desktop/config.json", "io.trezor.TrezorSuite", "C3P22XVH2C")
+        ]
+
+        for tc in pinnedCases {
+            let genuine = ProcessInfoRecord(
+                pid: 62_100,
+                executablePath: "/Applications/VerifiedApp.app/Contents/MacOS/VerifiedApp",
+                processName: "VerifiedApp",
+                codeSignature: CodeSignatureSummary(
+                    isSigned: true,
+                    isValid: true,
+                    isAdHoc: false,
+                    bundleID: tc.bundleID,
+                    teamID: tc.teamID
+                )
+            )
+            let allowed = try XCTUnwrap(
+                engine.evaluateFileAccess(actor: genuine, touchedPath: tc.path, vaults: vaults, rules: [], homeDirectory: home),
+                tc.vaultID
+            )
+            XCTAssertEqual(allowed.vault.id, tc.vaultID)
+            XCTAssertEqual(allowed.verdict, .allowed, tc.vaultID)
+
+            var spoofedTeam = genuine
+            spoofedTeam.codeSignature.teamID = "EVILTEAM99"
+            let rejected = try XCTUnwrap(
+                engine.evaluateFileAccess(actor: spoofedTeam, touchedPath: tc.path, vaults: vaults, rules: [], homeDirectory: home),
+                tc.vaultID
+            )
+            XCTAssertEqual(rejected.verdict, .held, tc.vaultID)
+            XCTAssertEqual(rejected.threatKind, .hijackedOrTamperedApp, tc.vaultID)
+        }
+
+        // 4. Verify Secretive SSH agent socket continues routing to `shell.ssh` even with `pm.secretive` active
+        let secretiveSocket = "\(home)/Library/Containers/com.maxgoedjen.Secretive.SecretAgent/Data/socket.ssh"
+        XCTAssertEqual(engine.matchingVault(forPath: secretiveSocket, in: vaults, homeDirectory: home)?.id, "shell.ssh")
+
+        // 5. Verify strict per-tool credential scoping inside `shell.ai_agents` and `shell.cloud_clis` (`CWE-863`)
+        let opCLI = ProcessInfoRecord(
+            pid: 62_201,
+            executablePath: "/usr/local/bin/op",
+            processName: "op",
+            arguments: ["op", "account", "list"],
+            codeSignature: CodeSignatureSummary(
+                isSigned: true,
+                isValid: true,
+                isAdHoc: false,
+                bundleID: "com.1password.op",
+                teamID: "2BUA8C4S2C"
+            )
+        )
+        XCTAssertEqual(
+            engine.evaluateFileAccess(actor: opCLI, touchedPath: "\(home)/.config/op/config", vaults: vaults, rules: [], homeDirectory: home)?.verdict,
+            .allowed
+        )
+        XCTAssertEqual(
+            engine.evaluateFileAccess(actor: opCLI, touchedPath: "\(home)/.fly/config.yml", vaults: vaults, rules: [], homeDirectory: home)?.verdict,
+            .held,
+            "1Password CLI must NOT be granted automatic ownership of unrelated Fly.io tokens in shell.cloud_clis."
+        )
+
+        let claudeCLI = ProcessInfoRecord(
+            pid: 62_202,
+            executablePath: "/usr/local/bin/claude",
+            processName: "claude",
+            arguments: ["claude"],
+            codeSignature: CodeSignatureSummary(
+                isSigned: true,
+                isValid: true,
+                isAdHoc: false,
+                bundleID: "com.anthropic.claude-code",
+                teamID: "Q6L2SF6YDW"
+            )
+        )
+        XCTAssertEqual(
+            engine.evaluateFileAccess(actor: claudeCLI, touchedPath: "\(home)/.claude/.credentials.json", vaults: vaults, rules: [], homeDirectory: home)?.verdict,
+            .allowed
+        )
+        XCTAssertEqual(
+            engine.evaluateFileAccess(actor: claudeCLI, touchedPath: "\(home)/.codex/auth.json", vaults: vaults, rules: [], homeDirectory: home)?.verdict,
+            .held,
+            "Claude Code CLI must NOT be granted automatic ownership of OpenAI Codex credentials in shell.ai_agents."
+        )
     }
 }

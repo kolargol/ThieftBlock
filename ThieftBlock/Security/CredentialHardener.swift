@@ -262,11 +262,25 @@ public final class CredentialHardener: @unchecked Sendable {
             ("gitcred", "Git Plaintext Credentials (~/.git-credentials)", ".git-credentials", false),
             ("gitconfig", "Global Git Config (~/.gitconfig)", ".gitconfig", false),
             ("pgpass", "PostgreSQL Passwords (~/.pgpass)", ".pgpass", false),
-            ("mycnf", "MySQL Client Config (~/.my.cnf)", ".my.cnf", false)
+            ("mycnf", "MySQL Client Config (~/.my.cnf)", ".my.cnf", false),
+            ("claude.credentials", "Claude Code (~/.claude/.credentials.json)", ".claude/.credentials.json", false),
+            ("codex.auth", "OpenAI Codex (~/.codex/auth.json)", ".codex/auth.json", false),
+            ("huggingface.token", "HuggingFace (~/.cache/huggingface/token)", ".cache/huggingface/token", false),
+            ("op.dir", "1Password CLI (~/.config/op)", ".config/op", true),
+            ("fly.config", "Fly.io (~/.fly/config.yml)", ".fly/config.yml", false),
+            ("pulumi.credentials", "Pulumi (~/.pulumi/credentials.json)", ".pulumi/credentials.json", false),
+            ("stripe.dir", "Stripe CLI (~/.config/stripe)", ".config/stripe", true),
+            ("supabase.dir", "Supabase CLI (~/.config/supabase)", ".config/supabase", true),
+            ("vercel.auth", "Vercel CLI (com.vercel.cli/auth.json)", "Library/Application Support/com.vercel.cli/auth.json", false),
+            ("wrangler.config", "Cloudflare Wrangler (.wrangler/config/default.toml)", "Library/Preferences/.wrangler/config/default.toml", false)
         ]
 
         var known = Set(targets.map(\.path))
-        for dir in [".ssh", ".aws", ".aws/sso/cache", ".aws/cli/cache", ".azure", ".gnupg", ".gnupg/private-keys-v1.d", ".kube"] {
+        for dir in [
+            ".ssh", ".aws", ".aws/sso/cache", ".aws/cli/cache", ".azure",
+            ".gnupg", ".gnupg/private-keys-v1.d", ".kube",
+            ".config/op", ".config/stripe", ".config/supabase"
+        ] {
             let root = (homeDirectory as NSString).appendingPathComponent(dir)
             let fd = open(Self.physicalPath(root), O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY)
             guard fd >= 0 else {

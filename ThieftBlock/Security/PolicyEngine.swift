@@ -546,6 +546,7 @@ public final class PolicyEngine: @unchecked Sendable {
 
         if lowerRuntime == "node" || lowerRuntime == "nodejs" || lowerRuntime.hasPrefix("node") {
             let base = ProcessInspector.fastLastPathComponent(rawEntry).lowercased()
+            let lowerEntry = rawEntry.lowercased()
             if base == "npm-cli.js" || base == "npm" {
                 return ("npm", rawEntry, trailing)
             }
@@ -554,6 +555,21 @@ public final class PolicyEngine: @unchecked Sendable {
             }
             if base == "yarn.js" || base == "yarn" {
                 return ("yarn", rawEntry, trailing)
+            }
+            if base == "vercel" || lowerEntry.contains("/vercel/") {
+                return ("vercel", rawEntry, trailing)
+            }
+            if base == "wrangler" || base == "wrangler.js" || lowerEntry.contains("/wrangler/") {
+                return ("wrangler", rawEntry, trailing)
+            }
+            if base == "supabase" || lowerEntry.contains("/supabase/") {
+                return ("supabase", rawEntry, trailing)
+            }
+            if base == "claude" || lowerEntry.contains("/@anthropic-ai/claude-code/") {
+                return ("claude", rawEntry, trailing)
+            }
+            if base == "codex" || base == "codex.js" || lowerEntry.contains("/@openai/codex/") {
+                return ("codex", rawEntry, trailing)
             }
             return nil
         }
@@ -564,6 +580,9 @@ public final class PolicyEngine: @unchecked Sendable {
             }
             if rawEntry == "module:twine" {
                 return ("twine", rawEntry, trailing)
+            }
+            if rawEntry.hasPrefix("module:huggingface_hub") {
+                return ("huggingface-cli", rawEntry, trailing)
             }
             let base = ProcessInspector.fastLastPathComponent(rawEntry).lowercased()
             switch base {
@@ -581,6 +600,8 @@ public final class PolicyEngine: @unchecked Sendable {
                 return ("sam", rawEntry, trailing)
             case "twine":
                 return ("twine", rawEntry, trailing)
+            case "huggingface-cli", "hf":
+                return ("huggingface-cli", rawEntry, trailing)
             default:
                 return nil
             }
@@ -2631,7 +2652,10 @@ public final class PolicyEngine: @unchecked Sendable {
         "keyboxd": ["PKV8ZPD836"],
         "pinentry-mac": ["PKV8ZPD836"],
         // HashiCorp, Inc. (`terraform`)
-        "terraform": ["D38WU7D763"]
+        "terraform": ["D38WU7D763"],
+        // Anthropic PBC (`claude`) & OpenAI (`codex`)
+        "claude": ["Q6L2SF6YDW"],
+        "codex": ["2DC432GLL2"]
     ]
 
     public static func matchesVerifiedCLIVendorTeam(processName: String, teamID: String?) -> Bool {
@@ -3228,6 +3252,48 @@ public final class PolicyEngine: @unchecked Sendable {
             case "mysql", "mysqldump":
                 return normPath.hasSuffix("/.my.cnf")
                     || matchesScopedSubvault(normPath, relativePaths: ["~/.my.cnf"], homeDirectory: homeDirectory)
+            default:
+                return false
+            }
+        }
+        if vaultID == "shell.ai_agents" {
+            switch canonical {
+            case "claude":
+                return normPath.contains("/.claude/")
+                    || matchesScopedSubvault(normPath, relativePaths: ["~/.claude/.credentials.json"], homeDirectory: homeDirectory)
+            case "codex":
+                return normPath.contains("/.codex/")
+                    || matchesScopedSubvault(normPath, relativePaths: ["~/.codex/auth.json"], homeDirectory: homeDirectory)
+            case "huggingface-cli", "hf":
+                return normPath.contains("/huggingface/")
+                    || matchesScopedSubvault(normPath, relativePaths: ["~/.cache/huggingface/token"], homeDirectory: homeDirectory)
+            default:
+                return false
+            }
+        }
+        if vaultID == "shell.cloud_clis" {
+            switch canonical {
+            case "op":
+                return normPath.contains("/.config/op")
+                    || matchesScopedSubvault(normPath, relativePaths: ["~/.config/op"], homeDirectory: homeDirectory)
+            case "fly", "flyctl":
+                return normPath.contains("/.fly/")
+                    || matchesScopedSubvault(normPath, relativePaths: ["~/.fly/config.yml"], homeDirectory: homeDirectory)
+            case "pulumi":
+                return normPath.contains("/.pulumi/")
+                    || matchesScopedSubvault(normPath, relativePaths: ["~/.pulumi/credentials.json"], homeDirectory: homeDirectory)
+            case "stripe":
+                return normPath.contains("/.config/stripe")
+                    || matchesScopedSubvault(normPath, relativePaths: ["~/.config/stripe"], homeDirectory: homeDirectory)
+            case "supabase":
+                return normPath.contains("/.config/supabase")
+                    || matchesScopedSubvault(normPath, relativePaths: ["~/.config/supabase"], homeDirectory: homeDirectory)
+            case "vercel":
+                return normPath.contains("/com.vercel.cli/")
+                    || matchesScopedSubvault(normPath, relativePaths: ["~/Library/Application Support/com.vercel.cli/auth.json"], homeDirectory: homeDirectory)
+            case "wrangler":
+                return normPath.contains("/.wrangler/")
+                    || matchesScopedSubvault(normPath, relativePaths: ["~/Library/Preferences/.wrangler/config/default.toml"], homeDirectory: homeDirectory)
             default:
                 return false
             }
