@@ -134,22 +134,19 @@ struct VaultPresenceInfo: Equatable, Sendable {
         return VaultPresenceInfo(kind: .preGuarded)
     }
 
-    static func evaluateAll(
-        vaults: [ProtectedVault],
-        homeDirectory: String,
-        systemApplicationsRoot: String = "/Applications",
-        allowExternalVolumes: Bool = true
-    ) -> [String: VaultPresenceInfo] {
+}
+
+// Serialize scans so repeated refreshes cannot accumulate blocked filesystem workers.
+actor VaultPresenceScanner {
+    static let shared = VaultPresenceScanner()
+
+    func scan(_ vaults: [ProtectedVault], home: String) throws -> [String: VaultPresenceInfo] {
         var result: [String: VaultPresenceInfo] = [:]
-        result.reserveCapacity(vaults.count)
         for vault in vaults where vault.category != .agentWorkspace {
-            result[vault.id] = evaluate(
-                for: vault,
-                homeDirectory: homeDirectory,
-                systemApplicationsRoot: systemApplicationsRoot,
-                allowExternalVolumes: allowExternalVolumes
-            )
+            try Task.checkCancellation()
+            result[vault.id] = VaultPresenceInfo.evaluate(for: vault, homeDirectory: home)
         }
+        try Task.checkCancellation()
         return result
     }
 }
@@ -172,12 +169,6 @@ public struct VaultsView: View {
 
     public init(coordinator: ProtectionCoordinator) {
         self.coordinator = coordinator
-        let initialSnapshot = VaultPresenceInfo.evaluateAll(
-            vaults: coordinator.vaults,
-            homeDirectory: coordinator.homeDirectory,
-            allowExternalVolumes: false
-        )
-        self._presenceByVaultID = State(initialValue: initialSnapshot)
     }
 
     private var displayCategories: [VaultCategory] {
@@ -188,42 +179,20 @@ public struct VaultsView: View {
         coordinator.vaults.filter { $0.category != .agentWorkspace }
     }
 
-    private var vaultPresenceTaskKey: String {
-        var pieces: [String] = [coordinator.homeDirectory, coordinator.isCanaryDeployed ? "1" : "0"]
-        pieces.reserveCapacity(nonWorkspaceVaults.count + 2)
-        for v in nonWorkspaceVaults {
-            pieces.append("\(v.id)|\(v.monitoredPaths.joined(separator: ","))|\(v.appBundlePaths.joined(separator: ","))")
-        }
-        return pieces.joined(separator: ";")
+    private struct ScanRequest: Equatable {
+        let home: String
+        let vaults: [ProtectedVault]
+        let canary: Bool
+        let generation: UInt64
+    }
+
+    private var scanRequest: ScanRequest {
+        ScanRequest(home: coordinator.homeDirectory, vaults: nonWorkspaceVaults,
+                    canary: coordinator.isCanaryDeployed, generation: presenceScanGeneration)
     }
 
     private func presence(for vault: ProtectedVault) -> VaultPresenceInfo {
-        if let cached = presenceByVaultID[vault.id] {
-            return cached
-        }
-        return VaultPresenceInfo.evaluate(
-            for: vault,
-            homeDirectory: coordinator.homeDirectory,
-            allowExternalVolumes: false
-        )
-    }
-
-    private func refreshPresenceAsync() {
-        presenceScanGeneration &+= 1
-        let generation = presenceScanGeneration
-        let snapshotVaults = nonWorkspaceVaults
-        let home = coordinator.homeDirectory
-        Task.detached(priority: .utility) {
-            let computed = VaultPresenceInfo.evaluateAll(
-                vaults: snapshotVaults,
-                homeDirectory: home,
-                allowExternalVolumes: true
-            )
-            await MainActor.run {
-                guard generation == presenceScanGeneration else { return }
-                presenceByVaultID = computed
-            }
-        }
+        presenceByVaultID[vault.id] ?? VaultPresenceInfo(kind: .preGuarded)
     }
 
     static func matchesSearchQuery(_ vault: ProtectedVault, normalizedQuery: String, lang: ResolvedLanguage) -> Bool {
@@ -296,7 +265,9 @@ public struct VaultsView: View {
         let normalizedQuery = trimmedQuery.lowercased()
         let isSearching = !normalizedQuery.isEmpty
 
-        let allVaults = nonWorkspaceVaults
+        let request = scanRequest
+        let allVaults = request.vaults
+        let loading = allVaults.contains { presenceByVaultID[$0.id] == nil }
         let allDetected = allVaults.filter { presence(for: $0).isPrimarySection }
         let allPreGuarded = allVaults.filter { !presence(for: $0).isPrimarySection }
 
@@ -330,7 +301,7 @@ public struct VaultsView: View {
                         .font(.title.bold())
                         .foregroundStyle(TBTheme.textPrimary)
                         .lineLimit(1)
-                    Text(subtitle)
+                    Text(loading ? L10n.tr("Checking vaults…", "Sprawdzanie sejfów…", lang: lang) : subtitle)
                         .font(.callout)
                         .foregroundStyle(coordinator.globalMode == .disabled ? TBTheme.warning : TBTheme.textSecondary)
                         .lineLimit(1)
@@ -340,7 +311,7 @@ public struct VaultsView: View {
                 Spacer(minLength: 10)
 
                 Button {
-                    refreshPresenceAsync()
+                    presenceScanGeneration &+= 1
                 } label: {
                     Image(systemName: "arrow.clockwise")
                 }
@@ -388,7 +359,9 @@ public struct VaultsView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
-                    if isSearching && filteredDetected.isEmpty && filteredPreGuarded.isEmpty {
+                    if loading {
+                        ProgressView().frame(maxWidth: .infinity)
+                    } else if isSearching && filteredDetected.isEmpty && filteredPreGuarded.isEmpty {
                         emptySearchCard(query: trimmedQuery, lang: lang)
                     } else {
                         detectedSectionCard(
@@ -413,22 +386,13 @@ public struct VaultsView: View {
                 .padding(.bottom, 24)
             }
         }
-        .task(id: vaultPresenceTaskKey) {
-            let snapshotVaults = nonWorkspaceVaults
-            let home = coordinator.homeDirectory
-            let computed = await Task.detached(priority: .utility) {
-                VaultPresenceInfo.evaluateAll(
-                    vaults: snapshotVaults,
-                    homeDirectory: home,
-                    allowExternalVolumes: true
-                )
-            }.value
-            if !Task.isCancelled {
-                presenceByVaultID = computed
-            }
+        .task(id: request, priority: .utility) {
+            guard let computed = try? await VaultPresenceScanner.shared.scan(request.vaults, home: request.home),
+                  !Task.isCancelled, request == scanRequest else { return }
+            presenceByVaultID = computed
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            refreshPresenceAsync()
+            presenceScanGeneration &+= 1
         }
         .sheet(isPresented: $showingCustomVaultSheet, onDismiss: {
             resetCustomVaultForm()

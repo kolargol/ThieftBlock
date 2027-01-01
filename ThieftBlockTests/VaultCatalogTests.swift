@@ -623,6 +623,30 @@ final class VaultCatalogTests: XCTestCase {
     }
 
     @MainActor
+    func testBackgroundPresenceScanRespectsCancellationAndRefresh() async throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        var vault = try XCTUnwrap(VaultCatalog.defaultVaults(configurationDirectory: home.path).first)
+        vault.category = .custom
+        vault.monitoredPaths = ["~/test"]
+        let scanner = VaultPresenceScanner()
+        let before = try await scanner.scan([vault], home: home.path)
+        XCTAssertEqual(before[vault.id]?.kind, .customPathUnavailable)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        try Data().write(to: home.appendingPathComponent("test"))
+        let after = try await scanner.scan([vault], home: home.path)
+        XCTAssertEqual(after[vault.id]?.kind, .detectedPaths(count: 1))
+        let cancelled = Task { [vault] in
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await scanner.scan([vault], home: home.path)
+        }
+        do {
+            _ = try await cancelled.value
+            XCTFail("Cancelled scan published a snapshot")
+        } catch is CancellationError {}
+    }
+
+    @MainActor
     func testVaultPresenceSeparationPreGuardedVsDetectedAndSymlinkSafety() throws {
         let fm = FileManager.default
         let sandbox = fm.temporaryDirectory.appendingPathComponent("tb-vault-presence-\(UUID().uuidString)", isDirectory: true)
