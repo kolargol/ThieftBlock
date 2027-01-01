@@ -397,9 +397,9 @@ public struct VaultsView: View {
                         }
                     }
                 }
-                if !customPath.isEmpty && !ProtectionCoordinator.isSupportedCustomVaultPath(customPath) {
-                    Text(L10n.tr("Unsupported path. Remove leading or trailing whitespace or line breaks before adding this vault.",
-                                 "Nieobsługiwana ścieżka. Usuń białe znaki na początku lub końcu ścieżki przed dodaniem sejfu.",
+                if !customPath.isEmpty && !ProtectionCoordinator.isSupportedCustomVaultPath(customPath, homeDirectory: coordinator.homeDirectory) {
+                    Text(L10n.tr("Unsupported path. Broad system/home roots, ThieftBlock internal storage, or untrimmed whitespace are not allowed.",
+                                 "Nieobsługiwana ścieżka. Zbyt szerokie katalogi główne, pamięć wewnętrzna ThieftBlock lub białe znaki nie są dozwolone.",
                                  lang: lang))
                         .font(.callout)
                         .foregroundStyle(TBTheme.critical)
@@ -563,7 +563,7 @@ public struct VaultsView: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(customName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !ProtectionCoordinator.isSupportedCustomVaultPath(customPath))
+                .disabled(customName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !ProtectionCoordinator.isSupportedCustomVaultPath(customPath, homeDirectory: coordinator.homeDirectory))
             }
         }
         .padding(22)

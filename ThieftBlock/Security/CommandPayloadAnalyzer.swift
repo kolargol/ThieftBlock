@@ -335,10 +335,22 @@ public enum CommandPayloadAnalyzer {
         let isPerlOrRuby = lowerProc.hasPrefix("perl") || lowerProc.hasPrefix("ruby")
         let isPHPFamily = lowerProc.hasPrefix("php")
         let isNodeFamily = (lowerProc == "node" || lowerProc == "nodejs" || lowerProc == "bun")
+        let isDeno = (lowerProc == "deno")
+        let isPowerShell = (lowerProc == "pwsh" || lowerProc == "powershell")
         let isPythonFamily = lowerProc.hasPrefix("python") || lowerProc == "pypy"
+
+        func isPowerShellEncodedCommandFlag(_ tok: String) -> Bool {
+            guard isPowerShell else { return false }
+            let low = tok.lowercased()
+            return low == "-encodedcommand" || low == "--encodedcommand" || low == "-ec" || low == "-enc"
+        }
 
         func isInlineCodeEvalOption(_ tok: String) -> Bool {
             guard isInterpreter || isOsascript else { return false }
+            if isPowerShell {
+                let low = tok.lowercased()
+                return low == "-c" || low == "-command" || low == "--command" || isPowerShellEncodedCommandFlag(tok)
+            }
             if tok == "-c" || tok == "-e" || tok == "--eval" {
                 return true
             }
@@ -350,8 +362,15 @@ public enum CommandPayloadAnalyzer {
             }
             if tok.hasPrefix("-"), !tok.hasPrefix("--"), tok.count > 2,
                tok.dropFirst().allSatisfy(\.isLetter) {
-                if isShellFamily && tok.hasSuffix("c") { return true }
+                if (isShellFamily || isPythonFamily) && tok.hasSuffix("c") { return true }
                 if isPerlOrRuby && tok.dropFirst().contains("e") { return true }
+                if isNodeFamily {
+                    let nodeClusterAllowed: Set<Character> = ["e", "p", "c", "i"]
+                    if tok.dropFirst().allSatisfy({ nodeClusterAllowed.contains($0) }),
+                       (tok.dropFirst().contains("e") || tok.dropFirst().contains("p")) {
+                        return true
+                    }
+                }
             }
             return false
         }
@@ -361,7 +380,22 @@ public enum CommandPayloadAnalyzer {
             if (isShellFamily || isPythonFamily), tok.hasPrefix("-c"), !tok.hasPrefix("--"), tok.count > 2 {
                 return String(tok.dropFirst(2))
             }
+            if isPythonFamily, tok.hasPrefix("-"), !tok.hasPrefix("--"), tok.count > 3 {
+                let body = tok.dropFirst()
+                let pyShortFlags: Set<Character> = ["B", "b", "d", "E", "i", "I", "O", "q", "s", "S", "u", "v"]
+                if let cIdx = body.firstIndex(of: "c"),
+                   cIdx > body.startIndex,
+                   body[..<cIdx].allSatisfy({ pyShortFlags.contains($0) }) {
+                    let afterC = body.index(after: cIdx)
+                    if afterC < body.endIndex {
+                        return String(body[afterC...])
+                    }
+                }
+            }
             if (isNodeFamily || isPerlOrRuby || isOsascript), tok.hasPrefix("-e"), !tok.hasPrefix("--"), tok.count > 2 {
+                return String(tok.dropFirst(2))
+            }
+            if isNodeFamily, tok.hasPrefix("-p"), !tok.hasPrefix("--"), tok.count > 2 {
                 return String(tok.dropFirst(2))
             }
             if isPHPFamily, tok.hasPrefix("-r"), !tok.hasPrefix("--"), tok.count > 2 {
@@ -436,6 +470,7 @@ public enum CommandPayloadAnalyzer {
         var consumedAwkProgramLiteral = false
         var sawGitSubcommand = false
         var previousFlagIsInlineEval = false
+        var previousFlagIsPowerShellEncoded = false
         var previousFlagIsPythonModule = false
         var previousFlagAllowsScriptFile = false
         var previousFlagIsSecurityAttr = false
@@ -456,6 +491,7 @@ public enum CommandPayloadAnalyzer {
             if !afterDoubleDash && trimmed == "--" {
                 afterDoubleDash = true
                 previousFlagIsInlineEval = false
+                previousFlagIsPowerShellEncoded = false
                 previousFlagIsPythonModule = false
                 previousFlagAllowsScriptFile = false
                 previousFlagIsSecurityAttr = false
@@ -471,6 +507,8 @@ public enum CommandPayloadAnalyzer {
             }
 
             let wasPrecededByInlineEval = previousFlagIsInlineEval
+            let wasPrecededByPowerShellEncoded = previousFlagIsPowerShellEncoded
+            let isCurrentDenoEvalSubcommand = !afterDoubleDash && isDeno && !inspectedPrimaryScriptOperand && !sawInlineCodeFlag && trimmed.lowercased() == "eval"
             let attachedEvalCode = !afterDoubleDash ? attachedInlineCodePayload(trimmed) : nil
             if attachedEvalCode != nil {
                 sawInlineCodeFlag = true
@@ -513,7 +551,7 @@ public enum CommandPayloadAnalyzer {
             }()
 
             let skipDirectPathResolution: Bool = {
-                if isCurrentSSHDestinationOrRemoteCmd || isCurrentPythonModuleName || isCurrentAwkProgramLiteral {
+                if isCurrentSSHDestinationOrRemoteCmd || isCurrentPythonModuleName || isCurrentAwkProgramLiteral || isCurrentDenoEvalSubcommand {
                     return true
                 }
                 if (isInterpreter || isOsascript) && (wasPrecededByInlineEval || attachedEvalCode != nil) {
@@ -639,11 +677,12 @@ public enum CommandPayloadAnalyzer {
                 inspectedPrimaryScriptOperand = true
             }
             let isOptionToken = !afterDoubleDash && trimmed.hasPrefix("-")
-            let currentIsInlineEval = isOptionToken && isInlineCodeEvalOption(trimmed)
+            let currentIsInlineEval = (isOptionToken && isInlineCodeEvalOption(trimmed)) || isCurrentDenoEvalSubcommand
             if currentIsInlineEval {
                 sawInlineCodeFlag = true
             }
             previousFlagIsInlineEval = currentIsInlineEval
+            previousFlagIsPowerShellEncoded = isOptionToken && isPowerShellEncodedCommandFlag(trimmed)
             previousFlagIsPythonModule = isOptionToken && isPythonFamily && (trimmed == "-m")
             previousFlagAllowsScriptFile = isOptionToken && preloadScriptFlags.contains(trimmed)
             previousFlagIsSecurityAttr = isOptionToken && isSecurityCLI && securityAttributeFlags.contains(trimmed)
@@ -665,7 +704,14 @@ public enum CommandPayloadAnalyzer {
             //    Non-interpreters (`git commit -m`, `rg`, `gh`, `curl`) and non-eval trailing arguments are never parsed as script code.
             let inlineCodeToScan: String? = {
                 guard isInterpreter || isOsascript else { return nil }
-                if wasPrecededByInlineEval { return trimmed }
+                if wasPrecededByInlineEval {
+                    if wasPrecededByPowerShellEncoded,
+                       let rawData = Data(base64Encoded: trimmed),
+                       let decoded = String(data: rawData, encoding: .utf16LittleEndian) ?? String(data: rawData, encoding: .utf8) {
+                        return decoded
+                    }
+                    return trimmed
+                }
                 return attachedEvalCode
             }()
             if let inlineCode = inlineCodeToScan, inlineCode.count >= 4 {
@@ -1081,7 +1127,8 @@ public enum CommandPayloadAnalyzer {
             return nil
         }
         var st = stat()
-        let limit = 524_288
+        let fullReadLimit = 524_288
+        let windowChunk = 262_144
         guard lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG,
               st.st_size > 0 else { return nil }
         let fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
@@ -1092,32 +1139,79 @@ public enum CommandPayloadAnalyzer {
         guard fstat(fd, &opened) == 0, (opened.st_mode & S_IFMT) == S_IFREG,
               opened.st_dev == st.st_dev, opened.st_ino == st.st_ino,
               opened.st_size > 0 else { return nil }
-        guard let data = try? handle.read(upToCount: limit), !data.isEmpty else { return "" }
+
+        let data: Data
+        if opened.st_size <= off_t(fullReadLimit) {
+            guard let headOnly = try? handle.read(upToCount: fullReadLimit), !headOnly.isEmpty else { return "" }
+            data = headOnly
+        } else {
+            guard let headPart = try? handle.read(upToCount: windowChunk), !headPart.isEmpty else { return "" }
+            var combined = headPart
+            let tailWanted = max(0, fullReadLimit - headPart.count - 1)
+            if tailWanted > 0 {
+                let tailOffset = max(off_t(headPart.count), opened.st_size - off_t(tailWanted))
+                var tailBuf = [UInt8](repeating: 0, count: tailWanted)
+                let tailRead = tailBuf.withUnsafeMutableBytes { raw -> Int in
+                    guard let base = raw.baseAddress else { return -1 }
+                    return Darwin.pread(fd, base, raw.count, tailOffset)
+                }
+                if tailRead > 0 {
+                    combined.append(0x0A)
+                    combined.append(contentsOf: tailBuf.prefix(tailRead))
+                }
+            }
+            data = combined
+        }
+
         if hasKnownBinaryMagic(data) {
             return ""
         }
 
-        let text: String
-        if let firstNull = data.firstIndex(of: 0) {
-            // Inspect printable UTF-8 script prefix preceding trailing NUL padding / self-extracting binary payload (`CWE-693`).
-            let prefixSlice = data[..<firstNull]
-            guard prefixSlice.count >= 8,
-                  let decodedPrefix = String(data: Data(prefixSlice), encoding: .utf8),
-                  (decodedPrefix.contains("\n") || decodedPrefix.contains(";")) else {
-                return ""
-            }
+        func isPrintableScriptText(_ str: String) -> Bool {
             var printableCount = 0
             var totalScalars = 0
-            for s in decodedPrefix.unicodeScalars {
+            for s in str.unicodeScalars {
                 totalScalars += 1
                 if s.value == 0x09 || s.value == 0x0A || s.value == 0x0D || (s.value >= 0x20 && s.value != 0x7F) {
                     printableCount += 1
                 }
             }
-            guard totalScalars > 0, printableCount * 20 >= totalScalars * 19 else {
-                return ""
+            return totalScalars > 0 && printableCount * 20 >= totalScalars * 19
+        }
+
+        let text: String
+        if let firstNull = data.firstIndex(of: 0) {
+            // 1. NUL-in-comment or NUL-padded pure script (`# \0\ncat ...`): replace NULs with spaces if all non-NUL bytes
+            //    form valid printable UTF-8 (`CWE-158`).
+            // 2. Self-extracting archive (`#!/bin/sh\ncat ...\nexit 0\n\0<raw binary>`): fall back to the printable UTF-8
+            //    script header preceding `firstNull` (`CWE-693`).
+            var sanitized = Data(capacity: data.count)
+            var nonNullBytes = Data()
+            nonNullBytes.reserveCapacity(min(data.count, 65_536))
+            for b in data {
+                if b == 0 {
+                    sanitized.append(0x20)
+                } else {
+                    sanitized.append(b)
+                    nonNullBytes.append(b)
+                }
             }
-            text = decodedPrefix
+            if nonNullBytes.count >= 8,
+               let decodedNonNull = String(data: nonNullBytes, encoding: .utf8),
+               (decodedNonNull.contains("\n") || decodedNonNull.contains(";")),
+               isPrintableScriptText(decodedNonNull),
+               let decodedSanitized = String(data: sanitized, encoding: .utf8) {
+                text = decodedSanitized
+            } else {
+                let prefixSlice = data[..<firstNull]
+                guard prefixSlice.count >= 8,
+                      let decodedPrefix = String(data: Data(prefixSlice), encoding: .utf8),
+                      (decodedPrefix.contains("\n") || decodedPrefix.contains(";")),
+                      isPrintableScriptText(decodedPrefix) else {
+                    return ""
+                }
+                text = decodedPrefix
+            }
         } else {
             guard let decoded = String(data: data, encoding: .utf8) else { return "" }
             text = decoded

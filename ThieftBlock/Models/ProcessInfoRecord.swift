@@ -252,7 +252,8 @@ public struct ProcessInfoRecord: Codable, Equatable, Sendable {
         "sqlite3", "plutil", "defaults", "plistbuddy", "xmllint", "jq", "yq",
         "base64", "base32", "openssl", "xxd", "hexdump", "strings", "uuencode",
         "grep", "egrep", "fgrep", "rg", "ag", "ack", "find", "xargs", "sed",
-        "pbcopy", "pbpaste", "screencapture"
+        "pbcopy", "pbpaste", "screencapture",
+        "security", "lldb", "gcore", "mdfind", "script"
     ]
 
     public static func isGenericReaderOrExfiltrationLOLBin(
@@ -292,6 +293,10 @@ public struct ProcessInfoRecord: Codable, Equatable, Sendable {
     /// Returns `true` when `arguments` passes module-preload, inspector, or post-script interactive flags
     /// (`-r`, `--require`, `--import`, `--loader`, `-i`, `--inspect*`) that execute unpinned code alongside the entrypoint (`CWE-863`).
     static func hasInterpreterPreloadOrInteractiveFlags(_ arguments: [String]) -> Bool {
+        guard arguments.count >= 2 else { return false }
+        let execBase = ProcessInspector.fastLastPathComponent(arguments[0]).lowercased()
+        let isPython = execBase.hasPrefix("python") || execBase.hasPrefix("pypy")
+        let isPHP = execBase.hasPrefix("php")
         let preloadFlags: Set<String> = [
             "-r", "--require", "--import", "--loader", "--experimental-loader",
             "-i", "--inspect", "--inspect-brk", "--inspect-port"
@@ -300,13 +305,33 @@ public struct ProcessInfoRecord: Codable, Equatable, Sendable {
             "--require=", "--import=", "--loader=", "--experimental-loader=",
             "--inspect=", "--inspect-brk=", "--inspect-port="
         ]
-        for arg in arguments.dropFirst() {
+        let twoTokenValueFlags: Set<String> = [
+            "-C", "--conditions", "--input-type", "--config", "-W", "-X", "-I",
+            "--env-file", "--env-file-if-exists", "--watch-path", "--title"
+        ]
+        var idx = 1
+        while idx < arguments.count {
+            let arg = arguments[idx]
             if arg == "--" || !arg.hasPrefix("-") {
                 break
+            }
+            if isPHP && (arg == "-r" || arg.hasPrefix("-r")) {
+                return true
             }
             if preloadFlags.contains(arg) || preloadPrefixes.contains(where: { arg.hasPrefix($0) }) {
                 return true
             }
+            if !isPHP && arg.hasPrefix("-r") && !arg.hasPrefix("--") && arg.count > 2 {
+                return true
+            }
+            if isPython && !arg.hasPrefix("--") && arg.count > 2 && arg.dropFirst().allSatisfy(\.isLetter) && arg.dropFirst().contains("i") {
+                return true
+            }
+            if twoTokenValueFlags.contains(arg) {
+                idx += 2
+                continue
+            }
+            idx += 1
         }
         return false
     }

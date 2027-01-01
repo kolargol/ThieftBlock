@@ -65,12 +65,12 @@ public final class PolicyEngine: @unchecked Sendable {
         // User-defined custom vaults override built-in catalog vaults, while among custom vaults longer
         // (more specific) path prefixes win first so a child custom vault with designated owners is never
         // shadowed by a broader parent ownerless custom vault.
-        var bestMatch: (vault: ProtectedVault, score: (Int, Int, Int))?
+        var bestMatch: (vault: ProtectedVault, score: (Int, Int, Int, Int))?
 
         for (index, vault) in vaults.enumerated() where vault.mode != .disabled {
             if isAgentSocket && vault.id == "shell.ssh" {
                 if bestMatch == nil || bestMatch!.score.0 < 1 {
-                    bestMatch = (vault, (1, 0, 0))
+                    bestMatch = (vault, (1, 0, 0, 0))
                 }
                 continue
             }
@@ -93,18 +93,17 @@ public final class PolicyEngine: @unchecked Sendable {
                             continue
                         }
                     }
-                    let tier: Int
+                    let topPriorityTier: Int
                     switch vault.category {
                     case .canaryTrap:
-                        tier = 3
-                    case .custom:
-                        tier = 2
+                        topPriorityTier = 2
                     case .agentWorkspace:
-                        tier = -1
+                        topPriorityTier = -1
                     default:
-                        tier = 0
+                        topPriorityTier = (vault.id == "pm.thieftblock") ? 1 : 0
                     }
-                    let score = (tier, normCandidate.count, vault.isOwnerlessCustomVault ? 1 : 0)
+                    let customSpecialization = (vault.category == .custom) ? 1 : 0
+                    let score = (topPriorityTier, normCandidate.count, customSpecialization, vault.isOwnerlessCustomVault ? 1 : 0)
                     if bestMatch == nil || score > bestMatch!.score {
                         bestMatch = (vault, score)
                     }
@@ -262,9 +261,26 @@ public final class PolicyEngine: @unchecked Sendable {
                 reason: "\(actor.displayChain) followed workspace link '\(touchedPath)' outside workspace boundary \(vault.name) to '\(escapedTarget)'."
             )
         }
-        if let allowRule = matchingRules.first(where: {
-            $0.action == .allow
-                && (!vault.isOwnerlessCustomVault || $0.vaultID == vault.id)
+        let multiToolScopedVaultIDs: Set<String> = [
+            "shell.tokens", "shell.cloudkube", "shell.ai_agents", "shell.cloud_clis", "shell.aws"
+        ]
+        if let allowRule = matchingRules.first(where: { rule in
+            guard rule.action == .allow,
+                  (!vault.isOwnerlessCustomVault || rule.vaultID == vault.id) else {
+                return false
+            }
+            if rule.allowedPID == nil,
+               multiToolScopedVaultIDs.contains(vault.id),
+               let scopedCLI = Self.resolveScopedRuleCLITool(for: actor, in: vault),
+               !Self.cliMatchesScopedVaultTarget(
+                   processName: scopedCLI,
+                   vaultID: vault.id,
+                   touchedPath: touchedPath,
+                   homeDirectory: homeDirectory
+               ) {
+                return false
+            }
+            return true
         }) {
             return PolicyDecision(
                 vault: vault,
@@ -1274,23 +1290,25 @@ public final class PolicyEngine: @unchecked Sendable {
             || (isInlineShell && lowerArgs.contains("gcloud ") && (lowerArgs.contains("print-access-token") || lowerArgs.contains("print-identity-token")))
         let isAzTokenExport = (resolvedCLI.tool == "az" && Self.isAzureTokenExportCommand(resolvedCLI.commandTokens))
             || (isInlineShell && lowerArgs.contains("az ") && lowerArgs.contains("account get-access-token"))
-        if (isGCloudTokenExport || isAzTokenExport),
-           let vault = vaults.first(where: { $0.id == "shell.cloudkube" && $0.mode != .disabled }) {
-            let mode = Self.resolveEffectiveMode(globalMode: globalMode, vaultMode: vault.mode)
-            let cliLabel = isGCloudTokenExport ? "gcloud auth" : "az account get-access-token"
-            let target = "Cloud CLI token export (\(cliLabel))"
-            if let rule = Self.evaluateCLITrustRules(actor: actor, vault: vault, effectiveMode: mode,
-                                                   touchedPath: target, operation: "exports", rules: rules, now: now) {
-                return rule
+        if isGCloudTokenExport || isAzTokenExport {
+            let preferredVaultID = isAzTokenExport ? "shell.azure" : "shell.cloudkube"
+            if let vault = vaults.first(where: { $0.id == preferredVaultID && $0.mode != .disabled }) {
+                let mode = Self.resolveEffectiveMode(globalMode: globalMode, vaultMode: vault.mode)
+                let cliLabel = isGCloudTokenExport ? "gcloud auth" : "az account get-access-token"
+                let target = "Cloud CLI token export (\(cliLabel))"
+                if let rule = Self.evaluateCLITrustRules(actor: actor, vault: vault, effectiveMode: mode,
+                                                       touchedPath: target, operation: "exports", rules: rules, now: now) {
+                    return rule
+                }
+                return PolicyDecision(
+                    vault: vault,
+                    touchedPath: target,
+                    operation: "exports",
+                    verdict: Self.unauthorizedVerdict(for: mode),
+                    threatKind: .heuristicDataLeak,
+                    reason: "\(actor.displayChain) requested plaintext cloud access token output via `\(cliLabel)`."
+                )
             }
-            return PolicyDecision(
-                vault: vault,
-                touchedPath: target,
-                operation: "exports",
-                verdict: Self.unauthorizedVerdict(for: mode),
-                threatKind: .heuristicDataLeak,
-                reason: "\(actor.displayChain) requested plaintext cloud access token output via `\(cliLabel)`."
-            )
         }
 
         // A. `/usr/bin/security` Keychain password & private-key extraction (direct, `-i`/`-p` stdin batch mode, or wrapped in `sh -c`)
@@ -1558,7 +1576,7 @@ public final class PolicyEngine: @unchecked Sendable {
                     return true
                 }
             }
-            if Self.isRootProtectedExecutablePath(parent.executablePath) {
+            if !Self.isUserBuildableStorePath(parent.executablePath) && Self.isRootProtectedExecutablePath(parent.executablePath) {
                 return false
             }
             // User-writable Homebrew `git` / `git-remote-https`: allow when an active user rule trusts that exact parent binary
@@ -2116,15 +2134,20 @@ public final class PolicyEngine: @unchecked Sendable {
         if let bundleID = actor.codeSignature.bundleID {
             let matchesBundlePrefix = matcher.matchesBundleID(bundleID)
             if matchesBundlePrefix {
+                if Self.isUntrustedStagingBundleLocation(actor.executablePath, homeDirectory: homeDirectory) {
+                    return .hijackedImpersonator(
+                        "\(actor.processName) claims bundle ID \(bundleID) for \(vault.name), but is executing from an untrusted temporary or Downloads staging directory (\(actor.executablePath))."
+                    )
+                }
                 if matcher.requireValidCodeSignatureForApps {
                     guard actor.codeSignature.isSigned && actor.codeSignature.isValid && !actor.codeSignature.isAdHoc else {
                         return .hijackedImpersonator(
                             "\(actor.processName) claims bundle ID \(bundleID) for \(vault.name), but its code signature is invalid or ad-hoc."
                         )
                     }
-                    if bundleID.hasPrefix("com.apple.") && !actor.codeSignature.isApplePlatformBinary {
+                    if (bundleID.hasPrefix("com.apple.") || matcher.allowedTeamIDs.isEmpty) && !actor.codeSignature.isApplePlatformBinary {
                         return .hijackedImpersonator(
-                            "\(actor.processName) claims Apple bundle ID \(bundleID) for \(vault.name), but is not signed by Apple."
+                            "\(actor.processName) claims bundle ID \(bundleID) for \(vault.name), but lacks a pinned Team ID or Apple platform signature."
                         )
                     }
                     if !matcher.allowedTeamIDs.isEmpty && !actor.codeSignature.isApplePlatformBinary {
@@ -2440,10 +2463,25 @@ public final class PolicyEngine: @unchecked Sendable {
                     return .notOwner
                 }
             }
-            // Guard against a poisoned npm/pip/cargo install running `aws` or `ssh` in a postinstall hook!
-            if let pkg = actor.supplyChainManager,
-               !matcher.allowedExecutableNames.contains(pkg) {
-                return .supplyChainAbuse(pkg)
+            // `bun` is both a JS/TS runtime (`bun steal.ts`, `bun -e ...`) and a package manager (`bun install`/`publish`);
+            // only authorize `bun` on `shell.tokens` (`~/.npmrc`) for explicit package-manager subcommands without eval flags.
+            if vault.id == "shell.tokens", effectiveCLIName == "bun",
+               !Self.isBunPackageManagerSubcommand(actor.arguments) {
+                return .notOwner
+            }
+            // Guard against a poisoned npm/pip/cargo install running `aws`, `ssh`, `git`, `docker`, or `gh` in a postinstall hook!
+            if let pkg = actor.supplyChainManager {
+                let pkgLower = pkg.lowercased()
+                let isSameEcosystemPackageTool = matcher.allowedExecutableNames.contains(pkg)
+                    && Self.cliMatchesScopedVaultTarget(
+                        processName: pkgLower,
+                        vaultID: vault.id,
+                        touchedPath: touchedPath,
+                        homeDirectory: homeDirectory
+                    )
+                if !isSameEcosystemPackageTool {
+                    return .supplyChainAbuse(pkg)
+                }
             }
 
             if let scripted = scriptedCLI, scripted.toolName == effectiveCLIName {
@@ -2502,7 +2540,11 @@ public final class PolicyEngine: @unchecked Sendable {
             }
 
             let isVerifiedVendorSignedPluginBinary = actor.codeSignature.hasVerifiedDeveloperTeam
-                && Self.matchesVerifiedCLIVendorTeam(processName: effectiveCLIName, teamID: actor.codeSignature.teamID)
+                && Self.matchesVerifiedCLIVendorTeam(
+                    processName: effectiveCLIName,
+                    teamID: actor.codeSignature.teamID,
+                    signingIdentifier: actor.codeSignature.bundleID
+                )
                 && Self.isSafeVendorSignedPluginLocation(actor.executablePath, homeDirectory: homeDirectory)
 
             // Enforce trusted OS / package-manager / app-bundle installation prefixes — reject any binary running from
@@ -2531,7 +2573,8 @@ public final class PolicyEngine: @unchecked Sendable {
                 guard actor.codeSignature.isApplePlatformBinary
                     || Self.matchesVerifiedCLIVendorTeam(
                         processName: effectiveCLIName,
-                        teamID: actor.codeSignature.teamID
+                        teamID: actor.codeSignature.teamID,
+                        signingIdentifier: actor.codeSignature.bundleID
                     ) else {
                     return .hijackedImpersonator(
                         "App-bundled CLI '\(actor.processName)' at \(actor.executablePath) is signed by unrecognized team '\(actor.codeSignature.teamID ?? "none")'."
@@ -2545,7 +2588,8 @@ public final class PolicyEngine: @unchecked Sendable {
                 let isVerifiedToolVendor = actor.codeSignature.hasVerifiedDeveloperTeam
                     && Self.matchesVerifiedCLIVendorTeam(
                         processName: effectiveCLIName,
-                        teamID: actor.codeSignature.teamID
+                        teamID: actor.codeSignature.teamID,
+                        signingIdentifier: actor.codeSignature.bundleID
                     )
                 if !isVerifiedToolVendor {
                     return .unverifiedUserWritableOwner(
@@ -2658,13 +2702,100 @@ public final class PolicyEngine: @unchecked Sendable {
         "codex": ["2DC432GLL2"]
     ]
 
-    public static func matchesVerifiedCLIVendorTeam(processName: String, teamID: String?) -> Bool {
+    private static let disallowedRenamedVendorRuntimeIdentifiers: Set<String> = [
+        "python", "python3", "pypy", "pwsh", "powershell", "node", "nodejs", "bun", "deno",
+        "ruby", "perl", "php", "bash", "zsh", "sh", "fish", "curl", "wget", "sqlite3",
+        "lldb", "lldb-rpc-server", "lldb-mcp", "security", "osascript", "cat", "cp", "mv",
+        "dd", "rsync", "tar", "zip", "ditto", "openssl", "base64", "jq", "yq", "swift", "clang"
+    ]
+
+    public static func matchesVerifiedCLIVendorTeam(
+        processName: String,
+        teamID: String?,
+        signingIdentifier: String? = nil
+    ) -> Bool {
         let canonical = canonicalVersionedCLIToolName(processName).lowercased()
         guard let team = teamID, !team.isEmpty,
-              let allowedTeams = verifiedCLIVendorTeamsByExecutable[canonical] else {
+              let allowedTeams = verifiedCLIVendorTeamsByExecutable[canonical],
+              allowedTeams.contains(team) else {
             return false
         }
-        return allowedTeams.contains(team)
+        if let rawSigID = signingIdentifier?.lowercased().trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawSigID.isEmpty {
+            let sigTail = rawSigID.split(separator: ".").last.map(String.init) ?? rawSigID
+            if disallowedRenamedVendorRuntimeIdentifiers.contains(rawSigID)
+                || disallowedRenamedVendorRuntimeIdentifiers.contains(sigTail)
+                || rawSigID.hasPrefix("org.python.")
+                || rawSigID.hasPrefix("com.microsoft.powershell")
+                || rawSigID.hasPrefix("org.nodejs.") {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func isUntrustedStagingBundleLocation(_ execPath: String, homeDirectory: String) -> Bool {
+        guard !execPath.isEmpty else { return false }
+        let normHome = normalizePath(homeDirectory, homeDirectory: homeDirectory)
+        let homeInTmp = normHome.hasPrefix("/tmp/")
+            || normHome.hasPrefix("/private/tmp/")
+            || normHome.hasPrefix("/var/tmp/")
+            || normHome.hasPrefix("/private/var/tmp/")
+        let normExec = normalizePath(execPath, homeDirectory: normHome)
+        if normExec.hasPrefix("\(normHome)/Downloads/") {
+            return true
+        }
+        if !homeInTmp,
+           (normExec.hasPrefix("/tmp/")
+            || normExec.hasPrefix("/private/tmp/")
+            || normExec.hasPrefix("/var/tmp/")
+            || normExec.hasPrefix("/private/var/tmp/")) {
+            return true
+        }
+        return false
+    }
+
+    private static func isBunPackageManagerSubcommand(_ arguments: [String]) -> Bool {
+        let allowedSubcommands: Set<String> = [
+            "install", "i", "add", "a", "remove", "rm", "update", "publish",
+            "pm", "outdated", "info", "link", "unlink", "audit", "patch"
+        ]
+        var idx = 1
+        while idx < arguments.count {
+            let tok = arguments[idx]
+            if tok == "--" { return false }
+            if tok == "-e" || tok == "--eval" || tok == "-p" || tok == "--print"
+                || tok.hasPrefix("-e") || tok.hasPrefix("--eval=") || tok.hasPrefix("--print=") {
+                return false
+            }
+            if tok == "--cwd" || tok == "-c" || tok == "--config" || tok == "--backend" || tok == "--registry" {
+                idx += 2
+                continue
+            }
+            if tok.hasPrefix("-") {
+                idx += 1
+                continue
+            }
+            return allowedSubcommands.contains(tok.lowercased())
+        }
+        return false
+    }
+
+    private static func resolveScopedRuleCLITool(for actor: ProcessInfoRecord, in vault: ProtectedVault) -> String? {
+        let matcher = vault.ownerMatcher
+        if !actor.hasInjectionOrDebugAbuse,
+           let scripted = resolveInterpreterBackedCLITool(processName: actor.processName, arguments: actor.arguments),
+           matcher.allowedExecutableNames.contains(scripted.toolName) {
+            return scripted.toolName
+        }
+        let canon = canonicalVersionedCLIToolName(actor.processName)
+        if matcher.allowedExecutableNames.contains(canon) {
+            return canon
+        }
+        if matcher.allowedExecutableNames.contains(actor.processName) {
+            return actor.processName
+        }
+        return nil
     }
 
     private static let dangerousSecuritySubcommands: Set<String> = [
@@ -3204,6 +3335,21 @@ public final class PolicyEngine: @unchecked Sendable {
                 return ProcessInspector.isSSHAgentSocketPath(normPath, homeDirectory: homeDirectory)
             }
             return true
+        }
+        if vaultID == "shell.aws" {
+            switch canonical {
+            case "aws", "sam":
+                return normPath.contains("/.aws")
+                    || matchesScopedSubvault(normPath, relativePaths: ["~/.aws"], homeDirectory: homeDirectory)
+            case "terraform":
+                return normPath.contains("/.terraform")
+                    || matchesScopedSubvault(normPath, relativePaths: ["~/.terraform.d/credentials.tfrc.json"], homeDirectory: homeDirectory)
+            case "s3cmd":
+                return normPath.contains("/.s3cfg")
+                    || matchesScopedSubvault(normPath, relativePaths: ["~/.s3cfg"], homeDirectory: homeDirectory)
+            default:
+                return false
+            }
         }
         if vaultID == "shell.cloudkube" {
             switch canonical {

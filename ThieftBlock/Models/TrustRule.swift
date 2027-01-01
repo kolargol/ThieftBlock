@@ -221,7 +221,12 @@ struct KeychainLookupScope: Codable, Equatable, Sendable {
                 return
             }
 
-            if let anchor = Self.resolveSessionAnchor(
+            let callerIsSharedPluginHost = AgentAttribution.isSharedPluginHost(
+                name: caller.name,
+                executablePath: caller.executablePath
+            )
+            if !callerIsSharedPluginHost,
+               let anchor = Self.resolveSessionAnchor(
                 for: actor,
                 directCaller: caller,
                 callerHasVerifiedTeam: callerSig.hasVerifiedDeveloperTeam
@@ -229,7 +234,8 @@ struct KeychainLookupScope: Codable, Equatable, Sendable {
                 self.sessionAnchor = anchor
             }
 
-            if callerSig.hasVerifiedDeveloperTeam,
+            if !callerIsSharedPluginHost,
+               callerSig.hasVerifiedDeveloperTeam,
                self.sessionAnchor != nil,
                Self.outerAppBundlePath(of: caller.executablePath) != nil,
                let cdHash = callerSig.cdHash,
@@ -257,19 +263,26 @@ struct KeychainLookupScope: Codable, Equatable, Sendable {
         }
         self.directCallerCDHash = cdHash
 
-        if let appAnchor = Self.resolveSessionAnchor(
+        let callerIsSharedPluginHost = AgentAttribution.isSharedPluginHost(
+            name: caller.name,
+            executablePath: caller.executablePath
+        )
+        if !callerIsSharedPluginHost,
+           let appAnchor = Self.resolveSessionAnchor(
             for: actor,
             directCaller: caller,
             callerHasVerifiedTeam: callerSig.hasVerifiedDeveloperTeam
         ), appAnchor != caller {
             self.sessionAnchor = appAnchor
-        } else if let parentAnchor = Self.resolveTimedParentSessionAnchor(for: actor, directCaller: caller) {
+        } else if !callerIsSharedPluginHost,
+                  let parentAnchor = Self.resolveTimedParentSessionAnchor(for: actor, directCaller: caller) {
             self.sessionAnchor = parentAnchor
         } else if allowsSingleNextRunRespawn {
             self.allowsSingleNextRunRespawn = true
         }
 
-        if callerSig.hasVerifiedDeveloperTeam,
+        if !callerIsSharedPluginHost,
+           callerSig.hasVerifiedDeveloperTeam,
            self.sessionAnchor != nil,
            Self.outerAppBundlePath(of: caller.executablePath) != nil,
            let parsed = PolicyEngine.parseSecurityPasswordQuery(actor.arguments),
@@ -304,12 +317,48 @@ struct KeychainLookupScope: Codable, Equatable, Sendable {
         }
 
         if let anchor = sessionAnchor {
-            let matchesAnchor = (actualCaller == anchor) || actor.ancestry.contains { anc in
-                anc.pid == anchor.pid
-                    && anc.startTimeMicroseconds == anchor.startTimeMicroseconds
-                    && anc.executablePath == anchor.executablePath
+            let untrustedPrefixes = ["/tmp/", "/private/tmp/", "/var/tmp/", "/private/var/tmp/"]
+            if actor.ancestry.contains(where: { anc in
+                untrustedPrefixes.contains(where: { anc.executablePath.hasPrefix($0) })
+            }) {
+                return false
             }
-            guard matchesAnchor else { return false }
+            if actualCaller != anchor {
+                guard let anchorIdx = actor.ancestry.firstIndex(where: { anc in
+                    anc.pid == anchor.pid
+                        && anc.startTimeMicroseconds == anchor.startTimeMicroseconds
+                        && anc.executablePath == anchor.executablePath
+                }) else {
+                    return false
+                }
+                let callerIdx = actor.ancestry.lastIndex(where: { $0 == actualCaller }) ?? actor.ancestry.endIndex
+                guard anchorIdx < callerIdx else { return false }
+                let intermediateHops = actor.ancestry[(anchorIdx + 1)..<callerIdx]
+                let shellNames: Set<String> = ["sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh"]
+                let allowedTransientHops: Set<String> = [
+                    "git", "git-remote-https", "git-remote-http", "git-credential-osxkeychain"
+                ]
+                let anchorBundle = Self.outerAppBundlePath(of: anchor.executablePath)
+                for hop in intermediateHops {
+                    if AgentAttribution.isSharedPluginHost(name: hop.name, executablePath: hop.executablePath) {
+                        return false
+                    }
+                    let lowerHop = hop.name.lowercased()
+                    if allowedTransientHops.contains(lowerHop) {
+                        continue
+                    }
+                    if hop.executablePath == anchor.executablePath || hop.executablePath == actualCaller.executablePath {
+                        continue
+                    }
+                    if let ab = anchorBundle, Self.outerAppBundlePath(of: hop.executablePath) == ab {
+                        continue
+                    }
+                    if anchor.isInteractiveShell != true && shellNames.contains(lowerHop) && hop.isInteractiveShell != true {
+                        continue
+                    }
+                    return false
+                }
+            }
             guard let expectedHash = directCallerCDHash, !expectedHash.isEmpty else { return false }
         } else if allowsSingleNextRunRespawn == true {
             guard let expectedHash = directCallerCDHash, !expectedHash.isEmpty else { return false }

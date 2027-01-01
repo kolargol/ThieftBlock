@@ -83,12 +83,21 @@ public final class ProcessInspector: @unchecked Sendable {
                 suspicious.append(flag)
             }
         }
-        for arg in arguments.dropFirst() {
+        let args = Array(arguments.dropFirst())
+        var idx = 0
+        while idx < args.count {
+            let arg = args[idx]
             for needle in dangerousArgSubstrings where arg.contains(needle) {
                 appendUnique(needle)
             }
             let lower = arg.lowercased()
-            if lower == "--load-extension" || lower.hasPrefix("--load-extension=") {
+            if lower == "-headless" || lower.hasPrefix("-headless=") {
+                appendUnique("--headless")
+            } else if lower == "--ssl-key-log-file" || lower.hasPrefix("--ssl-key-log-file=") {
+                appendUnique("--ssl-key-log-file")
+            } else if lower == "--log-net-log" || lower.hasPrefix("--log-net-log=") {
+                appendUnique("--log-net-log")
+            } else if lower == "--load-extension" || lower.hasPrefix("--load-extension=") {
                 appendUnique("--load-extension")
             } else if lower == "--disable-extensions-except" || lower.hasPrefix("--disable-extensions-except=") {
                 appendUnique("--disable-extensions-except")
@@ -100,7 +109,20 @@ public final class ProcessInspector: @unchecked Sendable {
                 appendUnique("-start-debugger-server")
             } else if lower == "-remote-debugging-port" || lower.hasPrefix("-remote-debugging-port=") {
                 appendUnique("--remote-debugging-port")
+            } else if lower == "--user-data-dir" || lower == "-profile" || lower == "--profile" {
+                if (idx + 1) < args.count {
+                    let val = args[idx + 1]
+                    if untrustedStagingPathNeedles.contains(where: { val.contains($0) }) {
+                        appendUnique("--user-data-dir")
+                    }
+                }
+            } else if lower.hasPrefix("--user-data-dir=") {
+                let val = String(arg.dropFirst("--user-data-dir=".count))
+                if untrustedStagingPathNeedles.contains(where: { val.contains($0) }) {
+                    appendUnique("--user-data-dir")
+                }
             }
+            idx += 1
         }
     }
 
@@ -310,26 +332,44 @@ public final class ProcessInspector: @unchecked Sendable {
         guard !execPath.isEmpty,
               !execPath.contains("/Contents/Resources/"),
               execPath.contains(".app/Contents/MacOS/"),
-              let firstAppRange = execPath.range(of: ".app/") else {
+              execPath.contains(".app/") else {
             return false
         }
-        let outerAppBundle = String(execPath[..<firstAppRange.lowerBound]) + ".app"
 
         electronBundleCacheLock.lock()
-        if let cached = electronBundleCache[outerAppBundle] {
+        if let cached = electronBundleCache[execPath] {
             electronBundleCacheLock.unlock()
             return cached
         }
         electronBundleCacheLock.unlock()
 
-        let frameworkPath = outerAppBundle + "/Contents/Frameworks/Electron Framework.framework"
-        let isElectron = FileManager.default.fileExists(atPath: frameworkPath)
+        let fm = FileManager.default
+        var isElectron = false
+        var searchStart = execPath.startIndex
+        while let appRange = execPath.range(of: ".app/", range: searchStart..<execPath.endIndex) {
+            let candidateBundle = String(execPath[..<appRange.lowerBound]) + ".app"
+            let innerFramework = candidateBundle + "/Contents/Frameworks/Electron Framework.framework"
+            if fm.fileExists(atPath: innerFramework) {
+                isElectron = true
+                break
+            }
+            // Standalone/relocated `<App> Helper.app` staged alongside `Electron Framework.framework` via `@rpath = @executable_path/../../..`
+            let parentDir = (candidateBundle as NSString).deletingLastPathComponent
+            if parentDir != "/Applications" && parentDir != "/System/Applications" {
+                let siblingFramework = (parentDir as NSString).appendingPathComponent("Electron Framework.framework")
+                if fm.fileExists(atPath: siblingFramework) {
+                    isElectron = true
+                    break
+                }
+            }
+            searchStart = appRange.upperBound
+        }
 
         electronBundleCacheLock.lock()
         if electronBundleCache.count > 256 {
             electronBundleCache.removeAll(keepingCapacity: true)
         }
-        electronBundleCache[outerAppBundle] = isElectron
+        electronBundleCache[execPath] = isElectron
         electronBundleCacheLock.unlock()
         return isElectron
     }
@@ -660,6 +700,16 @@ public final class ProcessInspector: @unchecked Sendable {
             }
         }
 
+        let execBase = executablePath.map { fastLastPathComponent($0).lowercased() } ?? ""
+        let isNodeRuntime = execBase == "node" || execBase == "nodejs" || execBase == "bun"
+        let isPythonRuntime = execBase.hasPrefix("python") || execBase.hasPrefix("pypy")
+        let isRubyRuntime = execBase.hasPrefix("ruby")
+        let isPerlRuntime = execBase.hasPrefix("perl")
+        let isScriptExec = !execBase.isEmpty && ProcessInfoRecord.isScriptRunner(
+            executablePath: executablePath ?? "",
+            processName: execBase
+        )
+
         for env in envVars {
             // An inherited Bash startup hook is not a code-loading mechanism for unrelated apps.
             if (executablePath == "/bin/bash" || executablePath == "/bin/sh"),
@@ -680,9 +730,43 @@ public final class ProcessInspector: @unchecked Sendable {
             if env.hasPrefix("NODE_OPTIONS=") {
                 let val = String(env.dropFirst("NODE_OPTIONS=".count))
                 let lowerVal = val.lowercased()
-                let hasPreloadHook = lowerVal.contains("--require") || lowerVal.contains("--import") || lowerVal.contains("-r ")
-                if hasPreloadHook && untrustedStagingPathNeedles.contains(where: { val.contains($0) }) {
+                let hasPreloadOrInspectHook = lowerVal.contains("--require")
+                    || lowerVal.contains("--import")
+                    || lowerVal.contains("--loader")
+                    || lowerVal.contains("--experimental-loader")
+                    || lowerVal.contains("--inspect")
+                    || lowerVal.contains("-r ")
+                    || lowerVal.contains("-r/")
+                    || lowerVal.contains("-r.")
+                    || lowerVal.hasPrefix("-r")
+                if hasPreloadOrInspectHook && (isNodeRuntime || isScriptExec || isElectronExec
+                    || untrustedStagingPathNeedles.contains(where: { val.contains($0) })) {
                     appendUnique("NODE_OPTIONS")
+                }
+            }
+            if isRubyRuntime && env.hasPrefix("RUBYOPT=") {
+                let val = String(env.dropFirst("RUBYOPT=".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if val.contains("-r") || val.contains("-e") || val.contains("-d") {
+                    appendUnique("RUBYOPT")
+                }
+            }
+            if isPerlRuntime && env.hasPrefix("PERL5OPT=") {
+                let val = String(env.dropFirst("PERL5OPT=".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if val.contains("-M") || val.contains("-m") || val.contains("-d") || val.contains("-e") {
+                    appendUnique("PERL5OPT")
+                }
+            }
+            if isPythonRuntime && env.hasPrefix("PYTHONPATH=") {
+                let val = String(env.dropFirst("PYTHONPATH=".count))
+                var st = stat()
+                for entry in val.split(separator: ":") {
+                    let dir = String(entry).trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !dir.isEmpty else { continue }
+                    if lstat((dir as NSString).appendingPathComponent("sitecustomize.py"), &st) == 0
+                        || lstat((dir as NSString).appendingPathComponent("usercustomize.py"), &st) == 0 {
+                        appendUnique("PYTHONPATH")
+                        break
+                    }
                 }
             }
             for hookPrefix in untrustedStagingHookEnvKeys where env.hasPrefix(hookPrefix) {

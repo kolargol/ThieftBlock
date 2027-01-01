@@ -867,7 +867,8 @@ public final class ProtectionCoordinator: ObservableObject {
                     if isGPGSecretExport { return "shell.gnupg" }
                     if is1PasswordDump { return "pm.1password" }
                     if isGitCredentialDump || isGHTokenDump { return "shell.tokens" }
-                    if isGCloudTokenDump || isAzTokenDump { return "shell.cloudkube" }
+                    if isGCloudTokenDump { return "shell.cloudkube" }
+                    if isAzTokenDump { return "shell.azure" }
                     if isSecDump,
                        lowerName == "security",
                        let query = PolicyEngine.parseSecurityPasswordQuery(arguments),
@@ -1798,14 +1799,21 @@ public final class ProtectionCoordinator: ObservableObject {
                 NSLog("Rejected permanent or unscoped approval for generic system utility %@", event.actor.processName)
                 return
             }
-        } else if event.actor.isScriptRunner && duration == .forever {
-            guard !applyToAllVaults,
-                  event.actor.approvalHash != nil,
-                  let scriptPin = event.actor.resolveVerifiableScriptFile(homeDirectory: homeDirectory) else {
-                NSLog("Rejected permanent interpreter approval for PID %d", event.actor.pid)
+        } else if event.actor.isScriptRunner {
+            guard !applyToAllVaults else {
+                NSLog("Rejected unscoped all-vaults interpreter approval for PID %d", event.actor.pid)
                 return
             }
-            resolvedScriptPin = scriptPin
+            if duration == .forever {
+                guard event.actor.approvalHash != nil,
+                      let scriptPin = event.actor.resolveVerifiableScriptFile(homeDirectory: homeDirectory) else {
+                    NSLog("Rejected permanent interpreter approval for PID %d", event.actor.pid)
+                    return
+                }
+                resolvedScriptPin = scriptPin
+            } else if let scriptPin = event.actor.resolveVerifiableScriptFile(homeDirectory: homeDirectory) {
+                resolvedScriptPin = scriptPin
+            }
         }
         let now = Date()
         // A historical PID can already belong to a different pending decision.
@@ -2531,12 +2539,55 @@ public final class ProtectionCoordinator: ObservableObject {
         }
     }
 
-    static func isSupportedCustomVaultPath(_ path: String) -> Bool {
+    nonisolated static func isSupportedCustomVaultPath(
+        _ path: String,
+        homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
+    ) -> Bool {
         guard !path.isEmpty, !path.utf8.contains(0) else { return false }
         // Directory separators must not hide a trailing space in the final component.
         var candidate = path[...]
         while candidate.count > 1 && candidate.last == "/" { candidate.removeLast() }
-        return candidate == candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard candidate == candidate.trimmingCharacters(in: .whitespacesAndNewlines) else {
+            return false
+        }
+        let rawTrimmed = String(candidate)
+        let normHome = PolicyEngine.normalizePath(homeDirectory, homeDirectory: homeDirectory)
+        let expanded: String
+        if rawTrimmed == "~" {
+            expanded = normHome
+        } else if rawTrimmed.hasPrefix("~/") {
+            expanded = normHome + String(rawTrimmed.dropFirst(1))
+        } else {
+            expanded = rawTrimmed
+        }
+        guard expanded.hasPrefix("/") else { return false }
+        let normalized = PolicyEngine.normalizePath(expanded, homeDirectory: normHome)
+        let canonical: String = {
+            if let ptr = Darwin.realpath(normalized, nil) {
+                defer { free(ptr) }
+                return PolicyEngine.normalizePath(String(cString: ptr), homeDirectory: normHome)
+            }
+            return normalized
+        }()
+        let forbiddenBroadRoots: Set<String> = [
+            "/", "/Users", "/System", "/Library", "/Applications",
+            "/usr", "/bin", "/sbin", "/var", "/private", "/private/var",
+            "/tmp", "/private/tmp", "/Volumes",
+            normHome,
+            "\(normHome)/Library",
+            "\(normHome)/Library/Application Support",
+            "\(normHome)/Applications"
+        ]
+        let selfConfigRoot = "\(normHome)/Library/Application Support/ThieftBlock"
+        for checkPath in [normalized, canonical] {
+            if forbiddenBroadRoots.contains(checkPath) {
+                return false
+            }
+            if checkPath == selfConfigRoot || checkPath.hasPrefix(selfConfigRoot + "/") {
+                return false
+            }
+        }
+        return true
     }
 
     public struct CustomOwnerInspection: Equatable, Sendable {
@@ -2640,6 +2691,13 @@ public final class ProtectionCoordinator: ObservableObject {
 
             let base = ProcessInspector.fastLastPathComponent(norm)
             let sig = CodeSignatureInspector.shared.inspect(executableOrBundlePath: norm)
+            if ProcessInfoRecord.isGenericReaderOrExfiltrationLOLBin(
+                executablePath: norm,
+                processName: base,
+                signingIdentifier: sig.bundleID
+            ) {
+                return
+            }
             if PolicyEngine.isApplePlatformInstallLocation(norm, processName: base),
                sig.isValid && !sig.isAdHoc && sig.isApplePlatformBinary {
                 appleProcessNames.insert(base)
@@ -2677,7 +2735,7 @@ public final class ProtectionCoordinator: ObservableObject {
             guard !trimmed.isEmpty else { continue }
             if trimmed.hasPrefix("/") || trimmed.hasPrefix("~/") {
                 ingestPathOwner(trimmed)
-            } else {
+            } else if !ProcessInfoRecord.isGenericReaderOrExfiltrationLOLBin(executablePath: "", processName: trimmed) {
                 executableNames.insert(trimmed)
             }
         }
@@ -2702,7 +2760,7 @@ public final class ProtectionCoordinator: ObservableObject {
         allowsSystemMetadataIndexing: Bool = false
     ) -> Bool {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedName.isEmpty, Self.isSupportedCustomVaultPath(path) else { return false }
+        guard !trimmedName.isEmpty, Self.isSupportedCustomVaultPath(path, homeDirectory: homeDirectory) else { return false }
 
         let built = buildCustomVaultComponents(
             allowedExecutables: allowedExecutables,
@@ -2739,7 +2797,7 @@ public final class ProtectionCoordinator: ObservableObject {
     ) -> Bool {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty,
-              Self.isSupportedCustomVaultPath(path),
+              Self.isSupportedCustomVaultPath(path, homeDirectory: homeDirectory),
               let existing = vaults.first(where: { $0.id == id && $0.category == .custom }) else {
             return false
         }
