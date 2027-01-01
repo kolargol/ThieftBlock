@@ -937,6 +937,17 @@ private struct ManualTrustRuleSheet: View {
                             .font(.caption)
                             .foregroundStyle(TBTheme.warning)
                             .fixedSize(horizontal: false, vertical: true)
+                        } else if candidate.isGenericSystemUtility && selectedAction == .allow {
+                            Text(
+                                L10n.tr(
+                                    "Generic system file/network utility: permanent or All Vaults trust is disabled; use a timed vault-scoped rule.",
+                                    "Ogólne narzędzie systemowe/sieciowe: stałe zaufanie i zakres 'Wszystkie sejfy' są wyłączone; użyj reguły czasowej dla konkretnego sejfu.",
+                                    lang: lang
+                                )
+                            )
+                            .font(.caption)
+                            .foregroundStyle(TBTheme.warning)
+                            .fixedSize(horizontal: false, vertical: true)
                         }
                     }
                     .padding(8)

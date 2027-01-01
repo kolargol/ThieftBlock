@@ -1727,11 +1727,9 @@ public final class PolicyEngine: @unchecked Sendable {
     ) -> OwnerCheckResult {
         let matcher = vault.ownerMatcher
 
-        // 1. Check Bundle ID prefix match
+        // 1. Check Bundle ID prefix match (strict dot-boundary reverse-DNS matching — CWE-863)
         if let bundleID = actor.codeSignature.bundleID {
-            let matchesBundlePrefix = matcher.allowedBundleIDPrefixes.contains { prefix in
-                bundleID == prefix || bundleID.hasPrefix(prefix)
-            }
+            let matchesBundlePrefix = matcher.matchesBundleID(bundleID)
             if matchesBundlePrefix {
                 if matcher.requireValidCodeSignatureForApps {
                     guard actor.codeSignature.isSigned && actor.codeSignature.isValid && !actor.codeSignature.isAdHoc else {
@@ -1786,19 +1784,62 @@ public final class PolicyEngine: @unchecked Sendable {
         // 1c. Standalone Mach-O helpers embedded inside the vault's own `.app/Contents/` bundle
         //     (e.g. Electron/Chromium `chrome_crashpad_handler` or `ShipIt` whose Mach-O identifier is the helper basename
         //     rather than the outer bundle's `CFBundleIdentifier`, while still signed by the vault's verified vendor Team ID).
+        //     Also verifies the outer `.app` bundle signature when present on disk (`CWE-347`) and excludes generic CLI extractors (`CWE-863`).
         if !vault.appBundlePaths.isEmpty,
            !matcher.allowedTeamIDs.isEmpty || !matcher.allowedBundleIDPrefixes.isEmpty,
-           !actor.executablePath.contains("/Contents/Developer/") {
+           !actor.executablePath.contains("/Contents/Developer/"),
+           !Self.isForbiddenEmbeddedCLIExtractor(actor) {
             let normExec = Self.normalizePath(actor.executablePath, homeDirectory: homeDirectory)
-            let isInsideVaultBundle = vault.appBundlePaths.contains { rawBundle in
+            let matchedVaultBundle: String? = vault.appBundlePaths.lazy.compactMap { rawBundle -> String? in
                 let expanded = rawBundle.hasPrefix("~/") ? homeDirectory + String(rawBundle.dropFirst(1)) : rawBundle
                 let normBundle = Self.normalizePath(expanded, homeDirectory: homeDirectory)
-                return !normBundle.isEmpty && normExec.hasPrefix(normBundle + "/Contents/")
-            }
-            if isInsideVaultBundle {
+                return (!normBundle.isEmpty && normExec.hasPrefix(normBundle + "/Contents/")) ? normBundle : nil
+            }.first
+            if let matchedVaultBundle {
                 guard actor.codeSignature.isSigned && actor.codeSignature.isValid && !actor.codeSignature.isAdHoc else {
                     return .hijackedImpersonator(
                         "\(actor.processName) inside \(vault.name) app bundle has an invalid or ad-hoc code signature."
+                    )
+                }
+                var bundleSt = stat()
+                if lstat(matchedVaultBundle, &bundleSt) == 0 {
+                    guard (bundleSt.st_mode & S_IFMT) == S_IFDIR else {
+                        return .hijackedImpersonator(
+                            "Outer bundle path \(matchedVaultBundle) for \(vault.name) is not a real directory."
+                        )
+                    }
+                    let outerSig = CodeSignatureInspector.shared.inspect(
+                        executableOrBundlePath: matchedVaultBundle,
+                        computeHash: false
+                    )
+                    guard outerSig.isSigned && outerSig.isValid && !outerSig.isAdHoc else {
+                        return .hijackedImpersonator(
+                            "Outer application bundle \(matchedVaultBundle) for \(vault.name) has an invalid, missing, or ad-hoc code signature."
+                        )
+                    }
+                    if !matcher.allowedTeamIDs.isEmpty {
+                        guard let outerTeam = outerSig.teamID, matcher.allowedTeamIDs.contains(outerTeam) else {
+                            return .hijackedImpersonator(
+                                "Outer application bundle \(matchedVaultBundle) failed Team ID verification for \(vault.name)."
+                            )
+                        }
+                    } else if matcher.allowedBundleIDPrefixes.contains(where: { $0.hasPrefix("com.apple.") }) {
+                        guard outerSig.isApplePlatformBinary else {
+                            return .hijackedImpersonator(
+                                "Outer application bundle \(matchedVaultBundle) for \(vault.name) is not signed as an Apple platform bundle."
+                            )
+                        }
+                    }
+                    if !matcher.allowedBundleIDPrefixes.isEmpty,
+                       let outerBundleID = outerSig.bundleID, !outerBundleID.isEmpty,
+                       !matcher.matchesBundleID(outerBundleID) {
+                        return .hijackedImpersonator(
+                            "Outer application bundle \(matchedVaultBundle) has unexpected bundle ID '\(outerBundleID)' for \(vault.name)."
+                        )
+                    }
+                } else if !AppRuntime.isXCTestHost {
+                    return .hijackedImpersonator(
+                        "Outer application bundle \(matchedVaultBundle) for \(vault.name) is missing on disk."
                     )
                 }
                 if !matcher.allowedTeamIDs.isEmpty {
@@ -1858,6 +1899,14 @@ public final class PolicyEngine: @unchecked Sendable {
            actor.codeSignature.isApplePlatformBinary,
            Self.isAppleSafariCryptexOrFrameworkBinary(actor.executablePath) {
             return .authorizedOwner("Verified Apple Safari Cryptex service (\(actor.processName)) for Safari.")
+        }
+
+        // 3b1. Sealed Apple WebKit XPC services (`com.apple.WebKit.Networking`, `WebContent`, `GPU`, `Databases`)
+        //      spawned via `launchd` (`ppid == 1`) or directly under a verified Apple Safari parent — never directly
+        //      spawned by a shell, script, or third-party application (`CWE-863`).
+        if vault.id == "browser.safari",
+           Self.isVerifiedAppleSafariWebKitService(actor) {
+            return .authorizedOwner("Verified Apple Safari WebKit XPC service (\(actor.processName)) for Safari.")
         }
 
         // 3b2. Per-app NSHTTPCookieStorage ownership inside `~/Library/Cookies/<bundleID>.binarycookies`:
@@ -2036,9 +2085,11 @@ public final class PolicyEngine: @unchecked Sendable {
                     }
                 }
                 let isImmutableOrVendorSigned: Bool = {
-                    let rootInterpreter = Self.isAppleSystemBinaryPath(actor.executablePath)
-                        || Self.isRootProtectedExecutablePath(actor.executablePath)
-                    let rootEntrypoint = Self.isRootProtectedExecutablePath(resolvedEntrypoint)
+                    let rootInterpreter = !Self.isUserBuildableStorePath(actor.executablePath)
+                        && (Self.isAppleSystemBinaryPath(actor.executablePath)
+                            || Self.isRootProtectedExecutablePath(actor.executablePath))
+                    let rootEntrypoint = !Self.isUserBuildableStorePath(resolvedEntrypoint)
+                        && Self.isRootProtectedExecutablePath(resolvedEntrypoint)
                     if rootInterpreter && rootEntrypoint {
                         return true
                     }
@@ -2101,10 +2152,11 @@ public final class PolicyEngine: @unchecked Sendable {
                         "App-bundled CLI '\(actor.processName)' at \(actor.executablePath) is signed by unrecognized team '\(actor.codeSignature.teamID ?? "none")'."
                     )
                 }
-            } else if !Self.isRootProtectedExecutablePath(actor.executablePath) {
-                // Homebrew (`/opt/homebrew`, user-owned) and similar prefixes are writable by any same-user process.
-                // Only trust automatic CLI ownership there when signed by the specific vendor Team ID bound to that tool;
-                // ad-hoc, unsigned, or unrelated third-party Developer ID binaries require explicit code-hash-pinned approval (CWE-863).
+            } else if Self.isUserBuildableStorePath(actor.executablePath) || !Self.isRootProtectedExecutablePath(actor.executablePath) {
+                // Homebrew (`/opt/homebrew`, user-owned) and Nix/Guix stores (`/nix/store`, where any local user can ask
+                // `nix-daemon` to build a root-owned custom derivation named `ssh` or `aws` without sudo — CWE-269)
+                // only grant automatic CLI ownership when signed by the tool's specific vendor Team ID;
+                // ad-hoc, unsigned, or unrelated third-party binaries require explicit code-hash-pinned approval (CWE-863).
                 let isVerifiedToolVendor = actor.codeSignature.hasVerifiedDeveloperTeam
                     && Self.matchesVerifiedCLIVendorTeam(
                         processName: effectiveCLIName,
@@ -2621,6 +2673,12 @@ public final class PolicyEngine: @unchecked Sendable {
         return appleSystemPrefixes.contains { execPath.hasPrefix($0) }
     }
 
+    /// Multi-user build stores (`/nix/store/`, `/gnu/store/`) are owned by `root` on disk, yet any unprivileged local
+    /// user can build and materialize arbitrary binaries there via `nix-build` / `nix-daemon` without root credentials (`CWE-269`).
+    public static func isUserBuildableStorePath(_ execPath: String) -> Bool {
+        execPath.hasPrefix("/nix/store/") || execPath.hasPrefix("/gnu/store/")
+    }
+
     public static func isTrustedCLIInstallLocation(_ execPath: String, processName: String) -> Bool {
         guard !processName.isEmpty,
               !execPath.hasPrefix(dataVolumeRoot + "/"),
@@ -2960,6 +3018,60 @@ public final class PolicyEngine: @unchecked Sendable {
         return trustedPrefixes.contains { execPath.hasPrefix($0) }
     }
 
+    private static let allowedSafariWebKitXPCBundleIDs: Set<String> = [
+        "com.apple.WebKit.Networking",
+        "com.apple.WebKit.WebContent",
+        "com.apple.WebKit.WebContent.CaptivePortal",
+        "com.apple.WebKit.WebContent.Development",
+        "com.apple.WebKit.GPU",
+        "com.apple.WebKit.Databases",
+        "com.apple.WebKit.PushAndBackground"
+    ]
+
+    private static func isVerifiedAppleSafariWebKitService(_ actor: ProcessInfoRecord) -> Bool {
+        let sig = actor.codeSignature
+        guard sig.isSigned, sig.isValid, sig.isApplePlatformBinary, !sig.isAdHoc,
+              !actor.hasInjectionOrDebugAbuse, actor.supplyChainManager == nil,
+              let bundleID = sig.bundleID,
+              allowedSafariWebKitXPCBundleIDs.contains(bundleID) else {
+            return false
+        }
+        let path = actor.executablePath
+        let sealedWebKitRoots = [
+            "/System/Library/Frameworks/WebKit.framework/",
+            "/System/Volumes/Preboot/Cryptexes/App/System/Library/Frameworks/WebKit.framework/",
+            "/System/Cryptexes/App/System/Library/Frameworks/WebKit.framework/",
+            "/System/Volumes/Preboot/Cryptexes/OS/System/Library/Frameworks/WebKit.framework/"
+        ]
+        guard sealedWebKitRoots.contains(where: { path.hasPrefix($0) }),
+              path.contains("/XPCServices/"),
+              path.contains(".xpc/Contents/MacOS/") else {
+            return false
+        }
+
+        func isSafariAncestor(_ anc: AncestorProcess) -> Bool {
+            let p = anc.executablePath
+            if p.hasPrefix("/Applications/Safari.app/")
+                || p.hasPrefix("/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app/")
+                || p.hasPrefix("/System/Cryptexes/App/System/Applications/Safari.app/")
+                || isAppleSafariCryptexOrFrameworkBinary(p) {
+                return true
+            }
+            if let bid = anc.bundleID,
+               (bid == "com.apple.Safari" || bid.hasPrefix("com.apple.Safari.")) {
+                return p.hasPrefix("/System/") || p.hasPrefix("/Applications/Safari.app/")
+            }
+            return false
+        }
+
+        if actor.ppid == 1 {
+            // `launchd`-spawned XPC service: ensure no non-Safari intermediate ancestor was recorded
+            return actor.ancestry.allSatisfy { $0.pid <= 1 || isSafariAncestor($0) }
+        }
+        // Direct child (`ppid > 1`): must descend from a verified Apple Safari host (never a shell, script, or third-party app)
+        return !actor.ancestry.isEmpty && actor.ancestry.contains(where: isSafariAncestor)
+    }
+
     private static let verifiedKeychainAppVendorTeamIDs: Set<String> = {
         var teams = Set<String>()
         for vault in VaultCatalog.defaultVaults() {
@@ -3050,20 +3162,54 @@ public final class PolicyEngine: @unchecked Sendable {
             return false
         }
 
-        let lowerName = actor.processName.lowercased()
-        let forbiddenCLIExtractors: Set<String> = [
-            "security", "osascript", "python", "python3", "node", "ruby", "perl",
-            "curl", "sh", "bash", "zsh", "fish", "cat", "cp", "mv", "dd", "rsync",
-            "scp", "sftp", "ssh", "git", "sqlite3", "tar", "zip", "ditto", "base64",
-            "openssl", "xxd", "hexdump", "strings", "awk", "sed", "grep", "rg", "find",
-            "lldb", "lldb-rpc-server", "swift", "swiftc", "swift-frontend", "clang", "clang++",
-            "bun", "deno", "java", "php", "pwsh"
-        ]
-        if forbiddenCLIExtractors.contains(lowerName) {
+        // Exclude multi-tenant third-party extension/plugin runner hosts (`Code Helper (Plugin)`, `Cursor Helper (Plugin)`,
+        // `Windsurf Helper (Plugin)`, `Antigravity IDE Helper (Plugin)`) where untrusted marketplace extensions run in-process (`CWE-863`).
+        let lowerBundleID = bundleID.lowercased()
+        if lowerPath.contains("helper (plugin)")
+            || actor.processName.lowercased().contains("helper (plugin)")
+            || lowerBundleID.hasSuffix(".helper.plugin")
+            || lowerBundleID.contains(".extension-host")
+            || lowerBundleID.contains(".plugin-host") {
+            return false
+        }
+
+        if isForbiddenEmbeddedCLIExtractor(actor) {
             return false
         }
 
         return true
+    }
+
+    private static let forbiddenEmbeddedCLIExtractorSet: Set<String> = [
+        "security", "osascript", "python", "python3", "node", "ruby", "perl",
+        "curl", "sh", "bash", "zsh", "fish", "cat", "cp", "mv", "dd", "rsync",
+        "scp", "sftp", "ssh", "git", "sqlite3", "tar", "zip", "ditto", "base64",
+        "openssl", "xxd", "hexdump", "strings", "awk", "sed", "grep", "rg", "find",
+        "lldb", "lldb-rpc-server", "lldb-mcp", "swift", "swiftc", "swift-frontend", "clang", "clang++",
+        "bun", "deno", "java", "php", "pwsh"
+    ]
+
+    /// Checks `forbiddenEmbeddedCLIExtractorSet` against `processName`, executable basename, AND signed Mach-O
+    /// `kSecCodeInfoIdentifier` (`bundleID` and its last dot-component) so renaming e.g. signed `python3`, `sqlite3`,
+    /// `lldb`, or `security` inside a `.app/Contents/MacOS/` wrapper cannot evade detection (`CWE-863`).
+    private static func isForbiddenEmbeddedCLIExtractor(_ actor: ProcessInfoRecord) -> Bool {
+        if forbiddenEmbeddedCLIExtractorSet.contains(actor.processName.lowercased()) {
+            return true
+        }
+        let execBase = ProcessInspector.fastLastPathComponent(actor.executablePath).lowercased()
+        if forbiddenEmbeddedCLIExtractorSet.contains(execBase) {
+            return true
+        }
+        if let sigID = actor.codeSignature.bundleID?.lowercased(), !sigID.isEmpty {
+            if forbiddenEmbeddedCLIExtractorSet.contains(sigID) {
+                return true
+            }
+            if let tail = sigID.split(separator: ".").last.map(String.init),
+               forbiddenEmbeddedCLIExtractorSet.contains(tail) {
+                return true
+            }
+        }
+        return false
     }
 
     // Only recognized Chromium rendering cache entries at a profile root are

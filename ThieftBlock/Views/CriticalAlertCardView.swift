@@ -47,14 +47,17 @@ struct AlertActionState: Equatable {
         self.canResumeHeldPID = canResume
         self.canAllowRepeat = repeatOK
         let scriptCanPinPermanent = event.actor.canPinScriptForPermanentApproval
+        let isGenericUtility = event.actor.isGenericReaderOrExfiltrationLOLBin
         let allowPermanent = repeatOK
             && !isWorkspace
             && !lookup
+            && !isGenericUtility
             && (!event.actor.isScriptRunner || scriptCanPinPermanent)
             && event.vaultCategory != .canaryTrap
         self.canAllowAlways = allowPermanent
         self.canAllowAllVaults = allowPermanent
             && !event.actor.isScriptRunner
+            && !isGenericUtility
             && event.requiresVaultScopedApproval != true
         self.canAllowKeychainSession = repeatOK && !isWorkspace && event.actor.keychainCaller != nil && event.detectionLayer == "CLI Guard"
 
@@ -103,6 +106,12 @@ struct AlertActionState: Equatable {
                 self.allowMenuTooltip = L10n.tr(
                     "Scoped to this caller binary, active parent session, and exact lookup.",
                     "Zgoda obejmuje ten program wywołujący, aktywną sesję nadrzędną i dokładne zapytanie.",
+                    lang: lang
+                )
+            } else if isGenericUtility {
+                self.allowMenuTooltip = L10n.tr(
+                    "Timed rules for \(localizedVault) only — generic system file/network utilities cannot be trusted permanently.",
+                    "Tylko zgody czasowe dla \(localizedVault) — ogólne narzędzia systemowe/sieciowe nie mogą otrzymać stałego zaufania.",
                     lang: lang
                 )
             } else if event.actor.isScriptRunner {

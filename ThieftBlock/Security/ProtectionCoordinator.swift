@@ -1723,6 +1723,11 @@ public final class ProtectionCoordinator: ObservableObject {
                 NSLog("Rejected permanent or unscoped approval for agent workspace %@", event.vaultID)
                 return
             }
+        } else if event.actor.isGenericReaderOrExfiltrationLOLBin {
+            guard duration != .forever, !applyToAllVaults else {
+                NSLog("Rejected permanent or unscoped approval for generic system utility %@", event.actor.processName)
+                return
+            }
         } else if event.actor.isScriptRunner && duration == .forever {
             guard !applyToAllVaults,
                   event.actor.approvalHash != nil,
@@ -2133,11 +2138,12 @@ public final class ProtectionCoordinator: ObservableObject {
                     && existing.executablePath == event.actor.executablePath
                     && existing.vaultID == event.vaultID
             }
+            let verifiedDenyID = event.actor.codeSignature.verifiedDenyRuleIdentity
             let rule = TrustRule(
                 executablePath: event.actor.executablePath,
                 processName: event.actor.processName,
-                bundleID: event.actor.codeSignature.bundleID,
-                teamID: event.actor.codeSignature.teamID,
+                bundleID: verifiedDenyID.bundleID,
+                teamID: verifiedDenyID.teamID,
                 vaultID: event.vaultID,
                 action: .deny,
                 note: "Blocked permanently by user"
@@ -2959,8 +2965,12 @@ public final class ProtectionCoordinator: ObservableObject {
         public let pinnedScriptPath: String?
         public let pinnedScriptSHA256: String?
         public let isBareInterpreter: Bool
+        public let isGenericSystemUtility: Bool
 
         public var canCreatePermanentAllow: Bool {
+            if isGenericSystemUtility {
+                return false
+            }
             if isBareInterpreter && pinnedScriptPath == nil {
                 return false
             }
@@ -2973,7 +2983,7 @@ public final class ProtectionCoordinator: ObservableObject {
         }
 
         public var canAllowAllVaults: Bool {
-            canCreatePermanentAllow && pinnedScriptPath == nil && !isBareInterpreter
+            canCreatePermanentAllow && pinnedScriptPath == nil && !isBareInterpreter && !isGenericSystemUtility
         }
     }
 
@@ -3007,13 +3017,19 @@ public final class ProtectionCoordinator: ObservableObject {
                 mergedSig.cdHash = execSig.cdHash
             }
             let procName = ProcessInspector.fastLastPathComponent(mainExec)
+            let resolvedName = procName.isEmpty ? ProcessInspector.fastLastPathComponent(normInput) : procName
             return ManualRuleCandidateInspection(
                 resolvedExecutablePath: mainExec,
-                processName: procName.isEmpty ? ProcessInspector.fastLastPathComponent(normInput) : procName,
+                processName: resolvedName,
                 signature: mergedSig,
                 pinnedScriptPath: nil,
                 pinnedScriptSHA256: nil,
-                isBareInterpreter: ProcessInfoRecord.isScriptRunner(executablePath: mainExec, processName: procName)
+                isBareInterpreter: ProcessInfoRecord.isScriptRunner(executablePath: mainExec, processName: procName),
+                isGenericSystemUtility: ProcessInfoRecord.isGenericReaderOrExfiltrationLOLBin(
+                    executablePath: mainExec,
+                    processName: resolvedName,
+                    signingIdentifier: mergedSig.bundleID
+                )
             )
         }
 
@@ -3033,7 +3049,8 @@ public final class ProtectionCoordinator: ObservableObject {
                 signature: interpSig,
                 pinnedScriptPath: canonTarget,
                 pinnedScriptSHA256: scriptHash,
-                isBareInterpreter: false
+                isBareInterpreter: false,
+                isGenericSystemUtility: false
             )
         }
 
@@ -3046,7 +3063,12 @@ public final class ProtectionCoordinator: ObservableObject {
             signature: sig,
             pinnedScriptPath: nil,
             pinnedScriptSHA256: nil,
-            isBareInterpreter: ProcessInfoRecord.isScriptRunner(executablePath: canonTarget, processName: procName)
+            isBareInterpreter: ProcessInfoRecord.isScriptRunner(executablePath: canonTarget, processName: procName),
+            isGenericSystemUtility: ProcessInfoRecord.isGenericReaderOrExfiltrationLOLBin(
+                executablePath: canonTarget,
+                processName: procName,
+                signingIdentifier: sig.bundleID
+            )
         )
     }
 
@@ -3155,11 +3177,14 @@ public final class ProtectionCoordinator: ObservableObject {
                     && existing.vaultID == vaultID
             }
 
+            let denyIdentity = sig.verifiedDenyRuleIdentity
+            let ruleBundleID: String? = (action == .deny) ? denyIdentity.bundleID : sig.bundleID
+            let ruleTeamID: String? = (action == .deny) ? denyIdentity.teamID : sig.teamID
             let rule = TrustRule(
                 executablePath: candidate.resolvedExecutablePath,
                 processName: candidate.processName,
-                bundleID: sig.bundleID,
-                teamID: sig.teamID,
+                bundleID: ruleBundleID,
+                teamID: ruleTeamID,
                 requireValidSignature: action == .allow && sig.isValid && !sig.isAdHoc,
                 vaultID: vaultID,
                 action: action,

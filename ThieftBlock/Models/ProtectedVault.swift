@@ -176,6 +176,20 @@ public struct OwnerMatcher: Codable, Equatable, Sendable {
         self.pinnedExecutables = try c.decodeIfPresent([String: String].self, forKey: .pinnedExecutables) ?? [:]
         self.requireValidCodeSignatureForApps = try c.decodeIfPresent(Bool.self, forKey: .requireValidCodeSignatureForApps) ?? true
     }
+
+    /// Enforces dot-boundary reverse-DNS prefix matching (`CWE-863`) so `"com.google.Chrome"` matches
+    /// `"com.google.Chrome"` and `"com.google.Chrome.helper"`, never `"com.google.ChromeRemoteDesktop"`.
+    public func matchesBundleID(_ bundleID: String) -> Bool {
+        guard !bundleID.isEmpty else { return false }
+        return allowedBundleIDPrefixes.contains { prefix in
+            guard !prefix.isEmpty else { return false }
+            if bundleID == prefix { return true }
+            if prefix.hasSuffix(".") {
+                return bundleID.hasPrefix(prefix)
+            }
+            return bundleID.hasPrefix(prefix + ".")
+        }
+    }
 }
 
 public struct ProtectedVault: Codable, Identifiable, Equatable, Sendable {

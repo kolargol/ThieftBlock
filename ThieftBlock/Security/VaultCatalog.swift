@@ -48,10 +48,17 @@ public enum VaultCatalog {
                 ownerMatcher: OwnerMatcher(
                     allowedBundleIDPrefixes: [
                         "com.apple.Safari",
-                        "com.apple.WebKit",
+                        "com.apple.SafariBookmarksSyncAgent",
+                        "com.apple.SafariLaunchAgent",
+                        "com.apple.SafariHistoryServiceAgent",
+                        "com.apple.SafariNotificationAgent",
+                        "com.apple.SafariShared",
+                        "com.apple.SafariPlatformSupport",
                         "com.apple.Passwords",
                         "com.apple.PasswordManager",
                         "com.apple.AuthenticationServices",
+                        "com.apple.AuthenticationServicesCore",
+                        "com.apple.AuthenticationServicesHelper",
                         "com.apple.PasswordBreachAgent",
                         "com.apple.webpushd",
                         "com.apple.guidedbrowsingd",
@@ -182,6 +189,7 @@ public enum VaultCatalog {
                     allowedBundleIDPrefixes: [
                         "com.apple.mail",
                         "com.apple.Mail",
+                        "com.apple.maild",
                         "com.apple.email.maild",
                         "com.apple.EmailDaemon",
                         "com.apple.MailServiceAgent",
@@ -295,7 +303,8 @@ public enum VaultCatalog {
                         "com.microsoft.Outlook",
                         "com.microsoft.outlook",
                         "com.microsoft.Office365ServiceV2",
-                        "com.microsoft.autoupdate"
+                        "com.microsoft.autoupdate",
+                        "com.microsoft.autoupdate2"
                     ],
                     allowedTeamIDs: ["UBF8T346G9"],
                     requireValidCodeSignatureForApps: true
@@ -402,7 +411,9 @@ public enum VaultCatalog {
                 ownerMatcher: OwnerMatcher(
                     allowedBundleIDPrefixes: [
                         "com.1password.",
-                        "com.agilebits.onepassword"
+                        "com.agilebits.onepassword",
+                        "com.agilebits.onepassword7",
+                        "com.agilebits.onepassword-osx"
                     ],
                     allowedTeamIDs: ["2BUA8C4S2C"],
                     requireValidCodeSignatureForApps: true
@@ -457,10 +468,13 @@ public enum VaultCatalog {
                         "com.apple.keychainaccess",
                         "com.apple.Passwords",
                         "com.apple.PasswordManager",
-                        "com.apple.security",
+                        "com.apple.securityd",
+                        "com.apple.SecurityAgent",
                         "com.apple.secd",
                         "com.apple.authd",
                         "com.apple.AuthenticationServices",
+                        "com.apple.AuthenticationServicesCore",
+                        "com.apple.AuthenticationServicesHelper",
                         "com.apple.LocalAuthentication",
                         "com.apple.ProtectedCloudStorage",
                         "com.apple.akd",

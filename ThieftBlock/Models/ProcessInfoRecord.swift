@@ -73,6 +73,29 @@ public struct CodeSignatureSummary: Codable, Equatable, Sendable {
         isSigned && isValid && !isAdHoc && !(teamID ?? "").isEmpty
     }
 
+    /// Detects volatile arm64 linker-generated ad-hoc identifiers (`<name>-55554944<32-hex-LC_UUID>`, where `0x55554944` == `"UUID"`).
+    /// Storing these on `.deny` rules would allow a trivial recompile at the same path to evade permanent blocks (`CWE-863`).
+    public static func isVolatileLinkerAdHocIdentifier(_ identifier: String?) -> Bool {
+        guard let id = identifier, let markerRange = id.range(of: "-55554944", options: .backwards) else {
+            return false
+        }
+        let hexTail = id[markerRange.upperBound...]
+        return hexTail.count == 32 && hexTail.allSatisfy(\.isHexDigit)
+    }
+
+    /// Returns `(bundleID, teamID)` strictly when backed by a valid, non-ad-hoc Apple or Developer Team signature
+    /// (omitting volatile ad-hoc linker `<name>-55554944<UUID>` and user-chosen ad-hoc `-i` identifiers).
+    public var verifiedDenyRuleIdentity: (bundleID: String?, teamID: String?) {
+        guard isSigned, isValid, !isAdHoc,
+              (isApplePlatformBinary || hasVerifiedDeveloperTeam),
+              !Self.isVolatileLinkerAdHocIdentifier(bundleID) else {
+            return (nil, nil)
+        }
+        let cleanBundle = (bundleID?.isEmpty == false) ? bundleID : nil
+        let cleanTeam = (teamID?.isEmpty == false) ? teamID : nil
+        return (cleanBundle, cleanTeam)
+    }
+
     public var statusBadge: String {
         if !isSigned { return "Unsigned" }
         if !isValid { return "Invalid Signature" }
@@ -112,7 +135,8 @@ public struct ProcessInfoRecord: Codable, Equatable, Sendable {
         guard codeSignature.hasVerifiedDeveloperTeam else { return false }
         return !PolicyEngine.isTrustedCLIInstallLocation(executablePath, processName: processName)
             || PolicyEngine.matchesVerifiedCLIVendorTeam(processName: processName, teamID: codeSignature.teamID)
-            || PolicyEngine.isRootProtectedExecutablePath(executablePath)
+            || (!PolicyEngine.isUserBuildableStorePath(executablePath)
+                && PolicyEngine.isRootProtectedExecutablePath(executablePath))
     }
 
     var approvalHash: String? {
@@ -196,6 +220,54 @@ public struct ProcessInfoRecord: Codable, Equatable, Sendable {
 
     var isScriptRunner: Bool {
         Self.isScriptRunner(executablePath: executablePath, processName: processName)
+    }
+
+    /// Multi-purpose system file-reader, archiver, encoding, search, and network LOLBins that must never receive
+    /// permanent (`Always`) or unscoped (`All Vaults`) `.allow` rules (`CWE-863`), since doing so would permanently
+    /// blind ThieftBlock to any future script or command reading or exfiltrating secrets via that utility.
+    public static let genericSystemReaderAndNetworkLOLBins: Set<String> = [
+        "cat", "head", "tail", "less", "more", "nl", "od", "rev", "tac", "cut", "paste", "tr", "sort", "uniq", "tee",
+        "cp", "mv", "dd", "ln", "install", "ditto", "rsync",
+        "tar", "bsdtar", "gtar", "zip", "unzip", "gzip", "gunzip", "bzip2", "xz", "zstd", "7z", "7za", "pax", "cpio", "hdiutil",
+        "curl", "wget", "nc", "ncat", "netcat", "socat", "telnet", "ftp", "tftp",
+        "sqlite3", "plutil", "defaults", "plistbuddy", "xmllint", "jq", "yq",
+        "base64", "base32", "openssl", "xxd", "hexdump", "strings", "uuencode",
+        "grep", "egrep", "fgrep", "rg", "ag", "ack", "find", "xargs", "sed",
+        "pbcopy", "pbpaste", "screencapture"
+    ]
+
+    public static func isGenericReaderOrExfiltrationLOLBin(
+        executablePath: String,
+        processName: String,
+        signingIdentifier: String? = nil
+    ) -> Bool {
+        let execBase = ProcessInspector.fastLastPathComponent(executablePath).lowercased()
+        if genericSystemReaderAndNetworkLOLBins.contains(execBase) {
+            return true
+        }
+        let procLower = processName.lowercased()
+        if genericSystemReaderAndNetworkLOLBins.contains(procLower) {
+            return true
+        }
+        if let sigID = signingIdentifier?.lowercased(), !sigID.isEmpty {
+            if genericSystemReaderAndNetworkLOLBins.contains(sigID) {
+                return true
+            }
+            if sigID.hasPrefix("com.apple."),
+               let tail = sigID.split(separator: ".").last.map(String.init),
+               genericSystemReaderAndNetworkLOLBins.contains(tail) {
+                return true
+            }
+        }
+        return false
+    }
+
+    public var isGenericReaderOrExfiltrationLOLBin: Bool {
+        Self.isGenericReaderOrExfiltrationLOLBin(
+            executablePath: executablePath,
+            processName: processName,
+            signingIdentifier: codeSignature.bundleID
+        )
     }
 
     /// Returns `true` when `arguments` passes module-preload, inspector, or post-script interactive flags

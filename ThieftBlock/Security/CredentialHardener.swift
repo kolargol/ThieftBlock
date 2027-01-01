@@ -100,7 +100,7 @@ public final class CredentialHardener: @unchecked Sendable {
                 issues.append("Expected an Apple-signed platform application.")
             }
             let prefixes = vault.ownerMatcher.allowedBundleIDPrefixes
-            if !prefixes.isEmpty && !prefixes.contains(where: { sig.bundleID?.hasPrefix($0) == true }) {
+            if !prefixes.isEmpty && !(sig.bundleID.map(vault.ownerMatcher.matchesBundleID) ?? false) {
                 issues.append("Unexpected signing identifier: \(sig.bundleID ?? "missing").")
             }
             if !vault.ownerMatcher.allowedTeamIDs.isEmpty && !sig.isApplePlatformBinary {

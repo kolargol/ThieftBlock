@@ -3259,4 +3259,307 @@ final class PolicyEngineTests: XCTestCase {
             engine.matchingVault(forPath: onePassAgentSock, in: disabledSSHVaults, homeDirectory: home)
         )
     }
+
+    @MainActor
+    func testCommit41MultiTenantKeychainOuterBundleNixStoreDotBoundaryLOLBinAndAdHocDenyHardening() throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("tb-commit41-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let home = tempDir.path
+        let engine = PolicyEngine()
+        let vaults = VaultCatalog.defaultVaults()
+        let keychainDB = "\(home)/Library/Keychains/login.keychain-db"
+
+        // 1. Multi-tenant IDE extension hosts (`Code Helper (Plugin)`, `Cursor Helper (Plugin)`) and renamed signed Mach-O
+        //    CLI extractors (`kSecCodeInfoIdentifier == "com.apple.security"` / `"org.python.python"`) must NOT get silent
+        //    raw-file `pm.keychain` ownership (`CWE-863`), while the main signed IDE app (`Code`) still does!
+        let mainVSCode = ProcessInfoRecord(
+            pid: 92_001,
+            executablePath: "/Applications/Visual Studio Code.app/Contents/MacOS/Electron",
+            processName: "Electron",
+            codeSignature: CodeSignatureSummary(
+                isSigned: true,
+                isValid: true,
+                bundleID: "com.microsoft.VSCode",
+                teamID: "UBF8T346G9"
+            )
+        )
+        XCTAssertEqual(
+            engine.evaluateFileAccess(actor: mainVSCode, touchedPath: keychainDB, vaults: vaults, rules: [], homeDirectory: home)?.verdict,
+            .allowed
+        )
+
+        let pluginHost = ProcessInfoRecord(
+            pid: 92_002,
+            executablePath: "/Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper (Plugin).app/Contents/MacOS/Code Helper (Plugin)",
+            processName: "Code Helper (Plugin)",
+            codeSignature: CodeSignatureSummary(
+                isSigned: true,
+                isValid: true,
+                bundleID: "com.microsoft.VSCode.helper.plugin",
+                teamID: "UBF8T346G9"
+            )
+        )
+        XCTAssertEqual(
+            engine.evaluateFileAccess(actor: pluginHost, touchedPath: keychainDB, vaults: vaults, rules: [], homeDirectory: home)?.verdict,
+            .held,
+            "Multi-tenant IDE plugin host must not automatically inherit raw-file Keychain DB ownership (CWE-863)"
+        )
+
+        let renamedSignedExtractor = ProcessInfoRecord(
+            pid: 92_003,
+            executablePath: "/Applications/Wrapper.app/Contents/MacOS/AppService",
+            processName: "AppService",
+            codeSignature: CodeSignatureSummary(
+                isSigned: true,
+                isValid: true,
+                isApplePlatformBinary: true,
+                bundleID: "com.apple.security"
+            )
+        )
+        XCTAssertEqual(
+            engine.evaluateFileAccess(actor: renamedSignedExtractor, touchedPath: keychainDB, vaults: vaults, rules: [], homeDirectory: home)?.verdict,
+            .held,
+            "com.apple.security must neither match pm.keychain bundle prefixes nor pass installed-app raw-file check"
+        )
+
+        // 2. Outer `.app` bundle verification in `verifyOwner` Step 1c (`CWE-347`):
+        //    Create an unsigned hollow `FakeApp.app` on disk containing an embedded helper claiming a valid Team ID!
+        let hollowApp = tempDir.appendingPathComponent("HollowVault.app", isDirectory: true)
+        let hollowHelperDir = hollowApp.appendingPathComponent("Contents/Frameworks", isDirectory: true)
+        try fm.createDirectory(at: hollowHelperDir, withIntermediateDirectories: true)
+        let hollowHelperPath = hollowHelperDir.appendingPathComponent("chrome_crashpad_handler").path
+        var hollowVault = ProtectedVault(
+            id: "custom.hollow",
+            name: "HollowVault",
+            vendor: "Example",
+            category: .browser,
+            iconSymbol: "globe",
+            accentHex: "#0088FF",
+            monitoredPaths: ["\(home)/HollowProfile"],
+            appBundlePaths: [hollowApp.path],
+            ownerMatcher: OwnerMatcher(
+                allowedBundleIDPrefixes: ["com.example.hollow"],
+                allowedTeamIDs: ["ABCDE12345"]
+            )
+        )
+        hollowVault.mode = .armedHold
+        let transplantedHelper = ProcessInfoRecord(
+            pid: 92_004,
+            executablePath: hollowHelperPath,
+            processName: "chrome_crashpad_handler",
+            codeSignature: CodeSignatureSummary(
+                isSigned: true,
+                isValid: true,
+                bundleID: "chrome_crashpad_handler",
+                teamID: "ABCDE12345"
+            )
+        )
+        let hollowDecision = engine.evaluateFileAccess(
+            actor: transplantedHelper,
+            touchedPath: "\(home)/HollowProfile/Cookies",
+            vaults: [hollowVault],
+            rules: [],
+            homeDirectory: home
+        )
+        XCTAssertEqual(hollowDecision?.verdict, .held)
+        XCTAssertEqual(
+            hollowDecision?.threatKind,
+            .hijackedOrTamperedApp,
+            "Unsigned/tampered outer .app bundle on disk must block transplanted same-Team leaf helpers (CWE-347)"
+        )
+
+        // 3. `/nix/store/` user-buildable derivation (`CWE-269`) must NOT receive automatic root-path CLI ownership without vendor Team ID
+        let nixUnsignedSSH = ProcessInfoRecord(
+            pid: 92_005,
+            executablePath: "/nix/store/0123456789abcdef-custom-openssh/bin/ssh",
+            processName: "ssh",
+            codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, isAdHoc: true, cdHash: "nix-ssh-hash")
+        )
+        XCTAssertEqual(
+            engine.evaluateFileAccess(
+                actor: nixUnsignedSSH,
+                touchedPath: "\(home)/.ssh/id_ed25519",
+                vaults: vaults,
+                rules: [],
+                homeDirectory: home
+            )?.verdict,
+            .held,
+            "/nix/store binaries without vendor Team ID must require explicit CDHash-pinned approval (CWE-269)"
+        )
+        let nixPinnedRule = TrustRule(
+            executablePath: nixUnsignedSSH.executablePath,
+            processName: "ssh",
+            vaultID: "shell.ssh",
+            action: .allow,
+            executableCDHash: "nix-ssh-hash"
+        )
+        XCTAssertEqual(
+            engine.evaluateFileAccess(
+                actor: nixUnsignedSSH,
+                touchedPath: "\(home)/.ssh/id_ed25519",
+                vaults: vaults,
+                rules: [nixPinnedRule],
+                homeDirectory: home
+            )?.verdict,
+            .allowed
+        )
+
+        // 4. Dot-boundary `allowedBundleIDPrefixes` (`CWE-863`) & Safari WebKit XPC host lineage scoping
+        let chromeImpostorPrefix = ProcessInfoRecord(
+            pid: 92_006,
+            executablePath: "/Applications/ChromeRemoteDesktop.app/Contents/MacOS/ChromeRemoteDesktop",
+            processName: "ChromeRemoteDesktop",
+            codeSignature: CodeSignatureSummary(
+                isSigned: true,
+                isValid: true,
+                bundleID: "com.google.ChromeRemoteDesktop",
+                teamID: "EQHXZ8M8AV"
+            )
+        )
+        XCTAssertEqual(
+            engine.evaluateFileAccess(
+                actor: chromeImpostorPrefix,
+                touchedPath: "\(home)/Library/Application Support/Google/Chrome/Default/Cookies",
+                vaults: vaults,
+                rules: [],
+                homeDirectory: home
+            )?.verdict,
+            .held,
+            "Dot-boundary matching must block com.google.ChromeRemoteDesktop from matching com.google.Chrome"
+        )
+
+        let launchdSafariWebKit = ProcessInfoRecord(
+            pid: 92_007,
+            ppid: 1,
+            executablePath: "/System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.Networking.xpc/Contents/MacOS/com.apple.WebKit.Networking",
+            processName: "com.apple.WebKit.Networking",
+            codeSignature: CodeSignatureSummary(
+                isSigned: true,
+                isValid: true,
+                isApplePlatformBinary: true,
+                bundleID: "com.apple.WebKit.Networking"
+            )
+        )
+        XCTAssertEqual(
+            engine.evaluateFileAccess(
+                actor: launchdSafariWebKit,
+                touchedPath: "\(home)/Library/Containers/com.apple.Safari/Data/Library/Cookies/Cookies.binarycookies",
+                vaults: vaults,
+                rules: [],
+                homeDirectory: home
+            )?.verdict,
+            .allowed
+        )
+
+        var shellSpawnedWebKit = launchdSafariWebKit
+        shellSpawnedWebKit.ppid = 5500
+        shellSpawnedWebKit.ancestry = [AncestorProcess(pid: 5500, name: "zsh", executablePath: "/bin/zsh")]
+        XCTAssertEqual(
+            engine.evaluateFileAccess(
+                actor: shellSpawnedWebKit,
+                touchedPath: "\(home)/Library/Safari/History.db",
+                vaults: vaults,
+                rules: [],
+                homeDirectory: home
+            )?.verdict,
+            .held,
+            "Non-launchd / non-Safari parent spawning com.apple.WebKit.Networking must be held"
+        )
+
+        // 5. Generic system file/network LOLBins (`cat`, `sqlite3`, `curl`, `tar`, `openssl`) cannot get permanent or All-Vaults Allow (`CWE-863`)
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: home,
+            storageDirectory: tempDir.appendingPathComponent("coord-c41", isDirectory: true),
+            autoStartMonitoring: false
+        )
+        defer { coordinator.stopMonitoring() }
+
+        for lolbinPath in ["/bin/cat", "/usr/bin/sqlite3", "/usr/bin/curl", "/usr/bin/tar", "/usr/bin/openssl"] {
+            let name = (lolbinPath as NSString).lastPathComponent
+            let actor = ProcessInfoRecord(
+                pid: 92_010,
+                executablePath: lolbinPath,
+                processName: name,
+                codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, isApplePlatformBinary: true, cdHash: "hash-\(name)")
+            )
+            let ev = AccessEvent(
+                actor: actor,
+                vaultID: "shell.ssh",
+                vaultName: "SSH Keys (.ssh)",
+                vaultCategory: .shellCredential,
+                touchedPath: "\(home)/.ssh/id_ed25519",
+                verdict: .held,
+                threatKind: .unauthorizedVaultAccess,
+                reason: "Test",
+                isProcessCurrentlyHeld: true
+            )
+            let state = AlertActionState(event: ev, lang: .english)
+            XCTAssertFalse(state.canAllowAlways, "\(name) must not offer Always Trust")
+            XCTAssertFalse(state.canAllowAllVaults, "\(name) must not offer All Vaults Trust")
+            XCTAssertTrue(state.canAllowRepeat, "\(name) must still allow timed vault-scoped grants")
+
+            let permRule = TrustRule(executablePath: lolbinPath, processName: name, vaultID: "shell.ssh", action: .allow)
+            XCTAssertFalse(permRule.matches(actor: actor, targetVaultID: "shell.ssh"), "Permanent LOLBin rule must not match")
+            let allVaultsTimed = TrustRule(
+                executablePath: lolbinPath,
+                processName: name,
+                vaultID: nil,
+                action: .allow,
+                expiresAt: Date().addingTimeInterval(300)
+            )
+            XCTAssertFalse(allVaultsTimed.matches(actor: actor, targetVaultID: "shell.ssh"), "Unscoped All-Vaults LOLBin rule must not match")
+            let scopedTimed = TrustRule(
+                executablePath: lolbinPath,
+                processName: name,
+                vaultID: "shell.ssh",
+                action: .allow,
+                expiresAt: Date().addingTimeInterval(300),
+                executableCDHash: "hash-\(name)"
+            )
+            XCTAssertTrue(scopedTimed.matches(actor: actor, targetVaultID: "shell.ssh"), "Timed vault-scoped LOLBin rule must work")
+        }
+
+        // 6. Volatile arm64 linker ad-hoc `<name>-55554944<32-hex-UUID>` identifiers are omitted from `.deny` rules
+        //    and recompiled binaries at the blocked path never evade `.deny` (`CWE-863`)!
+        let adHocBuild1 = ProcessInfoRecord(
+            pid: 92_020,
+            executablePath: "/tmp/custom_stealer",
+            processName: "custom_stealer",
+            codeSignature: CodeSignatureSummary(
+                isSigned: true,
+                isValid: true,
+                isAdHoc: true,
+                bundleID: "custom_stealer-555549440123456789abcdef0123456789abcdef",
+                cdHash: "cdhash-build-1"
+            )
+        )
+        let denyTriggerEvent = AccessEvent(
+            actor: adHocBuild1,
+            vaultID: "shell.ssh",
+            vaultName: "SSH Keys (.ssh)",
+            vaultCategory: .shellCredential,
+            touchedPath: "\(home)/.ssh/id_ed25519",
+            verdict: .held,
+            threatKind: .unauthorizedVaultAccess,
+            reason: "Test",
+            isProcessCurrentlyHeld: false,
+            intervention: .exited
+        )
+        coordinator.ingestDetectedEvent(denyTriggerEvent)
+        coordinator.denyAndKillEvent(denyTriggerEvent, createPermanentBlockRule: true)
+        let createdDeny = try XCTUnwrap(coordinator.trustRules.first { $0.action == .deny })
+        XCTAssertNil(createdDeny.bundleID, "Volatile arm64 linker ad-hoc identifier must be stripped from .deny rule")
+        XCTAssertNil(createdDeny.teamID)
+
+        var adHocBuild2Recompiled = adHocBuild1
+        adHocBuild2Recompiled.codeSignature.bundleID = "custom_stealer-55554944fedcba9876543210fedcba9876543210"
+        adHocBuild2Recompiled.codeSignature.cdHash = "cdhash-build-2"
+        XCTAssertTrue(
+            createdDeny.matches(actor: adHocBuild2Recompiled, targetVaultID: "shell.ssh"),
+            "Recompiled ad-hoc binary at the blocked path must remain blocked by permanent .deny rule"
+        )
+    }
 }

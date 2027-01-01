@@ -775,6 +775,21 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
         return !hasCompleteScriptPin
     }
 
+    var isBlockedGenericUtilityAllow: Bool {
+        guard action == .allow,
+              allowedPID == nil,
+              keychainLookup == nil,
+              workspaceScope == nil,
+              pinnedScriptPath == nil,
+              ProcessInfoRecord.isGenericReaderOrExfiltrationLOLBin(
+                  executablePath: executablePath,
+                  processName: processName
+              ) else {
+            return false
+        }
+        return (expiresAt == nil && remainingUses == nil) || vaultID == nil
+    }
+
     public func isExpired(at now: Date = Date()) -> Bool {
         if let remaining = remainingUses, remaining <= 0 {
             return true
@@ -890,10 +905,38 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
             }
         }
 
+        if action == .deny {
+            if !executablePath.isEmpty && executablePath == actor.executablePath {
+                return true
+            }
+            if let expectedBundle = bundleID, !expectedBundle.isEmpty,
+               let expectedTeam = teamID, !expectedTeam.isEmpty,
+               !CodeSignatureSummary.isVolatileLinkerAdHocIdentifier(expectedBundle) {
+                return actor.codeSignature.isSigned
+                    && actor.codeSignature.isValid
+                    && !actor.codeSignature.isAdHoc
+                    && actor.codeSignature.bundleID == expectedBundle
+                    && actor.codeSignature.teamID == expectedTeam
+            }
+            return false
+        }
+
+        if isBlockedGenericUtilityAllow {
+            return false
+        }
+        if allowedPID == nil,
+           keychainLookup == nil,
+           workspaceScope == nil,
+           pinnedScriptPath == nil,
+           ((expiresAt == nil && remainingUses == nil) || vaultID == nil),
+           actor.isGenericReaderOrExfiltrationLOLBin {
+            return false
+        }
+
         if requireValidSignature && (!actor.codeSignature.isValid || actor.codeSignature.isAdHoc) {
             return false
         }
-        if action == .allow, let pinned = executableCDHash, !pinned.isEmpty {
+        if let pinned = executableCDHash, !pinned.isEmpty {
             guard let actual = actor.codeSignature.cdHash, actual == pinned else {
                 return false
             }
@@ -904,13 +947,11 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
             }
         }
         if let expectedBundle = bundleID, !expectedBundle.isEmpty {
-            guard let actualBundle = actor.codeSignature.bundleID else {
-                // Missing signer bundle ID cannot satisfy a bundle-pinned Allow rule; retain path-based Deny enforcement.
-                return action == .deny && executablePath == actor.executablePath
+            guard let actualBundle = actor.codeSignature.bundleID, expectedBundle == actualBundle else {
+                return false
             }
-            guard expectedBundle == actualBundle else { return false }
         }
-        if action == .allow, let expectedScript = pinnedScriptPath, !expectedScript.isEmpty {
+        if let expectedScript = pinnedScriptPath, !expectedScript.isEmpty {
             guard let expectedScriptHash = pinnedScriptSHA256, !expectedScriptHash.isEmpty,
                   let liveScript = actor.resolveVerifiableScriptFile(),
                   liveScript.canonicalPath == expectedScript,
