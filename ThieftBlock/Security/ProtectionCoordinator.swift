@@ -1528,27 +1528,22 @@ public final class ProtectionCoordinator: ObservableObject {
     }
 
     private func siblingCoordinatorAnchor(for event: AccessEvent) -> AncestorProcess? {
-        let attribution = event.agentAttribution
-        if case .identified(_, _, let coord) = attribution.agentState,
-           coord.pid > 1, let start = coord.startTimeMicroseconds, start > 0 {
-            return coord
-        }
-        if let parent = event.actor.ancestry.last,
-           parent.pid > 1, let start = parent.startTimeMicroseconds, start > 0 {
-            return parent
-        }
-        return nil
-    }
+        guard let parent = event.actor.ancestry.last,
+              parent.pid == event.actor.ppid, parent.pid > 1,
+              (parent.startTimeMicroseconds ?? 0) > 0,
+              parent.isInteractiveShell != true,
+              (event.actor.startTimeMicroseconds ?? 0) > 0 else { return nil }
 
-    private func sharesSiblingCoordinator(_ anchor: AncestorProcess, with candidate: AccessEvent) -> Bool {
-        let attribution = candidate.agentAttribution
-        if case .identified(_, _, let coord) = attribution.agentState,
-           coord.pid == anchor.pid,
-           coord.startTimeMicroseconds == anchor.startTimeMicroseconds {
-            return true
-        }
-        return candidate.actor.ancestry.contains { anc in
-            anc.pid == anchor.pid && anc.startTimeMicroseconds == anchor.startTimeMicroseconds
+        // A terminal or IDE session may contain many unrelated tasks. Only group direct
+        // children of an identified agent or a short-lived build coordinator.
+        switch event.agentAttribution.agentState {
+        case .identified(_, _, let coordinator):
+            return coordinator == parent ? parent : nil
+        case .unknown:
+            let tool = ProcessInspector.fastLastPathComponent(parent.executablePath)
+            return ["cargo", "make", "gmake", "ninja", "xcodebuild", "swift-build"].contains(tool) ? parent : nil
+        case .unknownSharedHost, .unknownAmbiguousAncestry:
+            return nil
         }
     }
 
@@ -1563,9 +1558,14 @@ public final class ProtectionCoordinator: ObservableObject {
         let matchingSiblings = pendingHeldEvents.filter { pending in
             pending.requiresLiveDecision
                 && pending.vaultID == event.vaultID
-                && sharesSiblingCoordinator(anchor, with: pending)
+                && pending.threatKind == event.threatKind
+                && pending.actor.uid == event.actor.uid
+                && pending.actor.executablePath == event.actor.executablePath
+                && pending.actor.codeSignature.cdHash == event.actor.codeSignature.cdHash
+                && abs(pending.timestamp.timeIntervalSince(event.timestamp)) <= 5
+                && siblingCoordinatorAnchor(for: pending) == anchor
         }
-        guard matchingSiblings.count > 1 else { return nil }
+        guard matchingSiblings.count > 1, matchingSiblings.contains(where: { $0.id == event.id }) else { return nil }
 
         let denyIDs = matchingSiblings.map(\.id)
         let eventAttribution = event.agentAttribution
@@ -1578,10 +1578,18 @@ public final class ProtectionCoordinator: ObservableObject {
             allowIDs = []
         } else {
             allowIDs = matchingSiblings.compactMap { sibling in
-                guard !sibling.actor.isKeychainPasswordLookup,
+                guard sibling.actor.codeSignature.isValid,
+                      sibling.actor.codeSignature.cdHash?.isEmpty == false,
+                      sibling.actor.suspiciousFlags == event.actor.suspiciousFlags,
+                      !sibling.actor.isKeychainPasswordLookup,
                       sibling.threatKind != .symlinkOrAliasBypass,
                       !sibling.actor.hasInjectionOrDebugAbuse else {
                     return nil
+                }
+                if sibling.actor.isScriptRunner || sibling.actor.isGenericReaderOrExfiltrationLOLBin {
+                    guard !event.actor.arguments.isEmpty, sibling.actor.arguments == event.actor.arguments else {
+                        return nil
+                    }
                 }
                 if event.vaultCategory == .agentWorkspace {
                     let sibAttr = sibling.agentAttribution
@@ -1590,11 +1598,6 @@ public final class ProtectionCoordinator: ObservableObject {
                         return nil
                     }
                     return sibling.id
-                }
-                guard sibling.actor.executablePath == event.actor.executablePath,
-                      sibling.actor.codeSignature.cdHash == event.actor.codeSignature.cdHash,
-                      sibling.actor.suspiciousFlags == event.actor.suspiciousFlags else {
-                    return nil
                 }
                 return sibling.id
             }
@@ -1606,33 +1609,28 @@ public final class ProtectionCoordinator: ObservableObject {
             coordinatorName: anchor.name,
             vaultID: event.vaultID,
             denyEventIDs: denyIDs,
-            allowOnceEventIDs: allowIDs.count > 1 ? allowIDs : []
+            allowOnceEventIDs: allowIDs.count > 1 && allowIDs.contains(event.id) ? allowIDs : []
         )
     }
 
-    public func allowSiblingBatchOnce(for event: AccessEvent, triggerEvent: NSEvent? = nil) {
+    public func allowSiblingBatchOnce(for event: AccessEvent, displayed: PendingSiblingBatch, triggerEvent: NSEvent? = nil) {
         guard !event.isSelfGuardNotice, !event.readerUnconfirmed,
               let initialBatch = pendingSiblingBatch(for: event),
-              initialBatch.allowOnceCount > 1 else {
+              initialBatch == displayed, initialBatch.allowOnceCount > 1 else {
             return
         }
         let executeBatch: @MainActor (ProtectionCoordinator) -> Void = { coordinator in
             guard let current = coordinator.pendingHeldEvents.first(where: { $0.id == event.id }),
                   let liveBatch = coordinator.pendingSiblingBatch(for: current),
-                  liveBatch.allowOnceCount > 1 else {
+                  liveBatch == displayed else {
                 return
             }
             let targetIDs = Set(liveBatch.allowOnceEventIDs)
             let snapshot = coordinator.pendingHeldEvents.filter { targetIDs.contains($0.id) }
             for sibling in snapshot {
-                if coordinator.selfGuardEnabled {
-                    guard coordinator.interceptor.canApproveHold(
-                        pid: sibling.actor.pid,
-                        expectedStartTimeMicroseconds: sibling.actor.startTimeMicroseconds
-                    ) else {
-                        continue
-                    }
-                }
+                guard coordinator.interceptor.canApproveHold(
+                    pid: sibling.actor.pid, expectedStartTimeMicroseconds: sibling.actor.startTimeMicroseconds
+                ) else { continue }
                 coordinator.applyApproval(sibling, duration: .once, applyToAllVaults: false, expectedSession: nil)
             }
         }
@@ -1649,10 +1647,10 @@ public final class ProtectionCoordinator: ObservableObject {
         performGuardedAction("Approve access", triggerEvent: triggerEvent, reason: reason, requireOwner: false, perform: executeBatch)
     }
 
-    public func denyAndKillSiblingBatch(for event: AccessEvent) {
+    public func denyAndKillSiblingBatch(for event: AccessEvent, displayed: PendingSiblingBatch) {
         guard !event.isSelfGuardNotice, !event.readerUnconfirmed,
               let batch = pendingSiblingBatch(for: event),
-              batch.denyCount > 1 else {
+              batch == displayed, batch.denyCount > 1 else {
             return
         }
         let targetIDs = Set(batch.denyEventIDs)
@@ -2296,7 +2294,7 @@ public final class ProtectionCoordinator: ObservableObject {
     private func denyHeldProcess(_ event: AccessEvent) {
         guard event.isProcessCurrentlyHeld else { return }
         let pid = event.actor.pid
-        let outcome = interceptor.terminateHeldProcess(pid: pid)
+        let outcome = interceptor.terminateHeldProcess(pid: pid, expectedStart: event.actor.startTimeMicroseconds)
         selfTestProcesses.removeValue(forKey: pid)
         updateEventState(eventID: event.id, pid: pid, newVerdict: .stopped,
                          note: InterventionOutcome(outcome).label(L10n.current), outcome: outcome)

@@ -242,7 +242,7 @@ public final class FloatingAlertPanelController {
                 batch.allowOnceCount > 1 ? { [weak self, weak coordinator] in
                     guard self?.isActionDwellActive != true,
                           let pending = coordinator?.pendingHeldEvents.first(where: { $0.id == event.id }) else { return }
-                    coordinator?.allowSiblingBatchOnce(for: pending, triggerEvent: NSApp.currentEvent)
+                    coordinator?.allowSiblingBatchOnce(for: pending, displayed: batch, triggerEvent: NSApp.currentEvent)
                 } : nil
             },
             onDenyKill: { [weak self, weak coordinator] in
@@ -261,7 +261,7 @@ public final class FloatingAlertPanelController {
                 batch.denyCount > 1 ? { [weak self, weak coordinator] in
                     guard self?.isActionDwellActive != true,
                           let pending = coordinator?.pendingHeldEvents.first(where: { $0.id == event.id }) else { return }
-                    coordinator?.denyAndKillSiblingBatch(for: pending)
+                    coordinator?.denyAndKillSiblingBatch(for: pending, displayed: batch)
                     self?.closeOrShowNext()
                 } : nil
             },

@@ -916,10 +916,13 @@ public final class ProcessInterceptor: @unchecked Sendable {
         )
     }
 
-    func terminateHeldProcess(pid: Int32) -> InterceptOutcome {
+    func terminateHeldProcess(pid: Int32, expectedStart: UInt64? = nil) -> InterceptOutcome {
         lock.lock()
         defer { lock.unlock() }
         guard let expected = heldProcesses[pid] else { return .processAlreadyExited }
+        if let expectedStart, expectedStart > 0, expectedStart != expected.startTimeMicroseconds {
+            return .targetProcessRecycled
+        }
         return terminateLocked(
             pid: pid,
             processName: "",

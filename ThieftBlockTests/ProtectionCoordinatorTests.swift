@@ -4056,7 +4056,17 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertEqual(batch.denyCount, 2)
         XCTAssertEqual(batch.allowOnceCount, 2)
 
-        coordinator.allowSiblingBatchOnce(for: hold1)
+        var late = hold2
+        late.id = UUID()
+        late.actor.pid = 781_003
+        late.actor.startTimeMicroseconds = birth2 + 1
+        coordinator.ingestDetectedEvent(late)
+        XCTAssertEqual(coordinator.pendingSiblingBatch(for: hold1)?.allowOnceCount, 3)
+        coordinator.allowSiblingBatchOnce(for: hold1, displayed: batch)
+        coordinator.denyAndKillSiblingBatch(for: hold1, displayed: batch)
+        XCTAssertEqual(coordinator.pendingHeldEvents.count, 3, "Stale cards cannot widen a decision")
+        coordinator.denyAndKillEvent(late)
+        coordinator.allowSiblingBatchOnce(for: hold1, displayed: batch)
         XCTAssertTrue(coordinator.pendingHeldEvents.isEmpty, "Batch Allow Once must resume all matching held siblings")
         XCTAssertFalse(alertController.isPanelVisible)
 
@@ -4107,8 +4117,29 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertEqual(kcBatch.denyCount, 2)
         XCTAssertEqual(kcBatch.allowOnceCount, 0, "Distinct Keychain lookups must never share batch approvals")
 
-        coordinator.denyAndKillSiblingBatch(for: kc1)
+        coordinator.denyAndKillSiblingBatch(for: kc1, displayed: kcBatch)
         XCTAssertTrue(coordinator.pendingHeldEvents.isEmpty, "Batch Deny & Kill must terminate all held siblings from parent")
+    }
+
+    func testSharedShellAndDistantBuildTasksDoNotFormBatches() {
+        let c = ProtectionCoordinator(homeDirectory: tempRoot.path, storageDirectory: tempRoot,
+                                      autoStartMonitoring: false)
+        for (index, tool) in ["zsh", "cargo"].enumerated() {
+            let parent = AncestorProcess(pid: Int32(300 + index), name: tool,
+                                         executablePath: "/bin/" + tool, startTimeMicroseconds: 400)
+            let first = AccessEvent(actor: ProcessInfoRecord(pid: Int32(800000 + index * 2), ppid: parent.pid,
+                executablePath: "/bin/cat", ancestry: [parent], startTimeMicroseconds: 500),
+                vaultID: "shell.ssh", vaultName: "SSH", vaultCategory: .shellCredential,
+                touchedPath: "/tmp/test", verdict: .held, threatKind: .unauthorizedVaultAccess,
+                reason: "Test", isProcessCurrentlyHeld: true)
+            var other = first
+            other.id = UUID()
+            other.actor.pid += 1
+            if tool == "cargo" { other.timestamp.addTimeInterval(60) }
+            c.ingestDetectedEvent(first)
+            c.ingestDetectedEvent(other)
+            XCTAssertNil(c.pendingSiblingBatch(for: first))
+        }
     }
 
     // MARK: - Stage 3 Commit 3.2: CGEventTap Hold Fallback, Unattended Hold Timeout & Pending Hold Reconciliation
