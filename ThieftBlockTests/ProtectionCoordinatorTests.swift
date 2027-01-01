@@ -3642,11 +3642,11 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertEqual(unattributedKeyEvent.verdict, .alertOnly)
         XCTAssertTrue(unattributedKeyEvent.canMuteAlert)
 
-        // 3b. Spawn real `/usr/bin/ssh -V` from the watched shell (verified Apple owner of `shell.ssh`, observed by `EVFILT_PROC`
-        //     into `recentExecRing` without naming `.ssh/config` in `argv`) alongside a bystander `/usr/bin/true` command,
-        //     then bump `.ssh/config` atime -> must suppress false atime alerts!
+        // 3b. Spawn real `/usr/bin/ssh -G localhost` from the watched shell (verified Apple owner of `shell.ssh`, observed by
+        //     `EVFILT_PROC` into `recentExecRing` without naming `.ssh/config` in `argv`) alongside a bystander `/usr/bin/true`
+        //     command, then bump `.ssh/config` atime -> must suppress false atime alerts!
         let markerURL = tempRoot.appendingPathComponent("ssh_done.txt")
-        let shellCmd = "/usr/bin/ssh -V >/dev/null 2>&1; /usr/bin/true > '\(markerURL.path)'\n"
+        let shellCmd = "HOME='\(tempRoot.path)' /usr/bin/ssh -G localhost >/dev/null 2>&1; /usr/bin/true > '\(markerURL.path)'\n"
         try shellIn.fileHandleForWriting.write(contentsOf: Data(shellCmd.utf8))
         for _ in 0..<40 where !FileManager.default.fileExists(atPath: markerURL.path) {
             try await Task.sleep(nanoseconds: 25_000_000)

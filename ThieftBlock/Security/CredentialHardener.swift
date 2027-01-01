@@ -214,6 +214,11 @@ public final class CredentialHardener: @unchecked Sendable {
                 }
                 for case let url as URL in entries {
                     if Task.isCancelled { return [] }
+                    if targets.count >= 4_096 { break }
+                    if entries.level > 8 {
+                        entries.skipDescendants()
+                        continue
+                    }
                     if !visit(url) && url.hasDirectoryPath { entries.skipDescendants() }
                 }
             }

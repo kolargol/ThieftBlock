@@ -37,7 +37,7 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         var actor: ProcessInfoRecord
     }
 
-    private struct StatFingerprint: Equatable {
+    struct StatFingerprint: Equatable {
         let dev: dev_t
         let ino: ino_t
         let mode: mode_t
@@ -59,7 +59,7 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         }
     }
 
-    private struct OperandFileStamp: Equatable {
+    struct OperandFileStamp: Equatable {
         let candidatePath: String
         let linkEntry: StatFingerprint?
         let targetFile: StatFingerprint?
@@ -74,6 +74,7 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         var arguments: [String]
         var cwd: String?
         var operandStamps: [OperandFileStamp]
+        var operandStampsSaturated: Bool
         var awaitingTrailingNoteExecFromFork: Bool
         var timestamp: Date
     }
@@ -562,7 +563,9 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
 
         sshAgentCallback?()
 
-        if let prev = candidatePrev, Self.areOperandStampsUnchanged(prev.operandStamps) {
+        if let prev = candidatePrev,
+           !prev.operandStampsSaturated,
+           Self.areOperandStampsUnchanged(prev.operandStamps) {
             if !isForkEvent {
                 stateLock.lock()
                 if evaluatedExecStates[pid]?.birthTimeMicroseconds == fastBirthUs {
@@ -661,9 +664,9 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
             effectiveMatches = matches
         }
 
-        let operandStamps = !actor.arguments.isEmpty
+        let operandSnapshot = !actor.arguments.isEmpty
             ? Self.captureOperandFileStamps(arguments: actor.arguments, cwd: effectiveCwd, homeDirectory: home)
-            : []
+            : (stamps: [], saturated: false)
 
         stateLock.lock()
         if !actor.arguments.isEmpty {
@@ -672,7 +675,8 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
                 executablePath: actor.executablePath,
                 arguments: actor.arguments,
                 cwd: effectiveCwd,
-                operandStamps: operandStamps,
+                operandStamps: operandSnapshot.stamps,
+                operandStampsSaturated: operandSnapshot.saturated,
                 awaitingTrailingNoteExecFromFork: isForkEvent,
                 timestamp: now
             )
@@ -704,16 +708,17 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         }
     }
 
-    private static func captureOperandFileStamps(
+    static func captureOperandFileStamps(
         arguments: [String],
         cwd: String?,
         homeDirectory: String
-    ) -> [OperandFileStamp] {
-        guard arguments.count > 1 else { return [] }
+    ) -> (stamps: [OperandFileStamp], saturated: Bool) {
+        guard arguments.count > 1 else { return ([], false) }
         var stamps: [OperandFileStamp] = []
         var seenPaths: Set<String> = []
+        var saturated = arguments.count > 257
 
-        for rawArg in arguments.dropFirst().prefix(16) {
+        outer: for rawArg in arguments.dropFirst().prefix(256) {
             let trimmed = rawArg.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty, trimmed != "-", trimmed != "--" else { continue }
 
@@ -749,10 +754,14 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
                     continue
                 }
                 guard seenPaths.insert(expanded).inserted else { continue }
+                if stamps.count >= 16 {
+                    saturated = true
+                    break outer
+                }
                 stamps.append(makeOperandFileStamp(for: expanded))
             }
         }
-        return stamps
+        return (stamps, saturated)
     }
 
     private static func makeOperandFileStamp(for path: String) -> OperandFileStamp {
@@ -781,6 +790,53 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
             if makeOperandFileStamp(for: prev.candidatePath) != prev {
                 return false
             }
+        }
+        return true
+    }
+
+    static func canRecentExecExplainAuthorizedAtimeAdvance(
+        _ actor: ProcessInfoRecord,
+        homeDirectory: String
+    ) -> Bool {
+        let tail = Array(actor.arguments.dropFirst())
+        if let first = tail.first {
+            let trimmed = first.trimmingCharacters(in: .whitespacesAndNewlines)
+            if ["-V", "--version", "-h", "--help", "version", "help"].contains(trimmed) {
+                return false
+            }
+            if actor.processName.lowercased() == "ssh", trimmed == "-Q" {
+                return false
+            }
+        }
+
+        let normHome = PolicyEngine.normalizePath(homeDirectory, homeDirectory: homeDirectory)
+        let homeInTmp = normHome.hasPrefix("/tmp/")
+            || normHome.hasPrefix("/private/tmp/")
+            || normHome.hasPrefix("/var/tmp/")
+            || normHome.hasPrefix("/private/var/tmp/")
+        let downloadsPrefix = normHome + "/Downloads/"
+
+        func isUntrustedStagingPath(_ rawPath: String) -> Bool {
+            guard !rawPath.isEmpty else { return false }
+            let norm = PolicyEngine.normalizePath(rawPath, homeDirectory: normHome)
+            if norm.hasPrefix(downloadsPrefix) {
+                return true
+            }
+            if !homeInTmp,
+               (norm.hasPrefix("/tmp/")
+                || norm.hasPrefix("/private/tmp/")
+                || norm.hasPrefix("/var/tmp/")
+                || norm.hasPrefix("/private/var/tmp/")) {
+                return true
+            }
+            return false
+        }
+
+        if isUntrustedStagingPath(actor.executablePath) {
+            return false
+        }
+        if actor.ancestry.contains(where: { isUntrustedStagingPath($0.executablePath) }) {
+            return false
         }
         return true
     }
@@ -933,8 +989,11 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
             stateLock.unlock()
 
             // 1. Suppress unconfirmed atime alerts when a verified vault owner (or non-finite user Allow rule)
-            //    executed during the sampling interval.
+            //    executed a real credential-capable invocation during the sampling interval.
             let explainedByAuthorizedOwner = candidates.contains { candidate in
+                guard Self.canRecentExecExplainAuthorizedAtimeAdvance(candidate, homeDirectory: home) else {
+                    return false
+                }
                 if let check = isAuthorizedAtimeReader {
                     return check(candidate, file)
                 }

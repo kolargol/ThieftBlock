@@ -277,14 +277,11 @@ public final class ProcessInterceptor: @unchecked Sendable {
             return signature.teamID == "24VZTF6M5V" && signature.bundleID == "com.mitchellh.ghostty"
         }
         if appFolder.caseInsensitiveCompare("kitty.app") == .orderedSame, innerPath == "MacOS/kitty" {
-            return signature.hasVerifiedDeveloperTeam && signature.bundleID == "net.kovidgoyal.kitty"
-        }
-        if appFolder == "Alacritty.app", innerPath == "MacOS/alacritty" {
-            return signature.hasVerifiedDeveloperTeam && signature.bundleID == "org.alacritty"
+            return signature.teamID == "NTY7FVCEKP" && signature.bundleID == "net.kovidgoyal.kitty"
         }
         if appFolder == "WezTerm.app",
            (innerPath == "MacOS/wezterm-gui" || innerPath == "MacOS/wezterm") {
-            return signature.hasVerifiedDeveloperTeam && signature.bundleID == "com.github.wez.wezterm"
+            return signature.teamID == "P4A6FU9KZ3" && signature.bundleID == "com.github.wez.wezterm"
         }
 
         // 3. Verified native IDEs spawning integrated PTY shells directly
@@ -426,6 +423,26 @@ public final class ProcessInterceptor: @unchecked Sendable {
         return nil
     }
 
+    /// Recognizes `/Applications/Alacritty.app` strictly for interactive `shell.history` access (never `SIGSTOP` immunity,
+    /// `CWE-290` / `CWE-345`), since upstream Alacritty does not distribute under a pinned Apple Developer Team ID.
+    static func isHistoryOnlyInstalledTerminalHost(
+        parentPID: Int32,
+        inspect: (Int32) -> ProcessInfoRecord?
+    ) -> Bool {
+        guard parentPID > 1,
+              let host = inspect(parentPID),
+              host.pid == parentPID,
+              host.executablePath == "/Applications/Alacritty.app/Contents/MacOS/alacritty",
+              host.codeSignature.isSigned,
+              host.codeSignature.isValid,
+              host.codeSignature.bundleID == "org.alacritty",
+              !host.hasInjectionOrDebugAbuse,
+              host.supplyChainManager == nil else {
+            return false
+        }
+        return true
+    }
+
     /// Authorizes interactive `shell.history` access (never `SIGSTOP` immunity, `CWE-863`) when a shell runs either directly
     /// under a verified terminal host OR inside a `tmux`/`screen` pane while the user has an active TTY-attached `tmux`/`screen`
     /// client running inside a verified terminal host.
@@ -440,7 +457,8 @@ public final class ProcessInterceptor: @unchecked Sendable {
         guard pid > 1, proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &shell, size) == size,
               shell.pbi_ppid > 1 else { return false }
         let parentPID = Int32(shell.pbi_ppid)
-        if isTrustedTerminalHost(parentPID: parentPID, inspect: inspect) {
+        if isTrustedTerminalHost(parentPID: parentPID, inspect: inspect)
+            || isHistoryOnlyInstalledTerminalHost(parentPID: parentPID, inspect: inspect) {
             var current = proc_bsdinfo()
             return proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &current, size) == size
                 && current.pbi_ppid == shell.pbi_ppid
@@ -453,6 +471,89 @@ public final class ProcessInterceptor: @unchecked Sendable {
             hasTTY: hasTTY,
             inspect: inspect
         )
+    }
+
+    private static func extractMultiplexerSocketTag(kind: String, arguments: [String]) -> String {
+        guard arguments.count > 1 else { return "default" }
+        var idx = 1
+        while idx < arguments.count {
+            let arg = arguments[idx]
+            if arg == "--" || !arg.hasPrefix("-") {
+                break
+            }
+            if kind == "tmux" {
+                if arg == "-S", (idx + 1) < arguments.count {
+                    return "path:" + PolicyEngine.normalizePath(arguments[idx + 1], homeDirectory: "")
+                }
+                if arg.hasPrefix("-S"), arg.count > 2 {
+                    return "path:" + PolicyEngine.normalizePath(String(arg.dropFirst(2)), homeDirectory: "")
+                }
+                if arg == "-L", (idx + 1) < arguments.count {
+                    return "label:" + arguments[idx + 1]
+                }
+                if arg.hasPrefix("-L"), arg.count > 2 {
+                    return "label:" + String(arg.dropFirst(2))
+                }
+                if ["-f", "-c", "-t", "-F"].contains(arg) {
+                    idx += 2
+                    continue
+                }
+            } else if kind == "screen" {
+                if arg == "-S", (idx + 1) < arguments.count {
+                    return "session:" + arguments[idx + 1]
+                }
+                if arg.hasPrefix("-S"), arg.count > 2 {
+                    return "session:" + String(arg.dropFirst(2))
+                }
+            }
+            idx += 1
+        }
+        return "default"
+    }
+
+    private static func liveUnixDomainSocketPaths(for pid: Int32) -> Set<String> {
+        guard pid > 1 else { return [] }
+        let byteSize = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
+        guard byteSize > 0 else { return [] }
+        var fds = [proc_fdinfo](repeating: proc_fdinfo(), count: max(Int(byteSize) / MemoryLayout<proc_fdinfo>.size, 8))
+        let actualBytes = fds.withUnsafeMutableBytes { rawBuf in
+            proc_pidinfo(pid, PROC_PIDLISTFDS, 0, rawBuf.baseAddress, Int32(rawBuf.count))
+        }
+        guard actualBytes > 0 else { return [] }
+        let fdCount = Int(actualBytes) / MemoryLayout<proc_fdinfo>.size
+        let sockInfoSize = Int32(MemoryLayout<socket_fdinfo>.size)
+        var paths = Set<String>()
+
+        for idx in 0..<min(fdCount, 128) where fds[idx].proc_fdtype == 2 {
+            var sockInfo = socket_fdinfo()
+            let sz = proc_pidfdinfo(pid, fds[idx].proc_fd, PROC_PIDFDSOCKETINFO, &sockInfo, sockInfoSize)
+            guard sz == sockInfoSize, sockInfo.psi.soi_kind == 3 else { continue }
+            let bound = withUnsafePointer(to: &sockInfo.psi.soi_proto.pri_un.unsi_addr.ua_sun.sun_path) { ptr in
+                ptr.withMemoryRebound(to: CChar.self, capacity: 104) { String(cString: $0) }
+            }
+            let connected = withUnsafePointer(to: &sockInfo.psi.soi_proto.pri_un.unsi_caddr.ua_sun.sun_path) { ptr in
+                ptr.withMemoryRebound(to: CChar.self, capacity: 104) { String(cString: $0) }
+            }
+            for raw in [bound, connected] where !raw.isEmpty {
+                let norm = PolicyEngine.normalizePath(raw, homeDirectory: "")
+                if !norm.isEmpty { paths.insert(norm) }
+            }
+        }
+        return paths
+    }
+
+    private static func multiplexersShareSessionSocket(
+        kind: String,
+        server: ProcessInfoRecord,
+        client: ProcessInfoRecord
+    ) -> Bool {
+        let serverSockets = liveUnixDomainSocketPaths(for: server.pid)
+        let clientSockets = liveUnixDomainSocketPaths(for: client.pid)
+        if !serverSockets.isEmpty && !clientSockets.isEmpty {
+            return !serverSockets.isDisjoint(with: clientSockets)
+        }
+        return extractMultiplexerSocketTag(kind: kind, arguments: server.arguments)
+            == extractMultiplexerSocketTag(kind: kind, arguments: client.arguments)
     }
 
     static func isVerifiedAttachedMultiplexerServer(
@@ -471,27 +572,32 @@ public final class ProcessInterceptor: @unchecked Sendable {
               server.supplyChainManager == nil else {
             return false
         }
-        if server.ppid > 1 && isTrustedTerminalHost(parentPID: server.ppid, inspect: inspect) {
+        func isValidTerminalParent(_ pid: Int32) -> Bool {
+            isTrustedTerminalHost(parentPID: pid, inspect: inspect)
+                || isHistoryOnlyInstalledTerminalHost(parentPID: pid, inspect: inspect)
+        }
+        if server.ppid > 1 && isValidTerminalParent(server.ppid) {
             return true
         }
         // Daemonized `tmux` / `screen` server (`ppid == 1`): require at least one live TTY-attached client of the same
-        // multiplexer running inside a shell/launcher parented by a verified GUI terminal host.
+        // multiplexer connected to the same socket and running inside a shell/launcher parented by a verified GUI terminal host.
         for candidatePID in listPIDs() where candidatePID > 1 && candidatePID != serverPID {
             guard hasTTY(candidatePID),
                   let client = inspect(candidatePID),
                   isTrustedMultiplexerExecutablePath(client.executablePath) == muxKind,
                   client.codeSignature.isSigned,
                   client.codeSignature.isValid,
-                  !client.hasInjectionOrDebugAbuse else {
+                  !client.hasInjectionOrDebugAbuse,
+                  multiplexersShareSessionSocket(kind: muxKind, server: server, client: client) else {
                 continue
             }
-            if isTrustedTerminalHost(parentPID: client.ppid, inspect: inspect) {
+            if isValidTerminalParent(client.ppid) {
                 return true
             }
             if client.ppid > 1,
                let clientParent = inspect(client.ppid),
                isKnownLoginShellPath(clientParent.executablePath),
-               isTrustedTerminalHost(parentPID: clientParent.ppid, inspect: inspect) {
+               isValidTerminalParent(clientParent.ppid) {
                 return true
             }
         }

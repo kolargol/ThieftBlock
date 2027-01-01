@@ -26,16 +26,25 @@ enum SecureFileIO {
     static func openVerifiedOwnedDirectory(
         at url: URL,
         createIfMissing: Bool,
-        enforceMode: mode_t?
+        enforceMode: mode_t?,
+        allowRootOwnedParent: Bool = false
     ) throws -> Int32 {
         let physPath = physicalSystemPath(url.path)
+        let currentUID = getuid()
+        let isPermittedOwner: (uid_t) -> Bool = { uid in
+            uid == currentUID || (allowRootOwnedParent && uid == 0)
+        }
         var preStat = stat()
         if lstat(physPath, &preStat) != 0 {
-            guard errno == ENOENT, createIfMissing else {
-                if errno == ELOOP {
+            let err = errno
+            guard err == ENOENT, createIfMissing else {
+                if err == ENOENT {
+                    throw CocoaError(.fileNoSuchFile)
+                }
+                if err == ELOOP {
                     throw CocoaError(.fileWriteNoPermission)
                 }
-                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
             }
             let createMode = Int(enforceMode ?? 0o700)
             try FileManager.default.createDirectory(
@@ -43,22 +52,26 @@ enum SecureFileIO {
                 withIntermediateDirectories: true,
                 attributes: [.posixPermissions: createMode]
             )
-        } else if (preStat.st_mode & S_IFMT) != S_IFDIR || preStat.st_uid != getuid() {
+        } else if (preStat.st_mode & S_IFMT) != S_IFDIR || !isPermittedOwner(preStat.st_uid) {
             throw CocoaError(.fileWriteNoPermission)
         }
 
         let dirFD = open(physPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
         guard dirFD >= 0 else {
-            if errno == ELOOP || errno == ENOTDIR {
+            let err = errno
+            if err == ENOENT {
+                throw CocoaError(.fileNoSuchFile)
+            }
+            if err == ELOOP || err == ENOTDIR {
                 throw CocoaError(.fileWriteNoPermission)
             }
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
         }
 
         var dirStat = stat()
         guard fstat(dirFD, &dirStat) == 0,
               (dirStat.st_mode & S_IFMT) == S_IFDIR,
-              dirStat.st_uid == getuid() else {
+              isPermittedOwner(dirStat.st_uid) else {
             close(dirFD)
             throw CocoaError(.fileWriteNoPermission)
         }
@@ -138,7 +151,9 @@ enum SecureFileIO {
         data: Data,
         to url: URL,
         mode: mode_t = 0o600,
-        enforceSecureParentMode: mode_t? = 0o700
+        enforceSecureParentMode: mode_t? = 0o700,
+        createParentIfMissing: Bool = true,
+        allowRootOwnedParent: Bool = false
     ) throws {
         let parentURL = url.deletingLastPathComponent()
         let fileName = url.lastPathComponent
@@ -148,8 +163,9 @@ enum SecureFileIO {
 
         let dirFD = try openVerifiedOwnedDirectory(
             at: parentURL,
-            createIfMissing: true,
-            enforceMode: enforceSecureParentMode
+            createIfMissing: createParentIfMissing,
+            enforceMode: enforceSecureParentMode,
+            allowRootOwnedParent: allowRootOwnedParent
         )
         defer { close(dirFD) }
 
@@ -173,6 +189,7 @@ enum SecureFileIO {
         guard tmpFD >= 0 else {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
+        var tmpClosed = false
 
         do {
             guard fchmod(tmpFD, mode) == 0 else {
@@ -194,6 +211,7 @@ enum SecureFileIO {
             }
             _ = fsync(tmpFD)
             close(tmpFD)
+            tmpClosed = true
 
             guard renameat(dirFD, tmpName, dirFD, fileName) == 0 else {
                 let code = Int(errno)
@@ -201,7 +219,9 @@ enum SecureFileIO {
                 throw NSError(domain: NSPOSIXErrorDomain, code: code)
             }
         } catch {
-            close(tmpFD)
+            if !tmpClosed {
+                close(tmpFD)
+            }
             _ = unlinkat(dirFD, tmpName, 0)
             throw error
         }

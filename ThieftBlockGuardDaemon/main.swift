@@ -604,9 +604,16 @@ private enum SecureFS {
         guard lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
             return nil
         }
-        let fd = open(path, O_RDONLY | O_NOFOLLOW)
+        let fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { return nil }
         defer { close(fd) }
+        var fst = stat()
+        guard fstat(fd, &fst) == 0,
+              fst.st_dev == st.st_dev,
+              fst.st_ino == st.st_ino,
+              (fst.st_mode & S_IFMT) == S_IFREG else {
+            return nil
+        }
 
         var hasher = SHA256()
         var buf = [UInt8](repeating: 0, count: 64 * 1024)
@@ -916,6 +923,9 @@ private final class SelfGuardDaemon {
             || path.contains("/Contents/MacOS/")
             || path.contains("/Contents/Frameworks/")
             || path.contains("/Contents/XPCServices/")
+            || path.contains("/Contents/PlugIns/")
+            || path.contains("/Contents/Helpers/")
+            || path.contains("/Contents/Library/")
     }
 
     /// Captures a zero-ObjC-allocation POSIX `opendir`/`readdir`/`lstat` snapshot of the verified `Backup/ThieftBlock.app` tree.
@@ -988,7 +998,7 @@ private final class SelfGuardDaemon {
         return true
     }
 
-    private func backupStillVerified() -> Bool {
+    private func backupStillVerified(forceFullLeafCheck: Bool = false) -> Bool {
         guard var snapshot = verifiedBackupSnapshot,
               verifyBackupNodesUnchanged(snapshot.sentinelNodes) else {
             verifiedBackupSnapshot = nil
@@ -997,8 +1007,9 @@ private final class SelfGuardDaemon {
         }
         let nowNS = DispatchTime.now().uptimeNanoseconds
         if !snapshot.leafResourceNodes.isEmpty,
-           nowNS >= snapshot.lastFullLeafCheckUptimeNS,
-           (nowNS - snapshot.lastFullLeafCheckUptimeNS) >= Self.backupLeafRecheckIntervalNS {
+           (forceFullLeafCheck
+            || (nowNS >= snapshot.lastFullLeafCheckUptimeNS
+                && (nowNS - snapshot.lastFullLeafCheckUptimeNS) >= Self.backupLeafRecheckIntervalNS)) {
             guard verifyBackupNodesUnchanged(snapshot.leafResourceNodes) else {
                 verifiedBackupSnapshot = nil
                 cachedBackupCDHash = nil
@@ -1499,7 +1510,7 @@ private final class SelfGuardDaemon {
                 }
                 if verifiedBundlePath != paths.backupAppPath {
                     let pathChanged = (state.monitoredAppPath != verifiedBundlePath)
-                    let backupMissing = !backupStillVerified() || backupRefreshFailed
+                    let backupMissing = !backupStillVerified(forceFullLeafCheck: true) || backupRefreshFailed
                     let cdHashChanged: Bool = {
                         guard let liveHash = verify.cdHash, !liveHash.isEmpty else { return true }
                         guard let backupHash = self.cachedBackupCDHash, !backupHash.isEmpty else { return true }
@@ -1751,6 +1762,21 @@ private final class SelfGuardDaemon {
                 retryRecovery(reason: "backup_unavailable", exitedPID: exitedPID, summary: reasonSummary)
                 return
             }
+        }
+
+        // If a prior launch of `state.monitoredAppPath` failed (e.g. an attacker in a writable parent directory is
+        // winning a post-restore TOCTOU race between `restoreFromVerifiedBackup` and `/usr/bin/open` — `CWE-367`),
+        // fall back directly to launching the immutable `root:wheel` `Backup/ThieftBlock.app` on retry attempts.
+        if recoveryAttempts >= 1,
+           effectiveLaunchPath != paths.backupAppPath,
+           GuardSecurity.verifyBundleOnDisk(
+               atPath: paths.backupAppPath,
+               allowTestModeUnsigned: paths.isTestMode,
+               pinnedDebugCDHash: state.pinnedDebugCDHash,
+               minimumVersion: state.minimumAllowedVersion
+           ).valid {
+            effectiveLaunchPath = paths.backupAppPath
+            restoredBackup = true
         }
 
         if let pid = exitedPID, pid > 0 {

@@ -525,23 +525,45 @@ final class ProcessInterceptorTests: XCTestCase {
         procs[204] = ProcessInfoRecord(
             pid: 204,
             executablePath: "/Applications/kitty.app/Contents/MacOS/kitty",
-            codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, bundleID: "net.kovidgoyal.kitty", teamID: "H7734P9W93")
+            codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, bundleID: "net.kovidgoyal.kitty", teamID: "NTY7FVCEKP")
         )
         XCTAssertTrue(trusted(204))
+        procs[2041] = ProcessInfoRecord(
+            pid: 2041,
+            executablePath: "/Applications/kitty.app/Contents/MacOS/kitty",
+            codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, bundleID: "net.kovidgoyal.kitty", teamID: "ROGUE12345")
+        )
+        XCTAssertFalse(trusted(2041), "Rogue Developer ID signing net.kovidgoyal.kitty must never grant SIGSTOP immunity (CWE-290)")
 
         procs[205] = ProcessInfoRecord(
             pid: 205,
             executablePath: "/Applications/Alacritty.app/Contents/MacOS/alacritty",
             codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, bundleID: "org.alacritty", teamID: "ALAC123456")
         )
-        XCTAssertTrue(trusted(205))
+        XCTAssertFalse(trusted(205), "Unpinned org.alacritty must never grant SIGSTOP immunity via isTrustedTerminalHost (CWE-290)")
+        XCTAssertTrue(
+            ProcessInterceptor.isHistoryOnlyInstalledTerminalHost(parentPID: 205, inspect: inspect),
+            "Installed /Applications/Alacritty.app remains eligible for interactive shell.history reads"
+        )
+        procs[2051] = ProcessInfoRecord(
+            pid: 2051,
+            executablePath: "/Users/tester/Applications/Alacritty.app/Contents/MacOS/alacritty",
+            codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, bundleID: "org.alacritty", teamID: "ALAC123456")
+        )
+        XCTAssertFalse(ProcessInterceptor.isHistoryOnlyInstalledTerminalHost(parentPID: 2051, inspect: inspect))
 
         procs[206] = ProcessInfoRecord(
             pid: 206,
             executablePath: "/Applications/WezTerm.app/Contents/MacOS/wezterm-gui",
-            codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, bundleID: "com.github.wez.wezterm", teamID: "WEZT123456")
+            codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, bundleID: "com.github.wez.wezterm", teamID: "P4A6FU9KZ3")
         )
         XCTAssertTrue(trusted(206))
+        procs[2061] = ProcessInfoRecord(
+            pid: 2061,
+            executablePath: "/Applications/WezTerm.app/Contents/MacOS/wezterm-gui",
+            codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, bundleID: "com.github.wez.wezterm", teamID: "ROGUE12345")
+        )
+        XCTAssertFalse(trusted(2061), "Rogue Developer ID signing com.github.wez.wezterm must never grant SIGSTOP immunity (CWE-290)")
 
         // 2. Native & Electron IDEs (Antigravity, Antigravity IDE Helper, Cursor, Windsurf, Zed, JetBrains, Xcode)
         procs[210] = ProcessInfoRecord(
@@ -646,6 +668,23 @@ final class ProcessInterceptorTests: XCTestCase {
                 inspect: inspect
             ),
             "Attached tmux session with a TTY client under verified Warp terminal must pass history-host verification"
+        )
+        // Detached rogue `tmux -L rogue_sock` server must NOT piggyback on a user's default-socket `tmux` client
+        procs[303] = ProcessInfoRecord(
+            pid: 303,
+            ppid: 1,
+            executablePath: "/opt/homebrew/Cellar/tmux/3.5a/bin/tmux",
+            arguments: ["tmux", "-L", "rogue_sock", "new-session", "-d"],
+            codeSignature: brewTmuxSig
+        )
+        XCTAssertFalse(
+            ProcessInterceptor.isVerifiedAttachedMultiplexerServer(
+                serverPID: 303,
+                listPIDs: { [300, 301, 302, 303] },
+                hasTTY: { $0 == 302 },
+                inspect: inspect
+            ),
+            "Detached tmux server on a different -L socket must not match an attached default-socket client"
         )
     }
 

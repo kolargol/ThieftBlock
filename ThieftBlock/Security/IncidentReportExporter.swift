@@ -216,7 +216,14 @@ actor IncidentInvestigationStore {
         let exporter = IncidentReportExporter(prepare(incident).withStatus(status), lang: lang)
         guard let destination else { return exporter.text() }
         let data = try json ? exporter.json() : Data(exporter.text().utf8)
-        try data.write(to: destination, options: .atomic)
+        try SecureFileIO.writeOwnedRegularFileAtomically(
+            data: data,
+            to: destination,
+            mode: 0o600,
+            enforceSecureParentMode: nil,
+            createParentIfMissing: false,
+            allowRootOwnedParent: true
+        )
         return nil
     }
 }

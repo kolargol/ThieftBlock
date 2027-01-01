@@ -2036,7 +2036,14 @@ public struct LiveAccessLogView: View {
         panel.allowedContentTypes = [.json]
         panel.nameFieldStringValue = "thieftblock-access-log.json"
         if panel.runModal() == .OK, let url = panel.url {
-            try? data.write(to: url, options: .atomic)
+            try? SecureFileIO.writeOwnedRegularFileAtomically(
+                data: data,
+                to: url,
+                mode: 0o600,
+                enforceSecureParentMode: nil,
+                createParentIfMissing: false,
+                allowRootOwnedParent: true
+            )
         }
     }
 

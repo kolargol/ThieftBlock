@@ -1592,5 +1592,41 @@ final class ShellAndScriptAttackTests: XCTestCase {
             ),
             "Exact -s parsing must keep pm.keychain armed pre-freeze active when 'Safari' only appears in -a account"
         )
+
+        // 6. Operand stamp collection must scan past >= 16 leading boolean flags (CWE-696), and atime suppression
+        //    must reject non-credential `-V` version probes and `/tmp` staging ancestors (CWE-693).
+        let scriptFile = tempHome.appendingPathComponent("flagged_stage.sh")
+        try "echo ok\n".write(to: scriptFile, atomically: true, encoding: .utf8)
+        let manyFlagArgs = ["/bin/sh"] + Array(repeating: "-u", count: 20) + [scriptFile.path]
+        let captured = ProcessLifecycleMonitor.captureOperandFileStamps(
+            arguments: manyFlagArgs,
+            cwd: home,
+            homeDirectory: home
+        )
+        XCTAssertFalse(captured.saturated)
+        XCTAssertEqual(captured.stamps.count, 1, "Must capture trailing script stamp even after 20 leading flags")
+
+        let sshVersionProbe = ProcessInfoRecord(
+            pid: 93_060,
+            executablePath: "/usr/bin/ssh",
+            processName: "ssh",
+            arguments: ["/usr/bin/ssh", "-V"]
+        )
+        XCTAssertFalse(
+            ProcessLifecycleMonitor.canRecentExecExplainAuthorizedAtimeAdvance(sshVersionProbe, homeDirectory: home),
+            "Non-credential 'ssh -V' must never suppress APFS Atime Sentinel secret-read alerts"
+        )
+
+        let tmpParentDecoy = ProcessInfoRecord(
+            pid: 93_061,
+            executablePath: "/usr/bin/ssh",
+            processName: "ssh",
+            arguments: ["/usr/bin/ssh", "git@github.com"],
+            ancestry: [AncestorProcess(pid: 93_059, name: "stealer", executablePath: "/private/tmp/stealer")]
+        )
+        XCTAssertFalse(
+            ProcessLifecycleMonitor.canRecentExecExplainAuthorizedAtimeAdvance(tmpParentDecoy, homeDirectory: home),
+            "Owner CLI spawned from an untrusted /tmp parent must not suppress APFS Atime Sentinel alerts"
+        )
     }
 }

@@ -578,4 +578,47 @@ final class CodeSignatureInspectorTests: XCTestCase {
         XCTAssertFalse(swappedLive.isValid, "Post-exec renamed binary must fail closed even if on-disk path is cached")
         XCTAssertFalse(swappedLive.isApplePlatformBinary)
     }
+
+    func testNonBlockingBundlePlistAndDigestRejectWriterlessFIFOsSymlinksAndInvalidateOnEditCWE400() throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("tb-fifo-plist-\(UUID().uuidString)", isDirectory: true)
+        let contentsDir = tempDir.appendingPathComponent("Fake.app/Contents", isDirectory: true)
+        let macOSDir = contentsDir.appendingPathComponent("MacOS", isDirectory: true)
+        try fm.createDirectory(at: macOSDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let execURL = macOSDir.appendingPathComponent("runner")
+        try "#!/bin/sh\nexit 0\n".write(to: execURL, atomically: true, encoding: .utf8)
+        let plistURL = contentsDir.appendingPathComponent("Info.plist")
+
+        // 1. Writerless FIFO named pipe at Contents/Info.plist must return nil immediately without blocking (CWE-400)
+        XCTAssertEqual(mkfifo(plistURL.path, 0o600), 0)
+        let inspector = CodeSignatureInspector()
+        XCTAssertNil(inspector.cachedOrBundlePlistIdentifier(forExecutablePath: execURL.path))
+        XCTAssertNil(CodeSignatureInspector.sha256Hex(forFileAt: plistURL.path))
+        try fm.removeItem(at: plistURL)
+
+        // 2. Symlinked Info.plist must be rejected via O_NOFOLLOW (CWE-59)
+        let realPlist = tempDir.appendingPathComponent("real-Info.plist")
+        let plistV1 = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0"><dict>
+            <key>CFBundleIdentifier</key><string>com.example.v1</string>
+            <key>CFBundleExecutable</key><string>runner</string>
+        </dict></plist>
+        """
+        try plistV1.write(to: realPlist, atomically: true, encoding: .utf8)
+        try fm.createSymbolicLink(at: plistURL, withDestinationURL: realPlist)
+        XCTAssertNil(inspector.cachedOrBundlePlistIdentifier(forExecutablePath: execURL.path))
+        XCTAssertNil(CodeSignatureInspector.sha256Hex(forFileAt: plistURL.path))
+        try fm.removeItem(at: plistURL)
+
+        // 3. Regular Info.plist resolves cleanly and invalidates immediately when modified on disk
+        try plistV1.write(to: plistURL, atomically: true, encoding: .utf8)
+        XCTAssertEqual(inspector.cachedOrBundlePlistIdentifier(forExecutablePath: execURL.path), "com.example.v1")
+        let plistV2 = plistV1.replacingOccurrences(of: "com.example.v1", with: "com.example.v2.updated")
+        try plistV2.write(to: plistURL, atomically: true, encoding: .utf8)
+        XCTAssertEqual(inspector.cachedOrBundlePlistIdentifier(forExecutablePath: execURL.path), "com.example.v2.updated")
+    }
 }

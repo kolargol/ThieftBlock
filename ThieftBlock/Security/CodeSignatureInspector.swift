@@ -54,7 +54,57 @@ public final class CodeSignatureInspector: @unchecked Sendable {
     private let lock = NSLock()
     private var cache: [String: (stamp: InodeStamp, summary: CodeSignatureSummary)] = [:]
     private var fileDigestCache: [String: (stamp: StatStamp, sha256: String)] = [:]
-    private var bundlePlistIDCache: [String: String] = [:]
+    private var bundlePlistIDCache: [String: (stamp: StatStamp, bundleID: String)] = [:]
+
+    /// Reads a regular file without following symlinks or blocking on FIFOs/device nodes (`CWE-59`, `CWE-367`, `CWE-400`).
+    private static func readBoundedRegularFileNoFollow(at path: String, maxBytes: Int) -> (data: Data, stamp: StatStamp)? {
+        guard !path.isEmpty, path.hasPrefix("/"), maxBytes > 0 else { return nil }
+        var lst = stat()
+        guard lstat(path, &lst) == 0,
+              (lst.st_mode & S_IFMT) == S_IFREG,
+              lst.st_size >= 0,
+              lst.st_size <= off_t(maxBytes) else {
+            return nil
+        }
+        let fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+
+        var fst = stat()
+        guard fstat(fd, &fst) == 0,
+              fst.st_dev == lst.st_dev,
+              fst.st_ino == lst.st_ino,
+              (fst.st_mode & S_IFMT) == S_IFREG,
+              fst.st_size >= 0,
+              fst.st_size <= off_t(maxBytes) else {
+            return nil
+        }
+        let expected = Int(fst.st_size)
+        if expected == 0 {
+            return (Data(), StatStamp(fst))
+        }
+        var data = Data(capacity: expected)
+        var chunk = [UInt8](repeating: 0, count: min(max(expected, 4096), 65_536))
+        while data.count <= maxBytes {
+            let n = chunk.withUnsafeMutableBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                return Darwin.read(fd, base, raw.count)
+            }
+            if n > 0 {
+                if data.count + n > maxBytes {
+                    return nil
+                }
+                data.append(chunk, count: n)
+            } else if n == 0 {
+                break
+            } else if errno == EINTR {
+                continue
+            } else {
+                return nil
+            }
+        }
+        return (data, StatStamp(fst))
+    }
 
     /// Fast, non-blocking `CFBundleIdentifier` lookup for ancestry attribution (`< 1 µs` on cache hit, zero `SecStaticCode` calls).
     public func cachedOrBundlePlistIdentifier(forExecutablePath executablePath: String) -> String? {
@@ -64,19 +114,32 @@ public final class CodeSignatureInspector: @unchecked Sendable {
             lock.unlock()
             return sigID
         }
-        if let cachedPlistID = bundlePlistIDCache[executablePath] {
-            lock.unlock()
-            return cachedPlistID.isEmpty ? nil : cachedPlistID
-        }
         lock.unlock()
 
         guard let appRange = executablePath.range(of: ".app/Contents/", options: .backwards) else {
             return nil
         }
         let infoPlistPath = String(executablePath[..<appRange.upperBound]) + "Info.plist"
+        var lst = stat()
+        guard lstat(infoPlistPath, &lst) == 0,
+              (lst.st_mode & S_IFMT) == S_IFREG,
+              lst.st_size > 0,
+              lst.st_size <= 1_048_576 else {
+            return nil
+        }
+        let probeStamp = StatStamp(lst)
+        lock.lock()
+        if let cachedEntry = bundlePlistIDCache[infoPlistPath], cachedEntry.stamp == probeStamp {
+            lock.unlock()
+            return cachedEntry.bundleID.isEmpty ? nil : cachedEntry.bundleID
+        }
+        lock.unlock()
+
+        guard let loaded = Self.readBoundedRegularFileNoFollow(at: infoPlistPath, maxBytes: 1_048_576) else {
+            return nil
+        }
         var resolvedID = ""
-        if let data = try? Data(contentsOf: URL(fileURLWithPath: infoPlistPath), options: [.mappedIfSafe]),
-           let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+        if let plist = try? PropertyListSerialization.propertyList(from: loaded.data, options: [], format: nil) as? [String: Any],
            let rawID = plist["CFBundleIdentifier"] as? String {
             resolvedID = rawID.trimmingCharacters(in: .whitespacesAndNewlines)
         }
@@ -85,7 +148,7 @@ public final class CodeSignatureInspector: @unchecked Sendable {
         if bundlePlistIDCache.count >= 512 {
             bundlePlistIDCache.removeAll(keepingCapacity: true)
         }
-        bundlePlistIDCache[executablePath] = resolvedID
+        bundlePlistIDCache[infoPlistPath] = (loaded.stamp, resolvedID)
         lock.unlock()
         return resolvedID.isEmpty ? nil : resolvedID
     }
@@ -614,13 +677,9 @@ public final class CodeSignatureInspector: @unchecked Sendable {
     }
 
     private static func validBundleExecutableName(fromPlistAt plistPath: String) -> String? {
-        var st = stat()
-        guard stat(plistPath, &st) == 0,
-              (st.st_mode & S_IFMT) == S_IFREG,
-              st.st_size > 0,
-              st.st_size <= 1_048_576,
-              let data = try? Data(contentsOf: URL(fileURLWithPath: plistPath)),
-              let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+        guard let loaded = readBoundedRegularFileNoFollow(at: plistPath, maxBytes: 1_048_576),
+              !loaded.data.isEmpty,
+              let plist = try? PropertyListSerialization.propertyList(from: loaded.data, options: [], format: nil) as? [String: Any],
               let execName = plist["CFBundleExecutable"] as? String,
               !execName.isEmpty,
               !execName.utf8.contains(0),
@@ -665,18 +724,48 @@ public final class CodeSignatureInspector: @unchecked Sendable {
     }
 
     public static func sha256Hex(forFileAt path: String) -> String? {
-        guard let handle = FileHandle(forReadingAtPath: path) else { return nil }
-        defer { try? handle.close() }
+        guard !path.isEmpty, path.hasPrefix("/") else { return nil }
+        var lst = stat()
+        guard lstat(path, &lst) == 0,
+              (lst.st_mode & S_IFMT) == S_IFREG,
+              lst.st_size >= 0,
+              lst.st_size <= 134_217_728 else {
+            return nil
+        }
+        let fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+
+        var fst = stat()
+        guard fstat(fd, &fst) == 0,
+              fst.st_dev == lst.st_dev,
+              fst.st_ino == lst.st_ino,
+              (fst.st_mode & S_IFMT) == S_IFREG,
+              fst.st_size == lst.st_size else {
+            return nil
+        }
+
         var hasher = SHA256()
-        while autoreleasepool(invoking: {
-            guard let chunk = try? handle.read(upToCount: 64 * 1024), !chunk.isEmpty else {
-                return false
+        var buf = [UInt8](repeating: 0, count: 64 * 1024)
+        var remaining = Int(fst.st_size) + 1
+        while remaining > 0 {
+            let n = buf.withUnsafeMutableBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                return Darwin.read(fd, base, raw.count)
             }
-            hasher.update(data: chunk)
-            return true
-        }) {}
-        let digest = hasher.finalize()
-        return digest.map { String(format: "%02x", $0) }.joined()
+            if n > 0 {
+                remaining -= n
+                if remaining < 0 { return nil }
+                hasher.update(data: buf.prefix(n))
+            } else if n == 0 {
+                break
+            } else if errno == EINTR {
+                continue
+            } else {
+                return nil
+            }
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     /// Returns the SHA-256 hex digest of a regular file (up to 16 MiB), caching the result against its nanosecond
@@ -702,7 +791,7 @@ public final class CodeSignatureInspector: @unchecked Sendable {
             lock.unlock()
         }
 
-        let fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        let fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else { return nil }
         defer { close(fd) }
         var fst = stat()
