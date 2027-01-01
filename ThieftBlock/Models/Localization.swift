@@ -365,6 +365,16 @@ public enum L10n {
             let localizedDur = RuleDuration(rawValue: inner)?.localizedTitle(lang: lang) ?? inner
             return "Dozwolono (\(localizedDur)) — dodano regułę"
         }
+        if note.hasPrefix("Unattended hold timed out ("), let divider = note.range(of: ") — ") {
+            let duration = note[..<divider.lowerBound].dropFirst("Unattended hold timed out (".count)
+            let label = note[divider.upperBound...]
+            let outcomes: [InterventionOutcome] = [.killSent, .exited, .recycled, .failed, .protectedSystemProcess,
+                                                   .activeInputEventTap, .resumeSent, .stopSent]
+            if let outcome = outcomes.first(where: { $0.label(.english) == label }) {
+                return "Przekroczono limit czasu wstrzymania (\(duration)) — \(outcome.label(.polish))"
+            }
+        }
+        // Historical activity records used this wording.
         if note.hasPrefix("Unattended hold timed out (") && note.hasSuffix(") — terminated (SIGKILL)") {
             let inner = note
                 .replacingOccurrences(of: "Unattended hold timed out (", with: "")

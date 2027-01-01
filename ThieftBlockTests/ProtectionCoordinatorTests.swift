@@ -4147,6 +4147,19 @@ final class ProtectionCoordinatorTests: XCTestCase {
 
     // MARK: - Stage 3 Commit 3.2: CGEventTap Hold Fallback, Unattended Hold Timeout & Pending Hold Reconciliation
 
+    func testTimeoutReportsOnlyConfirmedSignalDelivery() {
+        for outcome: InterceptOutcome in [.processAlreadyExited, .targetProcessRecycled, .protectedSystemProcess,
+                                           .permissionDenied(EPERM), .stopped] {
+            let resolution = ProtectionCoordinator.timeoutResolution(outcome, duration: "2m")
+            XCTAssertEqual(resolution.verdict == .stopped, outcome == .stopped)
+            for lang: ResolvedLanguage in [.english, .polish] {
+                let text = L10n.localizedResolutionNote(resolution.note, lang: lang)
+                XCTAssertTrue(text.contains(InterventionOutcome(outcome).label(lang)))
+                XCTAssertEqual(text.contains("SIGKILL"), outcome == .stopped)
+            }
+        }
+    }
+
     func testActiveInputEventTapDegradesToUnmutableAlertOnlyAndUnattendedHoldTimeoutFailsClosed() async throws {
         final class TapState: @unchecked Sendable {
             var activeTapPIDs: Set<Int32> = []

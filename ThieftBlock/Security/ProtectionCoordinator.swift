@@ -1368,6 +1368,17 @@ public final class ProtectionCoordinator: ObservableObject {
         timer.resume()
     }
 
+    static func timeoutResolution(_ outcome: InterceptOutcome, duration: String) -> (verdict: AccessVerdict, note: String) {
+        let verdict: AccessVerdict
+        switch outcome {
+        case .stopped: verdict = .stopped
+        case .processAlreadyExited, .targetProcessRecycled, .resumed: verdict = .watched
+        case .held, .protectedSystemProcess, .permissionDenied, .activeInputEventTap: verdict = .alertOnly
+        }
+        let label = InterventionOutcome(outcome).label(.english)
+        return (verdict, "Unattended hold timed out (\(duration)) — \(label)")
+    }
+
     func checkHeldProcesses(now: Date = Date()) {
         if let timeoutSec = unattendedHoldTimeout.timeoutSeconds {
             let timedOutSnapshot = pendingHeldEvents.filter {
@@ -1375,14 +1386,17 @@ public final class ProtectionCoordinator: ObservableObject {
             }
             var timedOutPIDs = Set<Int32>()
             for expired in timedOutSnapshot where timedOutPIDs.insert(expired.actor.pid).inserted {
-                let outcome = interceptor.terminateHeldProcess(pid: expired.actor.pid)
-                selfTestProcesses.removeValue(forKey: expired.actor.pid)
-                let note = "Unattended hold timed out (\(unattendedHoldTimeout.canonicalDurationTag)) — terminated (SIGKILL)"
+                let outcome = interceptor.terminateHeldProcess(
+                    pid: expired.actor.pid, expectedStart: expired.actor.startTimeMicroseconds)
+                let resolution = Self.timeoutResolution(outcome, duration: unattendedHoldTimeout.canonicalDurationTag)
+                if outcome == .stopped || outcome == .processAlreadyExited || outcome == .targetProcessRecycled {
+                    selfTestProcesses.removeValue(forKey: expired.actor.pid)
+                }
                 updateEventState(
                     eventID: expired.id,
                     pid: expired.actor.pid,
-                    newVerdict: .stopped,
-                    note: note,
+                    newVerdict: resolution.verdict,
+                    note: resolution.note,
                     outcome: outcome
                 )
             }
