@@ -766,15 +766,35 @@ final class VaultCatalogTests: XCTestCase {
         )
         XCTAssertEqual(partialPL, "Wykryte na tym Macu: 14 (chronione: 12, wył.: 2) · Prewencyjnie: 52")
 
-        // 7. Render VaultsView in both collapsed and expanded Pre-guarded states in EN & PL without horizontal overflow
+        // 7. Mode-only mutations must not trigger redundant filesystem scan requests, and newly added custom vaults stay primary
+        var armedSafari = try XCTUnwrap(vaults.first { $0.id == "browser.safari" })
+        armedSafari.mode = .armedHold
+        var watchedSafari = armedSafari
+        watchedSafari.mode = .watchOnly
+        XCTAssertEqual(
+            VaultsView.makeScanRequest(home: fakeHome.path, vaults: [armedSafari], canary: false, generation: 0),
+            VaultsView.makeScanRequest(home: fakeHome.path, vaults: [watchedSafari], canary: false, generation: 0)
+        )
+        XCTAssertTrue(VaultsView.fallbackPresence(for: offlineCustom).isPrimarySection)
+
+        // 8. Render VaultsView with populated presence snapshot in EN & PL without horizontal overflow
         let coordinator = ProtectionCoordinator(
             homeDirectory: fakeHome.path,
             storageDirectory: sandbox.appendingPathComponent("coord-storage", isDirectory: true),
             autoStartMonitoring: false
         )
+        var seededPresence: [String: VaultPresenceInfo] = [:]
+        for vault in coordinator.vaults where vault.category != .agentWorkspace {
+            seededPresence[vault.id] = VaultPresenceInfo.evaluate(
+                for: vault,
+                homeDirectory: fakeHome.path,
+                systemApplicationsRoot: fakeSystemApps.path,
+                allowExternalVolumes: false
+            )
+        }
         for langPref in [AppLanguage.english, .polish] {
             coordinator.appLanguage = langPref
-            let hosting = NSHostingController(rootView: VaultsView(coordinator: coordinator))
+            let hosting = NSHostingController(rootView: VaultsView(coordinator: coordinator, initialPresence: seededPresence))
             let minFit = hosting.sizeThatFits(in: .zero)
             XCTAssertLessThanOrEqual(minFit.width, 920)
         }

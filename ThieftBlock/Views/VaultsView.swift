@@ -136,12 +136,36 @@ struct VaultPresenceInfo: Equatable, Sendable {
 
 }
 
+struct VaultScanTarget: Equatable, Sendable {
+    let id: String
+    let category: VaultCategory
+    let vendor: String
+    let monitoredPaths: [String]
+    let appBundlePaths: [String]
+
+    init(_ vault: ProtectedVault) {
+        self.id = vault.id
+        self.category = vault.category
+        self.vendor = vault.vendor
+        self.monitoredPaths = vault.monitoredPaths
+        self.appBundlePaths = vault.appBundlePaths
+    }
+}
+
+struct VaultScanRequest: Equatable, Sendable {
+    let home: String
+    let targets: [VaultScanTarget]
+    let canary: Bool
+    let generation: UInt64
+}
+
 // Serialize scans so repeated refreshes cannot accumulate blocked filesystem workers.
 actor VaultPresenceScanner {
     static let shared = VaultPresenceScanner()
 
     func scan(_ vaults: [ProtectedVault], home: String) throws -> [String: VaultPresenceInfo] {
         var result: [String: VaultPresenceInfo] = [:]
+        result.reserveCapacity(vaults.count)
         for vault in vaults where vault.category != .agentWorkspace {
             try Task.checkCancellation()
             result[vault.id] = VaultPresenceInfo.evaluate(for: vault, homeDirectory: home)
@@ -156,7 +180,7 @@ public struct VaultsView: View {
     @ObservedObject private var l10n = LocalizationManager.shared
     @AppStorage("tb.vaults.preGuardedExpanded") private var isPreGuardedExpanded = false
     @State private var searchText = ""
-    @State private var presenceByVaultID: [String: VaultPresenceInfo] = [:]
+    @State private var presenceByVaultID: [String: VaultPresenceInfo]
     @State private var presenceScanGeneration: UInt64 = 0
     @State private var showingCustomVaultSheet = false
     @State private var editingCustomVaultID: String?
@@ -169,6 +193,12 @@ public struct VaultsView: View {
 
     public init(coordinator: ProtectionCoordinator) {
         self.coordinator = coordinator
+        self._presenceByVaultID = State(initialValue: [:])
+    }
+
+    init(coordinator: ProtectionCoordinator, initialPresence: [String: VaultPresenceInfo]) {
+        self.coordinator = coordinator
+        self._presenceByVaultID = State(initialValue: initialPresence)
     }
 
     private var displayCategories: [VaultCategory] {
@@ -179,20 +209,41 @@ public struct VaultsView: View {
         coordinator.vaults.filter { $0.category != .agentWorkspace }
     }
 
-    private struct ScanRequest: Equatable {
-        let home: String
-        let vaults: [ProtectedVault]
-        let canary: Bool
-        let generation: UInt64
+    static func makeScanRequest(
+        home: String,
+        vaults: [ProtectedVault],
+        canary: Bool,
+        generation: UInt64
+    ) -> VaultScanRequest {
+        VaultScanRequest(
+            home: home,
+            targets: vaults.filter { $0.category != .agentWorkspace }.map(VaultScanTarget.init),
+            canary: canary,
+            generation: generation
+        )
     }
 
-    private var scanRequest: ScanRequest {
-        ScanRequest(home: coordinator.homeDirectory, vaults: nonWorkspaceVaults,
-                    canary: coordinator.isCanaryDeployed, generation: presenceScanGeneration)
+    private var scanRequest: VaultScanRequest {
+        Self.makeScanRequest(
+            home: coordinator.homeDirectory,
+            vaults: nonWorkspaceVaults,
+            canary: coordinator.isCanaryDeployed,
+            generation: presenceScanGeneration
+        )
+    }
+
+    static func fallbackPresence(for vault: ProtectedVault) -> VaultPresenceInfo {
+        if vault.category == .custom {
+            return VaultPresenceInfo(kind: .customPathUnavailable)
+        }
+        if vault.id == "pm.thieftblock" {
+            return VaultPresenceInfo(kind: .installedApplication)
+        }
+        return VaultPresenceInfo(kind: .preGuarded)
     }
 
     private func presence(for vault: ProtectedVault) -> VaultPresenceInfo {
-        presenceByVaultID[vault.id] ?? VaultPresenceInfo(kind: .preGuarded)
+        presenceByVaultID[vault.id] ?? Self.fallbackPresence(for: vault)
     }
 
     static func matchesSearchQuery(_ vault: ProtectedVault, normalizedQuery: String, lang: ResolvedLanguage) -> Bool {
@@ -265,9 +316,14 @@ public struct VaultsView: View {
         let normalizedQuery = trimmedQuery.lowercased()
         let isSearching = !normalizedQuery.isEmpty
 
-        let request = scanRequest
-        let allVaults = request.vaults
-        let loading = allVaults.contains { presenceByVaultID[$0.id] == nil }
+        let allVaults = nonWorkspaceVaults
+        let request = Self.makeScanRequest(
+            home: coordinator.homeDirectory,
+            vaults: allVaults,
+            canary: coordinator.isCanaryDeployed,
+            generation: presenceScanGeneration
+        )
+        let loading = presenceByVaultID.isEmpty && !allVaults.isEmpty
         let allDetected = allVaults.filter { presence(for: $0).isPrimarySection }
         let allPreGuarded = allVaults.filter { !presence(for: $0).isPrimarySection }
 
@@ -387,7 +443,8 @@ public struct VaultsView: View {
             }
         }
         .task(id: request, priority: .utility) {
-            guard let computed = try? await VaultPresenceScanner.shared.scan(request.vaults, home: request.home),
+            let snapshotVaults = coordinator.vaults.filter { $0.category != .agentWorkspace }
+            guard let computed = try? await VaultPresenceScanner.shared.scan(snapshotVaults, home: request.home),
                   !Task.isCancelled, request == scanRequest else { return }
             presenceByVaultID = computed
         }
