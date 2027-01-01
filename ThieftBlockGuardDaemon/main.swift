@@ -871,41 +871,141 @@ private final class SelfGuardDaemon {
 
     private var state: SelfGuardProtocol.PersistedDaemonState
     private var cachedBackupCDHash: String?
-    private var verifiedBackupEntries: [String: BackupEntry]?
+    private var verifiedBackupSnapshot: VerifiedBackupSnapshot?
     private var backupRefreshFailed = false
 
     private struct BackupEntry: Equatable {
         let device: dev_t
         let inode: ino_t
-        let seconds: Int
-        let nanoseconds: Int
+        let mode: mode_t
+        let size: off_t
+        let ctimeSec: Int
+        let ctimeNsec: Int
+        let mtimeSec: Int
+        let mtimeNsec: Int
+
+        init(_ st: stat) {
+            self.device = st.st_dev
+            self.inode = st.st_ino
+            self.mode = st.st_mode
+            self.size = st.st_size
+            self.ctimeSec = st.st_ctimespec.tv_sec
+            self.ctimeNsec = st.st_ctimespec.tv_nsec
+            self.mtimeSec = st.st_mtimespec.tv_sec
+            self.mtimeNsec = st.st_mtimespec.tv_nsec
+        }
     }
 
-    /// Cache only the verified tree. Directory change times also cover new or removed entries.
-    private func backupEntries() -> [String: BackupEntry]? {
-        var entries = [String: BackupEntry]()
+    private struct VerifiedBackupNode {
+        let cPath: [CChar]
+        let stamp: BackupEntry
+    }
+
+    private struct VerifiedBackupSnapshot {
+        let sentinelNodes: [VerifiedBackupNode]
+        let leafResourceNodes: [VerifiedBackupNode]
+        var lastFullLeafCheckUptimeNS: UInt64
+    }
+
+    private static let backupLeafRecheckIntervalNS: UInt64 = 30_000_000_000
+
+    private static func isCriticalBackupSentinelFile(_ path: String) -> Bool {
+        path.hasSuffix("/Contents/Info.plist")
+            || path.hasSuffix("/Contents/PkgInfo")
+            || path.hasSuffix("/Contents/_CodeSignature/CodeResources")
+            || path.contains("/Contents/MacOS/")
+            || path.contains("/Contents/Frameworks/")
+            || path.contains("/Contents/XPCServices/")
+    }
+
+    /// Captures a zero-ObjC-allocation POSIX `opendir`/`readdir`/`lstat` snapshot of the verified `Backup/ThieftBlock.app` tree.
+    /// Every directory `ctime`/`mtime` (covering any added, deleted, or renamed entry) plus critical sealed code/plist sentinels
+    /// are checked on every `.status` poll via direct C `lstat` (~9 syscalls, zero directory enumerations), while static
+    /// leaf resource assets are re-statted periodically.
+    private func captureVerifiedBackupSnapshot() -> VerifiedBackupSnapshot? {
+        var sentinels: [VerifiedBackupNode] = []
+        var leaves: [VerifiedBackupNode] = []
         var pending = [paths.backupAppPath]
+
         while let path = pending.popLast() {
+            let cPath = path.utf8CString
             var st = stat()
-            guard lstat(path, &st) == 0,
-                  paths.isTestMode || (st.st_uid == 0 && st.st_gid == 0 && st.st_mode & 0o022 == 0) else { return nil }
+            let ok = cPath.withUnsafeBufferPointer { buf in
+                guard let base = buf.baseAddress else { return false }
+                return lstat(base, &st) == 0
+            }
+            guard ok,
+                  paths.isTestMode || (st.st_uid == 0 && st.st_gid == 0 && (st.st_mode & 0o022) == 0) else {
+                return nil
+            }
             let kind = st.st_mode & S_IFMT
             guard kind == S_IFREG || kind == S_IFDIR else { return nil }
-            entries[path] = BackupEntry(device: st.st_dev, inode: st.st_ino,
-                                        seconds: st.st_ctimespec.tv_sec, nanoseconds: st.st_ctimespec.tv_nsec)
+            let node = VerifiedBackupNode(cPath: Array(cPath), stamp: BackupEntry(st))
+
             if kind == S_IFDIR {
-                guard let names = try? FileManager.default.contentsOfDirectory(atPath: path) else { return nil }
-                pending.append(contentsOf: names.map { (path as NSString).appendingPathComponent($0) })
+                sentinels.append(node)
+                let dirPtr = cPath.withUnsafeBufferPointer { buf -> UnsafeMutablePointer<DIR>? in
+                    guard let base = buf.baseAddress else { return nil }
+                    return opendir(base)
+                }
+                guard let dir = dirPtr else { return nil }
+                defer { closedir(dir) }
+                while let ent = readdir(dir) {
+                    let name = withUnsafePointer(to: ent.pointee.d_name) { ptr in
+                        ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) {
+                            String(cString: $0)
+                        }
+                    }
+                    if name == "." || name == ".." { continue }
+                    pending.append(path + "/" + name)
+                }
+            } else if Self.isCriticalBackupSentinelFile(path) {
+                sentinels.append(node)
+            } else {
+                leaves.append(node)
             }
         }
-        return entries
+        return VerifiedBackupSnapshot(
+            sentinelNodes: sentinels,
+            leafResourceNodes: leaves,
+            lastFullLeafCheckUptimeNS: DispatchTime.now().uptimeNanoseconds
+        )
+    }
+
+    private func verifyBackupNodesUnchanged(_ nodes: [VerifiedBackupNode]) -> Bool {
+        var st = stat()
+        for node in nodes {
+            let ok = node.cPath.withUnsafeBufferPointer { buf -> Bool in
+                guard let base = buf.baseAddress else { return false }
+                return lstat(base, &st) == 0
+            }
+            guard ok,
+                  paths.isTestMode || (st.st_uid == 0 && st.st_gid == 0 && (st.st_mode & 0o022) == 0),
+                  BackupEntry(st) == node.stamp else {
+                return false
+            }
+        }
+        return true
     }
 
     private func backupStillVerified() -> Bool {
-        guard let verifiedBackupEntries, backupEntries() == verifiedBackupEntries else {
-            self.verifiedBackupEntries = nil
+        guard var snapshot = verifiedBackupSnapshot,
+              verifyBackupNodesUnchanged(snapshot.sentinelNodes) else {
+            verifiedBackupSnapshot = nil
             cachedBackupCDHash = nil
             return false
+        }
+        let nowNS = DispatchTime.now().uptimeNanoseconds
+        if !snapshot.leafResourceNodes.isEmpty,
+           nowNS >= snapshot.lastFullLeafCheckUptimeNS,
+           (nowNS - snapshot.lastFullLeafCheckUptimeNS) >= Self.backupLeafRecheckIntervalNS {
+            guard verifyBackupNodesUnchanged(snapshot.leafResourceNodes) else {
+                verifiedBackupSnapshot = nil
+                cachedBackupCDHash = nil
+                return false
+            }
+            snapshot.lastFullLeafCheckUptimeNS = nowNS
+            verifiedBackupSnapshot = snapshot
         }
         return true
     }
@@ -969,8 +1069,8 @@ private final class SelfGuardDaemon {
             pinnedDebugCDHash: state.pinnedDebugCDHash,
             minimumVersion: state.minimumAllowedVersion
         )
-        guard backupCheck.valid, let entries = backupEntries() else { return }
-        verifiedBackupEntries = entries
+        guard backupCheck.valid, let snapshot = captureVerifiedBackupSnapshot() else { return }
+        verifiedBackupSnapshot = snapshot
         if !paths.isTestMode {
             let helper = paths.backupAppPath + "/Contents/MacOS/" + SelfGuardProtocol.embeddedHelperExecutableName
             helperUpgradeFailed = SecureFS.sha256Hex(forFileAt: helper) != SecureFS.sha256Hex(forFileAt: paths.helperBinaryPath)
@@ -1334,8 +1434,8 @@ private final class SelfGuardDaemon {
         }
 
         queue.sync {
-            self.verifiedBackupEntries = self.backupEntries()
-            self.backupRefreshFailed = self.verifiedBackupEntries == nil
+            self.verifiedBackupSnapshot = self.captureVerifiedBackupSnapshot()
+            self.backupRefreshFailed = self.verifiedBackupSnapshot == nil
             self.cachedBackupCDHash = staged.cdHash
             if let newVer = staged.version {
                 if let existingFloor = self.state.minimumAllowedVersion {

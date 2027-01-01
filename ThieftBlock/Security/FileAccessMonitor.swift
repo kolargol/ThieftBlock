@@ -15,13 +15,15 @@ struct MonitorSnapshot: Sendable {
     var watcherCount = 0
     var unavailableWatchers = 0
     var scanFailed = false
+    var powerSaveThrottled = false
 
     func scannerHealth(at now: ContinuousClock.Instant = .now) -> MonitorHealth {
         guard enabled else { return .paused }
         guard !scanFailed, unavailableWatchers == 0 else { return .degraded }
         guard let lastScanInstant else { return .unknown }
-        // Allow for timer leeway and scheduling jitter across several 900 ms scan periods.
-        return lastScanInstant.duration(to: now) <= .seconds(4) ? .running : .degraded
+        // Allow for timer leeway and scheduling jitter across several scan periods (including screen-sleep throttling).
+        let maxHealthyGap: Duration = powerSaveThrottled ? .seconds(12) : .seconds(4)
+        return lastScanInstant.duration(to: now) <= maxHealthyGap ? .running : .degraded
     }
 }
 
@@ -44,16 +46,30 @@ public final class FileAccessMonitor: @unchecked Sendable {
     private let processInspector: ProcessInspector
     private let esBridge: EndpointSecurityBridge
     private let lifecycleMonitor: ProcessLifecycleMonitor
+    private let ownerFastSkipPolicyEngine = PolicyEngine()
     private let monitorQueue = DispatchQueue(label: "pro.thieftblock.monitor", qos: .userInitiated)
 
     private struct CachedPIDState {
         var startSec: UInt64
         var startUsec: UInt64
-        var unixSyscalls: Int32
+        var unixSyscalls: UInt32?
+        var openFDCount: UInt32
+        var executablePath: String
+        var verifiedOwnerFastSkip: Bool?
+        var fastSkipStreak: UInt8
         var imageToken: String
         var openVaultKeys: Set<String>
         var writableDestinations: Set<String>
         var cliChecked: Bool
+    }
+
+    static let structuralVNodeScanEvents: DispatchSource.FileSystemEvent = [.rename, .delete, .link, .revoke]
+    private static let maxOwnerFDFastSkipStreak: UInt8 = 7
+    private static let minFDCountForEagerOwnerClassification: UInt32 = 48
+    private static let fallbackSSHAgentSweepMask: UInt64 = 511
+
+    static func shouldScheduleImmediateVNodeScan(for events: DispatchSource.FileSystemEvent) -> Bool {
+        !events.isDisjoint(with: structuralVNodeScanEvents)
     }
 
     private static let extensionlessChromiumDBs: Set<String> = [
@@ -70,7 +86,10 @@ public final class FileAccessMonitor: @unchecked Sendable {
     private var activeVaults: [ProtectedVault] = []
     private var notYetInstalledPaths: Set<String> = []
     private var onWatchedTopologyChanged: (@Sendable () -> Void)?
+    private var activeDetectionCallback: DetectionCallback?
     private var scanTimer: DispatchSourceTimer?
+    private var powerSaveThrottled = false
+    private var sshSocketRefreshScheduled = false
     private var watchedPrefixes: [String] = []
     private var watchedCPrefixes: [[UInt8]] = []
     private var transferDestCPrefixes: [[UInt8]] = []
@@ -160,8 +179,12 @@ public final class FileAccessMonitor: @unchecked Sendable {
             self.stopLocked()
             self.isRunning = true
             self.onWatchedTopologyChanged = onWatchedTopologyChanged
+            self.activeDetectionCallback = onDetection
             self.transferDestCPrefixes = transferDestinationCPrefixes
-            self.healthLock.withLock { self.health.enabled = true }
+            self.healthLock.withLock {
+                self.health.enabled = true
+                self.health.powerSaveThrottled = self.powerSaveThrottled
+            }
             self.hasFullDiskAccess = Self.probeFullDiskAccess(homeDirectory: homeDirectory)
             self.updateWatchedPathsLocked(vaults: vaults, homeDirectory: homeDirectory, onDetection: onDetection)
 
@@ -180,11 +203,15 @@ public final class FileAccessMonitor: @unchecked Sendable {
 
             // 2. Start real-time XNU EVFILT_PROC fork/exec interceptor & APFS nanosecond atime sentinel
             if !self.endpointSecurityStatus.isKernelBlockingActive {
+                self.lifecycleMonitor.setPowerSaveThrottled(self.powerSaveThrottled)
                 self.lifecycleMonitor.start(
                     vaults: vaults,
                     homeDirectory: homeDirectory,
                     shouldPreemptivelyFreeze: shouldPreemptivelyFreeze,
                     isAuthorizedAtimeReader: isAuthorizedAtimeReader,
+                    onSSHAgentLifecycleEvent: { [weak self] in
+                        self?.scheduleEventDrivenSSHAgentSocketRefresh()
+                    },
                     onExecOrPayload: { [weak self] actor, payloadMatch in
                         if let match = payloadMatch {
                             return onDetection(
@@ -215,7 +242,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
             // 3. Start user-space libproc syscall-delta FD + CLI threat scanner (runs when ES kernel hook isn't active,
             //    and always monitors CLI attacks like `security find-generic-password` & `osascript`)
             let timer = DispatchSource.makeTimerSource(queue: self.monitorQueue)
-            timer.schedule(deadline: .now() + .milliseconds(200), repeating: .milliseconds(900), leeway: .milliseconds(180))
+            Self.scheduleScanTimer(timer, throttled: self.powerSaveThrottled, initialDelayMs: 200)
             timer.setEventHandler { [weak self] in
                 guard let self, self.isRunning else { return }
                 if !self.unavailablePaths.isEmpty && self.vnodeSources.count < Self.maxVNodeWatchers {
@@ -232,6 +259,71 @@ public final class FileAccessMonitor: @unchecked Sendable {
             }
             self.scanTimer = timer
             timer.resume()
+        }
+    }
+
+    private static func scheduleScanTimer(_ timer: DispatchSourceTimer, throttled: Bool, initialDelayMs: Int) {
+        if throttled {
+            timer.schedule(
+                deadline: .now() + .milliseconds(max(initialDelayMs, 600)),
+                repeating: .milliseconds(3600),
+                leeway: .milliseconds(900)
+            )
+        } else {
+            timer.schedule(
+                deadline: .now() + .milliseconds(initialDelayMs),
+                repeating: .milliseconds(900),
+                leeway: .milliseconds(180)
+            )
+        }
+    }
+
+    /// Throttles background polling timers during display sleep / DarkWake while keeping `EVFILT_PROC` and `EVFILT_VNODE`
+    /// real-time kernel watches 100% active, and triggers an immediate catch-up scan on display wake.
+    public func setPowerSaveThrottled(_ throttled: Bool) {
+        lifecycleMonitor.setPowerSaveThrottled(throttled)
+        monitorQueue.async { [weak self] in
+            guard let self else { return }
+            let changed = (self.powerSaveThrottled != throttled)
+            self.powerSaveThrottled = throttled
+            self.healthLock.withLock { self.health.powerSaveThrottled = throttled }
+            guard changed, self.isRunning, let timer = self.scanTimer else { return }
+            Self.scheduleScanTimer(timer, throttled: throttled, initialDelayMs: throttled ? 900 : 80)
+            if !throttled, let cb = self.activeDetectionCallback {
+                self.performProcessScanLocked(onDetection: cb)
+            }
+        }
+    }
+
+    private func scheduleEventDrivenSSHAgentSocketRefresh() {
+        monitorQueue.async { [weak self] in
+            guard let self, self.isRunning, self.sshVaultEnabled, !self.sshSocketRefreshScheduled else { return }
+            self.sshSocketRefreshScheduled = true
+            self.monitorQueue.asyncAfter(deadline: .now() + .milliseconds(80)) { [weak self] in
+                guard let self else { return }
+                self.sshSocketRefreshScheduled = false
+                guard self.isRunning, self.sshVaultEnabled else { return }
+                self.refreshActiveSSHAgentSocketsLocked()
+                // Follow-up probe at 500ms covers slow-starting `gpg-agent --enable-ssh` socket binding
+                self.monitorQueue.asyncAfter(deadline: .now() + .milliseconds(420)) { [weak self] in
+                    guard let self, self.isRunning, self.sshVaultEnabled else { return }
+                    self.refreshActiveSSHAgentSocketsLocked()
+                }
+            }
+        }
+    }
+
+    private func refreshActiveSSHAgentSocketsLocked() {
+        guard sshVaultEnabled else { return }
+        let discoveredSockets = ProcessInspector.discoverActiveSSHAgentSockets(homeDirectory: activeHomeDirectory)
+        var addedNewSocket = false
+        for sock in discoveredSockets where !watchedPrefixes.contains(sock) {
+            watchedPrefixes.append(sock)
+            addedNewSocket = true
+        }
+        if addedNewSocket {
+            watchedCPrefixes = ProcessInspector.buildWatchedCPrefixes(from: watchedPrefixes)
+            lifecycleMonitor.addWatchedSocketPaths(discoveredSockets)
         }
     }
 
@@ -299,6 +391,8 @@ public final class FileAccessMonitor: @unchecked Sendable {
         isRunning = false
         healthLock.withLock { health = MonitorSnapshot() }
         vnodeScanScheduled = false
+        sshSocketRefreshScheduled = false
+        activeDetectionCallback = nil
         scanTimer?.cancel()
         scanTimer = nil
 
@@ -477,18 +571,25 @@ public final class FileAccessMonitor: @unchecked Sendable {
             return
         }
 
-        let mask: DispatchSource.FileSystemEvent = [.write, .extend, .attrib, .rename, .delete, .link, .revoke]
-        let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: mask, queue: monitorQueue)
+        let source = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fd,
+            eventMask: Self.structuralVNodeScanEvents,
+            queue: monitorQueue
+        )
         source.setEventHandler { [weak self] in
             guard let self, let current = self.vnodeSources[path], current.handle == UInt(fd) else { return }
-            if !current.data.isDisjoint(with: [.rename, .delete, .revoke]) {
+            let events = current.data
+            if !events.isDisjoint(with: [.rename, .delete, .revoke]) {
                 current.cancel()
                 self.vnodeSources.removeValue(forKey: path)
                 self.reconcileRenamedOrDeletedVaultPathLocked(path: path, onDetection: onDetection)
                 self.publishWatcherCounts()
             }
-            // Coalesce rapid bursts of SQLite/LevelDB writes so active browsers don't trigger 30 scans/sec
-            self.scheduleCoalescedVNodeScanLocked(onDetection: onDetection)
+            // Restrict immediate VNode rescans to structural events (`.rename`, `.delete`, `.link`, `.revoke`)
+            // so high-churn LevelDB/SQLite/history `.write` flushes do not trigger 4.5 full-system scans/sec.
+            if Self.shouldScheduleImmediateVNodeScan(for: events) {
+                self.scheduleCoalescedVNodeScanLocked(onDetection: onDetection)
+            }
         }
         source.setCancelHandler {
             close(fd)
@@ -544,18 +645,10 @@ public final class FileAccessMonitor: @unchecked Sendable {
             publishWatcherCounts()
         }
 
-        // Periodically refresh active `SSH_AUTH_SOCK` sockets (~14s) in case `ssh-agent` or `gpg-agent --enable-ssh` started mid-session
-        if sshVaultEnabled && (scanTickCounter & 15) == 0 {
-            let discoveredSockets = ProcessInspector.discoverActiveSSHAgentSockets(homeDirectory: activeHomeDirectory)
-            var addedNewSocket = false
-            for sock in discoveredSockets where !watchedPrefixes.contains(sock) {
-                watchedPrefixes.append(sock)
-                addedNewSocket = true
-            }
-            if addedNewSocket {
-                watchedCPrefixes = ProcessInspector.buildWatchedCPrefixes(from: watchedPrefixes)
-                lifecycleMonitor.addWatchedSocketPaths(discoveredSockets)
-            }
+        // Event-driven `NOTE_EXEC` updates handle newly spawned `ssh-agent`/`gpg-agent` daemons in ~80 ms;
+        // retain only a slow fallback sweep (~7.7 min) for externally created static socket links.
+        if sshVaultEnabled && (scanTickCounter & Self.fallbackSSHAgentSweepMask) == 0 {
+            refreshActiveSSHAgentSocketsLocked()
         }
 
         let myUID = getuid()
@@ -618,18 +711,44 @@ public final class FileAccessMonitor: @unchecked Sendable {
                 && previous!.startUsec == stamp.startUsec
             )
 
-            // Syscall-Delta Fast Path:
+            // Syscall-Delta Fast Path (UInt32 wrap-safe across >2^31 syscalls):
             // If this process executed ZERO Unix syscalls (`open`/`openat`/`close`/`dup`/`execve`) since our last scan,
             // its open file descriptor table and executable image are guaranteed unchanged — skip all FD/path syscalls!
             if !kernelBlocking,
                let prev = previous,
                sameProcessInstance,
                prev.cliChecked,
-               stamp.unixSyscalls >= 0,
-               prev.unixSyscalls == stamp.unixSyscalls {
+               ProcessInspector.hasUnchangedSyscallDelta(previous: prev.unixSyscalls, current: stamp.unixSyscalls) {
                 if !prev.openVaultKeys.isEmpty {
                     currentScanOpenFiles.formUnion(prev.openVaultKeys)
                 }
+                continue
+            }
+
+            // Verified Bundle-Owner Non-Growing FD Fast Path:
+            // Active GUI vault owners (browsers, mail clients, password managers) wake on `kevent64` / IPC continuously
+            // while holding 150–600 open FDs. When no unapproved transfer destinations are active, `pbi_nfiles` has not
+            // grown, and the live executable path has not changed across `execve`, skip redundant FD vnode walks for a
+            // bounded streak before performing a full periodic verification pass.
+            if !kernelBlocking,
+               destCPrefixes.isEmpty,
+               let prev = previous,
+               sameProcessInstance,
+               prev.cliChecked,
+               !stamp.isSuspiciousCLIComm,
+               prev.verifiedOwnerFastSkip == true,
+               prev.fastSkipStreak < Self.maxOwnerFDFastSkipStreak,
+               stamp.openFDCount <= prev.openFDCount,
+               !prev.executablePath.isEmpty,
+               ProcessInspector.executablePath(for: pid) == prev.executablePath {
+                if !prev.openVaultKeys.isEmpty {
+                    currentScanOpenFiles.formUnion(prev.openVaultKeys)
+                }
+                var updated = prev
+                updated.unixSyscalls = stamp.unixSyscalls
+                updated.openFDCount = stamp.openFDCount
+                updated.fastSkipStreak &+= 1
+                pidStateCache[pid] = updated
                 continue
             }
 
@@ -754,10 +873,45 @@ public final class FileAccessMonitor: @unchecked Sendable {
                 }
             }
 
+            var resolvedExecPath = inspectedActor?.executablePath
+                ?? (sameProcessInstance ? (previous?.executablePath ?? "") : "")
+            var resolvedVerifiedOwner: Bool? = sameProcessInstance ? previous?.verifiedOwnerFastSkip : nil
+
+            if let actor = inspectedActor {
+                if !sameProcessInstance || previous?.executablePath != actor.executablePath || resolvedVerifiedOwner == nil {
+                    resolvedVerifiedOwner = ownerFastSkipPolicyEngine.isEligibleForNonGrowingOwnerFDFastSkip(
+                        actor: actor,
+                        vaults: activeVaults,
+                        homeDirectory: activeHomeDirectory
+                    )
+                }
+            } else if !kernelBlocking,
+                      resolvedVerifiedOwner == nil,
+                      stamp.openFDCount >= Self.minFDCountForEagerOwnerClassification,
+                      let execPath = ProcessInspector.executablePath(for: pid) {
+                resolvedExecPath = execPath
+                if execPath.contains(".app/Contents/") || execPath.contains(".xpc/Contents/MacOS/"),
+                   let actor = processInspector.inspectProcess(pid: pid) {
+                    inspectedActor = actor
+                    resolvedExecPath = actor.executablePath
+                    resolvedVerifiedOwner = ownerFastSkipPolicyEngine.isEligibleForNonGrowingOwnerFDFastSkip(
+                        actor: actor,
+                        vaults: activeVaults,
+                        homeDirectory: activeHomeDirectory
+                    )
+                } else {
+                    resolvedVerifiedOwner = false
+                }
+            }
+
             pidStateCache[pid] = CachedPIDState(
                 startSec: stamp.startSec,
                 startUsec: stamp.startUsec,
                 unixSyscalls: stamp.unixSyscalls,
+                openFDCount: stamp.openFDCount,
+                executablePath: resolvedExecPath,
+                verifiedOwnerFastSkip: resolvedVerifiedOwner,
+                fastSkipStreak: 0,
                 imageToken: pidOpenVaultKeys.isEmpty ? "" : currentImageToken,
                 openVaultKeys: pidOpenVaultKeys,
                 writableDestinations: writableDestinations,

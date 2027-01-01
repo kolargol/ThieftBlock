@@ -7,8 +7,8 @@ public struct ProcessActivityStamp: Equatable, Sendable {
     public var startSec: UInt64
     public var startUsec: UInt64
     public var openFDCount: UInt32
-    /// Monotonic BSD Unix syscall counter (`pti_syscalls_unix`), or `-1` when task info is unavailable (e.g. non-owned PID).
-    public var unixSyscalls: Int32
+    /// Monotonic BSD Unix syscall counter (`pti_syscalls_unix`, wrapping modulo $2^{32}$), or `nil` when task info is unavailable.
+    public var unixSyscalls: UInt32?
     /// `true` when `pbi_comm` matches a high-risk CLI credential scraper (`security` or `osascript`).
     public var isSuspiciousCLIComm: Bool
 
@@ -17,7 +17,7 @@ public struct ProcessActivityStamp: Equatable, Sendable {
         startSec: UInt64,
         startUsec: UInt64,
         openFDCount: UInt32,
-        unixSyscalls: Int32,
+        unixSyscalls: UInt32?,
         isSuspiciousCLIComm: Bool
     ) {
         self.uid = uid
@@ -614,7 +614,7 @@ public final class ProcessInspector: @unchecked Sendable {
                 startSec: allInfo.pbsd.pbi_start_tvsec,
                 startUsec: allInfo.pbsd.pbi_start_tvusec,
                 openFDCount: allInfo.pbsd.pbi_nfiles,
-                unixSyscalls: allInfo.ptinfo.pti_syscalls_unix,
+                unixSyscalls: UInt32(bitPattern: allInfo.ptinfo.pti_syscalls_unix),
                 isSuspiciousCLIComm: isSecurityOrOsascriptComm(allInfo.pbsd)
             )
         }
@@ -633,9 +633,16 @@ public final class ProcessInspector: @unchecked Sendable {
             startSec: bsd.pbi_start_tvsec,
             startUsec: bsd.pbi_start_tvusec,
             openFDCount: bsd.pbi_nfiles,
-            unixSyscalls: -1,
+            unixSyscalls: nil,
             isSuspiciousCLIComm: isSecurityOrOsascriptComm(bsd)
         )
+    }
+
+    /// Overflow-safe ($> 2^{31}$) comparison of `pti_syscalls_unix` counters across consecutive scans.
+    @inline(__always)
+    public static func hasUnchangedSyscallDelta(previous: UInt32?, current: UInt32?) -> Bool {
+        guard let previous, let current else { return false }
+        return previous == current
     }
 
     /// Evaluates runtime environment variables for dynamic-linker injection (`DYLD_*`), TLS key logging (`SSLKEYLOGFILE`),

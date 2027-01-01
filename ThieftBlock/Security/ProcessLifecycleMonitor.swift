@@ -92,12 +92,15 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
     private var loopActive = false
     private var lastResync: ContinuousClock.Instant?
     private var watcherFailure = false
+    private var powerSaveThrottled = false
+    private var onSSHAgentLifecycleEvent: (@Sendable () -> Void)?
 
     func processHealth() -> MonitorHealth {
         guard stateLock.try() else { return .unknown }
         defer { stateLock.unlock() }
         guard isRunning, loopActive, !watcherFailure, !watchedPIDs.isEmpty, let lastResync else { return .degraded }
-        return lastResync.duration(to: .now) <= .seconds(3) ? .running : .degraded
+        let maxResyncGap: Duration = powerSaveThrottled ? .seconds(10) : .seconds(3)
+        return lastResync.duration(to: .now) <= maxResyncGap ? .running : .degraded
     }
     private var watchedPIDs: Set<Int32> = []
     private var resyncTickCount: UInt64 = 0
@@ -126,6 +129,7 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         homeDirectory: String,
         shouldPreemptivelyFreeze: PreExecFreezeCheck? = nil,
         isAuthorizedAtimeReader: AuthorizedAtimeReaderCheck? = nil,
+        onSSHAgentLifecycleEvent: (@Sendable () -> Void)? = nil,
         onExecOrPayload: @escaping ExecPayloadCallback,
         onAtimeSecretRead: @escaping AtimeReadCallback
     ) {
@@ -151,6 +155,8 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         self.isRunning = true
         self.resyncTickCount = 0
         self.homeDirectory = homeDirectory
+        self.onSSHAgentLifecycleEvent = onSSHAgentLifecycleEvent
+        let throttled = self.powerSaveThrottled
         updateVaultConfigLocked(vaults: vaults, homeDirectory: homeDirectory)
         stateLock.unlock()
 
@@ -170,12 +176,14 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         thread.start()
 
         // Lightweight top-level PID delta resync (1 syscall when idle) every 400ms + APFS atime sentinel every 1.2s
+        // (throttled to 2.4s with 600ms coalescing leeway during display sleep / DarkWake while EVFILT_PROC stays instant).
         let timer = DispatchSource.makeTimerSource(queue: atimeQueue)
-        timer.schedule(deadline: .now() + .milliseconds(250), repeating: .milliseconds(400), leeway: .milliseconds(80))
+        Self.scheduleAtimeTimer(timer, throttled: throttled)
         timer.setEventHandler { [weak self] in
             guard let self else { return }
             self.stateLock.lock()
             let activeKq = self.isRunning ? self.kq : -1
+            let isThrottled = self.powerSaveThrottled
             self.resyncTickCount &+= 1
             let tick = self.resyncTickCount
             self.stateLock.unlock()
@@ -183,7 +191,7 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
             if activeKq >= 0 {
                 self.attachWatchersToExistingUserProcesses(kq: activeKq, tick: tick)
             }
-            if (tick % 3) == 1 {
+            if isThrottled || (tick % 3) == 1 {
                 if activeKq >= 0 {
                     self.pruneExecCaches(now: Date())
                 }
@@ -195,6 +203,26 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         }
         self.atimeTimer = timer
         timer.resume()
+    }
+
+    private static func scheduleAtimeTimer(_ timer: DispatchSourceTimer, throttled: Bool) {
+        if throttled {
+            timer.schedule(deadline: .now() + .milliseconds(600), repeating: .milliseconds(2400), leeway: .milliseconds(600))
+        } else {
+            timer.schedule(deadline: .now() + .milliseconds(250), repeating: .milliseconds(400), leeway: .milliseconds(80))
+        }
+    }
+
+    public func setPowerSaveThrottled(_ throttled: Bool) {
+        stateLock.lock()
+        let changed = (powerSaveThrottled != throttled)
+        powerSaveThrottled = throttled
+        stateLock.unlock()
+        guard changed else { return }
+        atimeQueue.async { [weak self] in
+            guard let self, let timer = self.atimeTimer else { return }
+            Self.scheduleAtimeTimer(timer, throttled: throttled)
+        }
     }
 
     public func updateVaults(_ vaults: [ProtectedVault], homeDirectory: String) {
@@ -241,6 +269,7 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         trackedAtimeFiles.removeAll()
         customAtimeFiles.removeAll()
         activeVaults.removeAll()
+        onSSHAgentLifecycleEvent = nil
         stateLock.unlock()
 
         atimeTimer?.cancel()
@@ -441,6 +470,10 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
             || execPath.hasPrefix("/usr/libexec/")
     }
 
+    private static let sshAgentHostProcessNames: Set<String> = [
+        "ssh-agent", "gpg-agent", "com.maxgoedjen.Secretive.SecretAgent", "1Password"
+    ]
+
     private func inspectLiveProcess(
         pid: Int32,
         isForkEvent: Bool,
@@ -524,7 +557,10 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         }()
         let prefixes = watchedPrefixes
         let home = homeDirectory
+        let sshAgentCallback = Self.sshAgentHostProcessNames.contains(fastProcName) ? onSSHAgentLifecycleEvent : nil
         stateLock.unlock()
+
+        sshAgentCallback?()
 
         if let prev = candidatePrev, Self.areOperandStampsUnchanged(prev.operandStamps) {
             if !isForkEvent {

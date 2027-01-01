@@ -2007,6 +2007,71 @@ public final class PolicyEngine: @unchecked Sendable {
 
     // MARK: - Internal Owner Verification
 
+    /// Returns `true` strictly for cryptographically verified, non-flagged `.app`/`XPC` bundle owners of at least one
+    /// active built-in or owner-bound vault (excluding script runners, LOLBins, terminal hosts, IDEs, and multi-tenant
+    /// `Helper (Plugin)` extension runners), allowing `FileAccessMonitor` to fast-skip redundant open-FD path re-walks
+    /// across bounded intervals when `pbi_nfiles` has not grown and no unapproved transfer destinations are active.
+    func isEligibleForNonGrowingOwnerFDFastSkip(
+        actor: ProcessInfoRecord,
+        vaults: [ProtectedVault],
+        homeDirectory: String
+    ) -> Bool {
+        guard !actor.isScriptRunner,
+              !actor.isGenericReaderOrExfiltrationLOLBin,
+              actor.suspiciousFlags.isEmpty,
+              !actor.hasInjectionOrDebugAbuse,
+              !actor.executablePath.isEmpty else {
+            return false
+        }
+        let path = actor.executablePath
+        guard path.contains(".app/Contents/") || path.contains(".xpc/Contents/MacOS/") || path.contains(".appex/Contents/MacOS/") else {
+            return false
+        }
+        guard !Self.isForbiddenEmbeddedCLIExtractor(actor),
+              !ProcessInterceptor.isTrustedTerminalHost(
+                  parentPID: actor.pid,
+                  inspect: { $0 == actor.pid ? actor : nil }
+              ) else {
+            return false
+        }
+        let lowerPath = path.lowercased()
+        if ["/python.app/", "/ruby.app/", "/perl.app/", "/node.app/"].contains(where: { lowerPath.contains($0) }) {
+            return false
+        }
+        let lowerName = actor.processName.lowercased()
+        let lowerBundleID = (actor.codeSignature.bundleID ?? "").lowercased()
+        if lowerPath.contains("helper (plugin)")
+            || lowerName.contains("helper (plugin)")
+            || lowerBundleID.hasSuffix(".helper.plugin")
+            || lowerBundleID.contains(".extension-host")
+            || lowerBundleID.contains(".plugin-host") {
+            return false
+        }
+        guard actor.codeSignature.isSigned,
+              actor.codeSignature.isValid,
+              !actor.codeSignature.isAdHoc,
+              actor.codeSignature.isApplePlatformBinary || !(actor.codeSignature.teamID ?? "").isEmpty else {
+            return false
+        }
+
+        for vault in vaults where vault.mode != .disabled
+            && !vault.isAgentWorkspace
+            && !vault.isOwnerlessCustomVault
+            && vault.category != .canaryTrap {
+            let samplePath = vault.resolvedPaths(homeDirectory: homeDirectory).first ?? ""
+            if case .authorizedOwner = verifyOwner(
+                actor: actor,
+                vault: vault,
+                touchedPath: samplePath,
+                homeDirectory: homeDirectory,
+                directVNodeOpen: true
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
     private enum OwnerCheckResult {
         case authorizedOwner(String)
         case hijackedImpersonator(String)

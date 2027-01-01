@@ -1475,7 +1475,7 @@ final class ProtectionCoordinatorTests: XCTestCase {
         let myPID = getpid()
         let stampBefore = try XCTUnwrap(ProcessInspector.queryActivityStamp(for: myPID))
         XCTAssertEqual(stampBefore.uid, getuid())
-        XCTAssertGreaterThan(stampBefore.unixSyscalls, 0)
+        XCTAssertGreaterThan(try XCTUnwrap(stampBefore.unixSyscalls), 0)
 
         let secretDir = tempRoot.appendingPathComponent(".ssh", isDirectory: true)
         try FileManager.default.createDirectory(at: secretDir, withIntermediateDirectories: true)
@@ -4447,5 +4447,103 @@ final class ProtectionCoordinatorTests: XCTestCase {
         }
         XCTAssertTrue(coordinator.trustRules.isEmpty)
         XCTAssertEqual(coordinator.activeSessionExitWatcherCount, 0)
+    }
+
+    func testSyscallDeltaWrapSafetyStructuralVNodeFilteringOwnerFastSkipAndPostureDebounce() {
+        // 1. UInt32 `pti_syscalls_unix` wrap safety past 2^31 (`0x8000_0000...0xFFFF_FFFF`)
+        let highCounter: UInt32 = 0x8000_0123
+        XCTAssertTrue(ProcessInspector.hasUnchangedSyscallDelta(previous: highCounter, current: highCounter))
+        XCTAssertTrue(ProcessInspector.hasUnchangedSyscallDelta(previous: UInt32.max, current: UInt32.max))
+        XCTAssertFalse(ProcessInspector.hasUnchangedSyscallDelta(previous: UInt32.max, current: 0))
+        XCTAssertFalse(ProcessInspector.hasUnchangedSyscallDelta(previous: nil, current: highCounter))
+        XCTAssertFalse(ProcessInspector.hasUnchangedSyscallDelta(previous: highCounter, current: nil))
+
+        // 2. EVFILT_VNODE immediate rescans fire ONLY on structural events (`.rename`, `.delete`, `.link`, `.revoke`),
+        //    ignoring high-churn LevelDB/SQLite/history `.write`/`.extend`/`.attrib` flushes
+        XCTAssertFalse(FileAccessMonitor.shouldScheduleImmediateVNodeScan(for: [.write]))
+        XCTAssertFalse(FileAccessMonitor.shouldScheduleImmediateVNodeScan(for: [.write, .extend, .attrib]))
+        XCTAssertTrue(FileAccessMonitor.shouldScheduleImmediateVNodeScan(for: [.rename]))
+        XCTAssertTrue(FileAccessMonitor.shouldScheduleImmediateVNodeScan(for: [.delete]))
+        XCTAssertTrue(FileAccessMonitor.shouldScheduleImmediateVNodeScan(for: [.link]))
+        XCTAssertTrue(FileAccessMonitor.shouldScheduleImmediateVNodeScan(for: [.revoke]))
+        XCTAssertTrue(FileAccessMonitor.shouldScheduleImmediateVNodeScan(for: [.write, .rename]))
+
+        // 3. Non-growing FD fast-skip eligibility strictly requires verified non-flagged `.app` vault owners
+        //    and excludes terminals, IDEs, multi-tenant `Helper (Plugin)` hosts, scripts, and flagged binaries
+        let engine = PolicyEngine()
+        let vaults = VaultCatalog.defaultVaults()
+
+        let verifiedChrome = ProcessInfoRecord(
+            pid: 51_001,
+            executablePath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            processName: "Google Chrome",
+            arguments: ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"],
+            codeSignature: CodeSignatureSummary(
+                isSigned: true,
+                isValid: true,
+                isApplePlatformBinary: false,
+                isAdHoc: false,
+                bundleID: "com.google.Chrome",
+                teamID: "EQHXZ8M8AV",
+                signingAuthority: "Developer ID Application: Google LLC (EQHXZ8M8AV)"
+            )
+        )
+        XCTAssertTrue(engine.isEligibleForNonGrowingOwnerFDFastSkip(actor: verifiedChrome, vaults: vaults, homeDirectory: tempRoot.path))
+
+        var debugFlaggedChrome = verifiedChrome
+        debugFlaggedChrome.suspiciousFlags = ["--remote-debugging-port"]
+        XCTAssertFalse(engine.isEligibleForNonGrowingOwnerFDFastSkip(actor: debugFlaggedChrome, vaults: vaults, homeDirectory: tempRoot.path))
+
+        let cursorPluginHost = ProcessInfoRecord(
+            pid: 51_002,
+            executablePath: "/Applications/Cursor.app/Contents/Frameworks/Cursor Helper (Plugin).app/Contents/MacOS/Cursor Helper (Plugin)",
+            processName: "Cursor Helper (Plugin)",
+            arguments: ["Cursor Helper (Plugin)"],
+            codeSignature: CodeSignatureSummary(
+                isSigned: true,
+                isValid: true,
+                isApplePlatformBinary: false,
+                isAdHoc: false,
+                bundleID: "com.todesktop.230313mzl4w4u92.helper.Plugin",
+                teamID: "VDXQ22DGB9"
+            )
+        )
+        XCTAssertFalse(engine.isEligibleForNonGrowingOwnerFDFastSkip(actor: cursorPluginHost, vaults: vaults, homeDirectory: tempRoot.path))
+
+        let terminalApp = ProcessInfoRecord(
+            pid: 51_003,
+            executablePath: "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal",
+            processName: "Terminal",
+            arguments: ["Terminal"],
+            codeSignature: CodeSignatureSummary(
+                isSigned: true,
+                isValid: true,
+                isApplePlatformBinary: true,
+                isAdHoc: false,
+                bundleID: "com.apple.Terminal"
+            )
+        )
+        XCTAssertFalse(engine.isEligibleForNonGrowingOwnerFDFastSkip(actor: terminalApp, vaults: vaults, homeDirectory: tempRoot.path))
+
+        // 4. Screen-sleep MonitorSnapshot health window & 5-minute Cmd-Tab posture refresh TTL debounce
+        let nowInstant = ContinuousClock.now
+        var snap = MonitorSnapshot(enabled: true, processes: .running, lastScan: Date(), lastScanInstant: nowInstant)
+        XCTAssertEqual(snap.scannerHealth(at: nowInstant.advanced(by: .seconds(6))), .degraded)
+        snap.powerSaveThrottled = true
+        XCTAssertEqual(snap.scannerHealth(at: nowInstant.advanced(by: .seconds(6))), .running)
+        XCTAssertEqual(snap.scannerHealth(at: nowInstant.advanced(by: .seconds(15))), .degraded)
+
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: tempRoot.path,
+            storageDirectory: tempRoot.appendingPathComponent("ttl-storage", isDirectory: true),
+            autoStartMonitoring: false
+        )
+        coordinator.recordAutomaticPostureRefreshForTesting(at: nil)
+        let t0 = Date()
+        XCTAssertTrue(coordinator.shouldRunAutomaticPostureRefresh(now: t0))
+        coordinator.recordAutomaticPostureRefreshForTesting(at: t0)
+        XCTAssertFalse(coordinator.shouldRunAutomaticPostureRefresh(now: t0.addingTimeInterval(60)))
+        XCTAssertFalse(coordinator.shouldRunAutomaticPostureRefresh(now: t0.addingTimeInterval(299)))
+        XCTAssertTrue(coordinator.shouldRunAutomaticPostureRefresh(now: t0.addingTimeInterval(300)))
     }
 }

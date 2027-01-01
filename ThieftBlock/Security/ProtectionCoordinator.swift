@@ -406,9 +406,13 @@ public final class ProtectionCoordinator: ObservableObject {
     nonisolated(unsafe) private var logRetentionTimer: DispatchSourceTimer?
     nonisolated(unsafe) private var holdTimer: DispatchSourceTimer?
     nonisolated(unsafe) private var sessionExitSources: [UUID: DispatchSourceProcess] = [:]
+    static let automaticPostureRefreshTTL: TimeInterval = 300
+
     private var configurationKey: SymmetricKey?
     private var wakeObserver: NSObjectProtocol?
+    private var powerObservers: [NSObjectProtocol] = []
     private var appActiveObserver: NSObjectProtocol?
+    private var lastAutomaticPostureRefreshAt: Date?
     private var mountObservers: [NSObjectProtocol] = []
     private var discoveringDestinations = false
     private var refreshDestinationsAgain = false
@@ -655,6 +659,10 @@ public final class ProtectionCoordinator: ObservableObject {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
             wakeObserver = nil
         }
+        for obs in powerObservers {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+        }
+        powerObservers.removeAll()
         if let activeObs = appActiveObserver {
             NotificationCenter.default.removeObserver(activeObs)
             appActiveObserver = nil
@@ -3784,6 +3792,10 @@ public final class ProtectionCoordinator: ObservableObject {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
             wakeObserver = nil
         }
+        for obs in powerObservers {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+        }
+        powerObservers.removeAll()
         if let activeObs = appActiveObserver {
             NotificationCenter.default.removeObserver(activeObs)
             appActiveObserver = nil
@@ -3804,7 +3816,8 @@ public final class ProtectionCoordinator: ObservableObject {
             }
         }
 
-        // Live Full Disk Access sync whenever user switches back from System Settings -> Privacy & Security
+        // Live Full Disk Access sync whenever user switches back from System Settings -> Privacy & Security,
+        // with a 5-minute TTL debounce on heavy `SecStaticCode` / SHA-256 posture scans across routine `Cmd-Tab` switches.
         self.appActiveObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification,
             object: nil,
@@ -3812,13 +3825,17 @@ public final class ProtectionCoordinator: ObservableObject {
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.refreshSelectedCheck()
                 let fda = self.monitor.refreshFullDiskAccessStatus()
-                if fda != self.hasFullDiskAccess {
+                let fdaChanged = (fda != self.hasFullDiskAccess)
+                if fdaChanged {
                     self.hasFullDiskAccess = fda
                     if fda && self.globalMode != .disabled {
                         self.monitor.updateVaults(self.vaults, homeDirectory: self.homeDirectory, onDetection: self.makeTransferAwareDetectionCallback())
                     }
+                }
+                if fdaChanged || self.shouldRunAutomaticPostureRefresh() {
+                    self.lastAutomaticPostureRefreshAt = Date()
+                    self.refreshSelectedCheck()
                 }
             }
         }
@@ -3835,20 +3852,55 @@ public final class ProtectionCoordinator: ObservableObject {
         self.logRetentionTimer = timer
         timer.resume()
 
-        self.wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        self.wakeObserver = wsCenter.addObserver(
             forName: NSWorkspace.didWakeNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.pruneAccessLog()
-                self?.purgeExpiredRules()
-                self?.refreshSecurityPosture()
+                guard let self else { return }
+                self.monitor.setPowerSaveThrottled(false)
+                self.pruneAccessLog()
+                self.purgeExpiredRules()
+                self.refreshSecurityPosture()
             }
         }
+
+        let sleepNames: [Notification.Name] = [
+            NSWorkspace.screensDidSleepNotification,
+            NSWorkspace.willSleepNotification
+        ]
+        for name in sleepNames {
+            let obs = wsCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.monitor.setPowerSaveThrottled(true)
+                }
+            }
+            powerObservers.append(obs)
+        }
+        let screenWakeObs = wsCenter.addObserver(
+            forName: NSWorkspace.screensDidWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.monitor.setPowerSaveThrottled(false)
+            }
+        }
+        powerObservers.append(screenWakeObs)
     }
 
     // MARK: - Hardening, Canary & Persistence Controls
+
+    func shouldRunAutomaticPostureRefresh(now: Date = Date()) -> Bool {
+        guard let last = lastAutomaticPostureRefreshAt else { return true }
+        return now.timeIntervalSince(last) >= Self.automaticPostureRefreshTTL
+    }
+
+    func recordAutomaticPostureRefreshForTesting(at date: Date?) {
+        lastAutomaticPostureRefreshAt = date
+    }
 
     func refreshSelectedCheck() {
         switch selectedTab {
@@ -3862,6 +3914,7 @@ public final class ProtectionCoordinator: ObservableObject {
     }
 
     public func refreshSecurityPosture() {
+        lastAutomaticPostureRefreshAt = Date()
         refreshTransferDestinations()
         refreshCredentialAudit()
         refreshPersistence()
