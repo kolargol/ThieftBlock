@@ -2389,17 +2389,20 @@ final class ProtectionCoordinatorTests: XCTestCase {
 
         XCTAssertNil(alertController.approvalNotice)
 
+        XCTAssertEqual(alertController.displayedQueueCount, 2)
         // 3. User clicks "Deny & Kill" directly inside the Tray Popover (tooltip) on `heldSecond`:
         //    popup must immediately advance to `heldFirst` without needing a click on the popup itself!
         coordinator.denyAndKillEvent(heldSecond, createPermanentBlockRule: false)
         XCTAssertTrue(alertController.isPanelVisible)
         XCTAssertEqual(alertController.currentDisplayedEvent?.id, heldFirst.id)
 
+        XCTAssertEqual(alertController.displayedQueueCount, 1)
         // 4. User clicks "Allow Once" directly inside the Tray Popover (tooltip) on `heldFirst`:
         //    popup notification must immediately close (`isPanelVisible == false`)!
         coordinator.allowEvent(heldFirst, duration: .once, applyToAllVaults: false)
         XCTAssertFalse(alertController.isPanelVisible, "Floating alert popup must disappear when the held event is resolved from the tray popover.")
         XCTAssertNil(alertController.currentDisplayedEvent)
+        XCTAssertEqual(alertController.displayedQueueCount, 0)
     }
 
     func testReviewNoticesUseRecordedOutcomeAndKeepOnlyLiveHoldsActionable() {

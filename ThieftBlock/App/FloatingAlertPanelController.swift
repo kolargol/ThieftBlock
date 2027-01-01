@@ -39,6 +39,7 @@ public final class FloatingAlertPanelController {
     nonisolated public static let defaultSoundCooldownSeconds: TimeInterval = 3.0
 
     private var panel: NSPanel?
+    private(set) var displayedQueueCount = 0
     private weak var coordinator: ProtectionCoordinator?
     private let onOpenDetails: (AccessEvent) -> Void
     private let swapDwellSeconds: TimeInterval
@@ -101,19 +102,16 @@ public final class FloatingAlertPanelController {
         guard let displayed = currentDisplayedEvent, displayed.isProcessCurrentlyHeld else {
             return
         }
-        let stillPending = remainingPending.contains { pending in
-            pending.id == displayed.id
-        }
-        if stillPending {
-            // Re-render queue badge ("1 of N pending") and sibling burst actions when queue size changes
-            if isPanelVisible, let coordinator {
-                display(displayed, coordinator: coordinator, notice: approvalNotice, playSound: false, isUserNavigation: true)
+        // @Published delivers in willSet. Derive every control from this same snapshot.
+        guard let coordinator else { return }
+        if let updated = remainingPending.first(where: { $0.id == displayed.id }) {
+            if isPanelVisible {
+                display(updated, coordinator: coordinator, notice: approvalNotice, playSound: false,
+                        isUserNavigation: true, snapshot: remainingPending)
             }
-            return
-        }
-
-        if let next = remainingPending.first {
-            presentAlert(for: next, playSound: false)
+        } else if let next = remainingPending.first {
+            display(next, coordinator: coordinator, notice: nil, playSound: false,
+                    isUserNavigation: false, snapshot: remainingPending)
         } else {
             dismissPanel()
         }
@@ -179,7 +177,8 @@ public final class FloatingAlertPanelController {
         coordinator: ProtectionCoordinator,
         notice: String?,
         playSound: Bool,
-        isUserNavigation: Bool
+        isUserNavigation: Bool,
+        snapshot: [AccessEvent]? = nil
     ) {
         let wasVisible = isPanelVisible
         let previousID = currentDisplayedEvent?.id
@@ -198,7 +197,8 @@ public final class FloatingAlertPanelController {
             presentationState.clearDwell()
         }
 
-        let pending = coordinator.pendingHeldEvents
+        let pending = snapshot ?? coordinator.pendingHeldEvents
+        displayedQueueCount = pending.count
         let queuePos: (index: Int, total: Int)? = {
             guard event.requiresLiveDecision, pending.count > 1,
                   let idx = pending.firstIndex(where: { $0.id == event.id }) else {
@@ -206,8 +206,8 @@ public final class FloatingAlertPanelController {
             }
             return (idx + 1, pending.count)
         }()
-        let siblingBatch = coordinator.pendingSiblingBatch(for: event)
-        let nextLookup = coordinator.nextRelatedLookup(for: event)
+        let siblingBatch = coordinator.pendingSiblingBatch(for: event, in: pending)
+        let nextLookup = coordinator.nextRelatedLookup(for: event, in: pending)
 
         let card = CriticalAlertCardView(
             event: event,
@@ -282,9 +282,17 @@ public final class FloatingAlertPanelController {
             }
         )
 
-        let hosting = NSHostingView(rootView: card)
-        hosting.sizingOptions = [.intrinsicContentSize]
-        hosting.frame = NSRect(x: 0, y: 0, width: 440, height: 10)
+        // Reset card-local session previews whenever the decision changes.
+        let root = AnyView(card.id(event.id))
+        let hosting: NSHostingView<AnyView>
+        if let existing = panel?.contentView as? NSHostingView<AnyView> {
+            hosting = existing
+            hosting.rootView = root
+        } else {
+            hosting = NSHostingView(rootView: root)
+            hosting.sizingOptions = [.intrinsicContentSize]
+            hosting.frame = NSRect(x: 0, y: 0, width: 440, height: 10)
+        }
         hosting.layoutSubtreeIfNeeded()
         let fitting = hosting.fittingSize
         let minHeight: CGFloat = event.requiresLiveDecision ? 240 : 150
@@ -293,7 +301,7 @@ public final class FloatingAlertPanelController {
         let activePanel: NSPanel
         if let existing = panel {
             activePanel = existing
-            activePanel.contentView = hosting
+            if activePanel.contentView !== hosting { activePanel.contentView = hosting }
             activePanel.setContentSize(size)
         } else {
             let newPanel = NSPanel(
@@ -343,6 +351,7 @@ public final class FloatingAlertPanelController {
     public func dismissPanel() {
         presentationState.clearDwell()
         approvalNotice = nil
+        displayedQueueCount = 0
         currentDisplayedEvent = nil
         panel?.orderOut(nil)
     }

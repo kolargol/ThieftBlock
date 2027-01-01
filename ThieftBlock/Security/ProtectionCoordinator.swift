@@ -1480,6 +1480,10 @@ public final class ProtectionCoordinator: ObservableObject {
     }
 
     func nextRelatedLookup(for event: AccessEvent) -> UUID? {
+        nextRelatedLookup(for: event, in: pendingHeldEvents)
+    }
+
+    func nextRelatedLookup(for event: AccessEvent, in pendingHeldEvents: [AccessEvent]) -> UUID? {
         guard pendingHeldEvents.count > 1, event.requiresLiveDecision,
               let group = GitHubAlertGroup(event) else { return nil }
         var first: UUID?
@@ -1548,6 +1552,10 @@ public final class ProtectionCoordinator: ObservableObject {
     }
 
     public func pendingSiblingBatch(for event: AccessEvent) -> PendingSiblingBatch? {
+        pendingSiblingBatch(for: event, in: pendingHeldEvents)
+    }
+
+    func pendingSiblingBatch(for event: AccessEvent, in pendingHeldEvents: [AccessEvent]) -> PendingSiblingBatch? {
         guard event.requiresLiveDecision,
               pendingHeldEvents.count > 1,
               let anchor = siblingCoordinatorAnchor(for: event),
