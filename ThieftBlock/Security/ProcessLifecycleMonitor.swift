@@ -714,11 +714,12 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         homeDirectory: String
     ) -> (stamps: [OperandFileStamp], saturated: Bool) {
         guard arguments.count > 1 else { return ([], false) }
-        var stamps: [OperandFileStamp] = []
+        // Saturated snapshots cannot suppress a duplicate. Decide before any filesystem I/O.
+        guard arguments.count <= 257 else { return ([], true) }
+        var paths: [String] = []
         var seenPaths: Set<String> = []
-        var saturated = arguments.count > 257
 
-        outer: for rawArg in arguments.dropFirst().prefix(256) {
+        for rawArg in arguments.dropFirst() {
             let trimmed = rawArg.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty, trimmed != "-", trimmed != "--" else { continue }
 
@@ -754,14 +755,12 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
                     continue
                 }
                 guard seenPaths.insert(expanded).inserted else { continue }
-                if stamps.count >= 16 {
-                    saturated = true
-                    break outer
-                }
-                stamps.append(makeOperandFileStamp(for: expanded))
+                guard paths.count < 16 else { return ([], true) }
+                paths.append(expanded)
             }
         }
-        return (stamps, saturated)
+        // Bare relative operands can be scripts. Keep them eligible for replacement checks.
+        return (paths.map { makeOperandFileStamp(for: $0) }, false)
     }
 
     private static func makeOperandFileStamp(for path: String) -> OperandFileStamp {

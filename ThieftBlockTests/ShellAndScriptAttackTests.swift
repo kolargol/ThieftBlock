@@ -1606,6 +1606,18 @@ final class ShellAndScriptAttackTests: XCTestCase {
         XCTAssertFalse(captured.saturated)
         XCTAssertEqual(captured.stamps.count, 1, "Must capture trailing script stamp even after 20 leading flags")
 
+        for args in [["tool"] + (0..<17).map { "input-\($0)" },
+                     ["tool", "script"] + Array(repeating: "-u", count: 256)] {
+            let overflow = ProcessLifecycleMonitor.captureOperandFileStamps(
+                arguments: args, cwd: home, homeDirectory: home)
+            XCTAssertTrue(overflow.saturated)
+            XCTAssertTrue(overflow.stamps.isEmpty)
+        }
+        let repeated = ProcessLifecycleMonitor.captureOperandFileStamps(
+            arguments: ["tool"] + Array(repeating: "script", count: 20), cwd: home, homeDirectory: home)
+        XCTAssertFalse(repeated.saturated)
+        XCTAssertEqual(repeated.stamps.count, 1)
+
         let sshVersionProbe = ProcessInfoRecord(
             pid: 93_060,
             executablePath: "/usr/bin/ssh",
