@@ -3778,4 +3778,122 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertTrue(appRule.requireValidSignature)
         XCTAssertTrue(appRule.executablePath.hasSuffix("/TextEdit.app/Contents/MacOS/TextEdit"))
     }
+
+    func testRuleHitTelemetryNearMissDiagnosticsAndReversibleAlertMutes() throws {
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: tempRoot.path,
+            storageDirectory: tempRoot.appendingPathComponent("telemetry-diag-settings"),
+            autoStartMonitoring: false
+        )
+
+        // 1. Rule hit telemetry (`hitCount`, `lastMatchedAt`) & `AccessEvent.matchedRuleID` persistence
+        let rule = TrustRule(
+            executablePath: "/opt/homebrew/Cellar/mytool/1.0/bin/mytool",
+            processName: "mytool",
+            vaultID: "shell.aws",
+            action: .allow,
+            executableCDHash: "mytool-hash-v1"
+        )
+        coordinator.trustRules = [rule]
+
+        let matchingActor = ProcessInfoRecord(
+            pid: 95_001,
+            executablePath: "/opt/homebrew/Cellar/mytool/1.0/bin/mytool",
+            processName: "mytool",
+            codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, isAdHoc: true, cdHash: "mytool-hash-v1")
+        )
+        let allowedEvent = AccessEvent(
+            actor: matchingActor,
+            vaultID: "shell.aws",
+            vaultName: "AWS Credentials (.aws)",
+            vaultCategory: .shellCredential,
+            touchedPath: "\(tempRoot.path)/.aws/credentials",
+            verdict: .allowed,
+            threatKind: .trustedRule,
+            reason: "Permitted by rule"
+        )
+        coordinator.ingestDetectedEvent(allowedEvent, matchedRuleID: rule.id)
+        XCTAssertEqual(coordinator.accessLog.first?.matchedRuleID, rule.id)
+        XCTAssertEqual(coordinator.trustRules.first?.hitCount, 1)
+        XCTAssertNotNil(coordinator.trustRules.first?.lastMatchedAt)
+
+        // 2. Near-miss diagnostics: updated `cdHash`, updated Cellar version path, wrong vault scope, and modified pinned script
+        var updatedHashActor = matchingActor
+        updatedHashActor.codeSignature.cdHash = "mytool-hash-v2-updated"
+        let cdHashMissEvent = AccessEvent(
+            actor: updatedHashActor,
+            vaultID: "shell.aws",
+            vaultName: "AWS Credentials (.aws)",
+            vaultCategory: .shellCredential,
+            touchedPath: "\(tempRoot.path)/.aws/credentials",
+            verdict: .held,
+            threatKind: .unauthorizedVaultAccess,
+            reason: "Not owner"
+        )
+        let cdHashDiags = coordinator.diagnoseNearMissRules(for: cdHashMissEvent, lang: .english)
+        XCTAssertEqual(cdHashDiags.count, 1)
+        XCTAssertTrue(cdHashDiags[0].explanation.contains("CDHash"))
+        XCTAssertTrue(coordinator.diagnoseNearMissRules(for: cdHashMissEvent, lang: .polish)[0].explanation.contains("CDHash"))
+
+        var updatedPathActor = matchingActor
+        updatedPathActor.executablePath = "/opt/homebrew/Cellar/mytool/1.1/bin/mytool"
+        let pathMissEvent = AccessEvent(
+            actor: updatedPathActor,
+            vaultID: "shell.aws",
+            vaultName: "AWS Credentials (.aws)",
+            vaultCategory: .shellCredential,
+            touchedPath: "\(tempRoot.path)/.aws/credentials",
+            verdict: .held,
+            threatKind: .unauthorizedVaultAccess,
+            reason: "Not owner"
+        )
+        XCTAssertTrue(
+            coordinator.diagnoseNearMissRules(for: pathMissEvent, lang: .english).first?.explanation.contains("Executable path changed") == true
+        )
+
+        let wrongVaultEvent = AccessEvent(
+            actor: matchingActor,
+            vaultID: "shell.ssh",
+            vaultName: "SSH Keys (.ssh)",
+            vaultCategory: .shellCredential,
+            touchedPath: "\(tempRoot.path)/.ssh/id_ed25519",
+            verdict: .held,
+            threatKind: .unauthorizedVaultAccess,
+            reason: "Not owner"
+        )
+        XCTAssertTrue(
+            coordinator.diagnoseNearMissRules(for: wrongVaultEvent, lang: .english).first?.explanation.contains("AWS") == true
+        )
+
+        // 3. Reversible alert muting: `removeMutedAlert` restores `isMuted == nil`, clears `"Muted by alert rule"`,
+        //    and restores `wasAlerted` / `alertsTodayCount` on historical rows!
+        let alertOnlyEvent = AccessEvent(
+            actor: ProcessInfoRecord(pid: 0, executablePath: "", processName: "Unknown reader"),
+            vaultID: "shell.ssh",
+            vaultName: "SSH Keys (.ssh)",
+            vaultCategory: .shellCredential,
+            touchedPath: "\(tempRoot.path)/.ssh/id_ed25519",
+            operation: "access time changed",
+            verdict: .alertOnly,
+            threatKind: .unauthorizedVaultAccess,
+            reason: "Access time changed. Reader unknown.",
+            detectionLayer: "APFS Atime Sentinel",
+            isProcessCurrentlyHeld: false,
+            intervention: .alertOnly
+        )
+        coordinator.ingestDetectedEvent(alertOnlyEvent)
+        XCTAssertEqual(coordinator.alertsTodayCount, 1)
+
+        let muteRule = try XCTUnwrap(coordinator.muteAlert(for: alertOnlyEvent, scope: .targetPath))
+        let mutedRow = try XCTUnwrap(coordinator.accessLog.first { $0.id == alertOnlyEvent.id })
+        XCTAssertEqual(mutedRow.isMuted, true)
+        XCTAssertEqual(mutedRow.resolutionNote, "Muted by alert rule")
+        XCTAssertEqual(coordinator.alertsTodayCount, 0)
+
+        coordinator.removeMutedAlert(id: muteRule.id)
+        let unmutedRow = try XCTUnwrap(coordinator.accessLog.first { $0.id == alertOnlyEvent.id })
+        XCTAssertNil(unmutedRow.isMuted, "Removing a mute rule must dynamically unmute historical matching rows")
+        XCTAssertNil(unmutedRow.resolutionNote, "Removing a mute rule must clear the Muted by alert rule note")
+        XCTAssertEqual(coordinator.alertsTodayCount, 1)
+    }
 }

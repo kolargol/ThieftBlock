@@ -230,12 +230,20 @@ public final class ProtectionCoordinator: ObservableObject {
     }
     @Published public var trustRules: [TrustRule] {
         didSet {
-            for (id, source) in sessionExitSources where !trustRules.contains(where: { $0.id == id }) {
-                source.cancel()
-                sessionExitSources.removeValue(forKey: id)
+            let policyChanged = oldValue.count != trustRules.count
+                || !zip(oldValue, trustRules).allSatisfy { $0.hasSamePolicySemantics(as: $1) }
+            if policyChanged {
+                ruleTelemetrySaveTask?.cancel()
+                ruleTelemetrySaveTask = nil
+                for (id, source) in sessionExitSources where !trustRules.contains(where: { $0.id == id }) {
+                    source.cancel()
+                    sessionExitSources.removeValue(forKey: id)
+                }
+                syncSnapshot()
+                persistConfiguration()
+            } else {
+                scheduleRuleTelemetrySave()
             }
-            syncSnapshot()
-            persistConfiguration()
         }
     }
     @Published public var mutedAlerts: [MutedAlertRule] = [] {
@@ -395,6 +403,7 @@ public final class ProtectionCoordinator: ObservableObject {
     private var historyStore: ActivityHistoryStore?
     private var historyNeedsClear = false
     private var historySaveTask: Task<Void, Never>?
+    private var ruleTelemetrySaveTask: Task<Void, Never>?
     private var historySaveGeneration = 0
     private var historySaveInProgress = false
     private var historySaveNeeded = false
@@ -496,6 +505,7 @@ public final class ProtectionCoordinator: ObservableObject {
         signatureScan?.cancel()
         persistenceScan?.cancel()
         credentialScan?.cancel()
+        ruleTelemetrySaveTask?.cancel()
     }
 
     // MARK: - Computed Dashboard Metrics
@@ -594,6 +604,11 @@ public final class ProtectionCoordinator: ObservableObject {
         signatureScan?.cancel()
         persistenceScan?.cancel()
         credentialScan?.cancel()
+        if ruleTelemetrySaveTask != nil {
+            ruleTelemetrySaveTask?.cancel()
+            ruleTelemetrySaveTask = nil
+            persistConfiguration()
+        }
         autoUpdateTimer?.cancel()
         autoUpdateTimer = nil
         logRetentionTimer?.cancel()
@@ -1137,13 +1152,19 @@ public final class ProtectionCoordinator: ObservableObject {
 
     /// Direct entry point used by live callbacks and deterministic unit tests.
     public func ingestDetectedEvent(_ event: AccessEvent, matchedRuleID: UUID? = nil) {
-        if let ruleID = matchedRuleID,
+        let effectiveRuleID = matchedRuleID ?? event.matchedRuleID
+        var recordedFiniteHit = false
+        if let ruleID = effectiveRuleID,
            let idx = trustRules.firstIndex(where: { $0.id == ruleID }),
            let remaining = trustRules[idx].remainingUses {
             if remaining <= 1 {
                 trustRules.remove(at: idx)
+                recordedFiniteHit = true
             } else {
                 trustRules[idx].remainingUses = remaining - 1
+                trustRules[idx].hitCount += 1
+                trustRules[idx].lastMatchedAt = event.timestamp
+                recordedFiniteHit = true
             }
         }
 
@@ -1174,7 +1195,17 @@ public final class ProtectionCoordinator: ObservableObject {
             }
         }
 
+        if !recordedFiniteHit,
+           let ruleID = effectiveRuleID,
+           let idx = trustRules.firstIndex(where: { $0.id == ruleID }) {
+            trustRules[idx].hitCount += 1
+            trustRules[idx].lastMatchedAt = event.timestamp
+        }
+
         var event = event
+        if event.matchedRuleID == nil {
+            event.matchedRuleID = effectiveRuleID
+        }
         if event.requiresVaultScopedApproval == nil {
             if event.vaultCategory == .canaryTrap
                 || vaults.first(where: { $0.id == event.vaultID })?.isOwnerlessCustomVault == true {
@@ -2885,12 +2916,7 @@ public final class ProtectionCoordinator: ObservableObject {
 
         if effectiveScope == .targetPath,
            let existingVaultWide = mutedAlerts.first(where: { $0.vaultID == event.vaultID && $0.scope == .vault }) {
-            for idx in accessLog.indices where existingVaultWide.matchesAlertOnlyEvent(accessLog[idx], homeDirectory: homeDirectory) {
-                accessLog[idx].isMuted = true
-                if accessLog[idx].resolutionNote == nil {
-                    accessLog[idx].resolutionNote = "Muted by alert rule"
-                }
-            }
+            reconcileAccessLogMuteStates()
             return existingVaultWide
         }
 
@@ -2902,18 +2928,238 @@ public final class ProtectionCoordinator: ObservableObject {
             note: event.evidenceLabel(.english)
         )
         mutedAlerts.insert(rule, at: 0)
-
-        for idx in accessLog.indices where rule.matchesAlertOnlyEvent(accessLog[idx], homeDirectory: homeDirectory) {
-            accessLog[idx].isMuted = true
-            if accessLog[idx].resolutionNote == nil {
-                accessLog[idx].resolutionNote = "Muted by alert rule"
-            }
-        }
+        reconcileAccessLogMuteStates()
         return rule
     }
 
     public func removeMutedAlert(id: UUID) {
         mutedAlerts.removeAll { $0.id == id }
+        reconcileAccessLogMuteStates()
+    }
+
+    private func reconcileAccessLogMuteStates() {
+        var updated = accessLog
+        var didChange = false
+        for idx in updated.indices where updated[idx].canMuteAlert {
+            let currentlyMuted = mutedAlerts.contains {
+                $0.matchesAlertOnlyEvent(updated[idx], homeDirectory: homeDirectory)
+            }
+            if currentlyMuted {
+                if updated[idx].isMuted != true {
+                    updated[idx].isMuted = true
+                    didChange = true
+                }
+                if updated[idx].resolutionNote == nil {
+                    updated[idx].resolutionNote = "Muted by alert rule"
+                    didChange = true
+                }
+            } else if updated[idx].isMuted == true {
+                updated[idx].isMuted = nil
+                if updated[idx].resolutionNote == "Muted by alert rule" {
+                    updated[idx].resolutionNote = nil
+                }
+                didChange = true
+            }
+        }
+        if didChange {
+            accessLog = updated
+        }
+    }
+
+    private func scheduleRuleTelemetrySave() {
+        guard ruleTelemetrySaveTask == nil else { return }
+        ruleTelemetrySaveTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 15_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.ruleTelemetrySaveTask = nil
+            self.persistConfiguration()
+        }
+    }
+
+    public struct RuleNearMissDiagnostic: Identifiable, Equatable, Sendable {
+        public let id: UUID
+        public let ruleSubject: String
+        public let explanation: String
+    }
+
+    /// Diagnoses why one or more existing `Allow` rules for the same process, executable, bundle ID, or workspace/Keychain caller
+    /// failed to authorize `event` (e.g. updated binary `cdHash`, changed Cellar path, modified script SHA-256, expired rule, or vault mismatch).
+    public func diagnoseNearMissRules(
+        for event: AccessEvent,
+        lang: ResolvedLanguage = L10n.current,
+        now: Date = Date()
+    ) -> [RuleNearMissDiagnostic] {
+        guard event.verdict != .allowed,
+              event.matchedRuleID == nil,
+              !event.isSelfGuardNotice,
+              !event.readerUnconfirmed else {
+            return []
+        }
+
+        let actor = event.actor
+        let eventVaultName = event.localizedVaultDisplayName(lang: lang)
+        var results: [RuleNearMissDiagnostic] = []
+
+        for rule in trustRules where rule.action == .allow && rule.allowedPID == nil {
+            let sameExec = !actor.executablePath.isEmpty && rule.executablePath == actor.executablePath
+            let sameName = !actor.processName.isEmpty
+                && rule.processName.caseInsensitiveCompare(actor.processName) == .orderedSame
+            let sameBundle = (rule.bundleID?.isEmpty == false)
+                && rule.bundleID == actor.codeSignature.bundleID
+            let sameKeychainCaller = actor.isKeychainPasswordLookup
+                && rule.keychainLookup != nil
+                && rule.keychainLookup?.caller.name == actor.keychainCaller?.name
+            let sameWorkspace = event.vaultCategory == .agentWorkspace
+                && rule.workspaceScope != nil
+                && rule.vaultID == event.vaultID
+
+            guard sameExec || sameName || sameBundle || sameKeychainCaller || sameWorkspace else {
+                continue
+            }
+            if rule.matches(actor: actor, targetVaultID: event.vaultID, touchedPath: event.touchedPath, homeDirectory: homeDirectory, now: now),
+               !(event.requiresVaultScopedApproval == true && rule.vaultID == nil) {
+                continue
+            }
+
+            let subject: String = {
+                if let script = rule.pinnedScriptPath, !script.isEmpty {
+                    return "\(rule.processName) (\(ProcessInspector.fastLastPathComponent(script)))"
+                }
+                if let lookup = rule.keychainLookup {
+                    return "\(lookup.caller.name) → security"
+                }
+                return rule.processName
+            }()
+
+            let reason: String? = {
+                if rule.isExpired(at: now) {
+                    return L10n.tr(
+                        "Rule for \(subject) has expired.",
+                        "Reguła dla \(subject) wygasła.",
+                        lang: lang
+                    )
+                }
+                if rule.isBlockedInterpreterAllow {
+                    return L10n.tr(
+                        "Permanent rule for interpreter \(rule.processName) is inactive without a pinned script file.",
+                        "Stała reguła dla interpretera \(rule.processName) jest nieaktywna bez przypiętego skryptu.",
+                        lang: lang
+                    )
+                }
+                if let scopedVault = rule.vaultID, scopedVault != event.vaultID {
+                    guard sameExec || sameBundle else { return nil }
+                    let otherRaw = vaults.first(where: { $0.id == scopedVault })?.name ?? scopedVault
+                    let otherVault = L10n.localizedVaultName(id: scopedVault, fallbackName: otherRaw, lang: lang)
+                    return L10n.tr(
+                        "Rule for \(subject) covers \(otherVault), not \(eventVaultName).",
+                        "Reguła dla \(subject) obejmuje sejf \(otherVault), a nie \(eventVaultName).",
+                        lang: lang
+                    )
+                }
+                if rule.vaultID == nil && event.requiresVaultScopedApproval == true {
+                    return L10n.tr(
+                        "All-Vaults rule for \(subject) does not apply to ownerless custom vault \(eventVaultName).",
+                        "Reguła dla wszystkich sejfów (\(subject)) nie obejmuje własnego sejfu bez właściciela (\(eventVaultName)).",
+                        lang: lang
+                    )
+                }
+                if !rule.permitsSuspiciousFlags(actor.suspiciousFlags) {
+                    let flags = actor.suspiciousFlags.joined(separator: ", ")
+                    return L10n.tr(
+                        "Process carries unapproved runtime flag(s): \(flags).",
+                        "Proces posiada niezatwierdzone flagi uruchomieniowe: \(flags).",
+                        lang: lang
+                    )
+                }
+                if let lookup = rule.keychainLookup {
+                    if !lookup.matches(actor) {
+                        return L10n.tr(
+                            "Keychain rule for \(lookup.caller.name) is bound to another parent session, caller hash, or account/service.",
+                            "Reguła Pęku kluczy dla \(lookup.caller.name) dotyczy innej sesji nadrzędnej, skrótu programu lub konta/usługi.",
+                            lang: lang
+                        )
+                    }
+                }
+                if rule.workspaceScope != nil {
+                    return L10n.tr(
+                        "Workspace task grant belongs to another agent session or tool binary.",
+                        "Zgoda obszaru roboczego dotyczy innej sesji agenta lub innego pliku wykonywalnego.",
+                        lang: lang
+                    )
+                }
+                if let expectedScript = rule.pinnedScriptPath, !expectedScript.isEmpty {
+                    guard let liveScript = actor.resolveVerifiableScriptFile(homeDirectory: homeDirectory) else {
+                        return L10n.tr(
+                            "Rule for \(subject) requires pinned script \((expectedScript as NSString).abbreviatingWithTildeInPath).",
+                            "Reguła dla \(subject) wymaga przypiętego skryptu \((expectedScript as NSString).abbreviatingWithTildeInPath).",
+                            lang: lang
+                        )
+                    }
+                    if liveScript.canonicalPath != expectedScript {
+                        return L10n.tr(
+                            "Executed script differs from pinned script \((expectedScript as NSString).abbreviatingWithTildeInPath).",
+                            "Uruchomiony skrypt różni się od przypiętego skryptu \((expectedScript as NSString).abbreviatingWithTildeInPath).",
+                            lang: lang
+                        )
+                    }
+                    if liveScript.sha256 != rule.pinnedScriptSHA256 {
+                        return L10n.tr(
+                            "Pinned script \(ProcessInspector.fastLastPathComponent(expectedScript)) was modified on disk (SHA-256 changed).",
+                            "Przypięty skrypt \(ProcessInspector.fastLastPathComponent(expectedScript)) został zmodyfikowany na dysku (zmiana SHA-256).",
+                            lang: lang
+                        )
+                    }
+                }
+                let bundlePinned = rule.pinnedScriptPath == nil
+                    && rule.bundleID?.isEmpty == false
+                    && rule.teamID?.isEmpty == false
+                if !bundlePinned && rule.executablePath != actor.executablePath {
+                    return L10n.tr(
+                        "Executable path changed from \((rule.executablePath as NSString).abbreviatingWithTildeInPath).",
+                        "Ścieżka programu zmieniła się z \((rule.executablePath as NSString).abbreviatingWithTildeInPath).",
+                        lang: lang
+                    )
+                }
+                if let pinnedHash = rule.executableCDHash, !pinnedHash.isEmpty,
+                   actor.codeSignature.cdHash != pinnedHash {
+                    return L10n.tr(
+                        "Code hash (CDHash) of \(subject) changed (binary was updated or modified).",
+                        "Skrót kodu (CDHash) programu \(subject) uległ zmianie (aktualizacja lub modyfikacja pliku).",
+                        lang: lang
+                    )
+                }
+                if rule.requireValidSignature && (!actor.codeSignature.isValid || actor.codeSignature.isAdHoc) {
+                    return L10n.tr(
+                        "Rule for \(subject) requires a valid Developer ID / Apple signature.",
+                        "Reguła dla \(subject) wymaga ważnego podpisu Developer ID / Apple.",
+                        lang: lang
+                    )
+                }
+                if let expectedTeam = rule.teamID, !expectedTeam.isEmpty,
+                   actor.codeSignature.teamID != expectedTeam {
+                    return L10n.tr(
+                        "Signing Team ID changed from \(expectedTeam) to \(actor.codeSignature.teamID ?? "none").",
+                        "Identyfikator Team ID podpisu zmienił się z \(expectedTeam) na \(actor.codeSignature.teamID ?? "brak").",
+                        lang: lang
+                    )
+                }
+                if let expectedBundle = rule.bundleID, !expectedBundle.isEmpty,
+                   actor.codeSignature.bundleID != expectedBundle {
+                    return L10n.tr(
+                        "Signing Bundle ID changed from \(expectedBundle) to \(actor.codeSignature.bundleID ?? "none").",
+                        "Identyfikator Bundle ID podpisu zmienił się z \(expectedBundle) na \(actor.codeSignature.bundleID ?? "brak").",
+                        lang: lang
+                    )
+                }
+                return nil
+            }()
+
+            if let reason {
+                results.append(RuleNearMissDiagnostic(id: rule.id, ruleSubject: subject, explanation: reason))
+            }
+            if results.count >= 3 { break }
+        }
+        return results
     }
 
     public func purgeExpiredRules() {

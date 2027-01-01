@@ -637,6 +637,8 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
     public var pinnedScriptSHA256: String?
     var keychainLookup: KeychainLookupScope?
     public var workspaceScope: AgentWorkspaceScope?
+    public var hitCount: Int
+    public var lastMatchedAt: Date?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -659,6 +661,8 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
         case pinnedScriptSHA256
         case keychainLookup
         case workspaceScope
+        case hitCount
+        case lastMatchedAt
     }
 
     public init(
@@ -680,7 +684,9 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
         executableCDHash: String? = nil,
         pinnedScriptPath: String? = nil,
         pinnedScriptSHA256: String? = nil,
-        workspaceScope: AgentWorkspaceScope? = nil
+        workspaceScope: AgentWorkspaceScope? = nil,
+        hitCount: Int = 0,
+        lastMatchedAt: Date? = nil
     ) {
         self.id = id
         self.executablePath = executablePath
@@ -701,6 +707,8 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
         self.pinnedScriptPath = pinnedScriptPath
         self.pinnedScriptSHA256 = pinnedScriptSHA256
         self.workspaceScope = workspaceScope
+        self.hitCount = hitCount
+        self.lastMatchedAt = lastMatchedAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -725,6 +733,19 @@ public struct TrustRule: Codable, Identifiable, Equatable, Sendable {
         self.pinnedScriptSHA256 = try c.decodeIfPresent(String.self, forKey: .pinnedScriptSHA256)
         self.keychainLookup = try c.decodeIfPresent(KeychainLookupScope.self, forKey: .keychainLookup)
         self.workspaceScope = try c.decodeIfPresent(AgentWorkspaceScope.self, forKey: .workspaceScope)
+        self.hitCount = try c.decodeIfPresent(Int.self, forKey: .hitCount) ?? 0
+        self.lastMatchedAt = try c.decodeIfPresent(Date.self, forKey: .lastMatchedAt)
+    }
+
+    func strippingTelemetry() -> TrustRule {
+        var copy = self
+        copy.hitCount = 0
+        copy.lastMatchedAt = nil
+        return copy
+    }
+
+    func hasSamePolicySemantics(as other: TrustRule) -> Bool {
+        strippingTelemetry() == other.strippingTelemetry()
     }
 
     private var isPermanentAllow: Bool {

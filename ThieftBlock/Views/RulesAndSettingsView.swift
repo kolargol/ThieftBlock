@@ -633,6 +633,21 @@ public struct RulesAndSettingsView: View {
                                 .foregroundStyle(TBTheme.textSecondary)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
+                            if rule.hitCount > 0 {
+                                let lastText = rule.lastMatchedAt.map {
+                                    $0.formatted(date: .abbreviated, time: .shortened)
+                                } ?? "—"
+                                Text(
+                                    L10n.tr(
+                                        "Matches: \(rule.hitCount) · Last: \(lastText)",
+                                        "Dopasowania: \(rule.hitCount) · Ostatnio: \(lastText)",
+                                        lang: lang
+                                    )
+                                )
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(TBTheme.textMuted)
+                                .lineLimit(1)
+                            }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
 

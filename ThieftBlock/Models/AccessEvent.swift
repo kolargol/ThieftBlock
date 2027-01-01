@@ -263,6 +263,7 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
     /// `true` when this event targets an ownerless hold-all Custom Vault or Canary Trap where unscoped `"All Vaults"`
     /// (`vaultID == nil`) grants must never be offered or created (`CWE-863`).
     public var requiresVaultScopedApproval: Bool?
+    public var matchedRuleID: UUID?
     var selfGuardRecovery: SelfGuardRecovery?
 
     mutating func recordHoldObservation(_ evidence: HoldEvidence, outcome: InterceptOutcome) {
@@ -297,7 +298,8 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
         isFirstWorkspaceAccess: Bool? = nil,
         transferObservation: TransferObservation? = nil,
         isMuted: Bool? = nil,
-        requiresVaultScopedApproval: Bool? = nil
+        requiresVaultScopedApproval: Bool? = nil,
+        matchedRuleID: UUID? = nil
     ) {
         self.id = id
         self.timestamp = timestamp
@@ -313,6 +315,7 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
         self.transferObservation = transferObservation
         self.isMuted = isMuted
         self.requiresVaultScopedApproval = requiresVaultScopedApproval
+        self.matchedRuleID = matchedRuleID
         let recordedVerdict: AccessVerdict = intervention == .alertOnly ? .alertOnly : verdict
         self.verdict = recordedVerdict
         self.initialVerdict = recordedVerdict

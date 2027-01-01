@@ -1645,12 +1645,55 @@ public struct LiveAccessLogView: View {
                     Divider().overlay(TBTheme.hairline)
                     incidentInspectorSection(incident, lang: lang)
                 }
+
+                let nearMisses = coordinator.diagnoseNearMissRules(for: event, lang: lang)
+                if !nearMisses.isEmpty {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Label(
+                            L10n.tr("Why existing rule didn't match", "Dlaczego istniejąca reguła nie zadziałała", lang: lang),
+                            systemImage: "exclamationmark.shield"
+                        )
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(TBTheme.warning)
+                        ForEach(nearMisses) { diag in
+                            Text("• \(diag.explanation)")
+                                .font(.caption)
+                                .foregroundStyle(TBTheme.textPrimary)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .textSelection(.enabled)
+                        }
+                    }
+                    .padding(9)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(TBTheme.warning.opacity(0.11), in: RoundedRectangle(cornerRadius: 8))
+                }
+
                 Divider().overlay(TBTheme.hairline)
 
                 inspectorField(
                     L10n.tr("VAULT", "SEJF", lang: lang),
                     "\(event.localizedVaultDisplayName(lang: lang)) (\(event.vaultCategory.localizedTitle(lang: lang)))"
                 )
+                if let matchedRuleID = event.matchedRuleID {
+                    let matchedSummary: String = {
+                        if let rule = coordinator.trustRules.first(where: { $0.id == matchedRuleID }) {
+                            let scope = rule.vaultID == nil
+                                ? L10n.tr("All Vaults", "Wszystkie sejfy", lang: lang)
+                                : event.localizedVaultDisplayName(lang: lang)
+                            return L10n.tr(
+                                "\(rule.action.localizedTitle(lang: lang)) · \(rule.processName) → \(scope) (hits: \(rule.hitCount))",
+                                "\(rule.action.localizedTitle(lang: lang)) · \(rule.processName) → \(scope) (dopasowania: \(rule.hitCount))",
+                                lang: lang
+                            )
+                        }
+                        return L10n.tr(
+                            "Single-use or expired rule (\(matchedRuleID.uuidString.prefix(8)))",
+                            "Reguła jednorazowa lub wygasła (\(matchedRuleID.uuidString.prefix(8)))",
+                            lang: lang
+                        )
+                    }()
+                    inspectorField(L10n.tr("MATCHED RULE", "DOPASOWANA REGUŁA", lang: lang), matchedSummary)
+                }
                 inspectorField(L10n.tr("TOUCHED PATH", "ŚCIEŻKA ZASOBU", lang: lang), event.touchedPath)
                 inspectorField(L10n.tr("EVIDENCE", "OBSERWACJA", lang: lang), event.evidenceLabel(lang))
                 if event.intervention != nil {
