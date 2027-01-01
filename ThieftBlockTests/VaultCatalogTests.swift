@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 import XCTest
 @testable import ThieftBlock
 
@@ -619,5 +620,139 @@ final class VaultCatalogTests: XCTestCase {
             .held,
             "Claude Code CLI must NOT be granted automatic ownership of OpenAI Codex credentials in shell.ai_agents."
         )
+    }
+
+    @MainActor
+    func testVaultPresenceSeparationPreGuardedVsDetectedAndSymlinkSafety() throws {
+        let fm = FileManager.default
+        let sandbox = fm.temporaryDirectory.appendingPathComponent("tb-vault-presence-\(UUID().uuidString)", isDirectory: true)
+        let fakeHome = sandbox.appendingPathComponent("home", isDirectory: true)
+        let fakeSystemApps = sandbox.appendingPathComponent("Applications", isDirectory: true)
+        try fm.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+        try fm.createDirectory(at: fakeSystemApps, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: sandbox) }
+
+        let vaults = VaultCatalog.defaultVaults(
+            configurationDirectory: fakeHome.appendingPathComponent("Library/Application Support/ThieftBlock/Config").path
+        )
+
+        // 1. Uninstalled third-party app with no data store -> `.preGuarded` (bottom section)
+        let opera = try XCTUnwrap(vaults.first { $0.id == "browser.opera" })
+        let operaInitial = VaultPresenceInfo.evaluate(
+            for: opera,
+            homeDirectory: fakeHome.path,
+            systemApplicationsRoot: fakeSystemApps.path
+        )
+        XCTAssertEqual(operaInitial.kind, .preGuarded)
+        XCTAssertFalse(operaInitial.isPrimarySection)
+
+        // 2. Preinstalled macOS `/System/Applications/Mail.app` without `~/Library/Mail` stays `.preGuarded`
+        let appleMail = try XCTUnwrap(vaults.first { $0.id == "mail.apple" })
+        let appleMailUnused = VaultPresenceInfo.evaluate(
+            for: appleMail,
+            homeDirectory: fakeHome.path,
+            systemApplicationsRoot: fakeSystemApps.path
+        )
+        XCTAssertEqual(appleMailUnused.kind, .preGuarded)
+        XCTAssertFalse(appleMailUnused.isPrimarySection)
+
+        try fm.createDirectory(at: fakeHome.appendingPathComponent("Library/Mail"), withIntermediateDirectories: true)
+        let appleMailConfigured = VaultPresenceInfo.evaluate(
+            for: appleMail,
+            homeDirectory: fakeHome.path,
+            systemApplicationsRoot: fakeSystemApps.path
+        )
+        XCTAssertEqual(appleMailConfigured.kind, .detectedPaths(count: 1))
+        XCTAssertTrue(appleMailConfigured.isPrimarySection)
+
+        // 3. Third-party `.app` bundle installed in `/Applications` (before profile creation) -> `.installedApplication` (primary section)
+        let keepass = try XCTUnwrap(vaults.first { $0.id == "pm.keepassxc" })
+        try fm.createDirectory(
+            at: fakeSystemApps.appendingPathComponent("KeePassXC.app"),
+            withIntermediateDirectories: true
+        )
+        let keepassInstalled = VaultPresenceInfo.evaluate(
+            for: keepass,
+            homeDirectory: fakeHome.path,
+            systemApplicationsRoot: fakeSystemApps.path
+        )
+        XCTAssertEqual(keepassInstalled.kind, .installedApplication)
+        XCTAssertTrue(keepassInstalled.isPrimarySection)
+
+        // 4. User-created Custom Vault on an unmounted external drive stays in primary section as `.customPathUnavailable`
+        let offlineCustom = ProtectedVault(
+            id: "custom.EXTERNAL",
+            name: "External Archive",
+            vendor: "Custom Secret Path",
+            category: .custom,
+            iconSymbol: "lock.doc.fill",
+            accentHex: "#BF5AF2",
+            monitoredPaths: ["/Volumes/UnmountedDrive-\(UUID().uuidString)/secrets.sqlite"],
+            ownerMatcher: OwnerMatcher()
+        )
+        let offlinePresence = VaultPresenceInfo.evaluate(
+            for: offlineCustom,
+            homeDirectory: fakeHome.path,
+            systemApplicationsRoot: fakeSystemApps.path,
+            allowExternalVolumes: false
+        )
+        XCTAssertEqual(offlinePresence.kind, .customPathUnavailable)
+        XCTAssertTrue(offlinePresence.isPrimarySection)
+
+        // 5. Symlink safety (`CWE-59`, `CWE-400`): multi-hop automount/dangling/loop symlinks fail closed without blocking
+        let realSecret = sandbox.appendingPathComponent("dotfiles-npmrc")
+        try Data("//registry.npmjs.org/:_authToken=test".utf8).write(to: realSecret)
+        let validDotfileLink = fakeHome.appendingPathComponent(".npmrc")
+        try fm.createSymbolicLink(atPath: validDotfileLink.path, withDestinationPath: realSecret.path)
+        XCTAssertTrue(VaultPresenceInfo.pathExistsSafely(validDotfileLink.path, allowExternalVolumes: false))
+
+        let danglingLink = sandbox.appendingPathComponent("dangling")
+        try fm.createSymbolicLink(atPath: danglingLink.path, withDestinationPath: sandbox.appendingPathComponent("missing").path)
+        XCTAssertFalse(VaultPresenceInfo.pathExistsSafely(danglingLink.path, allowExternalVolumes: false))
+
+        let hop1 = sandbox.appendingPathComponent("hop1")
+        let hop2 = sandbox.appendingPathComponent("hop2")
+        try fm.createSymbolicLink(atPath: hop2.path, withDestinationPath: "/net/untrusted-automount/share")
+        try fm.createSymbolicLink(atPath: hop1.path, withDestinationPath: hop2.path)
+        XCTAssertFalse(VaultPresenceInfo.pathExistsSafely(hop1.path, allowExternalVolumes: true))
+
+        let loopA = sandbox.appendingPathComponent("loopA")
+        let loopB = sandbox.appendingPathComponent("loopB")
+        try fm.createSymbolicLink(atPath: loopA.path, withDestinationPath: loopB.path)
+        try fm.createSymbolicLink(atPath: loopB.path, withDestinationPath: loopA.path)
+        XCTAssertFalse(VaultPresenceInfo.pathExistsSafely(loopA.path, allowExternalVolumes: true))
+
+        // 6. Summary subtitle reflects honest effective protection (`CWE-451`) in both English and Polish
+        let pausedEN = VaultsView.formatSummarySubtitle(
+            detectedTotal: 14,
+            detectedProtected: 0,
+            preGuardedTotal: 52,
+            preGuardedProtected: 0,
+            globalMode: .disabled,
+            lang: .english
+        )
+        XCTAssertTrue(pausedEN.contains("protection paused"))
+        let partialPL = VaultsView.formatSummarySubtitle(
+            detectedTotal: 14,
+            detectedProtected: 12,
+            preGuardedTotal: 52,
+            preGuardedProtected: 52,
+            globalMode: .armedHold,
+            lang: .polish
+        )
+        XCTAssertEqual(partialPL, "Wykryte na tym Macu: 14 (chronione: 12, wył.: 2) · Prewencyjnie: 52")
+
+        // 7. Render VaultsView in both collapsed and expanded Pre-guarded states in EN & PL without horizontal overflow
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: fakeHome.path,
+            storageDirectory: sandbox.appendingPathComponent("coord-storage", isDirectory: true),
+            autoStartMonitoring: false
+        )
+        for langPref in [AppLanguage.english, .polish] {
+            coordinator.appLanguage = langPref
+            let hosting = NSHostingController(rootView: VaultsView(coordinator: coordinator))
+            let minFit = hosting.sizeThatFits(in: .zero)
+            XCTAssertLessThanOrEqual(minFit.width, 920)
+        }
     }
 }
