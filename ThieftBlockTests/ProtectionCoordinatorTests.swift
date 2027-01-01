@@ -1760,6 +1760,18 @@ final class ProtectionCoordinatorTests: XCTestCase {
         try await waitForTestCondition("resume after final approval") { !interceptor.isProcessSuspended(pid: pid) }
     }
 
+    func testFinalUsePreservesOpenDescriptorButRevocationAndExpiryInvalidateIt() {
+        var rule = TrustRule(executablePath: "/bin/cat", processName: "cat", vaultID: "shell.ssh",
+                             action: .allow, remainingUses: 1)
+        XCTAssertFalse(ProtectionCoordinator.shouldInvalidateDescriptors(removing: rule, consuming: rule.id))
+        XCTAssertTrue(ProtectionCoordinator.shouldInvalidateDescriptors(removing: rule, consuming: nil))
+        XCTAssertTrue(ProtectionCoordinator.shouldInvalidateDescriptors(removing: rule, consuming: UUID()))
+        rule.expiresAt = .distantPast
+        XCTAssertTrue(ProtectionCoordinator.shouldInvalidateDescriptors(removing: rule, consuming: nil))
+        rule.allowedPID = 42
+        XCTAssertFalse(ProtectionCoordinator.shouldInvalidateDescriptors(removing: rule, consuming: nil))
+    }
+
     func testConcurrentDetectionsCannotShareSingleRemainingUseAllowNextRunOnceGrant() async throws {
         let sshDir = tempRoot.appendingPathComponent(".ssh", isDirectory: true)
         try FileManager.default.createDirectory(at: sshDir, withIntermediateDirectories: true)

@@ -254,6 +254,13 @@ public final class ProtectionCoordinator: ObservableObject {
             persistConfiguration()
         }
     }
+    // A final use consumes permission for future opens, without revoking the current open.
+    private var consumingRuleID: UUID?
+
+    static func shouldInvalidateDescriptors(removing rule: TrustRule, consuming id: UUID?) -> Bool {
+        rule.action == .allow && rule.allowedPID == nil && !(rule.id == id && rule.remainingUses == 1)
+    }
+
     @Published public var trustRules: [TrustRule] {
         didSet {
             let policyChanged = oldValue.count != trustRules.count
@@ -266,8 +273,7 @@ public final class ProtectionCoordinator: ObservableObject {
                     sessionExitSources.removeValue(forKey: id)
                 }
                 let removedNonPIDAllowRule = oldValue.contains { prev in
-                    prev.action == .allow
-                        && prev.allowedPID == nil
+                    Self.shouldInvalidateDescriptors(removing: prev, consuming: consumingRuleID)
                         && !trustRules.contains(where: { $0.id == prev.id })
                 }
                 syncSnapshot()
@@ -1270,6 +1276,8 @@ public final class ProtectionCoordinator: ObservableObject {
            let idx = trustRules.firstIndex(where: { $0.id == ruleID }),
            let remaining = trustRules[idx].remainingUses {
             if remaining <= 1 {
+                consumingRuleID = ruleID
+                defer { consumingRuleID = nil }
                 trustRules.remove(at: idx)
                 recordedFiniteHit = true
             } else {
