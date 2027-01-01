@@ -1376,4 +1376,26 @@ final class SelfGuardTests: XCTestCase {
         }
         XCTAssertFalse(coordinator.trustRules.contains(where: { $0.id == denyRule.id }))
     }
+
+    func testGuardBundleVersionFailsClosedOnMissingOrMalformedCFBundleVersionCWE494() {
+        XCTAssertNil(SelfGuardProtocol.GuardBundleVersion(infoPlist: [
+            "CFBundleShortVersionString": "1.8.0"
+        ]))
+        XCTAssertNil(SelfGuardProtocol.GuardBundleVersion(infoPlist: [
+            "CFBundleShortVersionString": "1.8.0",
+            "CFBundleVersion": ""
+        ]))
+        XCTAssertNil(SelfGuardProtocol.GuardBundleVersion(infoPlist: [
+            "CFBundleShortVersionString": "1.8.0",
+            "CFBundleVersion": "0"
+        ]))
+        XCTAssertNil(SelfGuardProtocol.GuardBundleVersion(infoPlist: [
+            "CFBundleShortVersionString": "1.8.0",
+            "CFBundleVersion": "-5"
+        ]))
+        XCTAssertNil(SelfGuardProtocol.GuardBundleVersion(infoPlist: [
+            "CFBundleShortVersionString": "1.8.0",
+            "CFBundleVersion": "140-rc1"
+        ]))
+    }
 }

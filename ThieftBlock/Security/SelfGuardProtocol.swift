@@ -66,12 +66,16 @@ public enum SelfGuardProtocol {
             } else {
                 pat = 0
             }
-            let trimmedBuild = rawBuild?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let parsedBuild = Int(trimmedBuild) ?? 0
+            guard let trimmedBuild = rawBuild?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !trimmedBuild.isEmpty,
+                  let parsedBuild = Int(trimmedBuild),
+                  parsedBuild > 0 else {
+                return nil
+            }
             self.major = maj
             self.minor = min
             self.patch = pat
-            self.build = max(0, parsedBuild)
+            self.build = parsedBuild
         }
 
         public init?(infoPlist dict: [String: Any]) {

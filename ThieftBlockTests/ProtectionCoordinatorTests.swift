@@ -4319,4 +4319,133 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertTrue(coordinator.pendingHeldEvents.isEmpty)
         XCTAssertFalse(interceptor.isProcessSuspended(pid: pid1))
     }
+
+    func testSecureFileIOEnforces0600RejectsSymlinksAndCancelsSessionExitWatchersCWE59CWE404() async throws {
+        let fm = FileManager.default
+        let storageDir = tempRoot.appendingPathComponent("cwe43-storage", isDirectory: true)
+        let homeDir = tempRoot.appendingPathComponent("cwe43-home", isDirectory: true)
+        try fm.createDirectory(at: homeDir, withIntermediateDirectories: true)
+
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: homeDir.path,
+            storageDirectory: storageDir,
+            autoStartMonitoring: false
+        )
+        defer { coordinator.stopMonitoring() }
+
+        // 1. Config/config.json is created with strict 0600 permissions inside a 0700 Config directory
+        let configURL = storageDir.appendingPathComponent("Config/config.json")
+        var cfgStat = stat()
+        XCTAssertEqual(lstat(configURL.path, &cfgStat), 0)
+        XCTAssertEqual(cfgStat.st_mode & 0o777, 0o600)
+        var cfgDirStat = stat()
+        XCTAssertEqual(lstat(configURL.deletingLastPathComponent().path, &cfgDirStat), 0)
+        XCTAssertEqual(cfgDirStat.st_mode & 0o777, 0o700)
+
+        // 2. ActivityHistoryStore writes 0600 and rejects symlink swaps (`CWE-59`)
+        let histURL = storageDir.appendingPathComponent("Config/test-history.enc")
+        let store = ActivityHistoryStore(url: histURL, configurationKey: .init(size: .bits256))
+        try store.flush(ActivityHistory(events: [], markers: [], viewedVaultAlertID: nil))
+        var histStat = stat()
+        XCTAssertEqual(lstat(histURL.path, &histStat), 0)
+        XCTAssertEqual(histStat.st_mode & 0o777, 0o600)
+
+        let victimFile = tempRoot.appendingPathComponent("victim.txt")
+        try Data("intact".utf8).write(to: victimFile)
+        try fm.removeItem(at: histURL)
+        try fm.createSymbolicLink(at: histURL, withDestinationURL: victimFile)
+        XCTAssertThrowsError(try store.load())
+        XCTAssertThrowsError(try store.flush(ActivityHistory(events: [], markers: [], viewedVaultAlertID: nil)))
+        XCTAssertEqual(try Data(contentsOf: victimFile), Data("intact".utf8))
+
+        // 3. AutoStartManager writes 0600 LaunchAgent plist and rejects symlinked plist target (`CWE-59`)
+        let autoStart = AutoStartManager()
+        try autoStart.setEnabled(true, executablePath: "/Applications/ThieftBlock.app/Contents/MacOS/ThieftBlock", homeDirectory: homeDir.path)
+        let plistURL = autoStart.launchAgentPlistURL(homeDirectory: homeDir.path)
+        var plistStat = stat()
+        XCTAssertEqual(lstat(plistURL.path, &plistStat), 0)
+        XCTAssertEqual(plistStat.st_mode & 0o777, 0o600)
+        try fm.removeItem(at: plistURL)
+        try fm.createSymbolicLink(at: plistURL, withDestinationURL: victimFile)
+        XCTAssertFalse(autoStart.isEnabled(homeDirectory: homeDir.path))
+        XCTAssertThrowsError(try autoStart.setEnabled(true, executablePath: "/Applications/ThieftBlock.app/Contents/MacOS/ThieftBlock", homeDirectory: homeDir.path))
+        XCTAssertThrowsError(try autoStart.setEnabled(false, homeDirectory: homeDir.path))
+        XCTAssertEqual(try Data(contentsOf: victimFile), Data("intact".utf8))
+
+        // 4. Canary deployment rejects symlinked `.thieftblock-canary` directory (`CWE-59`)
+        let hardener = CredentialHardener()
+        let canaryDirURL = URL(fileURLWithPath: CredentialHardener.canaryDirectoryPath(homeDirectory: homeDir.path))
+        let outsideDir = tempRoot.appendingPathComponent("outside-canary-target", isDirectory: true)
+        try fm.createDirectory(at: outsideDir, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: canaryDirURL, withDestinationURL: outsideDir)
+        XCTAssertThrowsError(try hardener.deployCanaryTrap(homeDirectory: homeDir.path))
+
+        // 5. Persistence scanner flags symlinked shell profile as unreadable without following symlink (`CWE-59`)
+        let bashrcLink = homeDir.appendingPathComponent(".bashrc")
+        try fm.createSymbolicLink(at: bashrcLink, withDestinationURL: victimFile)
+        let persistenceEntries = hardener.scanPersistenceEntries(homeDirectory: homeDir.path)
+        let bashrcEntry = try XCTUnwrap(persistenceEntries.first { $0.path == bashrcLink.path })
+        XCTAssertEqual(bashrcEntry.availability, .unreadable)
+
+        // 6. Session exit DispatchSourceProcess watchers are cancelled on stopMonitoring and reconciled on startMonitoring (`CWE-404`)
+        let callerProc = Process()
+        callerProc.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        callerProc.arguments = ["30"]
+        try callerProc.run()
+        defer { if callerProc.isRunning { callerProc.terminate() } }
+
+        let callerStartUs = try XCTUnwrap(ProcessInspector.birthTimestampMicroseconds(for: callerProc.processIdentifier))
+        let callerAnc = AncestorProcess(
+            pid: callerProc.processIdentifier,
+            name: "sleep",
+            executablePath: "/bin/sleep",
+            startTimeMicroseconds: callerStartUs
+        )
+        let secActor = ProcessInfoRecord(
+            pid: 998_771,
+            ppid: callerProc.processIdentifier,
+            executablePath: "/usr/bin/security",
+            processName: "security",
+            arguments: ["security", "find-generic-password", "-s", "svc.cwe404", "-a", "acct", "-w"],
+            ancestry: [callerAnc],
+            codeSignature: CodeSignatureInspector.shared.inspect(executableOrBundlePath: "/usr/bin/security")
+        )
+        let secEvent = AccessEvent(
+            actor: secActor,
+            vaultID: "pm.keychain",
+            vaultName: "macOS Keychain",
+            vaultCategory: .passwordManager,
+            touchedPath: "security",
+            operation: "executes",
+            verdict: .held,
+            threatKind: .keychainCLIDump,
+            reason: "Keychain test",
+            detectionLayer: "CLI Guard"
+        )
+        coordinator.ingestDetectedEvent(secEvent)
+        coordinator.allowEvent(secEvent, duration: .session, expectedSession: callerAnc)
+        XCTAssertEqual(coordinator.trustRules.count, 1)
+        XCTAssertEqual(coordinator.activeSessionExitWatcherCount, 1)
+
+        // Pausing / stopping cancels all DispatchSourceProcess watchers (`CWE-404`)
+        coordinator.stopMonitoring()
+        XCTAssertEqual(coordinator.activeSessionExitWatcherCount, 0)
+
+        // Re-arming while caller is alive re-attaches the exit watcher
+        coordinator.startMonitoring()
+        XCTAssertEqual(coordinator.activeSessionExitWatcherCount, 1)
+
+        // Stopping again, terminating the session caller while paused, and re-arming immediately purges the stale session rule
+        coordinator.stopMonitoring()
+        XCTAssertEqual(coordinator.activeSessionExitWatcherCount, 0)
+        callerProc.terminate()
+        callerProc.waitUntilExit()
+
+        coordinator.startMonitoring()
+        for _ in 0..<30 where !coordinator.trustRules.isEmpty {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertTrue(coordinator.trustRules.isEmpty)
+        XCTAssertEqual(coordinator.activeSessionExitWatcherCount, 0)
+    }
 }

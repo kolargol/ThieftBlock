@@ -132,12 +132,42 @@ public final class CredentialHardener: @unchecked Sendable {
 
     private static let logger = Logger(subsystem: "pro.thieftblock.macos", category: "credential-permissions")
 
+    private static let maxInspectedConfigBytes: Int = 1_048_576
+    private static let maxPersistenceFileBytes: Int = 8 * 1024 * 1024
+
     // macOS exposes these system directories through symlinks. Never resolve arbitrary user links.
     private static func physicalPath(_ path: String) -> String {
+        if path == "/var" || path == "/tmp" || path == "/etc" {
+            return "/private" + path
+        }
         if path.hasPrefix("/var/") || path.hasPrefix("/tmp/") || path.hasPrefix("/etc/") {
             return "/private" + path
         }
         return path
+    }
+
+    private static func readBoundedUTF8(fromFD fd: Int32, maxBytes: Int) throws -> String {
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+        while true {
+            let n = buffer.withUnsafeMutableBytes { rawBuf -> Int in
+                guard let base = rawBuf.baseAddress else { return 0 }
+                return Darwin.read(fd, base, rawBuf.count)
+            }
+            if n > 0 {
+                if data.count + n > maxBytes {
+                    throw CocoaError(.fileReadTooLarge)
+                }
+                data.append(buffer, count: n)
+            } else if n == 0 {
+                break
+            } else if errno == EINTR {
+                continue
+            } else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+        }
+        return String(decoding: data, as: UTF8.self)
     }
 
     private func customTargets(vaults: [ProtectedVault], homeDirectory: String, excluding: Set<String>, recursive: Bool)
@@ -312,12 +342,15 @@ public final class CredentialHardener: @unchecked Sendable {
             }
             var content: String?
             if inspectContent && st.st_mode & S_IFMT == S_IFREG {
-                do {
-                    let file = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
-                    content = String(decoding: try file.readToEnd() ?? Data(), as: UTF8.self)
-                } catch {
-                    securityWarnings.append("Cannot read configuration")
-                    Self.logger.error("Cannot read \(fullPath, privacy: .private): \(error.localizedDescription, privacy: .private)")
+                if st.st_size < 0 || st.st_size > Int64(Self.maxInspectedConfigBytes) {
+                    securityWarnings.append("Configuration file exceeds 1 MiB safety inspection limit")
+                } else {
+                    do {
+                        content = try Self.readBoundedUTF8(fromFD: fd, maxBytes: Self.maxInspectedConfigBytes)
+                    } catch {
+                        securityWarnings.append("Cannot read configuration")
+                        Self.logger.error("Cannot read \(fullPath, privacy: .private): \(error.localizedDescription, privacy: .private)")
+                    }
                 }
             }
             if target.id == "ssh.config", let sshCfg = content {
@@ -482,13 +515,31 @@ public final class CredentialHardener: @unchecked Sendable {
     }
 
     static func isManagedCanary(homeDirectory: String) -> Bool {
-        let file = canaryCredentialFilePath(homeDirectory: homeDirectory)
+        let dir = canaryDirectoryPath(homeDirectory: homeDirectory)
+        let dirFD = open(physicalPath(dir), O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+        guard dirFD >= 0 else { return false }
+        defer { close(dirFD) }
+
+        var dirInfo = stat()
+        guard fstat(dirFD, &dirInfo) == 0,
+              (dirInfo.st_mode & S_IFMT) == S_IFDIR,
+              dirInfo.st_uid == getuid() else {
+            return false
+        }
+
+        let fileFD = openat(dirFD, "aws_recovery_keys.ini", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fileFD >= 0 else { return false }
+        defer { close(fileFD) }
+
         var info = stat()
-        guard lstat(canaryDirectoryPath(homeDirectory: homeDirectory), &info) == 0,
-              info.st_mode & S_IFMT == S_IFDIR, info.st_uid == getuid(),
-              lstat(file, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
-              info.st_uid == getuid(), info.st_size < 1024,
-              let text = try? String(contentsOfFile: file, encoding: .utf8) else { return false }
+        guard fstat(fileFD, &info) == 0,
+              (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_uid == getuid(),
+              info.st_size > 0,
+              info.st_size < 1024,
+              let text = try? readBoundedUTF8(fromFD: fileFD, maxBytes: 1024) else {
+            return false
+        }
         return text.range(of: #"\A# ThieftBlock Decoy Honeypot — DO NOT ACCESS\n# [^\n]+\n\[default\]\naws_access_key_id = AKIACANARY[A-F0-9]{16}\naws_secret_access_key = canary_trap_non_routable_[A-F0-9-]{36}\z"#, options: .regularExpression) != nil
     }
 
@@ -497,25 +548,73 @@ public final class CredentialHardener: @unchecked Sendable {
         homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
     ) throws -> ProtectedVault {
         let dir = Self.canaryDirectoryPath(homeDirectory: homeDirectory)
-        let file = Self.canaryCredentialFilePath(homeDirectory: homeDirectory)
-        let fm = FileManager.default
-
-        if !fm.fileExists(atPath: dir) {
-            try fm.createDirectory(atPath: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        }
-        var info = stat()
-        guard lstat(dir, &info) == 0, info.st_mode & S_IFMT == S_IFDIR, info.st_uid == getuid() else {
+        let physDir = Self.physicalPath(dir)
+        var preStat = stat()
+        if lstat(physDir, &preStat) != 0 {
+            guard errno == ENOENT else {
+                throw CocoaError(.fileWriteNoPermission)
+            }
+            try FileManager.default.createDirectory(
+                atPath: physDir,
+                withIntermediateDirectories: false,
+                attributes: [.posixPermissions: 0o700]
+            )
+        } else if (preStat.st_mode & S_IFMT) != S_IFDIR || preStat.st_uid != getuid() {
             throw CocoaError(.fileWriteNoPermission)
         }
-        if fm.fileExists(atPath: file) {
-            guard Self.isManagedCanary(homeDirectory: homeDirectory) else { throw CocoaError(.fileWriteFileExists) }
+
+        let dirFD = open(physDir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+        guard dirFD >= 0 else {
+            throw CocoaError(.fileWriteNoPermission)
+        }
+        defer { close(dirFD) }
+
+        var info = stat()
+        guard fstat(dirFD, &info) == 0,
+              (info.st_mode & S_IFMT) == S_IFDIR,
+              info.st_uid == getuid() else {
+            throw CocoaError(.fileWriteNoPermission)
+        }
+        if (info.st_mode & 0o077) != 0 {
+            guard fchmod(dirFD, 0o700) == 0 else {
+                throw CocoaError(.fileWriteNoPermission)
+            }
+        }
+
+        var existingFileStat = stat()
+        if fstatat(dirFD, "aws_recovery_keys.ini", &existingFileStat, AT_SYMLINK_NOFOLLOW) == 0 {
+            guard Self.isManagedCanary(homeDirectory: homeDirectory) else {
+                throw CocoaError(.fileWriteFileExists)
+            }
+            _ = Self.applyNoFollowMode(
+                atPath: Self.canaryCredentialFilePath(homeDirectory: homeDirectory),
+                expectDirectory: false
+            )
             return Self.makeCanaryVault(homeDirectory: homeDirectory)
+        } else if errno != ENOENT {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
 
         // Prevent macOS Spotlight (`mdworker_shared`) from indexing the canary honeypot directory
-        let neverIndexMarker = (dir as NSString).appendingPathComponent(".metadata_never_index")
-        if !fm.fileExists(atPath: neverIndexMarker) {
-            try Data().write(to: URL(fileURLWithPath: neverIndexMarker), options: .withoutOverwriting)
+        var markerStat = stat()
+        if fstatat(dirFD, ".metadata_never_index", &markerStat, AT_SYMLINK_NOFOLLOW) == 0 {
+            guard (markerStat.st_mode & S_IFMT) == S_IFREG, markerStat.st_uid == getuid() else {
+                throw CocoaError(.fileWriteNoPermission)
+            }
+        } else if errno == ENOENT {
+            let markerFD = openat(
+                dirFD,
+                ".metadata_never_index",
+                O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                0o600
+            )
+            guard markerFD >= 0 else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            _ = fchmod(markerFD, 0o600)
+            close(markerFD)
+        } else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
 
         let tokenSuffix = UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16)
@@ -526,8 +625,43 @@ public final class CredentialHardener: @unchecked Sendable {
         aws_access_key_id = AKIACANARY\(tokenSuffix)
         aws_secret_access_key = canary_trap_non_routable_\(UUID().uuidString)
         """
-        try Data(decoyPayload.utf8).write(to: URL(fileURLWithPath: file), options: .withoutOverwriting)
-        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file)
+        let payloadBytes = Data(decoyPayload.utf8)
+        let fileFD = openat(
+            dirFD,
+            "aws_recovery_keys.ini",
+            O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+            0o600
+        )
+        guard fileFD >= 0 else {
+            if errno == EEXIST {
+                throw CocoaError(.fileWriteFileExists)
+            }
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        do {
+            guard fchmod(fileFD, 0o600) == 0 else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            try payloadBytes.withUnsafeBytes { rawBuf in
+                guard let base = rawBuf.baseAddress else { return }
+                var written = 0
+                while written < rawBuf.count {
+                    let n = Darwin.write(fileFD, base.advanced(by: written), rawBuf.count - written)
+                    if n > 0 {
+                        written += n
+                    } else if n < 0 && errno == EINTR {
+                        continue
+                    } else {
+                        throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                    }
+                }
+            }
+            close(fileFD)
+        } catch {
+            close(fileFD)
+            _ = unlinkat(dirFD, "aws_recovery_keys.ini", 0)
+            throw error
+        }
 
         return Self.makeCanaryVault(homeDirectory: homeDirectory)
     }
@@ -536,18 +670,30 @@ public final class CredentialHardener: @unchecked Sendable {
         homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
     ) throws {
         let dir = Self.canaryDirectoryPath(homeDirectory: homeDirectory)
+        let physDir = Self.physicalPath(dir)
         guard Self.isManagedCanary(homeDirectory: homeDirectory) else { throw CocoaError(.fileReadCorruptFile) }
-        guard unlink(Self.canaryCredentialFilePath(homeDirectory: homeDirectory)) == 0 else {
+        let dirFD = open(physDir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+        guard dirFD >= 0 else {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        if unlinkat(dirFD, "aws_recovery_keys.ini", 0) != 0 {
+            let code = Int(errno)
+            close(dirFD)
+            throw NSError(domain: NSPOSIXErrorDomain, code: code)
         }
         // Never recursively remove the directory or delete unrelated contents.
-        let marker = (dir as NSString).appendingPathComponent(".metadata_never_index")
         var info = stat()
-        if lstat(marker, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size == 0,
-           unlink(marker) != 0 {
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        if fstatat(dirFD, ".metadata_never_index", &info, AT_SYMLINK_NOFOLLOW) == 0,
+           (info.st_mode & S_IFMT) == S_IFREG,
+           info.st_uid == getuid(),
+           info.st_size == 0,
+           unlinkat(dirFD, ".metadata_never_index", 0) != 0 {
+            let code = Int(errno)
+            close(dirFD)
+            throw NSError(domain: NSPOSIXErrorDomain, code: code)
         }
-        if rmdir(dir) != 0 && errno != ENOTEMPTY {
+        close(dirFD)
+        if rmdir(physDir) != 0 && errno != ENOTEMPTY {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
     }
@@ -618,7 +764,8 @@ public final class CredentialHardener: @unchecked Sendable {
         ]
         for item in shellProfiles {
             let full = (homeDirectory as NSString).appendingPathComponent(item.relPath)
-            if fm.fileExists(atPath: full) {
+            var st = stat()
+            if lstat(Self.physicalPath(full), &st) == 0 {
                 entries.append(buildPersistenceEntry(type: item.type, path: full, baseline: baselineHashes))
             }
         }
@@ -651,17 +798,59 @@ public final class CredentialHardener: @unchecked Sendable {
         path: String,
         baseline: [String: String]?
     ) -> PersistenceWatchEntry {
-        var info = stat()
-        guard stat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
-              let hash = CodeSignatureInspector.sha256Hex(forFileAt: path) else {
-            var entry = PersistenceWatchEntry(id: path, locationType: type, path: path,
-                                              sha256: baseline?[path] ?? "", modifiedAt: .distantPast,
-                                              isNewlyAddedOrChanged: true)
+        func unreadableEntry() -> PersistenceWatchEntry {
+            var entry = PersistenceWatchEntry(
+                id: path,
+                locationType: type,
+                path: path,
+                sha256: baseline?[path] ?? "",
+                modifiedAt: .distantPast,
+                isNewlyAddedOrChanged: true
+            )
             entry.availability = .unreadable
             return entry
         }
-        let attrs = try? FileManager.default.attributesOfItem(atPath: path)
-        let mtime = (attrs?[.modificationDate] as? Date) ?? Date()
+
+        let fd = open(Self.physicalPath(path), O_RDONLY | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else {
+            return unreadableEntry()
+        }
+        defer { close(fd) }
+
+        var info = stat()
+        guard fstat(fd, &info) == 0,
+              (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_size >= 0,
+              info.st_size <= Int64(Self.maxPersistenceFileBytes) else {
+            return unreadableEntry()
+        }
+
+        var hasher = SHA256()
+        var totalRead = 0
+        var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+        while true {
+            let n = buffer.withUnsafeMutableBytes { rawBuf -> Int in
+                guard let base = rawBuf.baseAddress else { return 0 }
+                return Darwin.read(fd, base, rawBuf.count)
+            }
+            if n > 0 {
+                totalRead += n
+                if totalRead > Self.maxPersistenceFileBytes {
+                    return unreadableEntry()
+                }
+                hasher.update(data: Data(buffer[0..<n]))
+            } else if n == 0 {
+                break
+            } else if errno == EINTR {
+                continue
+            } else {
+                return unreadableEntry()
+            }
+        }
+        let hash = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        let mtimeSeconds = TimeInterval(info.st_mtimespec.tv_sec)
+            + TimeInterval(info.st_mtimespec.tv_nsec) / 1_000_000_000.0
+        let mtime = Date(timeIntervalSince1970: mtimeSeconds)
         let changed: Bool
         let newlyAdded: Bool
         if let oldHash = baseline?[path] {

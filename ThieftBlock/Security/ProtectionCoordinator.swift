@@ -274,7 +274,7 @@ public final class ProtectionCoordinator: ObservableObject {
             LocalizationManager.shared.setPreference(appLanguage)
             syncLaunchAtLoginState()
             if selfGuardEnabled {
-                selfGuardStatus = selfGuardManager.queryDaemonStatus(selfGuardEnabled: true, lang: L10n.current)
+                refreshSelfGuardStatus()
             }
             if let lastErr = lastAutoUpdateError, case .error = autoUpdateStatus {
                 autoUpdateStatus = .error(message: lastErr.localizedMessage(lang: L10n.current))
@@ -402,10 +402,10 @@ public final class ProtectionCoordinator: ObservableObject {
     private var persistenceBaselineHashes: [String: String] = [:]
     private var baselineInitialized = false
     private var selfTestProcesses: [Int32: Process] = [:]
-    private var autoUpdateTimer: DispatchSourceTimer?
-    private var logRetentionTimer: DispatchSourceTimer?
-    private var holdTimer: DispatchSourceTimer?
-    private var sessionExitSources: [UUID: DispatchSourceProcess] = [:]
+    nonisolated(unsafe) private var autoUpdateTimer: DispatchSourceTimer?
+    nonisolated(unsafe) private var logRetentionTimer: DispatchSourceTimer?
+    nonisolated(unsafe) private var holdTimer: DispatchSourceTimer?
+    nonisolated(unsafe) private var sessionExitSources: [UUID: DispatchSourceProcess] = [:]
     private var configurationKey: SymmetricKey?
     private var wakeObserver: NSObjectProtocol?
     private var appActiveObserver: NSObjectProtocol?
@@ -418,9 +418,10 @@ public final class ProtectionCoordinator: ObservableObject {
     private var activitySessionStarted = false
     private var historyStore: ActivityHistoryStore?
     private var historyNeedsClear = false
-    private var historySaveTask: Task<Void, Never>?
+    nonisolated(unsafe) private var historySaveTask: Task<Void, Never>?
     private var ruleTelemetrySaveTask: Task<Void, Never>?
     nonisolated(unsafe) private var ruleExpirationTask: Task<Void, Never>?
+    nonisolated(unsafe) private var selfGuardStatusRefreshTask: Task<Void, Never>?
     private var historySaveGeneration = 0
     private var historySaveInProgress = false
     private var historySaveNeeded = false
@@ -525,6 +526,18 @@ public final class ProtectionCoordinator: ObservableObject {
         credentialScan?.cancel()
         ruleTelemetrySaveTask?.cancel()
         ruleExpirationTask?.cancel()
+        selfGuardStatusRefreshTask?.cancel()
+        historySaveTask?.cancel()
+        holdTimer?.cancel()
+        autoUpdateTimer?.cancel()
+        logRetentionTimer?.cancel()
+        for source in sessionExitSources.values {
+            source.cancel()
+        }
+    }
+
+    var activeSessionExitWatcherCount: Int {
+        sessionExitSources.count
     }
 
     // MARK: - Computed Dashboard Metrics
@@ -564,11 +577,13 @@ public final class ProtectionCoordinator: ObservableObject {
         interceptor.resumeSuspendedSystemDaemons()
 
         guard globalMode != .disabled else {
+            cancelAllSessionExitSources()
             monitor.stop()
             endpointSecurityStatus = .disabled
             return
         }
 
+        reconcileSessionExitWatchers()
         let preFreeze = makePreExecFreezeCallback()
         let handler = makeTransferAwareDetectionCallback()
         let box = self.snapshotBox
@@ -630,6 +645,8 @@ public final class ProtectionCoordinator: ObservableObject {
         }
         ruleExpirationTask?.cancel()
         ruleExpirationTask = nil
+        selfGuardStatusRefreshTask?.cancel()
+        selfGuardStatusRefreshTask = nil
         autoUpdateTimer?.cancel()
         autoUpdateTimer = nil
         logRetentionTimer?.cancel()
@@ -646,9 +663,31 @@ public final class ProtectionCoordinator: ObservableObject {
         pauseProtection()
     }
 
+    private func cancelAllSessionExitSources() {
+        for source in sessionExitSources.values {
+            source.cancel()
+        }
+        sessionExitSources.removeAll()
+    }
+
+    private func reconcileSessionExitWatchers() {
+        for rule in trustRules where sessionExitSources[rule.id] == nil {
+            if let lookup = rule.keychainLookup, rule.expiresAt == nil, rule.allowedPID == nil {
+                watchSessionExit(ruleID: rule.id, caller: lookup.watchedSessionCaller)
+            } else if let ws = rule.workspaceScope, ws.isSessionBound, let coord = ws.coordinator {
+                watchSessionExit(ruleID: rule.id, caller: coord)
+            } else if let pid = rule.allowedPID,
+                      let startUs = rule.allowedPIDStartTimeMicroseconds,
+                      startUs > 0 {
+                watchResumedProcessExit(pid: pid, expectedStartMicroseconds: startUs, ruleIDs: [rule.id])
+            }
+        }
+    }
+
     private func pauseProtection() {
         holdTimer?.cancel()
         holdTimer = nil
+        cancelAllSessionExitSources()
         snapshotBox.clearOwnerLogCooldown()
         monitor.stop()
         let outcomes = interceptor.resumeAllHeldProcesses()
@@ -1571,6 +1610,7 @@ public final class ProtectionCoordinator: ObservableObject {
     }
 
     private func watchSessionExit(ruleID: UUID, caller: AncestorProcess) {
+        sessionExitSources[ruleID]?.cancel()
         let source = DispatchSource.makeProcessSource(identifier: caller.pid, eventMask: .exit, queue: .main)
         source.setEventHandler { [weak self] in
             self?.removeTrustRule(id: ruleID)
@@ -2106,6 +2146,7 @@ public final class ProtectionCoordinator: ObservableObject {
                 return
             }
         }
+        sessionExitSources[anchorID]?.cancel()
         sessionExitSources[anchorID] = source
         source.resume()
 
@@ -4213,7 +4254,7 @@ public final class ProtectionCoordinator: ObservableObject {
         syncSelfGuardPersistenceBaselineHash()
 
         guard allowBackgroundUpdateSchedule else {
-            selfGuardStatus = selfGuardManager.queryDaemonStatus(selfGuardEnabled: true)
+            refreshSelfGuardStatus()
             return
         }
 
@@ -4276,18 +4317,22 @@ public final class ProtectionCoordinator: ObservableObject {
     }
 
     public func refreshSelfGuardStatus() {
+        selfGuardStatusRefreshTask?.cancel()
+        selfGuardStatusRefreshTask = nil
         guard selfGuardEnabled else {
             selfGuardStatus = .disabled
             return
         }
-        if let resp = selfGuardManager.sendIPCRequest(SelfGuardProtocol.IPCRequest(command: .status)),
-           resp.ok,
-           resp.lastUnexpectedExit == nil,
-           resp.unfrozenStopAttempts > 0 {
-            _ = selfGuardManager.acknowledgeUnexpectedExit()
-            recordSelfGuardTamperEvent(.externalSigstopUnfrozen(count: resp.unfrozenStopAttempts))
+        let manager = selfGuardManager
+        let lang = L10n.current
+        selfGuardStatusRefreshTask = Task { @MainActor [weak self] in
+            let polled = await manager.pollDaemonStatusAndTamperCountersAsync(selfGuardEnabled: true, lang: lang)
+            guard !Task.isCancelled, let self, self.selfGuardEnabled else { return }
+            if polled.unfrozenStopAttempts > 0 {
+                self.recordSelfGuardTamperEvent(.externalSigstopUnfrozen(count: polled.unfrozenStopAttempts))
+            }
+            self.selfGuardStatus = polled.status
         }
-        selfGuardStatus = selfGuardManager.queryDaemonStatus(selfGuardEnabled: true)
     }
 
     public func approveSystemLogoutOrShutdown() {
@@ -4346,10 +4391,10 @@ public final class ProtectionCoordinator: ObservableObject {
                 persistConfiguration()
                 refreshSecurityPosture()
             case .failure(.userCancelled):
-                selfGuardStatus = selfGuardManager.queryDaemonStatus(selfGuardEnabled: selfGuardEnabled)
+                selfGuardStatus = await selfGuardManager.queryDaemonStatusAsync(selfGuardEnabled: selfGuardEnabled)
             case .failure(let err):
                 lastSelfGuardError = err
-                selfGuardStatus = selfGuardManager.queryDaemonStatus(selfGuardEnabled: selfGuardEnabled)
+                selfGuardStatus = await selfGuardManager.queryDaemonStatusAsync(selfGuardEnabled: selfGuardEnabled)
             }
             return
         }
@@ -4383,12 +4428,12 @@ public final class ProtectionCoordinator: ObservableObject {
 
         case .failure(.userCancelled):
             selfGuardStatus = selfGuardEnabled
-                ? selfGuardManager.queryDaemonStatus(selfGuardEnabled: true)
+                ? await selfGuardManager.queryDaemonStatusAsync(selfGuardEnabled: true)
                 : .disabled
         case .failure(let err):
             lastSelfGuardError = err
             selfGuardStatus = selfGuardEnabled
-                ? selfGuardManager.queryDaemonStatus(selfGuardEnabled: true)
+                ? await selfGuardManager.queryDaemonStatusAsync(selfGuardEnabled: true)
                 : .disabled
         }
     }
@@ -4422,10 +4467,10 @@ public final class ProtectionCoordinator: ObservableObject {
             }.value
             selfGuardStatus = status
         case .failure(.userCancelled):
-            selfGuardStatus = selfGuardManager.queryDaemonStatus(selfGuardEnabled: selfGuardEnabled)
+            selfGuardStatus = await selfGuardManager.queryDaemonStatusAsync(selfGuardEnabled: selfGuardEnabled)
         case .failure(let err):
             lastSelfGuardError = err
-            selfGuardStatus = selfGuardManager.queryDaemonStatus(selfGuardEnabled: selfGuardEnabled)
+            selfGuardStatus = await selfGuardManager.queryDaemonStatusAsync(selfGuardEnabled: selfGuardEnabled)
         }
     }
 
@@ -4906,7 +4951,7 @@ public final class ProtectionCoordinator: ObservableObject {
     var legacySettingsURL: URL { storageDirectory.appendingPathComponent("config.json") }
 
     func refreshLegacySettingsWarning() {
-        let exists = FileManager.default.fileExists(atPath: legacySettingsURL.path)
+        let exists = SecureFileIO.pathEntryExistsNoFollow(legacySettingsURL.path)
         if exists != hasUnsignedLegacySettings { hasUnsignedLegacySettings = exists }
     }
 
@@ -4974,7 +5019,7 @@ public final class ProtectionCoordinator: ObservableObject {
             return (SymmetricKey(data: data), false)
         }
         guard status == errSecItemNotFound else { throw NSError(domain: NSOSStatusErrorDomain, code: Int(status)) }
-        guard !FileManager.default.fileExists(atPath: configFileURL.path) else { throw CocoaError(.fileReadNoPermission) }
+        guard !SecureFileIO.pathEntryExistsNoFollow(configFileURL.path) else { throw CocoaError(.fileReadNoPermission) }
         let key = SymmetricKey(size: .bits256)
         var item = identity
         item[kSecValueData as String] = key.withUnsafeBytes { Data($0) }
@@ -5009,7 +5054,12 @@ public final class ProtectionCoordinator: ObservableObject {
         do {
             let data = try JSONEncoder().encode(payload)
             let signed = SignedConfiguration(payload: data, mac: Data(HMAC<SHA256>.authenticationCode(for: data, using: key)))
-            try JSONEncoder().encode(signed).write(to: configFileURL, options: .atomic)
+            try SecureFileIO.writeOwnedRegularFileAtomically(
+                data: try JSONEncoder().encode(signed),
+                to: configFileURL,
+                mode: 0o600,
+                enforceSecureParentMode: 0o700
+            )
             configurationError = nil
         } catch {
             reportConfigurationError(L10n.tr("Cannot save configuration: ", "Nie można zapisać konfiguracji: ") + error.localizedDescription)
@@ -5019,13 +5069,19 @@ public final class ProtectionCoordinator: ObservableObject {
     private func loadConfigurationIfPresent() {
         do {
             let directory = configFileURL.deletingLastPathComponent()
-            let fm = FileManager.default
-            try fm.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            for url in [storageDirectory, directory] {
-                let attributes = try fm.attributesOfItem(atPath: url.path)
-                guard attributes[.type] as? FileAttributeType == .typeDirectory,
-                      attributes[.ownerAccountID] as? UInt32 == getuid() else { throw CocoaError(.fileReadNoPermission) }
-            }
+            let storageFD = try SecureFileIO.openVerifiedOwnedDirectory(
+                at: storageDirectory,
+                createIfMissing: true,
+                enforceMode: nil
+            )
+            close(storageFD)
+            let configDirFD = try SecureFileIO.openVerifiedOwnedDirectory(
+                at: directory,
+                createIfMissing: true,
+                enforceMode: 0o700
+            )
+            close(configDirFD)
+
             let (key, created) = try loadKey()
             // A new key proves nothing about pre-existing settings. Leave the old file
             // untouched for manual review and sign only the built-in defaults on first use.
@@ -5034,10 +5090,15 @@ public final class ProtectionCoordinator: ObservableObject {
                 configurationKey = key
                 persistConfiguration()
             } else {
-                guard try fm.attributesOfItem(atPath: configFileURL.path)[.type] as? FileAttributeType == .typeRegular else {
-                    throw CocoaError(.fileReadNoPermission)
+                guard let rawData = try SecureFileIO.readOwnedRegularFile(
+                    at: configFileURL,
+                    maxBytes: 16 * 1024 * 1024,
+                    requireCurrentUID: true,
+                    tightenModeTo0600: true
+                ) else {
+                    throw CocoaError(.fileReadNoSuchFile)
                 }
-                let signed = try JSONDecoder().decode(SignedConfiguration.self, from: Data(contentsOf: configFileURL))
+                let signed = try JSONDecoder().decode(SignedConfiguration.self, from: rawData)
                 guard HMAC<SHA256>.isValidAuthenticationCode(signed.mac, authenticating: signed.payload, using: key) else {
                     throw CocoaError(.fileReadCorruptFile)
                 }

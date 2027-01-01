@@ -74,7 +74,14 @@ public final class FileAccessMonitor: @unchecked Sendable {
     private var watchedPrefixes: [String] = []
     private var watchedCPrefixes: [[UInt8]] = []
     private var transferDestCPrefixes: [[UInt8]] = []
-    private var activeHomeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
+    private let stateLock = NSLock()
+    private var _activeHomeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
+    private var _endpointSecurityStatus: EndpointSecurityStatus = .disabled
+    private var _hasFullDiskAccess: Bool = false
+    private var activeHomeDirectory: String {
+        get { stateLock.withLock { _activeHomeDirectory } }
+        set { stateLock.withLock { _activeHomeDirectory = newValue } }
+    }
     private var sshVaultEnabled: Bool = false
     /// Per-PID syscall-delta cache: skips FD & exec inspection completely for processes that executed 0 Unix syscalls since the last tick.
     private var pidStateCache: [Int32: CachedPIDState] = [:]
@@ -99,8 +106,14 @@ public final class FileAccessMonitor: @unchecked Sendable {
         return result
     }
 
-    public private(set) var endpointSecurityStatus: EndpointSecurityStatus = .disabled
-    public private(set) var hasFullDiskAccess: Bool = false
+    public private(set) var endpointSecurityStatus: EndpointSecurityStatus {
+        get { stateLock.withLock { _endpointSecurityStatus } }
+        set { stateLock.withLock { _endpointSecurityStatus = newValue } }
+    }
+    public private(set) var hasFullDiskAccess: Bool {
+        get { stateLock.withLock { _hasFullDiskAccess } }
+        set { stateLock.withLock { _hasFullDiskAccess = newValue } }
+    }
 
     public init(
         processInspector: ProcessInspector = .shared,
@@ -745,7 +758,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
                 startSec: stamp.startSec,
                 startUsec: stamp.startUsec,
                 unixSyscalls: stamp.unixSyscalls,
-                imageToken: didResolveImageToken ? currentImageToken : (pidOpenVaultKeys.isEmpty ? "" : (previous?.imageToken ?? "")),
+                imageToken: pidOpenVaultKeys.isEmpty ? "" : currentImageToken,
                 openVaultKeys: pidOpenVaultKeys,
                 writableDestinations: writableDestinations,
                 cliChecked: true

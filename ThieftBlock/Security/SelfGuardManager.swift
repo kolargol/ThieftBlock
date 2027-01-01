@@ -165,6 +165,7 @@ public final class SelfGuardManager: @unchecked Sendable {
 
     private let lock = NSLock()
     private let shieldQueue = DispatchQueue(label: "pro.thieftblock.selfguard.shields")
+    private let ipcQueue = DispatchQueue(label: "pro.thieftblock.selfguard.ipc", qos: .utility)
     private var signalSources: [Int32: DispatchSourceSignal] = [:]
     private var lastSignalLogByNumber: [Int32: Date] = [:]
     private var didApplyDenyAttach = false
@@ -780,6 +781,48 @@ public final class SelfGuardManager: @unchecked Sendable {
         return Self.health(for: resp, expectedPID: getpid(), lang: lang)
     }
 
+    public func queryDaemonStatusAsync(
+        selfGuardEnabled: Bool,
+        lang: ResolvedLanguage = L10n.current
+    ) async -> SelfGuardDaemonStatus {
+        guard selfGuardEnabled else {
+            return .disabled
+        }
+        return await withCheckedContinuation { continuation in
+            ipcQueue.async { [self] in
+                continuation.resume(returning: self.queryDaemonStatus(selfGuardEnabled: true, lang: lang))
+            }
+        }
+    }
+
+    /// Queries the Self-Guard root watchdog entirely off `@MainActor` (`CWE-400`), returning both the current
+    /// health status and any unacknowledged `SIGSTOP` unfreeze counter observed since the last check.
+    func pollDaemonStatusAndTamperCountersAsync(
+        selfGuardEnabled: Bool,
+        lang: ResolvedLanguage = L10n.current
+    ) async -> (status: SelfGuardDaemonStatus, unfrozenStopAttempts: Int) {
+        guard selfGuardEnabled else {
+            return (.disabled, 0)
+        }
+        return await withCheckedContinuation { continuation in
+            ipcQueue.async { [self] in
+                var unfrozenStops = 0
+                if let resp = self.sendIPCRequest(SelfGuardProtocol.IPCRequest(command: .status)),
+                   resp.ok {
+                    if resp.lastUnexpectedExit == nil && resp.unfrozenStopAttempts > 0 {
+                        _ = self.acknowledgeUnexpectedExit()
+                        unfrozenStops = resp.unfrozenStopAttempts
+                    }
+                    let computed = Self.health(for: resp, expectedPID: getpid(), lang: lang)
+                    continuation.resume(returning: (computed, unfrozenStops))
+                    return
+                }
+                let fallback = self.queryDaemonStatus(selfGuardEnabled: true, lang: lang)
+                continuation.resume(returning: (fallback, 0))
+            }
+        }
+    }
+
     static func health(for resp: SelfGuardProtocol.IPCResponse, expectedPID: pid_t,
                        lang: ResolvedLanguage = L10n.current) -> SelfGuardDaemonStatus {
         if resp.pausedUntilNextLaunch && resp.ok {
@@ -810,12 +853,17 @@ public final class SelfGuardManager: @unchecked Sendable {
 
     func registerAndCheckHealth(appBundlePath: String) async -> SelfGuardDaemonStatus {
         for _ in 0..<20 {
-            if let resp = registerActiveInstance(appBundlePath: appBundlePath), resp.ok {
+            let resp: SelfGuardProtocol.IPCResponse? = await withCheckedContinuation { continuation in
+                ipcQueue.async { [self] in
+                    continuation.resume(returning: self.registerActiveInstance(appBundlePath: appBundlePath))
+                }
+            }
+            if let resp, resp.ok {
                 return Self.health(for: resp, expectedPID: getpid())
             }
             try? await Task.sleep(nanoseconds: 120_000_000)
         }
-        return queryDaemonStatus(selfGuardEnabled: true)
+        return await queryDaemonStatusAsync(selfGuardEnabled: true)
     }
 
     public func sendIPCRequest(_ request: SelfGuardProtocol.IPCRequest) -> SelfGuardProtocol.IPCResponse? {
