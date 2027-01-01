@@ -488,7 +488,7 @@ public struct CriticalAlertCardView: View {
                                 .foregroundStyle(.secondary)
                                 .fixedSize()
                         }
-                        Text(event.actor.executablePath)
+                        Text(L10n.sanitizeDisplayText(event.actor.executablePath))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -505,6 +505,13 @@ public struct CriticalAlertCardView: View {
                         icon: event.vaultCategory.symbolName,
                         value: "\(localizedVault) · \(AccessEvent.shortTargetLabel(for: event.touchedPath))"
                     )
+                    if let commandPreview = event.compactCommandPreview {
+                        Divider()
+                        commandPreviewRow(
+                            label: L10n.tr("Command", "Polecenie", lang: lang),
+                            value: commandPreview
+                        )
+                    }
                     if let transfer = event.transferObservation {
                         Divider()
                         factRow(
@@ -633,7 +640,8 @@ public struct CriticalAlertCardView: View {
     }
 
     private func factRow(label: String, icon: String, value: String) -> some View {
-        HStack(spacing: 8) {
+        let safeValue = L10n.sanitizeDisplayText(value)
+        return HStack(spacing: 8) {
             Image(systemName: icon)
                 .foregroundStyle(.secondary)
                 .frame(width: 16)
@@ -642,10 +650,35 @@ public struct CriticalAlertCardView: View {
                 .foregroundStyle(.secondary)
                 .fixedSize()
             Spacer(minLength: 4)
-            Text(value)
+            Text(safeValue)
                 .lineLimit(1)
                 .truncationMode(.middle)
-                .help(value)
+                .help(safeValue)
+        }
+        .font(.callout)
+        .padding(.vertical, 7)
+        .accessibilityElement(children: .combine)
+    }
+
+    private func commandPreviewRow(label: String, value: String) -> some View {
+        let safeValue = L10n.sanitizeDisplayText(value)
+        return HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "apple.terminal")
+                .foregroundStyle(.secondary)
+                .frame(width: 16)
+                .padding(.top, 1)
+                .accessibilityHidden(true)
+            Text(label)
+                .foregroundStyle(.secondary)
+                .fixedSize()
+            Spacer(minLength: 4)
+            Text(safeValue)
+                .font(.system(size: 11.5, design: .monospaced))
+                .foregroundStyle(.primary)
+                .lineLimit(2)
+                .truncationMode(.tail)
+                .multilineTextAlignment(.trailing)
+                .help(safeValue)
         }
         .font(.callout)
         .padding(.vertical, 7)

@@ -148,6 +148,51 @@ public enum L10n {
         lang == .polish ? pl : en
     }
 
+    /// Strips Unicode Bidirectional Override/Isolate/Mark scalars (`U+202A`..`U+202E`, `U+2066`..`U+2069`,
+    /// `U+200E`, `U+200F`, `U+061C`), zero-width spoofing scalars (`U+200B`..`U+200D`, `U+2060`, `U+FEFF`, `U+00AD`),
+    /// and C0/C1 control characters (`CWE-451`). Allocation-free fast path when `text` contains no spoofing scalars.
+    public static func sanitizeDisplayText(_ text: String, allowNewlines: Bool = false) -> String {
+        @inline(__always)
+        func scalarDisposition(_ v: UInt32) -> Int {
+            // 0 = keep, 1 = drop, 2 = replace with single space
+            if (0x202A...0x202E).contains(v)
+                || (0x2066...0x2069).contains(v)
+                || v == 0x200E || v == 0x200F || v == 0x061C
+                || (0x200B...0x200D).contains(v)
+                || v == 0x2060 || v == 0xFEFF || v == 0x00AD {
+                return 1
+            }
+            if v < 0x20 || (0x7F...0x9F).contains(v) {
+                if v == 0x0A { return allowNewlines ? 0 : 2 }
+                if v == 0x09 { return allowNewlines ? 0 : 2 }
+                if v == 0x0D { return allowNewlines ? 1 : 2 }
+                return 1
+            }
+            return 0
+        }
+
+        var needsRewrite = false
+        for s in text.unicodeScalars where scalarDisposition(s.value) != 0 {
+            needsRewrite = true
+            break
+        }
+        guard needsRewrite else { return text }
+
+        var out = String.UnicodeScalarView()
+        out.reserveCapacity(text.unicodeScalars.count)
+        for s in text.unicodeScalars {
+            switch scalarDisposition(s.value) {
+            case 0:
+                out.append(s)
+            case 2:
+                out.append(" ")
+            default:
+                break
+            }
+        }
+        return String(out)
+    }
+
     /// Standard Polish 3-form grammatical pluralization (`1 proces`, `2-4 procesy`, `5+ procesów`).
     public static func polishPlural(_ count: Int, one: String, few: String, many: String) -> String {
         let n = abs(count)

@@ -296,57 +296,168 @@ public struct ProcessInfoRecord: Codable, Equatable, Sendable {
         isScriptRunner && approvalHash != nil && resolveVerifiableScriptFile() != nil
     }
 
-    /// Displays `Python (s3cmd)`, `python3.14 (gcloud.py)`, or `python3 (azure.cli)` when an interpreter executes a script or `-m` module.
-    public var effectiveDisplayName: String {
-        if isScriptRunner, arguments.count >= 2 {
-            if let entry = ProcessInspector.extractInterpreterEntrypoint(from: arguments) {
-                let label: String
-                if entry.hasPrefix("module:") {
-                    label = String(entry.dropFirst("module:".count))
-                } else if entry.hasPrefix("pkg:") {
-                    label = String(entry.dropFirst("pkg:".count))
-                } else {
-                    label = ProcessInspector.fastLastPathComponent(entry)
-                }
-                if !label.isEmpty && label.lowercased() != processName.lowercased() {
-                    return "\(processName) (\(label))"
-                }
-            }
-            for arg in arguments.dropFirst() where !arg.hasPrefix("-") && !arg.isEmpty {
-                let scriptBase = ProcessInspector.fastLastPathComponent(arg)
-                if !scriptBase.isEmpty && scriptBase.lowercased() != processName.lowercased() && !arg.contains(" ") {
-                    return "\(processName) (\(scriptBase))"
-                }
-                break
-            }
+    /// Formats a script or preload target path for UI headers (`CWE-451`), preserving world/temp directory prefixes
+    /// (`/tmp/...`, `/var/tmp/...`, `/Users/Shared/...`) so `/tmp/brew.py` cannot masquerade as `brew.py`.
+    static func formatScriptDisplayLabel(_ rawPath: String) -> String {
+        let cleaned = L10n.sanitizeDisplayText(rawPath).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return "" }
+        if cleaned.hasPrefix("/private/tmp/") {
+            return "/tmp/" + String(cleaned.dropFirst("/private/tmp/".count))
         }
-        return processName
+        if cleaned.hasPrefix("/tmp/") {
+            return cleaned
+        }
+        if cleaned.hasPrefix("/private/var/tmp/") {
+            return "/var/tmp/" + String(cleaned.dropFirst("/private/var/tmp/".count))
+        }
+        if cleaned.hasPrefix("/var/tmp/") || cleaned.hasPrefix("/Users/Shared/") {
+            return cleaned
+        }
+        return L10n.sanitizeDisplayText(ProcessInspector.fastLastPathComponent(cleaned))
     }
 
-    /// Formatted chain like `Terminal › zsh › python3` as shown in antitheft.pro.
-    public var displayChain: String {
-        let leaf = effectiveDisplayName
-        let chainNames = ancestry.map(\.name).filter { !$0.isEmpty && $0 != "launchd" }
-        if chainNames.isEmpty {
-            return leaf
+    /// Extracts module preload operands (`-r`, `--require`, `--import`, `--loader`, `--experimental-loader`)
+    /// so `effectiveDisplayName` never hides preloaded code behind a benign entrypoint filename (`CWE-451`).
+    static func extractPreloadDisplayLabels(from arguments: [String]) -> [String] {
+        guard arguments.count >= 2 else { return [] }
+        let execBase = ProcessInspector.fastLastPathComponent(arguments[0]).lowercased()
+        let spacePreloadFlags: Set<String> = [
+            "-r", "--require", "--import", "--loader", "--experimental-loader"
+        ]
+        let eqPreloadPrefixes = [
+            "--require=", "--import=", "--loader=", "--experimental-loader="
+        ]
+        let otherValueFlags: Set<String> = [
+            "-C", "--conditions", "--input-type", "--config", "-W", "-X", "-I",
+            "--env-file", "--env-file-if-exists"
+        ]
+
+        var labels: [String] = []
+        var idx = 1
+        while idx < arguments.count {
+            let arg = arguments[idx]
+            if arg == "--" || !arg.hasPrefix("-") {
+                break
+            }
+            if execBase == "php" && (arg == "-r" || arg.hasPrefix("-r")) {
+                break
+            }
+            if spacePreloadFlags.contains(arg) {
+                if idx + 1 < arguments.count {
+                    let target = formatScriptDisplayLabel(arguments[idx + 1])
+                    if !target.isEmpty && !labels.contains(target) {
+                        labels.append(target)
+                    }
+                }
+                idx += 2
+                continue
+            }
+            if let prefix = eqPreloadPrefixes.first(where: { arg.hasPrefix($0) }) {
+                let raw = String(arg.dropFirst(prefix.count))
+                let target = formatScriptDisplayLabel(raw)
+                if !target.isEmpty && !labels.contains(target) {
+                    labels.append(target)
+                }
+                idx += 1
+                continue
+            }
+            if arg.hasPrefix("-r"), arg.count > 2, !arg.hasPrefix("--") {
+                // Glued `-r/tmp/evil.rb` (Ruby/Node short option)
+                let raw = String(arg.dropFirst(2))
+                let target = formatScriptDisplayLabel(raw)
+                if !target.isEmpty && !labels.contains(target) {
+                    labels.append(target)
+                }
+                idx += 1
+                continue
+            }
+            if otherValueFlags.contains(arg) {
+                idx += 2
+                continue
+            }
+            idx += 1
         }
-        var combined = chainNames
-        if combined.last != processName {
-            combined.append(leaf)
+        return labels
+    }
+
+    /// Displays `Python (s3cmd)`, `python3 (/tmp/steal.py)`, `python3 (azure.cli)`, or `node (app.js + preload: /tmp/hook.js)`
+    /// while sanitizing Unicode Bidi spoofing characters and never treating flag arguments (`-W ignore`) as script names (`CWE-451`).
+    public var effectiveDisplayName: String {
+        let cleanProc = L10n.sanitizeDisplayText(processName)
+        guard isScriptRunner, arguments.count >= 2 else {
+            return cleanProc
+        }
+        let preloads = Self.extractPreloadDisplayLabels(from: arguments)
+        let preloadSummary = preloads.joined(separator: ", ")
+
+        if let entry = ProcessInspector.extractInterpreterEntrypoint(from: arguments) {
+            let label: String
+            if entry.hasPrefix("module:") {
+                label = L10n.sanitizeDisplayText(String(entry.dropFirst("module:".count)))
+            } else if entry.hasPrefix("pkg:") {
+                label = L10n.sanitizeDisplayText(String(entry.dropFirst("pkg:".count)))
+            } else {
+                label = Self.formatScriptDisplayLabel(entry)
+            }
+            if !label.isEmpty && label.lowercased() != cleanProc.lowercased() {
+                if !preloadSummary.isEmpty {
+                    return "\(cleanProc) (\(label) + preload: \(preloadSummary))"
+                }
+                return "\(cleanProc) (\(label))"
+            }
+        }
+
+        if !preloadSummary.isEmpty {
+            return "\(cleanProc) (preload: \(preloadSummary))"
+        }
+        return cleanProc
+    }
+
+    private func buildAncestrySegments(includePIDs: Bool) -> [String] {
+        let leafName = effectiveDisplayName
+        let leafSegment = includePIDs && pid > 0 ? "\(leafName) (PID \(pid))" : leafName
+        let filteredAncestors = ancestry.filter { !$0.name.isEmpty && $0.name != "launchd" }
+        guard !filteredAncestors.isEmpty else {
+            return [leafSegment]
+        }
+        var segments: [String] = filteredAncestors.map { anc in
+            let safeName = L10n.sanitizeDisplayText(anc.name)
+            return includePIDs && anc.pid > 0 ? "\(safeName) (PID \(anc.pid))" : safeName
+        }
+        let lastRawName = L10n.sanitizeDisplayText(filteredAncestors.last?.name ?? "")
+        let cleanProc = L10n.sanitizeDisplayText(processName)
+        if lastRawName == cleanProc && (!includePIDs || filteredAncestors.last?.pid == pid) {
+            segments[segments.count - 1] = leafSegment
         } else {
-            combined[combined.count - 1] = leaf
+            segments.append(leafSegment)
         }
+        return segments
+    }
+
+    /// Compact 3-hop formatted chain like `Terminal › zsh › python3` for table cells and alert card headers.
+    public var displayChain: String {
+        var combined = buildAncestrySegments(includePIDs: false)
         if combined.count > 3 {
             combined = Array(combined.suffix(3))
         }
         return combined.joined(separator: " › ")
     }
 
+    /// Full untruncated process ancestry chain across all captured hops for Forensic Reports.
+    public var fullDisplayChain: String {
+        buildAncestrySegments(includePIDs: false).joined(separator: " › ")
+    }
+
+    /// Full untruncated process ancestry chain with per-hop PIDs for the Forensic Inspector.
+    public var fullDisplayChainWithPIDs: String {
+        buildAncestrySegments(includePIDs: true).joined(separator: " › ")
+    }
+
     public var commandLineDisplay: String {
         if arguments.isEmpty {
-            return executablePath
+            return L10n.sanitizeDisplayText(executablePath)
         }
-        return arguments.joined(separator: " ")
+        return L10n.sanitizeDisplayText(arguments.joined(separator: " "))
     }
 
     public var hasInjectionOrDebugAbuse: Bool {

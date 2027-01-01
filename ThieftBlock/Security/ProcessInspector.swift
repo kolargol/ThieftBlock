@@ -1253,11 +1253,15 @@ public final class ProcessInspector: @unchecked Sendable {
 
         let optionsTakingValue: Set<String> = [
             "-r", "--require", "--import", "--loader", "--experimental-loader",
-            "-C", "--conditions", "--input-type", "--config", "-W", "-X"
+            "-C", "--conditions", "--input-type", "--config", "-W", "-X", "-I",
+            "--env-file", "--env-file-if-exists"
         ]
         var idx = 1
         while idx < arguments.count {
             let arg = arguments[idx]
+            if execBase == "php" && (arg == "-r" || arg.hasPrefix("-r")) {
+                return nil
+            }
             if inlineEvalFlags.contains(arg) || arg.hasPrefix("--eval=") || arg.hasPrefix("--print=")
                 || arg.hasPrefix("-c") || arg.hasPrefix("-e") || arg.hasPrefix("-p") {
                 return nil

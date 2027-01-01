@@ -3900,16 +3900,39 @@ final class ProtectionCoordinatorTests: XCTestCase {
     // MARK: - Stage 3 Commit 3.1: Dwell Guard, Sound Cooldown, Pinned Holds & Sibling Burst Batching (`CWE-362`)
 
     func testFloatingAlertDwellGuardSoundCooldownPinnedHoldsAndQueueNavigationCWE362() async throws {
+        let interceptor = ProcessInterceptor()
         let coordinator = ProtectionCoordinator(
             homeDirectory: tempRoot.path,
             storageDirectory: tempRoot.appendingPathComponent("stage3-alert-dwell"),
+            interceptor: interceptor,
             autoStartMonitoring: false
         )
         defer { coordinator.stopMonitoring() }
 
+        let child1 = Process()
+        child1.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        child1.arguments = ["30"]
+        try child1.run()
+        let child2 = Process()
+        child2.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        child2.arguments = ["30"]
+        try child2.run()
+        defer {
+            for proc in [child1, child2] where proc.isRunning {
+                _ = kill(proc.processIdentifier, SIGCONT)
+                proc.terminate()
+            }
+        }
+        let pid1 = child1.processIdentifier
+        let pid2 = child2.processIdentifier
+        let birth1 = try XCTUnwrap(ProcessInspector.birthTimestampMicroseconds(for: pid1))
+        let birth2 = try XCTUnwrap(ProcessInspector.birthTimestampMicroseconds(for: pid2))
+        XCTAssertEqual(interceptor.holdProcess(pid: pid1, processName: "sleep", executablePath: "/bin/sleep"), .held)
+        XCTAssertEqual(interceptor.holdProcess(pid: pid2, processName: "sleep", executablePath: "/bin/sleep"), .held)
+
         let alertController = FloatingAlertPanelController(
             coordinator: coordinator,
-            swapDwellSeconds: 0.12,
+            swapDwellSeconds: 0.08,
             soundCooldownSeconds: 3.0,
             onOpenDetails: { _ in }
         )
@@ -3934,13 +3957,13 @@ final class ProtectionCoordinatorTests: XCTestCase {
         )
         let hold1 = AccessEvent(
             actor: ProcessInfoRecord(
-                pid: 77_001,
+                pid: pid1,
                 ppid: parent.pid,
-                executablePath: "/opt/homebrew/bin/rustc",
-                processName: "rustc",
+                executablePath: "/bin/sleep",
+                processName: "sleep",
                 ancestry: [parent],
                 codeSignature: signedSig,
-                startTimeMicroseconds: 1_700_000_000_200_001
+                startTimeMicroseconds: birth1
             ),
             vaultID: "shell.ssh",
             vaultName: "SSH Keys (.ssh)",
@@ -3953,13 +3976,13 @@ final class ProtectionCoordinatorTests: XCTestCase {
         )
         let hold2 = AccessEvent(
             actor: ProcessInfoRecord(
-                pid: 77_002,
+                pid: pid2,
                 ppid: parent.pid,
-                executablePath: "/opt/homebrew/bin/rustc",
-                processName: "rustc",
+                executablePath: "/bin/sleep",
+                processName: "sleep",
                 ancestry: [parent],
                 codeSignature: signedSig,
-                startTimeMicroseconds: 1_700_000_000_200_002
+                startTimeMicroseconds: birth2
             ),
             vaultID: "shell.ssh",
             vaultName: "SSH Keys (.ssh)",
@@ -3985,7 +4008,7 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertTrue(alertController.isActionDwellActive, "In-place decision card swap must lock Allow/Deny during dwell")
         XCTAssertEqual(alertController.soundPlayCount, 1, "3s audio cooldown must suppress burst beeps")
 
-        try await Task.sleep(nanoseconds: 180_000_000)
+        try await Task.sleep(nanoseconds: 140_000_000)
         XCTAssertFalse(alertController.isActionDwellActive, "Dwell lock must release automatically after dwell duration")
 
         // 3. Explicit user queue navigation (`◀` / `▶`) steps between queued holds without re-locking dwell

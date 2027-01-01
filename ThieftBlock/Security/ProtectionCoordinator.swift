@@ -4026,17 +4026,29 @@ public final class ProtectionCoordinator: ObservableObject {
                 }
             }
 
+            var updated = arg
             if lower.contains("bearer ") {
-                redactedArgs[idx] = "<REDACTED>"
-            } else if arg.contains("-----BEGIN ") && arg.contains("PRIVATE KEY-----") {
-                redactedArgs[idx] = "<REDACTED_PRIVATE_KEY>"
-            } else if arg.range(of: #"(AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{16,})"#, options: .regularExpression) != nil {
-                redactedArgs[idx] = arg.replacingOccurrences(
+                // Redact only the bearer token value while preserving header names, URLs, and touched paths
+                updated = updated.replacingOccurrences(
+                    of: #"(?i)(\bbearer\s+)(?:"[^"]*"|'[^']*'|[^\s'"&;,\]})]+)"#,
+                    with: "$1<REDACTED_TOKEN>",
+                    options: .regularExpression
+                )
+            }
+            if updated.contains("-----BEGIN ") && updated.contains("PRIVATE KEY-----") {
+                updated = "<REDACTED_PRIVATE_KEY>"
+            }
+            if updated.range(
+                of: #"(AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{16,})"#,
+                options: .regularExpression
+            ) != nil {
+                updated = updated.replacingOccurrences(
                     of: #"(AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{16,})"#,
                     with: "<REDACTED_TOKEN>",
                     options: .regularExpression
                 )
             }
+            redactedArgs[idx] = updated
             idx += 1
         }
         copy.actor.arguments = redactedArgs

@@ -1733,7 +1733,7 @@ public struct LiveAccessLogView: View {
                 }
                 inspectorField(L10n.tr("PROCESS", "PROCES", lang: lang), "\(event.actor.processName) (PID \(event.actor.pid), PPID \(event.actor.ppid))")
                 inspectorField(L10n.tr("EXECUTABLE", "PLIK WYKONYWALNY", lang: lang), event.actor.executablePath)
-                inspectorField(L10n.tr("PROCESS TREE", "DRZEWO PROCESÓW", lang: lang), event.actor.displayChain)
+                inspectorField(L10n.tr("PROCESS TREE", "DRZEWO PROCESÓW", lang: lang), event.actor.fullDisplayChainWithPIDs)
                 if !event.actor.arguments.isEmpty {
                     inspectorField(L10n.tr("COMMAND LINE", "WIERSZ POLECEŃ", lang: lang), event.redactedCommandLine)
                 }
@@ -1976,7 +1976,8 @@ public struct LiveAccessLogView: View {
     }
 
     private func inspectorField(_ label: String, _ value: String) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
+        let safeValue = L10n.sanitizeDisplayText(value, allowNewlines: true)
+        return VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 6) {
                 Text(label)
                     .font(.system(size: 9.5, weight: .bold, design: .monospaced))
@@ -1985,7 +1986,7 @@ public struct LiveAccessLogView: View {
                     .lineLimit(1)
                 Spacer()
                 Button {
-                    copyToPasteboard(value, feedback: L10n.tr("Copied!", "Skopiowano!", lang: l10n.activeLanguage))
+                    copyToPasteboard(safeValue, feedback: L10n.tr("Copied!", "Skopiowano!", lang: l10n.activeLanguage))
                 } label: {
                     Image(systemName: "doc.on.doc")
                         .font(.system(size: 9))
@@ -1994,10 +1995,10 @@ public struct LiveAccessLogView: View {
                 .buttonStyle(.plain)
                 .help(L10n.tr("Copy \(label.lowercased())", "Kopiuj: \(label.lowercased())", lang: l10n.activeLanguage))
             }
-            Text(value)
+            Text(safeValue)
                 .font(.system(size: 11, design: .monospaced))
                 .foregroundStyle(TBTheme.textPrimary)
-                .lineLimit(6)
+                .lineLimit(10)
                 .truncationMode(.middle)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .fixedSize(horizontal: false, vertical: true)

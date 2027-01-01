@@ -544,11 +544,13 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
         if isSelfGuardRecovery {
             return L10n.tr("Protection was interrupted", "Przerwa w ochronie", lang: lang)
         }
-        let target = localizedTargetSummary(lang: lang)
+        let target = L10n.sanitizeDisplayText(localizedTargetSummary(lang: lang))
         if readerUnconfirmed { return "\(evidenceLabel(lang)): \(target)" }
         if actor.isKeychainPasswordLookup {
-            let caller = actor.keychainCaller?.name ?? L10n.tr("Unknown caller", "Nieznany proces", lang: lang)
-            let service = actor.keychainService ?? localizedVaultDisplayName(lang: lang)
+            let caller = L10n.sanitizeDisplayText(
+                actor.keychainCaller?.name ?? L10n.tr("Unknown caller", "Nieznany proces", lang: lang)
+            )
+            let service = L10n.sanitizeDisplayText(actor.keychainService ?? localizedVaultDisplayName(lang: lang))
             return L10n.tr("\(caller) requested a Keychain lookup via security: \(service)",
                            "\(caller) żąda wyszukania w Pęku kluczy przez security: \(service)", lang: lang)
         }
@@ -558,6 +560,25 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
 
     var redactedCommandLine: String {
         ProtectionCoordinator.redactExportedEventSecrets(self).actor.commandLineDisplay
+    }
+
+    /// Compact, secret-redacted, Bidi-sanitized command preview for live alert cards (`nil` when only `argv[0]` is present).
+    public var compactCommandPreview: String? {
+        guard !readerUnconfirmed, !isSelfGuardNotice, actor.arguments.count >= 2 else {
+            return nil
+        }
+        if actor.arguments.count == 2 && actor.arguments[1].hasPrefix("-psn_") {
+            return nil
+        }
+        var redacted = ProtectionCoordinator.redactExportedEventSecrets(self).actor.arguments
+        guard !redacted.isEmpty else { return nil }
+        let base = ProcessInspector.fastLastPathComponent(redacted[0])
+        if !base.isEmpty {
+            redacted[0] = base
+        }
+        let preview = L10n.sanitizeDisplayText(redacted.joined(separator: " "), allowNewlines: false)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return preview.isEmpty ? nil : preview
     }
 
     public func formattedForensicReport(lang: ResolvedLanguage = .english) -> String {
@@ -582,9 +603,9 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
                 "Operacja        : \(L10n.localizedOperationVerb(operation, lang: .polish))",
                 "Warstwa detekcji: \(detectionLayer)",
                 "Klasa zagrożenia: \(threatKind.localizedTitle(lang: .polish))",
-                "Proces          : \(actor.processName) (PID \(actor.pid), PPID \(actor.ppid), UID \(actor.uid))",
-                "Plik wyk.       : \(actor.executablePath)",
-                "Drzewo procesów : \(actor.displayChain)"
+                "Proces          : \(L10n.sanitizeDisplayText(actor.processName)) (PID \(actor.pid), PPID \(actor.ppid), UID \(actor.uid))",
+                "Plik wyk.       : \(L10n.sanitizeDisplayText(actor.executablePath))",
+                "Drzewo procesów : \(actor.fullDisplayChain)"
             ])
             let attr = agentAttribution
             if vaultCategory == .agentWorkspace || attr.hasRoleSeparationContext {
@@ -644,9 +665,9 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
             "Operation       : \(operation)",
             "Detection Layer : \(detectionLayer)",
             "Threat Class    : \(threatKind.rawValue)",
-            "Process         : \(actor.processName) (PID \(actor.pid), PPID \(actor.ppid), UID \(actor.uid))",
-            "Executable      : \(actor.executablePath)",
-            "Process Tree    : \(actor.displayChain)"
+            "Process         : \(L10n.sanitizeDisplayText(actor.processName)) (PID \(actor.pid), PPID \(actor.ppid), UID \(actor.uid))",
+            "Executable      : \(L10n.sanitizeDisplayText(actor.executablePath))",
+            "Process Tree    : \(actor.fullDisplayChain)"
         ])
         let attr = agentAttribution
         if vaultCategory == .agentWorkspace || attr.hasRoleSeparationContext {
@@ -696,7 +717,7 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
     }
 
     public static func shortTargetLabel(for rawPath: String) -> String {
-        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = L10n.sanitizeDisplayText(rawPath).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
 
         // Structured SSH agent labels such as `SSH_AUTH_SOCK (/private/tmp/.../Listeners)` or `... [ForwardAgent -A]`
