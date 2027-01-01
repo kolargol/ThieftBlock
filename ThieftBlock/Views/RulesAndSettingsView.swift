@@ -851,6 +851,7 @@ private struct ManualTrustRuleSheet: View {
     @ObservedObject private var l10n = LocalizationManager.shared
 
     @State private var targetPath = ""
+    @State private var cachedCandidate: ProtectionCoordinator.ManualRuleCandidateInspection?
     @State private var selectedAction: RuleAction = .allow
     @State private var selectedVaultID = "__all__"
     @State private var selectedDuration: RuleDuration = .forever
@@ -860,13 +861,9 @@ private struct ManualTrustRuleSheet: View {
         coordinator.vaults.filter { $0.category != .agentWorkspace }
     }
 
-    private var candidateInspection: ProtectionCoordinator.ManualRuleCandidateInspection? {
-        coordinator.inspectManualRuleCandidate(rawPath: targetPath)
-    }
-
     var body: some View {
         let lang = l10n.activeLanguage
-        let candidate = candidateInspection
+        let candidate = cachedCandidate
         let allowsAllVaults = selectedAction == .deny || (candidate?.canAllowAllVaults ?? true)
         let allowsPermanent = selectedAction == .deny || (candidate?.canCreatePermanentAllow ?? true)
 
@@ -1047,11 +1044,15 @@ private struct ManualTrustRuleSheet: View {
             if selectedVaultID == "__all__", let first = eligibleVaults.first {
                 selectedVaultID = first.id
             }
+            if !targetPath.isEmpty {
+                reconcileOptionsWithCandidate()
+            }
         }
     }
 
     private func reconcileOptionsWithCandidate() {
-        guard let candidate = candidateInspection else { return }
+        cachedCandidate = coordinator.inspectManualRuleCandidate(rawPath: targetPath)
+        guard let candidate = cachedCandidate else { return }
         if selectedAction == .allow {
             if !candidate.canAllowAllVaults && selectedVaultID == "__all__",
                let first = eligibleVaults.first {

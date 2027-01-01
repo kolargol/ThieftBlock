@@ -136,10 +136,16 @@ public final class PolicyEngine: @unchecked Sendable {
         path: String,
         vaults: [ProtectedVault],
         globalMode: VaultProtectionMode,
-        homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
+        homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path,
+        normalizedPrefixes: [[String]]? = nil
     ) -> Bool {
         guard globalMode != .disabled else { return true }
-        guard let vault = matchingVault(forPath: path, in: vaults, homeDirectory: homeDirectory) else {
+        guard let vault = matchingVault(
+            forPath: path,
+            in: vaults,
+            homeDirectory: homeDirectory,
+            normalizedPrefixes: normalizedPrefixes
+        ) else {
             return true
         }
         switch Self.resolveEffectiveMode(globalMode: globalMode, vaultMode: vault.mode) {
@@ -160,6 +166,7 @@ public final class PolicyEngine: @unchecked Sendable {
         rules: [TrustRule],
         globalMode: VaultProtectionMode = .armedHold,
         homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path,
+        normalizedPrefixes: [[String]]? = nil,
         now: Date = Date()
     ) -> PolicyDecision? {
         evaluateFileAccessInternal(
@@ -170,6 +177,7 @@ public final class PolicyEngine: @unchecked Sendable {
             rules: rules,
             globalMode: globalMode,
             homeDirectory: homeDirectory,
+            normalizedPrefixes: normalizedPrefixes,
             now: now,
             fromPayloadMatch: false,
             directVNodeOpen: detectionLayer == "VNode/libproc" && operation == "open file observed",
@@ -185,13 +193,19 @@ public final class PolicyEngine: @unchecked Sendable {
         rules: [TrustRule],
         globalMode: VaultProtectionMode,
         homeDirectory: String,
+        normalizedPrefixes: [[String]]? = nil,
         now: Date,
         fromPayloadMatch: Bool,
         directVNodeOpen: Bool = false,
         readOnlyDirectory: Bool = false
     ) -> PolicyDecision? {
         guard globalMode != .disabled else { return nil }
-        guard let initialVault = matchingVault(forPath: touchedPath, in: vaults, homeDirectory: homeDirectory) else {
+        guard let initialVault = matchingVault(
+            forPath: touchedPath,
+            in: vaults,
+            homeDirectory: homeDirectory,
+            normalizedPrefixes: normalizedPrefixes
+        ) else {
             return nil
         }
 
@@ -441,6 +455,7 @@ public final class PolicyEngine: @unchecked Sendable {
         rules: [TrustRule],
         globalMode: VaultProtectionMode = .armedHold,
         homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path,
+        normalizedPrefixes: [[String]]? = nil,
         now: Date = Date()
     ) -> PolicyDecision? {
         guard var decision = evaluateFileAccessInternal(
@@ -451,6 +466,7 @@ public final class PolicyEngine: @unchecked Sendable {
             rules: rules,
             globalMode: globalMode,
             homeDirectory: homeDirectory,
+            normalizedPrefixes: normalizedPrefixes,
             now: now,
             fromPayloadMatch: true
         ) else {
@@ -2094,6 +2110,7 @@ public final class PolicyEngine: @unchecked Sendable {
         }
 
         for vault in vaults where vault.mode != .disabled
+            && vault.id != "pm.keychain"
             && !vault.isAgentWorkspace
             && !vault.isOwnerlessCustomVault
             && vault.category != .canaryTrap {

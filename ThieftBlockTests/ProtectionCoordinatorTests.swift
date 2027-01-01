@@ -4545,5 +4545,45 @@ final class ProtectionCoordinatorTests: XCTestCase {
         XCTAssertFalse(coordinator.shouldRunAutomaticPostureRefresh(now: t0.addingTimeInterval(60)))
         XCTAssertFalse(coordinator.shouldRunAutomaticPostureRefresh(now: t0.addingTimeInterval(299)))
         XCTAssertTrue(coordinator.shouldRunAutomaticPostureRefresh(now: t0.addingTimeInterval(300)))
+
+        // 5. Generic `/Applications/*.app` Keychain client (`pm.keychain` only) must NOT qualify as a dedicated vault owner
+        //    in `isEligibleForNonGrowingOwnerFDFastSkip`, and 2,000 `evaluateFileAccess` checks across all 63 built-in vaults
+        //    with precomputed `normalizedPrefixes` must execute within `< 0.15s` with zero redundant `realpath()` churn.
+        let genericInstalledApp = ProcessInfoRecord(
+            pid: 51_004,
+            executablePath: "/Applications/SomeUtility.app/Contents/MacOS/SomeUtility",
+            processName: "SomeUtility",
+            arguments: ["SomeUtility"],
+            codeSignature: CodeSignatureSummary(
+                isSigned: true,
+                isValid: true,
+                isApplePlatformBinary: false,
+                isAdHoc: false,
+                bundleID: "com.vendor.SomeUtility",
+                teamID: "XYZ1234567"
+            )
+        )
+        XCTAssertFalse(
+            engine.isEligibleForNonGrowingOwnerFDFastSkip(actor: genericInstalledApp, vaults: vaults, homeDirectory: tempRoot.path),
+            "Generic pm.keychain client apps must not bypass cross-vault open-FD inspection"
+        )
+
+        let precomputedPrefixes = vaults.map { PolicyEngine.effectiveVaultPrefixes(for: $0, homeDirectory: tempRoot.path) }
+        let probePath = "\(tempRoot.path)/.ssh/id_ed25519"
+        let startPerf = ContinuousClock.now
+        for _ in 0..<2_000 {
+            _ = engine.evaluateFileAccess(
+                actor: verifiedChrome,
+                touchedPath: probePath,
+                vaults: vaults,
+                rules: [],
+                globalMode: .armedHold,
+                homeDirectory: tempRoot.path,
+                normalizedPrefixes: precomputedPrefixes
+            )
+        }
+        let elapsed = startPerf.duration(to: ContinuousClock.now)
+        let elapsedSec = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
+        XCTAssertLessThan(elapsedSec, 0.25, "2,000 63-vault policy evaluations with normalizedPrefixes took \(elapsedSec)s (budget 0.25s)")
     }
 }

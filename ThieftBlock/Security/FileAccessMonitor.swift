@@ -46,17 +46,12 @@ public final class FileAccessMonitor: @unchecked Sendable {
     private let processInspector: ProcessInspector
     private let esBridge: EndpointSecurityBridge
     private let lifecycleMonitor: ProcessLifecycleMonitor
-    private let ownerFastSkipPolicyEngine = PolicyEngine()
     private let monitorQueue = DispatchQueue(label: "pro.thieftblock.monitor", qos: .userInitiated)
 
     private struct CachedPIDState {
         var startSec: UInt64
         var startUsec: UInt64
         var unixSyscalls: UInt32?
-        var openFDCount: UInt32
-        var executablePath: String
-        var verifiedOwnerFastSkip: Bool?
-        var fastSkipStreak: UInt8
         var imageToken: String
         var openVaultKeys: Set<String>
         var writableDestinations: Set<String>
@@ -64,8 +59,6 @@ public final class FileAccessMonitor: @unchecked Sendable {
     }
 
     static let structuralVNodeScanEvents: DispatchSource.FileSystemEvent = [.rename, .delete, .link, .revoke]
-    private static let maxOwnerFDFastSkipStreak: UInt8 = 7
-    private static let minFDCountForEagerOwnerClassification: UInt32 = 48
     private static let fallbackSSHAgentSweepMask: UInt64 = 511
 
     static func shouldScheduleImmediateVNodeScan(for events: DispatchSource.FileSystemEvent) -> Bool {
@@ -746,33 +739,6 @@ public final class FileAccessMonitor: @unchecked Sendable {
                 continue
             }
 
-            // Verified Bundle-Owner Non-Growing FD Fast Path:
-            // Active GUI vault owners (browsers, mail clients, password managers) wake on `kevent64` / IPC continuously
-            // while holding 150–600 open FDs. When no unapproved transfer destinations are active, `pbi_nfiles` has not
-            // grown, and the live executable path has not changed across `execve`, skip redundant FD vnode walks for a
-            // bounded streak before performing a full periodic verification pass.
-            if !kernelBlocking,
-               destCPrefixes.isEmpty,
-               let prev = previous,
-               sameProcessInstance,
-               prev.cliChecked,
-               !stamp.isSuspiciousCLIComm,
-               prev.verifiedOwnerFastSkip == true,
-               prev.fastSkipStreak < Self.maxOwnerFDFastSkipStreak,
-               stamp.openFDCount <= prev.openFDCount,
-               !prev.executablePath.isEmpty,
-               ProcessInspector.executablePath(for: pid) == prev.executablePath {
-                if !prev.openVaultKeys.isEmpty {
-                    currentScanOpenFiles.formUnion(prev.openVaultKeys)
-                }
-                var updated = prev
-                updated.unixSyscalls = stamp.unixSyscalls
-                updated.openFDCount = stamp.openFDCount
-                updated.fastSkipStreak &+= 1
-                pidStateCache[pid] = updated
-                continue
-            }
-
             var pidOpenVaultKeys: Set<String> = []
             var writableDestinations: Set<String> = []
             var inspectedActor: ProcessInfoRecord?
@@ -894,45 +860,10 @@ public final class FileAccessMonitor: @unchecked Sendable {
                 }
             }
 
-            var resolvedExecPath = inspectedActor?.executablePath
-                ?? (sameProcessInstance ? (previous?.executablePath ?? "") : "")
-            var resolvedVerifiedOwner: Bool? = sameProcessInstance ? previous?.verifiedOwnerFastSkip : nil
-
-            if let actor = inspectedActor {
-                if !sameProcessInstance || previous?.executablePath != actor.executablePath || resolvedVerifiedOwner == nil {
-                    resolvedVerifiedOwner = ownerFastSkipPolicyEngine.isEligibleForNonGrowingOwnerFDFastSkip(
-                        actor: actor,
-                        vaults: activeVaults,
-                        homeDirectory: activeHomeDirectory
-                    )
-                }
-            } else if !kernelBlocking,
-                      resolvedVerifiedOwner == nil,
-                      stamp.openFDCount >= Self.minFDCountForEagerOwnerClassification,
-                      let execPath = ProcessInspector.executablePath(for: pid) {
-                resolvedExecPath = execPath
-                if execPath.contains(".app/Contents/") || execPath.contains(".xpc/Contents/MacOS/"),
-                   let actor = processInspector.inspectProcess(pid: pid) {
-                    inspectedActor = actor
-                    resolvedExecPath = actor.executablePath
-                    resolvedVerifiedOwner = ownerFastSkipPolicyEngine.isEligibleForNonGrowingOwnerFDFastSkip(
-                        actor: actor,
-                        vaults: activeVaults,
-                        homeDirectory: activeHomeDirectory
-                    )
-                } else {
-                    resolvedVerifiedOwner = false
-                }
-            }
-
             pidStateCache[pid] = CachedPIDState(
                 startSec: stamp.startSec,
                 startUsec: stamp.startUsec,
                 unixSyscalls: stamp.unixSyscalls,
-                openFDCount: stamp.openFDCount,
-                executablePath: resolvedExecPath,
-                verifiedOwnerFastSkip: resolvedVerifiedOwner,
-                fastSkipStreak: 0,
                 imageToken: pidOpenVaultKeys.isEmpty ? "" : currentImageToken,
                 openVaultKeys: pidOpenVaultKeys,
                 writableDestinations: writableDestinations,

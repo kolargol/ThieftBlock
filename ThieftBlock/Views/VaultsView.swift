@@ -78,7 +78,7 @@ public struct VaultsView: View {
 
             // Grouped Vault List Panel (.aw-panel)
             ScrollView {
-                VStack(alignment: .leading, spacing: 4) {
+                LazyVStack(alignment: .leading, spacing: 4) {
                     ForEach(VaultCategory.allCases.filter { $0 != .agentWorkspace }) { category in
                         let items = filteredVaults.filter { $0.category == category }
                         if !items.isEmpty {
@@ -177,8 +177,8 @@ public struct VaultsView: View {
     private func vaultRow(_ vault: ProtectedVault, alert: AccessEvent?) -> some View {
         let lang = l10n.activeLanguage
         let accent = TBTheme.textSecondary
-        let installed = vault.isInstalled(homeDirectory: coordinator.homeDirectory)
         let existingCount = vault.existingPaths(homeDirectory: coordinator.homeDirectory).count
+        let installed = existingCount > 0 || vault.isAgentWorkspace && vault.isInstalled(homeDirectory: coordinator.homeDirectory)
         let isRecentlyHit = alert != nil
         let detectedBadgeText: String = {
             guard installed else {

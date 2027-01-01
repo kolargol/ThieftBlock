@@ -17,7 +17,8 @@ private struct PolicySnapshot: Sendable {
         rules: [TrustRule],
         globalMode: VaultProtectionMode,
         homeDirectory: String,
-        transferDestinations: TransferDestinationSnapshot
+        transferDestinations: TransferDestinationSnapshot,
+        reusingPrefixesFrom previous: PolicySnapshot? = nil
     ) {
         self.vaults = vaults
         // Pre-freeze checks consult the snapshot directly, before full rule matching.
@@ -25,10 +26,35 @@ private struct PolicySnapshot: Sendable {
         self.globalMode = globalMode
         self.homeDirectory = homeDirectory
         self.transferDestinations = transferDestinations
-        // Avoid normalizing the entire catalog between exec notification and SIGSTOP.
-        normalizedPrefixes = vaults.map { vault in
-            PolicyEngine.effectiveVaultPrefixes(for: vault, homeDirectory: homeDirectory)
+        if let prev = previous,
+           Self.canReuseNormalizedPrefixes(vaults: vaults, homeDirectory: homeDirectory, previous: prev) {
+            self.normalizedPrefixes = prev.normalizedPrefixes
+        } else {
+            // Avoid normalizing the entire catalog between exec notification and SIGSTOP.
+            self.normalizedPrefixes = vaults.map { vault in
+                PolicyEngine.effectiveVaultPrefixes(for: vault, homeDirectory: homeDirectory)
+            }
         }
+    }
+
+    private static func canReuseNormalizedPrefixes(
+        vaults: [ProtectedVault],
+        homeDirectory: String,
+        previous: PolicySnapshot
+    ) -> Bool {
+        guard previous.homeDirectory == homeDirectory,
+              previous.normalizedPrefixes.count == vaults.count,
+              previous.vaults.count == vaults.count else {
+            return false
+        }
+        for idx in vaults.indices {
+            if vaults[idx].id != previous.vaults[idx].id
+                || vaults[idx].category != previous.vaults[idx].category
+                || vaults[idx].monitoredPaths != previous.vaults[idx].monitoredPaths {
+                return false
+            }
+        }
+        return true
     }
 
     mutating func refreshNormalizedPrefixes() {
@@ -239,11 +265,13 @@ public final class ProtectionCoordinator: ObservableObject {
                     source.cancel()
                     sessionExitSources.removeValue(forKey: id)
                 }
-                let removedAllowRule = oldValue.contains { prev in
-                    prev.action == .allow && !trustRules.contains(where: { $0.id == prev.id })
+                let removedNonPIDAllowRule = oldValue.contains { prev in
+                    prev.action == .allow
+                        && prev.allowedPID == nil
+                        && !trustRules.contains(where: { $0.id == prev.id })
                 }
                 syncSnapshot()
-                if removedAllowRule {
+                if removedNonPIDAllowRule {
                     monitor.invalidateOpenDescriptorLatches()
                 }
                 scheduleNextRuleExpirationSweep()
@@ -612,7 +640,8 @@ public final class ProtectionCoordinator: ObservableObject {
                     vaults: snap.vaults,
                     rules: nonFiniteRules,
                     globalMode: .armedHold,
-                    homeDirectory: snap.homeDirectory
+                    homeDirectory: snap.homeDirectory,
+                    normalizedPrefixes: snap.normalizedPrefixes
                 )?.verdict == .allowed
             },
             allowUnidentifiedProtectedOpen: { path in
@@ -621,7 +650,8 @@ public final class ProtectionCoordinator: ObservableObject {
                     path: path,
                     vaults: snap.vaults,
                     globalMode: snap.globalMode,
-                    homeDirectory: snap.homeDirectory
+                    homeDirectory: snap.homeDirectory,
+                    normalizedPrefixes: snap.normalizedPrefixes
                 )
             },
             onWatchedTopologyChanged: {
@@ -951,7 +981,8 @@ public final class ProtectionCoordinator: ObservableObject {
                         vaults: snap.vaults,
                         rules: effectiveRules,
                         globalMode: snap.globalMode,
-                        homeDirectory: snap.homeDirectory
+                        homeDirectory: snap.homeDirectory,
+                        normalizedPrefixes: snap.normalizedPrefixes
                     )
                 } else {
                     candidateDecision = engine.evaluateFileAccess(
@@ -962,7 +993,8 @@ public final class ProtectionCoordinator: ObservableObject {
                         vaults: snap.vaults,
                         rules: effectiveRules,
                         globalMode: snap.globalMode,
-                        homeDirectory: snap.homeDirectory
+                        homeDirectory: snap.homeDirectory,
+                        normalizedPrefixes: snap.normalizedPrefixes
                     )
                 }
 
@@ -1349,7 +1381,10 @@ public final class ProtectionCoordinator: ObservableObject {
         }
 
         var checked = Set<Int32>()
-        for event in accessLog where event.isProcessCurrentlyHeld {
+        let candidateHolds = pendingHeldEvents.isEmpty
+            ? accessLog.filter(\.isProcessCurrentlyHeld)
+            : pendingHeldEvents.filter(\.isProcessCurrentlyHeld)
+        for event in candidateHolds {
             let pid = event.actor.pid
             guard checked.insert(pid).inserted else { continue }
             let (outcome, evidence) = interceptor.checkHold(pid: pid)
@@ -1396,7 +1431,7 @@ public final class ProtectionCoordinator: ObservableObject {
                 onCriticalAlert?(updated)
             }
         }
-        if !accessLog.contains(where: \.isProcessCurrentlyHeld) {
+        if pendingHeldEvents.isEmpty && !accessLog.contains(where: \.isProcessCurrentlyHeld) {
             holdTimer?.cancel()
             holdTimer = nil
         }
@@ -2470,7 +2505,7 @@ public final class ProtectionCoordinator: ObservableObject {
             )
         }
 
-        if !accessLog.contains(where: \.isProcessCurrentlyHeld) {
+        if pendingHeldEvents.isEmpty && !accessLog.contains(where: \.isProcessCurrentlyHeld) {
             holdTimer?.cancel()
             holdTimer = nil
         }
@@ -3675,7 +3710,8 @@ public final class ProtectionCoordinator: ObservableObject {
         if held.count != expired.count {
             let droppedIDs = Set(expired.lazy.filter { !$0.isProcessCurrentlyHeld }.map(\.id))
             accessLog.replaceSubrange(firstExpired..., with: held)
-            if !recoveryChecks.isEmpty {
+            if !recoveryChecks.isEmpty,
+               recoveryChecks.keys.contains(where: { droppedIDs.contains($0) }) {
                 let survivingIncidents = IncidentCorrelator.correlate(events: accessLog)
                 var migrated = recoveryChecks
                 for inc in survivingIncidents {
@@ -5067,13 +5103,15 @@ public final class ProtectionCoordinator: ObservableObject {
     }
 
     private func syncSnapshot() {
+        let prior = snapshotBox.read()
         snapshotBox.write(
             PolicySnapshot(
                 vaults: vaults,
                 rules: trustRules,
                 globalMode: globalMode,
                 homeDirectory: homeDirectory,
-                transferDestinations: transferDestinationSnapshot
+                transferDestinations: transferDestinationSnapshot,
+                reusingPrefixesFrom: prior
             )
         )
     }
