@@ -12,6 +12,7 @@ public struct VaultsView: View {
     @State private var customOwners = ""
     @State private var customOwnerApps: [String] = []
     @State private var customAllowMetadataIndexing = false
+    @State private var customVaultError: String?
 
     public init(coordinator: ProtectionCoordinator) {
         self.coordinator = coordinator
@@ -109,6 +110,7 @@ public struct VaultsView: View {
         customOwners = ""
         customOwnerApps = []
         customAllowMetadataIndexing = false
+        customVaultError = nil
     }
 
     private func openAddCustomVaultSheet() {
@@ -529,6 +531,13 @@ public struct VaultsView: View {
             }
             .toggleStyle(.checkbox)
 
+            if let customVaultError {
+                Text(customVaultError)
+                    .font(.caption)
+                    .foregroundStyle(TBTheme.critical)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             HStack {
                 Spacer()
                 Button(L10n.tr("Cancel", "Anuluj", lang: lang)) {
@@ -539,27 +548,40 @@ public struct VaultsView: View {
                         ? L10n.tr("Save Changes", "Zapisz zmiany", lang: lang)
                         : L10n.tr("Add Protected Secret", "Dodaj chroniony sekret", lang: lang)
                 ) {
+                    customVaultError = nil
                     let owners = customOwners.components(separatedBy: ",")
+                    let handleCompletion: @MainActor (Bool) -> Void = { ok in
+                        if ok {
+                            showingCustomVaultSheet = false
+                        } else {
+                            customVaultError = L10n.tr(
+                                "Could not save custom vault. Verify the path and Self-Guard authorization.",
+                                "Nie udało się zapisać własnego sejfu. Sprawdź ścieżkę oraz autoryzację Self-Guard.",
+                                lang: lang
+                            )
+                        }
+                    }
                     if let editID = editingCustomVaultID {
-                        if coordinator.updateCustomVault(
+                        _ = coordinator.updateCustomVault(
                             id: editID,
                             name: customName,
                             path: customPath,
                             allowedExecutables: owners,
                             ownerApplications: customOwnerApps,
                             allowsSystemMetadataIndexing: customAllowMetadataIndexing,
-                            triggerEvent: NSApp.currentEvent
-                        ) {
-                            showingCustomVaultSheet = false
-                        }
-                    } else if coordinator.addCustomVault(
-                        name: customName,
-                        path: customPath,
-                        allowedExecutables: owners,
-                        ownerApplications: customOwnerApps,
-                        allowsSystemMetadataIndexing: customAllowMetadataIndexing
-                    ) {
-                        showingCustomVaultSheet = false
+                            triggerEvent: NSApp.currentEvent,
+                            onCompletion: handleCompletion
+                        )
+                    } else {
+                        _ = coordinator.addCustomVault(
+                            name: customName,
+                            path: customPath,
+                            allowedExecutables: owners,
+                            ownerApplications: customOwnerApps,
+                            allowsSystemMetadataIndexing: customAllowMetadataIndexing,
+                            triggerEvent: NSApp.currentEvent,
+                            onCompletion: handleCompletion
+                        )
                     }
                 }
                 .buttonStyle(.borderedProminent)

@@ -710,8 +710,8 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
             lines.append("Resolution      : \(L10n.localizedResolutionNote(note, lang: .english))")
         }
         lines.append(contentsOf: [
-            "Vault           : \(vaultName) [\(vaultID) · \(vaultCategory.rawValue)]",
-            "Touched Path    : \(touchedPath)",
+            "Vault           : \(L10n.sanitizeDisplayText(vaultName)) [\(vaultID) · \(vaultCategory.rawValue)]",
+            "Touched Path    : \(L10n.sanitizeDisplayText(touchedPath))",
             "Operation       : \(operation)",
             "Detection Layer : \(detectionLayer)",
             "Threat Class    : \(threatKind.rawValue)",
@@ -1200,8 +1200,9 @@ public enum AccessLogGrouping {
         var seen = Set<String>()
         var names: [String] = []
         for ev in events {
-            if seen.insert(ev.actor.processName).inserted {
-                names.append(ev.actor.processName)
+            let cleanName = L10n.sanitizeDisplayText(ev.actor.processName)
+            if seen.insert(cleanName).inserted {
+                names.append(cleanName)
             }
         }
         // Put the exact vault main app name first if present (e.g. "Safari" before "com.apple.SafariPlatformSupport.Helper")

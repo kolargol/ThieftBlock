@@ -194,8 +194,9 @@ struct ApprovalMenuItems: View {
                 }
             } else {
                 if actionState.canAllowKeychainSession, let session {
-                    Button(L10n.tr("Allow for This Session (until \(session.name) exits)",
-                                   "Zezwól na tę sesję (do zakończenia procesu \(session.name))", lang: lang)) {
+                    let cleanSessionName = L10n.sanitizeDisplayText(session.name)
+                    Button(L10n.tr("Allow for This Session (until \(cleanSessionName) exits)",
+                                   "Zezwól na tę sesję (do zakończenia procesu \(cleanSessionName))", lang: lang)) {
                         onSession(session)
                     }
                 }
@@ -206,15 +207,16 @@ struct ApprovalMenuItems: View {
                     onAllow(.oneHour, false)
                 }
                 if actionState.canAllowAlways {
+                    let cleanProcessName = L10n.sanitizeDisplayText(event.actor.processName)
                     let permanentSubject = event.actor.isScriptRunner
-                        ? event.actor.effectiveDisplayName
-                        : event.actor.processName
+                        ? L10n.sanitizeDisplayText(event.actor.effectiveDisplayName)
+                        : cleanProcessName
                     Divider()
                     Button(L10n.tr("Always Trust \(permanentSubject) for \(localizedVault)", "Zawsze ufaj \(permanentSubject) dla \(localizedVault)", lang: lang)) {
                         onAllow(.forever, false)
                     }
                     if actionState.canAllowAllVaults {
-                        Button(L10n.tr("Always Trust \(event.actor.processName) for All Vaults", "Zawsze ufaj \(event.actor.processName) dla wszystkich sejfów", lang: lang)) {
+                        Button(L10n.tr("Always Trust \(cleanProcessName) for All Vaults", "Zawsze ufaj \(cleanProcessName) dla wszystkich sejfów", lang: lang)) {
                             onAllow(.forever, true)
                         }
                     }
@@ -589,9 +591,10 @@ public struct CriticalAlertCardView: View {
                                           session: sessionPreview?.eventID == event.id ? sessionPreview?.caller : nil,
                                           onSession: onKeychainSession ?? { _ in onAllow(.session, false) }, onAllow: onAllow)
                         if let batch = siblingBatch, batch.allowOnceCount > 1, let onAllowSiblingBatchOnce {
+                            let cleanCoord = L10n.sanitizeDisplayText(batch.coordinatorName)
                             Divider()
-                            Button(L10n.tr("Allow All \(batch.allowOnceCount) Held Once (from \(batch.coordinatorName))",
-                                           "Zezwól wszystkim \(batch.allowOnceCount) raz (z \(batch.coordinatorName))", lang: lang)) {
+                            Button(L10n.tr("Allow All \(batch.allowOnceCount) Held Once (from \(cleanCoord))",
+                                           "Zezwól wszystkim \(batch.allowOnceCount) raz (z \(cleanCoord))", lang: lang)) {
                                 onAllowSiblingBatchOnce()
                             }
                         }
@@ -610,15 +613,17 @@ public struct CriticalAlertCardView: View {
                             onDenyKill()
                         }
                         if event.canManageFutureAccess, let onDenyBlockPermanently {
-                            Button(L10n.tr("Deny & Always Block \(event.actor.processName) (\(localizedVault))",
-                                           "Odrzuć i zawsze blokuj \(event.actor.processName) (\(localizedVault))", lang: lang)) {
+                            let cleanProcessName = L10n.sanitizeDisplayText(event.actor.processName)
+                            Button(L10n.tr("Deny & Always Block \(cleanProcessName) (\(localizedVault))",
+                                           "Odrzuć i zawsze blokuj \(cleanProcessName) (\(localizedVault))", lang: lang)) {
                                 onDenyBlockPermanently()
                             }
                         }
                         if let batch = siblingBatch, batch.denyCount > 1, let onDenySiblingBatch {
+                            let cleanCoord = L10n.sanitizeDisplayText(batch.coordinatorName)
                             Divider()
-                            Button(L10n.tr("Deny & Kill All \(batch.denyCount) Held (from \(batch.coordinatorName))",
-                                           "Odrzuć i zakończ wszystkie \(batch.denyCount) (z \(batch.coordinatorName))", lang: lang)) {
+                            Button(L10n.tr("Deny & Kill All \(batch.denyCount) Held (from \(cleanCoord))",
+                                           "Odrzuć i zakończ wszystkie \(batch.denyCount) (z \(cleanCoord))", lang: lang)) {
                                 onDenySiblingBatch()
                             }
                         }

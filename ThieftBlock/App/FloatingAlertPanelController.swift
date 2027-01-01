@@ -266,7 +266,8 @@ public final class FloatingAlertPanelController {
                 } : nil
             },
             onMute: { [weak self, weak coordinator] scope in
-                coordinator?.muteAlert(for: event, scope: scope)
+                guard self?.isActionDwellActive != true else { return }
+                coordinator?.muteAlert(for: event, scope: scope, triggerEvent: NSApp.currentEvent)
                 self?.closeOrShowNext()
             },
             onViewDetails: { [weak self] in

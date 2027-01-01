@@ -40,17 +40,18 @@ public enum IncidentAnchor: Equatable, Sendable {
     public var coordinatorTitle: String {
         switch self {
         case .sameProcessInstance(_, let processName, _, _):
-            return processName
+            return L10n.sanitizeDisplayText(processName)
         case .sharedCoordinatorAncestor(_, let name, _, let scriptPath, _):
+            let cleanName = L10n.sanitizeDisplayText(name)
             if let script = scriptPath, !script.isEmpty {
-                let base = ProcessInspector.fastLastPathComponent(script)
-                if !base.isEmpty && base.lowercased() != name.lowercased() {
-                    return "\(name) (\(base))"
+                let base = L10n.sanitizeDisplayText(ProcessInspector.fastLastPathComponent(script))
+                if !base.isEmpty && base.lowercased() != cleanName.lowercased() {
+                    return "\(cleanName) (\(base))"
                 }
             }
-            return name
+            return cleanName
         case .sharedHostHelper(_, let parentName, let helperName, _):
-            return "\(parentName) › \(helperName)"
+            return "\(L10n.sanitizeDisplayText(parentName)) › \(L10n.sanitizeDisplayText(helperName))"
         }
     }
 

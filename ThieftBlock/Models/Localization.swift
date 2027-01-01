@@ -325,13 +325,24 @@ public enum L10n {
 
     public static func localizedResolutionNote(_ note: String, lang: ResolvedLanguage = current) -> String {
         if lang == .english {
-            if note == "Zezwolono raz. Oczekiwanie na decyzje dotyczące innych sejfów." {
+            switch note {
+            case "Zezwolono raz. Oczekiwanie na decyzje dotyczące innych sejfów.":
                 return "Allowed once. Waiting for other vault decisions."
-            }
-            if note == "Wyciszono regułą alertów" {
+            case "Wyciszono regułą alertów":
                 return "Muted by alert rule"
+            case "Wysłano SIGKILL":
+                return "SIGKILL sent"
+            case "Strażnik wysłał SIGKILL.":
+                return "Watchdog sent SIGKILL."
+            case "Pierwotny proces nie jest już wstrzymany.":
+                return "Original process no longer held."
+            case "Nie potwierdzono wstrzymania procesu; strażnik wysłał SIGKILL.":
+                return "Suspension could not be confirmed; watchdog sent SIGKILL."
+            case "Proces wznowiono bez zgody po potwierdzonym wstrzymaniu; strażnik wysłał SIGKILL.":
+                return "Process resumed without approval after confirmed suspension; watchdog sent SIGKILL."
+            default:
+                return note
             }
-            return note
         }
         if note.hasPrefix("Workspace task allowed (") && note.hasSuffix(") — rule added") {
             let inner = note
@@ -387,6 +398,16 @@ public enum L10n {
             return "Wznowiono — wykryto aktywny filtr wejścia macOS"
         case "Allowed once. Waiting for other vault decisions.":
             return "Zezwolono raz. Oczekiwanie na decyzje dotyczące innych sejfów."
+        case "SIGKILL sent":
+            return "Wysłano SIGKILL"
+        case "Watchdog sent SIGKILL.":
+            return "Strażnik wysłał SIGKILL."
+        case "Original process no longer held.":
+            return "Pierwotny proces nie jest już wstrzymany."
+        case "Suspension could not be confirmed; watchdog sent SIGKILL.":
+            return "Nie potwierdzono wstrzymania procesu; strażnik wysłał SIGKILL."
+        case "Process resumed without approval after confirmed suspension; watchdog sent SIGKILL.":
+            return "Proces wznowiono bez zgody po potwierdzonym wstrzymaniu; strażnik wysłał SIGKILL."
         default:
             return note
         }
@@ -419,9 +440,23 @@ public enum L10n {
         localizedVault: String,
         lang: ResolvedLanguage = current
     ) -> String {
-        guard lang == .polish else { return rawReason }
-        if rawReason == "Access time changed. Reader unknown." {
+        if lang == .english {
+            switch rawReason {
+            case "Zmienił się czas dostępu. Nieznany czytelnik.",
+                 "Zmienił się czas dostępu do pliku. Nie udało się ustalić procesu odczytującego.":
+                return "Access time changed. Reader unknown."
+            case "Zmienił się czas dostępu. Nie potwierdzono odczytu przez wskazany proces.":
+                return "Access time changed. The displayed process is only a possible reader."
+            default:
+                return rawReason
+            }
+        }
+        if rawReason == "Access time changed. Reader unknown."
+            || rawReason == "Zmienił się czas dostępu. Nieznany czytelnik." {
             return "Zmienił się czas dostępu do pliku. Nie udało się ustalić procesu odczytującego."
+        }
+        if rawReason == "Access time changed. The displayed process is only a possible reader." {
+            return "Zmienił się czas dostępu. Nie potwierdzono odczytu przez wskazany proces."
         }
         if rawReason == "AWS CLI requested plaintext credential output." {
             return "AWS CLI zażądało wypisania poświadczeń w postaci jawnego tekstu."

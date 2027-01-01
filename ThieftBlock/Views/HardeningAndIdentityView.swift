@@ -235,7 +235,22 @@ public struct HardeningAndIdentityView: View {
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
 
+                            let effectiveMode = PolicyEngine.resolveEffectiveMode(
+                                globalMode: coordinator.globalMode,
+                                vaultMode: workspace.mode
+                            )
+                            let isOverriddenByGlobal = effectiveMode != workspace.mode
                             Menu {
+                                if isOverriddenByGlobal {
+                                    Text(
+                                        L10n.tr(
+                                            "Active: \(effectiveMode.localizedTitle(lang: lang)) (Global: \(coordinator.globalMode.localizedShortLabel(lang: lang)))",
+                                            "Aktywne: \(effectiveMode.localizedTitle(lang: lang)) (Globalnie: \(coordinator.globalMode.localizedShortLabel(lang: lang)))",
+                                            lang: lang
+                                        )
+                                    )
+                                    Divider()
+                                }
                                 ForEach(VaultProtectionMode.allCases) { mode in
                                     Button {
                                         coordinator.setVaultMode(vaultID: workspace.id, mode: mode, triggerEvent: NSApp.currentEvent)
@@ -258,9 +273,13 @@ public struct HardeningAndIdentityView: View {
                             } label: {
                                 HStack(spacing: 5) {
                                     Circle()
-                                        .fill(workspace.mode.modeTint)
+                                        .fill(effectiveMode.modeTint)
                                         .frame(width: 6, height: 6)
-                                    Text(workspace.mode.localizedShortLabel(lang: lang))
+                                    Text(
+                                        isOverriddenByGlobal
+                                            ? "\(effectiveMode.localizedShortLabel(lang: lang))*"
+                                            : workspace.mode.localizedShortLabel(lang: lang)
+                                    )
                                         .font(.system(size: 11, weight: .semibold, design: .monospaced))
                                         .lineLimit(1)
                                 }
@@ -268,6 +287,15 @@ public struct HardeningAndIdentityView: View {
                             }
                             .menuStyle(.borderedButton)
                             .fixedSize()
+                            .help(
+                                isOverriddenByGlobal
+                                    ? L10n.tr(
+                                        "Workspace setting: \(workspace.mode.localizedTitle(lang: lang)) · Overridden by global mode (\(coordinator.globalMode.localizedTitle(lang: lang)))",
+                                        "Ustawienie obszaru: \(workspace.mode.localizedTitle(lang: lang)) · Nadpisane przez tryb globalny (\(coordinator.globalMode.localizedTitle(lang: lang)))",
+                                        lang: lang
+                                    )
+                                    : workspace.mode.localizedTitle(lang: lang)
+                            )
                         }
                         .padding(.vertical, 9)
 
@@ -388,7 +416,7 @@ public struct HardeningAndIdentityView: View {
                                     .fixedSize(horizontal: true, vertical: false)
                                 } else {
                                     Button {
-                                        coordinator.approveTransferDrive(target)
+                                        coordinator.approveTransferDrive(target, triggerEvent: NSApp.currentEvent)
                                     } label: {
                                         Text(L10n.tr("Approve Drive", "Zatwierdź dysk", lang: lang))
                                             .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
@@ -812,7 +840,7 @@ public struct HardeningAndIdentityView: View {
                                 .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
 
                             Button {
-                                coordinator.toggleImmutableLock(for: item)
+                                coordinator.toggleImmutableLock(for: item, triggerEvent: NSApp.currentEvent)
                             } label: {
                                 HStack(spacing: 4) {
                                     Image(systemName: item.isImmutableLocked ? "lock.shield.fill" : "lock.open")
@@ -912,7 +940,7 @@ public struct HardeningAndIdentityView: View {
                         ? "Oznacz \(changedCount) \(L10n.polishPlural(changedCount, one: "zmianę", few: "zmiany", many: "zmian")) jako sprawdzone"
                         : "Mark \(changedCount) Change\(changedCount == 1 ? "" : "s") Reviewed"
                     Button(buttonTitle) {
-                        coordinator.acknowledgePersistenceChanges()
+                        coordinator.acknowledgePersistenceChanges(triggerEvent: NSApp.currentEvent)
                     }
                     .disabled(!query.isEmpty)
                     .buttonStyle(.borderedProminent)

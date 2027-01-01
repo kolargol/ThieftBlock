@@ -135,7 +135,7 @@ struct ActivityLogPurgeButton: View {
                   && coordinator.activityHistoryError == nil)
         .alert(title, isPresented: $confirmsPurge) {
             Button(L10n.tr("Purge", "Wyczyść", lang: lang), role: .destructive) {
-                coordinator.purgeActivityLog()
+                coordinator.purgeActivityLog(triggerEvent: NSApp.currentEvent)
                 onPurge()
             }
             Button(L10n.tr("Cancel", "Anuluj", lang: lang), role: .cancel) {}
@@ -1595,11 +1595,11 @@ public struct LiveAccessLogView: View {
                         Menu {
                             if hasDistinctTarget {
                                 Button(L10n.tr("Mute Alert for \(shortTarget)", "Wycisz alert dla \(shortTarget)", lang: lang)) {
-                                    coordinator.muteAlert(for: event, scope: .targetPath)
+                                    coordinator.muteAlert(for: event, scope: .targetPath, triggerEvent: NSApp.currentEvent)
                                 }
                             }
                             Button(L10n.tr("Mute All Alert-Only for \(localizedVault)", "Wycisz 'tylko alert' dla \(localizedVault)", lang: lang)) {
-                                coordinator.muteAlert(for: event, scope: .vault)
+                                coordinator.muteAlert(for: event, scope: .vault, triggerEvent: NSApp.currentEvent)
                             }
                         } label: {
                             Label(L10n.tr("Mute Alert-Only Notification", "Wycisz powiadomienie 'tylko alert'", lang: lang),
@@ -1815,7 +1815,7 @@ public struct LiveAccessLogView: View {
                     .controlSize(.small)
                 } else {
                     Button {
-                        coordinator.approveTransferDrive(from: transfer)
+                        coordinator.approveTransferDrive(from: transfer, triggerEvent: NSApp.currentEvent)
                     } label: {
                         Label(
                             L10n.tr("Approve Drive (\(transfer.destinationLabel))",

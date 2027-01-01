@@ -259,7 +259,10 @@ public struct RulesAndSettingsView: View {
 
                 VStack(alignment: .trailing, spacing: 6) {
                     Picker(L10n.tr("Activity retention", "Okres przechowywania aktywności", lang: lang),
-                           selection: $coordinator.activityLogRetention) {
+                           selection: Binding(
+                               get: { coordinator.activityLogRetention },
+                               set: { coordinator.requestActivityLogRetentionChange($0, triggerEvent: NSApp.currentEvent) }
+                           )) {
                         ForEach(ActivityLogRetention.allCases, id: \.self) { retention in
                             Text(retention.title(lang: lang)).tag(retention)
                         }
@@ -294,7 +297,10 @@ public struct RulesAndSettingsView: View {
 
                 Picker(
                     L10n.tr("Unattended hold timeout", "Limit czasu wstrzymania", lang: lang),
-                    selection: $coordinator.unattendedHoldTimeout
+                    selection: Binding(
+                        get: { coordinator.unattendedHoldTimeout },
+                        set: { coordinator.requestUnattendedHoldTimeoutChange($0, triggerEvent: NSApp.currentEvent) }
+                    )
                 ) {
                     ForEach(UnattendedHoldTimeout.allCases) { option in
                         Text(option.localizedTitle(lang: lang)).tag(option)
@@ -329,7 +335,7 @@ public struct RulesAndSettingsView: View {
 
                 Toggle(L10n.tr("Launch at Login", "Uruchamiaj przy logowaniu", lang: lang), isOn: Binding(
                     get: { coordinator.launchAtLoginEnabled },
-                    set: { coordinator.setLaunchAtLoginEnabled($0) }
+                    set: { coordinator.setLaunchAtLoginEnabled($0, triggerEvent: NSApp.currentEvent) }
                 ))
                 .toggleStyle(.switch)
                 .labelsHidden()
@@ -864,8 +870,9 @@ private struct ManualTrustRuleSheet: View {
     var body: some View {
         let lang = l10n.activeLanguage
         let candidate = cachedCandidate
+        let selectedVaultIsCanary = coordinator.vaults.first(where: { $0.id == selectedVaultID })?.category == .canaryTrap
         let allowsAllVaults = selectedAction == .deny || (candidate?.canAllowAllVaults ?? true)
-        let allowsPermanent = selectedAction == .deny || (candidate?.canCreatePermanentAllow ?? true)
+        let allowsPermanent = selectedAction == .deny || (!selectedVaultIsCanary && (candidate?.canCreatePermanentAllow ?? true))
 
         VStack(alignment: .leading, spacing: 14) {
             Text(L10n.tr("Add Custom Access Rule", "Dodaj własną regułę dostępu", lang: lang))
@@ -981,6 +988,13 @@ private struct ManualTrustRuleSheet: View {
                         }
                     }
                     .labelsHidden()
+                    .onChange(of: selectedVaultID) { _, newID in
+                        if selectedAction == .allow,
+                           selectedDuration == .forever,
+                           coordinator.vaults.first(where: { $0.id == newID })?.category == .canaryTrap {
+                            selectedDuration = .oneHour
+                        }
+                    }
                 }
 
                 if selectedAction == .allow {
@@ -1016,23 +1030,26 @@ private struct ManualTrustRuleSheet: View {
                 .buttonStyle(.bordered)
 
                 Button(L10n.tr("Add Rule", "Dodaj regułę", lang: lang)) {
+                    errorMessage = nil
                     let vaultParam: String? = (selectedVaultID == "__all__") ? nil : selectedVaultID
-                    let ok = coordinator.addManualTrustRule(
+                    _ = coordinator.addManualTrustRule(
                         rawPath: targetPath,
                         action: selectedAction,
                         vaultID: vaultParam,
                         duration: selectedAction == .allow ? selectedDuration : .forever,
-                        triggerEvent: NSApp.currentEvent
+                        triggerEvent: NSApp.currentEvent,
+                        onCompletion: { ok in
+                            if ok {
+                                isPresented = false
+                            } else {
+                                errorMessage = L10n.tr(
+                                    "Could not add rule. Verify the selected executable path, scope, and Self-Guard authorization.",
+                                    "Nie udało się dodać reguły. Sprawdź ścieżkę programu, wybrany sejf oraz autoryzację Self-Guard.",
+                                    lang: lang
+                                )
+                            }
+                        }
                     )
-                    if ok {
-                        isPresented = false
-                    } else {
-                        errorMessage = L10n.tr(
-                            "Could not add rule. Verify the selected executable path, scope, and Self-Guard authorization.",
-                            "Nie udało się dodać reguły. Sprawdź ścieżkę programu, wybrany sejf oraz autoryzację Self-Guard.",
-                            lang: lang
-                        )
-                    }
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(candidate == nil)

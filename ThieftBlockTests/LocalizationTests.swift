@@ -342,5 +342,42 @@ final class LocalizationTests: XCTestCase {
 
         // 4. RLIMIT_NOFILE raises dynamic EVFILT_VNODE watcher budget above the legacy 96 cap
         XCTAssertGreaterThanOrEqual(FileAccessMonitor.maxVNodeWatchers, 256)
+
+        // 5. Bidirectional EN <-> PL resolution notes & atime reasons switch cleanly without sticky strings
+        let resolutionPairs: [(en: String, pl: String)] = [
+            ("SIGKILL sent", "Wysłano SIGKILL"),
+            ("Watchdog sent SIGKILL.", "Strażnik wysłał SIGKILL."),
+            ("Original process no longer held.", "Pierwotny proces nie jest już wstrzymany."),
+            (
+                "Suspension could not be confirmed; watchdog sent SIGKILL.",
+                "Nie potwierdzono wstrzymania procesu; strażnik wysłał SIGKILL."
+            ),
+            (
+                "Process resumed without approval after confirmed suspension; watchdog sent SIGKILL.",
+                "Proces wznowiono bez zgody po potwierdzonym wstrzymaniu; strażnik wysłał SIGKILL."
+            )
+        ]
+        for pair in resolutionPairs {
+            XCTAssertEqual(L10n.localizedResolutionNote(pair.en, lang: .polish), pair.pl)
+            XCTAssertEqual(L10n.localizedResolutionNote(pair.pl, lang: .english), pair.en)
+        }
+        XCTAssertEqual(
+            L10n.localizedEventReason(
+                "Access time changed. The displayed process is only a possible reader.",
+                vaultName: "Custom",
+                localizedVault: "Custom",
+                lang: .polish
+            ),
+            "Zmienił się czas dostępu. Nie potwierdzono odczytu przez wskazany proces."
+        )
+        XCTAssertEqual(
+            L10n.localizedEventReason(
+                "Zmienił się czas dostępu. Nie potwierdzono odczytu przez wskazany proces.",
+                vaultName: "Custom",
+                localizedVault: "Custom",
+                lang: .english
+            ),
+            "Access time changed. The displayed process is only a possible reader."
+        )
     }
 }

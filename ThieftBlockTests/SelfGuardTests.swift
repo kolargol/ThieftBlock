@@ -1398,4 +1398,189 @@ final class SelfGuardTests: XCTestCase {
             "CFBundleVersion": "140-rc1"
         ]))
     }
+
+    @MainActor
+    func testSweepCommit4SelfGuardGatesOwnerCustomVaultsLogPurgeBaselineRedactionAndPythonShebang() async throws {
+        // 1. Framework CPython `bin/python3.x` trampoline resolves to `Python.app/Contents/MacOS/Python`
+        let cellarPrefix = tempRoot.appendingPathComponent("Cellar/python@3.13/3.13.2", isDirectory: true)
+        let cellarBin = cellarPrefix.appendingPathComponent("bin", isDirectory: true)
+        let frameworkAppMacOS = cellarPrefix
+            .appendingPathComponent("Frameworks/Python.framework/Versions/3.13/Resources/Python.app/Contents/MacOS", isDirectory: true)
+        try FileManager.default.createDirectory(at: cellarBin, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: frameworkAppMacOS, withIntermediateDirectories: true)
+        let cellarStub = cellarBin.appendingPathComponent("python3.13")
+        let frameworkExec = frameworkAppMacOS.appendingPathComponent("Python")
+        try FileManager.default.copyItem(atPath: "/usr/bin/true", toPath: cellarStub.path)
+        try FileManager.default.copyItem(atPath: "/usr/bin/true", toPath: frameworkExec.path)
+
+        let expectedFrameworkPath = PolicyEngine.normalizePath(
+            (try? URL(fileURLWithPath: frameworkExec.path).resourceValues(forKeys: [.canonicalPathKey]).canonicalPath) ?? frameworkExec.path,
+            homeDirectory: tempRoot.path
+        )
+        XCTAssertEqual(
+            ProtectionCoordinator.resolveMacOSFrameworkPythonRuntimeExecutable(cellarStub.path, homeDirectory: tempRoot.path),
+            expectedFrameworkPath
+        )
+
+        let standaloneBin = tempRoot.appendingPathComponent("standalone/bin", isDirectory: true)
+        try FileManager.default.createDirectory(at: standaloneBin, withIntermediateDirectories: true)
+        let standalonePy = standaloneBin.appendingPathComponent("python3")
+        try FileManager.default.copyItem(atPath: "/usr/bin/true", toPath: standalonePy.path)
+        XCTAssertTrue(
+            ProtectionCoordinator.resolveMacOSFrameworkPythonRuntimeExecutable(standalonePy.path, homeDirectory: tempRoot.path)
+                .hasSuffix("/standalone/bin/python3")
+        )
+
+        // 2. Expanded CWE-200 export redaction covers URL userinfo, multi-param queries, inline vars, auth headers, and `-u user:pass`
+        let rawEvent = AccessEvent(
+            actor: ProcessInfoRecord(
+                pid: 4242,
+                executablePath: "/usr/bin/curl",
+                processName: "curl",
+                arguments: [
+                    "/usr/bin/curl",
+                    "https://oauth2:MySecretPat123@gitlab.com/org/repo.git",
+                    "https://api.example.com/v1?format=json&access_token=QuerySecret999&limit=10",
+                    "ENV=prod API_TOKEN=InlineSecret888 ./deploy.sh",
+                    "-H", "Authorization: Basic dXNlcjpwYXNz",
+                    "-H", "X-API-Key: HeaderSecret777",
+                    "-u", "admin:BasicPass666",
+                    "--client-secret", "SpaceSecret555"
+                ]
+            ),
+            vaultID: "shell.ssh",
+            vaultName: "SSH Keys",
+            vaultCategory: .shellCredential,
+            touchedPath: "/tmp/test",
+            verdict: .held,
+            threatKind: .unauthorizedVaultAccess,
+            reason: "Test"
+        )
+        let redacted = ProtectionCoordinator.redactExportedEventSecrets(rawEvent)
+        let joinedRedacted = redacted.actor.arguments.joined(separator: " | ")
+        for secret in ["MySecretPat123", "QuerySecret999", "InlineSecret888", "dXNlcjpwYXNz", "HeaderSecret777", "BasicPass666", "SpaceSecret555"] {
+            XCTAssertFalse(joinedRedacted.contains(secret), "Exported command arguments leaked secret \(secret): \(joinedRedacted)")
+        }
+        XCTAssertTrue(joinedRedacted.contains("https://oauth2:<REDACTED>@gitlab.com/org/repo.git"))
+        XCTAssertTrue(joinedRedacted.contains("access_token=<REDACTED>&limit=10"))
+        XCTAssertTrue(joinedRedacted.contains("admin:<REDACTED>"))
+
+        // 3. Self-Guard gates owner-granting custom vaults, log purge, persistence baseline approval, and async manual rule callback
+        let fakePlist = tempRoot.appendingPathComponent("pro.thieftblock.selfguard-sweep4.plist")
+        let fakeBundle = tempRoot.appendingPathComponent("ThieftBlockSweep4.app", isDirectory: true)
+        let fakeMacOS = fakeBundle.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        try FileManager.default.createDirectory(at: fakeMacOS, withIntermediateDirectories: true)
+        let fakeHelper = fakeMacOS.appendingPathComponent("thieftblock-guardd")
+        try FileManager.default.copyItem(atPath: "/usr/bin/true", toPath: fakeHelper.path)
+
+        final class AuthState: @unchecked Sendable {
+            var allowOwnerAuth = true
+        }
+        let authState = AuthState()
+        let manager = SelfGuardManager(
+            socketPath: tempRoot.appendingPathComponent("missing-sweep4.sock").path,
+            daemonPlistPath: fakePlist.path,
+            ownerAuthenticator: { _ in
+                authState.allowOwnerAuth
+                    ? .success(())
+                    : .failure(.authenticationFailed("Rejected"))
+            },
+            privilegedRunner: { _ in .success(()) }
+        )
+        defer { manager.deactivateInProcessShields() }
+
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: tempRoot.path,
+            storageDirectory: tempRoot.appendingPathComponent("storage-sweep4", isDirectory: true),
+            selfGuardManager: manager,
+            autoStartMonitoring: false
+        )
+        await coordinator.setSelfGuardEnabled(
+            true,
+            requirePhysicalHID: false,
+            appBundleURL: fakeBundle,
+            helperExecutableURL: fakeHelper
+        )
+        XCTAssertTrue(coordinator.selfGuardEnabled)
+
+        let seededEvent = AccessEvent(
+            actor: ProcessInfoRecord(pid: 9001, executablePath: "/usr/bin/curl", processName: "curl"),
+            vaultID: "shell.ssh",
+            vaultName: "SSH Keys",
+            vaultCategory: .shellCredential,
+            touchedPath: "/tmp/key",
+            verdict: .held,
+            threatKind: .unauthorizedVaultAccess,
+            reason: "Seeded forensic entry",
+            isProcessCurrentlyHeld: false,
+            intervention: .killSent
+        )
+        coordinator.ingestDetectedEvent(seededEvent)
+
+        let customSecretDir = tempRoot.appendingPathComponent("ProtectedTeamSecrets", isDirectory: true)
+        try FileManager.default.createDirectory(at: customSecretDir, withIntermediateDirectories: true)
+
+        var ownerVaultCallbacks: [Bool] = []
+        coordinator.addCustomVault(
+            name: "OwnerGrantedVault",
+            path: customSecretDir.path,
+            allowedExecutables: ["/usr/bin/git"],
+            triggerEvent: nil,
+            onCompletion: { ownerVaultCallbacks.append($0) }
+        )
+        XCTAssertEqual(ownerVaultCallbacks, [false])
+        XCTAssertFalse(coordinator.vaults.contains(where: { $0.name == "OwnerGrantedVault" }))
+        XCTAssertTrue(coordinator.accessLog.contains(where: { $0.operation == "synthetic UI (Add vault)" }))
+
+        coordinator.purgeActivityLog(triggerEvent: nil)
+        XCTAssertTrue(coordinator.accessLog.contains(where: { $0.id == seededEvent.id }))
+        XCTAssertTrue(coordinator.accessLog.contains(where: { $0.operation == "synthetic UI (Purge activity log)" }))
+
+        // Establish initial baseline, then add a user LaunchAgent so `startupChangeCount > 0`, and verify unverified approval is blocked
+        let launchAgentsDir = tempRoot.appendingPathComponent("Library/LaunchAgents", isDirectory: true)
+        try FileManager.default.createDirectory(at: launchAgentsDir, withIntermediateDirectories: true)
+        coordinator.selectedTab = .startup
+        for _ in 0..<50 where coordinator.persistenceEntries.isEmpty {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        try Data("<plist/>".utf8).write(to: launchAgentsDir.appendingPathComponent("com.test.sweep4.plist"))
+        coordinator.refreshSecurityPosture()
+        for _ in 0..<50 where coordinator.startupChangeCount == 0 {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertGreaterThan(coordinator.startupChangeCount, 0)
+
+        coordinator.acknowledgePersistenceChanges(triggerEvent: nil)
+        XCTAssertGreaterThan(coordinator.startupChangeCount, 0)
+        XCTAssertTrue(coordinator.accessLog.contains(where: { $0.operation == "synthetic UI (Approve startup baseline)" }))
+
+        var manualRuleCallbacks: [Bool] = []
+        coordinator.addManualTrustRule(
+            rawPath: "/usr/bin/git",
+            action: .allow,
+            vaultID: "shell.ssh",
+            duration: .fiveMinutes,
+            triggerEvent: nil,
+            onCompletion: { manualRuleCallbacks.append($0) }
+        )
+        XCTAssertEqual(manualRuleCallbacks, [false])
+        XCTAssertFalse(coordinator.trustRules.contains(where: { $0.processName == "git" && $0.action == .allow }))
+
+        coordinator.testPhysicalInputVerified = true
+        authState.allowOwnerAuth = true
+        var verifiedCallback: Bool?
+        coordinator.addManualTrustRule(
+            rawPath: "/usr/bin/git",
+            action: .allow,
+            vaultID: "shell.ssh",
+            duration: .fiveMinutes,
+            triggerEvent: nil,
+            onCompletion: { verifiedCallback = $0 }
+        )
+        for _ in 0..<50 where verifiedCallback == nil {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(verifiedCallback, true)
+        XCTAssertTrue(coordinator.trustRules.contains(where: { $0.processName == "git" && $0.action == .allow }))
+    }
 }

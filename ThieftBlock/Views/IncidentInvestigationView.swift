@@ -476,7 +476,7 @@ struct IncidentInvestigationView: View {
                     ForEach(investigation.signatures) { sig in
                         VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 8) {
-                                Text(sig.processName)
+                                Text(L10n.sanitizeDisplayText(sig.processName))
                                     .font(.system(size: 12, weight: .bold))
                                     .foregroundStyle(TBTheme.textPrimary)
                                 Text("PID: \(sig.pids.map(String.init).joined(separator: ", "))")
@@ -487,7 +487,7 @@ struct IncidentInvestigationView: View {
                                     .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                                     .foregroundStyle(sig.codeSignature.isSigned && sig.codeSignature.isValid ? TBTheme.good : TBTheme.warning)
                             }
-                            Text(sig.executablePath)
+                            Text(L10n.sanitizeDisplayText(sig.executablePath))
                                 .font(.system(size: 11, design: .monospaced))
                                 .foregroundStyle(TBTheme.textSecondary)
                                 .lineLimit(2)
@@ -587,7 +587,7 @@ struct IncidentInvestigationView: View {
                             .controlSize(.mini)
                         }
 
-                        Text("\(ev.localizedTargetSummary(lang: lang)) — \(ev.touchedPath)")
+                        Text("\(ev.localizedTargetSummary(lang: lang)) — \(L10n.sanitizeDisplayText(ev.touchedPath))")
                             .font(.system(size: 11, design: .monospaced))
                             .foregroundStyle(TBTheme.textPrimary)
                             .lineLimit(2)

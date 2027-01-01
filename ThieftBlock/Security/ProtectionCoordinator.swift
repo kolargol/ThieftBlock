@@ -2384,6 +2384,7 @@ public final class ProtectionCoordinator: ObservableObject {
     private func performGuardedAction(
         _ action: String, triggerEvent: NSEvent?, reason: String, requireOwner: Bool = true,
         allowVerifiedMenuSession: Bool = false,
+        onRejected: (@MainActor () -> Void)? = nil,
         perform: @escaping @MainActor (ProtectionCoordinator) -> Void
     ) {
         guard selfGuardEnabled else { perform(self); return }
@@ -2395,21 +2396,25 @@ public final class ProtectionCoordinator: ObservableObject {
         #endif
         guard verified else {
             recordSelfGuardTamperEvent(.syntheticUIInteraction(action: action, senderPID: input.syntheticSenderPID))
+            onRejected?()
             return
         }
         guard requireOwner else { perform(self); return }
-        guard !authorizingGuardedAction else { return }
+        guard !authorizingGuardedAction else { onRejected?(); return }
         authorizingGuardedAction = true
         lastSelfGuardError = nil
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self else { onRejected?(); return }
             defer { self.authorizingGuardedAction = false }
             switch await self.selfGuardManager.authenticateDeviceOwner(reason: reason) {
             case .success:
-                guard self.selfGuardEnabled else { return }
+                guard self.selfGuardEnabled else { onRejected?(); return }
                 perform(self)
-            case .failure(.userCancelled): break
-            case .failure(let err): self.lastSelfGuardError = err
+            case .failure(.userCancelled):
+                onRejected?()
+            case .failure(let err):
+                self.lastSelfGuardError = err
+                onRejected?()
             }
         }
     }
@@ -2792,10 +2797,15 @@ public final class ProtectionCoordinator: ObservableObject {
         path: String,
         allowedExecutables: [String],
         ownerApplications: [String] = [],
-        allowsSystemMetadataIndexing: Bool = false
+        allowsSystemMetadataIndexing: Bool = false,
+        triggerEvent: NSEvent? = nil,
+        onCompletion: (@MainActor (Bool) -> Void)? = nil
     ) -> Bool {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedName.isEmpty, Self.isSupportedCustomVaultPath(path, homeDirectory: homeDirectory) else { return false }
+        guard !trimmedName.isEmpty, Self.isSupportedCustomVaultPath(path, homeDirectory: homeDirectory) else {
+            onCompletion?(false)
+            return false
+        }
 
         let built = buildCustomVaultComponents(
             allowedExecutables: allowedExecutables,
@@ -2814,9 +2824,35 @@ public final class ProtectionCoordinator: ObservableObject {
             mode: .armedHold,
             allowsSystemMetadataIndexing: allowsSystemMetadataIndexing ? true : nil
         )
-        vaults.append(custom)
-        refreshCredentialAudit()
-        monitor.updateVaults(vaults, homeDirectory: homeDirectory, onDetection: makeTransferAwareDetectionCallback())
+        let commitAdd: @MainActor (ProtectionCoordinator) -> Void = { coordinator in
+            coordinator.vaults.append(custom)
+            coordinator.reconcilePendingHoldsWithActivePolicy()
+            coordinator.refreshCredentialAudit()
+            coordinator.monitor.updateVaults(
+                coordinator.vaults,
+                homeDirectory: coordinator.homeDirectory,
+                onDetection: coordinator.makeTransferAwareDetectionCallback()
+            )
+        }
+        let grantsAutomaticAccess = !custom.isOwnerlessCustomVault || allowsSystemMetadataIndexing
+        if grantsAutomaticAccess && selfGuardEnabled {
+            performGuardedAction(
+                "Add vault",
+                triggerEvent: triggerEvent,
+                reason: L10n.tr(
+                    "Add custom vault \(trimmedName) with designated authorized owners.",
+                    "Dodaj własny sejf \(trimmedName) z wyznaczonymi właścicielami."
+                ),
+                onRejected: { onCompletion?(false) },
+                perform: { coordinator in
+                    commitAdd(coordinator)
+                    onCompletion?(true)
+                }
+            )
+            return vaults.contains(where: { $0.id == custom.id })
+        }
+        commitAdd(self)
+        onCompletion?(true)
         return true
     }
 
@@ -2828,12 +2864,14 @@ public final class ProtectionCoordinator: ObservableObject {
         allowedExecutables: [String],
         ownerApplications: [String] = [],
         allowsSystemMetadataIndexing: Bool = false,
-        triggerEvent: NSEvent? = nil
+        triggerEvent: NSEvent? = nil,
+        onCompletion: (@MainActor (Bool) -> Void)? = nil
     ) -> Bool {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty,
               Self.isSupportedCustomVaultPath(path, homeDirectory: homeDirectory),
               let existing = vaults.first(where: { $0.id == id && $0.category == .custom }) else {
+            onCompletion?(false)
             return false
         }
 
@@ -2873,7 +2911,7 @@ public final class ProtectionCoordinator: ObservableObject {
             )
         }
 
-        if weakensProtection {
+        if weakensProtection && selfGuardEnabled {
             performGuardedAction(
                 "Update vault",
                 triggerEvent: triggerEvent,
@@ -2881,12 +2919,18 @@ public final class ProtectionCoordinator: ObservableObject {
                     "Modify protected paths or authorized owners for \(existing.name).",
                     "Zmień chronioną ścieżkę lub dozwolonych właścicieli sejfu \(existing.name)."
                 ),
-                perform: applyUpdate
+                onRejected: { onCompletion?(false) },
+                perform: { coordinator in
+                    applyUpdate(coordinator)
+                    onCompletion?(true)
+                }
             )
+            return false
         } else {
             applyUpdate(self)
+            onCompletion?(true)
+            return true
         }
-        return true
     }
 
     public func removeCustomVault(id: String, triggerEvent: NSEvent? = nil) {
@@ -3031,37 +3075,59 @@ public final class ProtectionCoordinator: ObservableObject {
         approvedTransferDrives.contains { $0.id == id }
     }
 
-    public func approveTransferDrive(_ destination: DetectedTransferDestination) {
+    public func approveTransferDrive(_ destination: DetectedTransferDestination, triggerEvent: NSEvent? = nil) {
         guard destination.kind == .removableMedia,
               let driveID = destination.volumeIdentifier, !driveID.isEmpty else { return }
-        var updated = approvedTransferDrives.filter { $0.id != driveID }
-        updated.insert(
-            ApprovedTransferDrive(
-                id: driveID,
-                displayName: destination.displayName,
-                lastMountPath: destination.rootPath,
-                filesystemType: destination.providerOrFilesystem
+        let applyApprove: @MainActor (ProtectionCoordinator) -> Void = { coordinator in
+            var updated = coordinator.approvedTransferDrives.filter { $0.id != driveID }
+            updated.insert(
+                ApprovedTransferDrive(
+                    id: driveID,
+                    displayName: destination.displayName,
+                    lastMountPath: destination.rootPath,
+                    filesystemType: destination.providerOrFilesystem
+                ),
+                at: 0
+            )
+            coordinator.approvedTransferDrives = updated
+        }
+        performGuardedAction(
+            "Approve drive",
+            triggerEvent: triggerEvent,
+            reason: L10n.tr(
+                "Approve removable drive \(destination.displayName) for transfer audits.",
+                "Zatwierdź dysk wymienny \(destination.displayName) w audycie transferów."
             ),
-            at: 0
+            perform: applyApprove
         )
-        approvedTransferDrives = updated
     }
 
-    public func approveTransferDrive(from observation: TransferObservation) {
+    public func approveTransferDrive(from observation: TransferObservation, triggerEvent: NSEvent? = nil) {
         guard observation.destinationKind == .removableMedia,
               let driveID = observation.volumeIdentifier,
               !driveID.isEmpty else { return }
-        var updated = approvedTransferDrives.filter { $0.id != driveID }
-        updated.insert(
-            ApprovedTransferDrive(
-                id: driveID,
-                displayName: observation.destinationLabel,
-                lastMountPath: observation.destinationRootPath,
-                filesystemType: observation.providerOrFilesystem
+        let applyApprove: @MainActor (ProtectionCoordinator) -> Void = { coordinator in
+            var updated = coordinator.approvedTransferDrives.filter { $0.id != driveID }
+            updated.insert(
+                ApprovedTransferDrive(
+                    id: driveID,
+                    displayName: observation.destinationLabel,
+                    lastMountPath: observation.destinationRootPath,
+                    filesystemType: observation.providerOrFilesystem
+                ),
+                at: 0
+            )
+            coordinator.approvedTransferDrives = updated
+        }
+        performGuardedAction(
+            "Approve drive",
+            triggerEvent: triggerEvent,
+            reason: L10n.tr(
+                "Approve removable drive \(observation.destinationLabel) for transfer audits.",
+                "Zatwierdź dysk wymienny \(observation.destinationLabel) w audycie transferów."
             ),
-            at: 0
+            perform: applyApprove
         )
-        approvedTransferDrives = updated
     }
 
     public func revokeApprovedTransferDrive(id: String) {
@@ -3278,7 +3344,81 @@ public final class ProtectionCoordinator: ObservableObject {
         }
         guard let realPtr = Darwin.realpath(candidateInterp, nil) else { return nil }
         defer { free(realPtr) }
-        return PolicyEngine.normalizePath(String(cString: realPtr), homeDirectory: homeDirectory)
+        let normalizedInterp = PolicyEngine.normalizePath(String(cString: realPtr), homeDirectory: homeDirectory)
+        return resolveMacOSFrameworkPythonRuntimeExecutable(normalizedInterp, homeDirectory: homeDirectory)
+    }
+
+    /// On macOS framework builds of CPython (Homebrew, python.org, Apple CommandLineTools/Xcode), `bin/python3.x`
+    /// is a `pythonw` trampoline stub that immediately `posix_spawn(..., POSIX_SPAWN_SETEXEC)`s into the actual
+    /// `Python.app/Contents/MacOS/Python` Mach-O before opening files. Resolve that post-exec runtime binary when present
+    /// on disk so manually added `#!` Python rules match the live executing process image and CDHash.
+    nonisolated static func resolveMacOSFrameworkPythonRuntimeExecutable(
+        _ canonicalInterp: String,
+        homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
+    ) -> String {
+        let base = ProcessInspector.fastLastPathComponent(canonicalInterp).lowercased()
+        let isPythonName = base == "python"
+            || base == "python3"
+            || (base.hasPrefix("python3.") && base.dropFirst("python3.".count).allSatisfy({ $0.isNumber || $0 == "t" }))
+        guard isPythonName else { return canonicalInterp }
+
+        func verifiedRegularExec(_ candidate: String) -> String? {
+            var st = stat()
+            guard stat(candidate, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, (st.st_mode & 0o111) != 0 else {
+                return nil
+            }
+            if let ptr = Darwin.realpath(candidate, nil) {
+                defer { free(ptr) }
+                return PolicyEngine.normalizePath(String(cString: ptr), homeDirectory: homeDirectory)
+            }
+            return PolicyEngine.normalizePath(candidate, homeDirectory: homeDirectory)
+        }
+
+        if canonicalInterp == "/usr/bin/python3" {
+            for cltCandidate in [
+                "/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/Current/Resources/Python.app/Contents/MacOS/Python3",
+                "/Applications/Xcode.app/Contents/Developer/Library/Frameworks/Python3.framework/Versions/Current/Resources/Python.app/Contents/MacOS/Python3"
+            ] {
+                if let hit = verifiedRegularExec(cltCandidate) {
+                    return hit
+                }
+            }
+            return canonicalInterp
+        }
+
+        let binDir = (canonicalInterp as NSString).deletingLastPathComponent
+        guard (binDir as NSString).lastPathComponent == "bin" else { return canonicalInterp }
+        let prefixDir = (binDir as NSString).deletingLastPathComponent
+
+        // Layout A: `<framework>/Versions/<ver>/bin/python3.x` -> `<framework>/Versions/<ver>/Resources/Python.app/Contents/MacOS/Python`
+        for appExec in ["Python", "Python3"] {
+            let directApp = (prefixDir as NSString).appendingPathComponent("Resources/Python.app/Contents/MacOS/\(appExec)")
+            if let hit = verifiedRegularExec(directApp) {
+                return hit
+            }
+        }
+
+        // Layout B: `<cellar_prefix>/bin/python3.x` -> `<cellar_prefix>/Frameworks/Python.framework/Versions/<ver>/Resources/Python.app/Contents/MacOS/Python`
+        let versionsDir = (prefixDir as NSString).appendingPathComponent("Frameworks/Python.framework/Versions")
+        let versionHint = base.hasPrefix("python3.") ? String(base.dropFirst("python".count)) : ""
+        var versionCandidates: [String] = []
+        if !versionHint.isEmpty { versionCandidates.append(versionHint) }
+        versionCandidates.append("Current")
+        if let entries = try? FileManager.default.contentsOfDirectory(atPath: versionsDir) {
+            for entry in entries.sorted() where entry != "Current" && !versionCandidates.contains(entry) {
+                versionCandidates.append(entry)
+            }
+        }
+        for ver in versionCandidates {
+            for appExec in ["Python", "Python3"] {
+                let candidate = ((versionsDir as NSString).appendingPathComponent(ver) as NSString)
+                    .appendingPathComponent("Resources/Python.app/Contents/MacOS/\(appExec)")
+                if let hit = verifiedRegularExec(candidate) {
+                    return hit
+                }
+            }
+        }
+        return canonicalInterp
     }
 
     @discardableResult
@@ -3287,28 +3427,38 @@ public final class ProtectionCoordinator: ObservableObject {
         action: RuleAction,
         vaultID: String?,
         duration: RuleDuration = .forever,
-        triggerEvent: NSEvent? = nil
+        triggerEvent: NSEvent? = nil,
+        onCompletion: (@MainActor (Bool) -> Void)? = nil
     ) -> Bool {
         guard let candidate = inspectManualRuleCandidate(rawPath: rawPath) else {
+            onCompletion?(false)
             return false
         }
         if let vid = vaultID {
-            guard let targetVault = vaults.first(where: { $0.id == vid }) else { return false }
+            guard let targetVault = vaults.first(where: { $0.id == vid }) else {
+                onCompletion?(false)
+                return false
+            }
             if targetVault.category == .agentWorkspace {
+                onCompletion?(false)
                 return false
             }
             if action == .allow && targetVault.category == .canaryTrap && duration == .forever {
+                onCompletion?(false)
                 return false
             }
         }
         if action == .allow {
             if duration == .session || duration == .once {
+                onCompletion?(false)
                 return false
             }
             if duration == .forever && !candidate.canCreatePermanentAllow {
+                onCompletion?(false)
                 return false
             }
             if vaultID == nil && !candidate.canAllowAllVaults {
+                onCompletion?(false)
                 return false
             }
             let hasBoundIdentity = (candidate.signature.isApplePlatformBinary
@@ -3317,6 +3467,7 @@ public final class ProtectionCoordinator: ObservableObject {
                 || candidate.signature.hasVerifiedDeveloperTeam
             let requiresHashPin = candidate.pinnedScriptPath != nil || candidate.isBareInterpreter || !hasBoundIdentity
             if requiresHashPin && (candidate.signature.cdHash ?? "").isEmpty {
+                onCompletion?(false)
                 return false
             }
         }
@@ -3381,14 +3532,21 @@ public final class ProtectionCoordinator: ObservableObject {
                 "zezwolić „\(subject)” na dostęp do \(scopeLabel) (\(duration.localizedTitle(lang: lang).lowercased()))",
                 lang: lang
             )
-            performGuardedAction("Approve access", triggerEvent: triggerEvent, reason: reason, requireOwner: true) { coordinator in
+            performGuardedAction(
+                "Approve access",
+                triggerEvent: triggerEvent,
+                reason: reason,
+                requireOwner: true,
+                onRejected: { onCompletion?(false) }
+            ) { coordinator in
                 commitRule(coordinator)
+                onCompletion?(true)
             }
-            return trustRules.first?.executablePath == candidate.resolvedExecutablePath
-                && trustRules.first?.action == .allow
+            return false
         }
 
         commitRule(self)
+        onCompletion?(true)
         return true
     }
 
@@ -3398,38 +3556,60 @@ public final class ProtectionCoordinator: ObservableObject {
     }
 
     @discardableResult
-    public func muteAlert(for event: AccessEvent, scope: MutedAlertScope) -> MutedAlertRule? {
+    public func muteAlert(
+        for event: AccessEvent,
+        scope: MutedAlertScope,
+        triggerEvent: NSEvent? = nil
+    ) -> MutedAlertRule? {
         guard event.canMuteAlert else { return nil }
         let normalizedPath = scope == .targetPath
             ? MutedAlertRule.normalizedTargetPath(event.touchedPath, homeDirectory: homeDirectory)
             : nil
         let effectiveScope: MutedAlertScope = (scope == .targetPath && (normalizedPath?.isEmpty ?? true)) ? .vault : scope
 
-        mutedAlerts.removeAll { existing in
-            guard existing.vaultID == event.vaultID else { return false }
-            if effectiveScope == .vault {
-                // Vault-wide mute supersedes narrower per-file mutes in the same vault
-                return true
+        let commitMute: @MainActor (ProtectionCoordinator) -> MutedAlertRule = { coordinator in
+            coordinator.mutedAlerts.removeAll { existing in
+                guard existing.vaultID == event.vaultID else { return false }
+                if effectiveScope == .vault {
+                    // Vault-wide mute supersedes narrower per-file mutes in the same vault
+                    return true
+                }
+                return existing.scope == .targetPath && existing.targetPath == normalizedPath
             }
-            return existing.scope == .targetPath && existing.targetPath == normalizedPath
+
+            if effectiveScope == .targetPath,
+               let existingVaultWide = coordinator.mutedAlerts.first(where: { $0.vaultID == event.vaultID && $0.scope == .vault }) {
+                coordinator.reconcileAccessLogMuteStates()
+                return existingVaultWide
+            }
+
+            let rule = MutedAlertRule(
+                vaultID: event.vaultID,
+                vaultName: event.vaultName,
+                scope: effectiveScope,
+                targetPath: effectiveScope == .targetPath ? normalizedPath : nil,
+                note: event.evidenceLabel(.english)
+            )
+            coordinator.mutedAlerts.insert(rule, at: 0)
+            coordinator.reconcileAccessLogMuteStates()
+            return rule
         }
 
-        if effectiveScope == .targetPath,
-           let existingVaultWide = mutedAlerts.first(where: { $0.vaultID == event.vaultID && $0.scope == .vault }) {
-            reconcileAccessLogMuteStates()
-            return existingVaultWide
+        if selfGuardEnabled {
+            performGuardedAction(
+                "Mute alert",
+                triggerEvent: triggerEvent,
+                reason: L10n.tr(
+                    "Mute alert-only notifications for \(event.vaultName).",
+                    "Wycisz powiadomienia 'tylko alert' dla sejfu \(event.vaultName)."
+                ),
+                requireOwner: false
+            ) { coordinator in
+                _ = commitMute(coordinator)
+            }
+            return mutedAlerts.first(where: { $0.vaultID == event.vaultID })
         }
-
-        let rule = MutedAlertRule(
-            vaultID: event.vaultID,
-            vaultName: event.vaultName,
-            scope: effectiveScope,
-            targetPath: effectiveScope == .targetPath ? normalizedPath : nil,
-            note: event.evidenceLabel(.english)
-        )
-        mutedAlerts.insert(rule, at: 0)
-        reconcileAccessLogMuteStates()
-        return rule
+        return commitMute(self)
     }
 
     public func removeMutedAlert(id: UUID) {
@@ -3683,16 +3863,77 @@ public final class ProtectionCoordinator: ObservableObject {
         trustRules.removeAll { $0.isExpired(at: now) }
     }
 
-    public func purgeActivityLog() {
-        snapshotBox.clearOwnerLogCooldown()
-        accessLog.removeAll { !$0.isProcessCurrentlyHeld }
-        activityMarkers.removeAll()
-        if !resolvedIncidentEvents.isEmpty {
-            resolvedIncidentEvents.removeAll()
+    public func requestActivityLogRetentionChange(_ newRetention: ActivityLogRetention, triggerEvent: NSEvent? = nil) {
+        let current = activityLogRetention
+        guard newRetention != current else { return }
+        let shortensRetention: Bool = {
+            switch (current.maxAge, newRetention.maxAge) {
+            case (nil, .some): return true
+            case (.some(let oldAge), .some(let newAge)): return newAge < oldAge
+            default: return false
+            }
+        }()
+        if shortensRetention && selfGuardEnabled {
+            performGuardedAction(
+                "Shorten log retention",
+                triggerEvent: triggerEvent,
+                reason: L10n.tr(
+                    "Shorten activity log retention to \(newRetention.title(lang: .english)).",
+                    "Skróć okres przechowywania dziennika aktywności do \(newRetention.title(lang: .polish))."
+                )
+            ) { coordinator in
+                coordinator.activityLogRetention = newRetention
+            }
+            return
         }
-        recoveryChecks.removeAll()
-        historyNeedsClear = false
-        flushActivityHistory()
+        activityLogRetention = newRetention
+    }
+
+    public func requestUnattendedHoldTimeoutChange(_ newTimeout: UnattendedHoldTimeout, triggerEvent: NSEvent? = nil) {
+        guard newTimeout != unattendedHoldTimeout else { return }
+        if selfGuardEnabled {
+            performGuardedAction(
+                "Change hold timeout",
+                triggerEvent: triggerEvent,
+                reason: L10n.tr(
+                    "Change unattended held-process timeout to \(newTimeout.localizedTitle(lang: .english)).",
+                    "Zmień limit czasu nierozstrzygniętego wstrzymania na \(newTimeout.localizedTitle(lang: .polish))."
+                ),
+                requireOwner: false
+            ) { coordinator in
+                coordinator.unattendedHoldTimeout = newTimeout
+            }
+            return
+        }
+        unattendedHoldTimeout = newTimeout
+    }
+
+    public func purgeActivityLog(triggerEvent: NSEvent? = nil) {
+        let performPurge: @MainActor (ProtectionCoordinator) -> Void = { coordinator in
+            coordinator.snapshotBox.clearOwnerLogCooldown()
+            coordinator.accessLog.removeAll { !$0.isProcessCurrentlyHeld }
+            coordinator.activityMarkers.removeAll()
+            if !coordinator.resolvedIncidentEvents.isEmpty {
+                coordinator.resolvedIncidentEvents.removeAll()
+            }
+            coordinator.recoveryChecks.removeAll()
+            coordinator.historyNeedsClear = false
+            coordinator.flushActivityHistory()
+        }
+        if selfGuardEnabled {
+            performGuardedAction(
+                "Purge activity log",
+                triggerEvent: triggerEvent,
+                reason: L10n.tr(
+                    "Permanently purge the forensic activity log.",
+                    "Trwale wyczyść dziennik aktywności."
+                )
+            ) { coordinator in
+                performPurge(coordinator)
+            }
+            return
+        }
+        performPurge(self)
     }
 
     public func pruneAccessLog(now: Date = Date()) {
@@ -4136,13 +4377,28 @@ public final class ProtectionCoordinator: ObservableObject {
         return result.count
     }
 
-    public func toggleImmutableLock(for item: CredentialAuditItem) {
-        let changed = hardener.setImmutableLock(atPath: item.path, locked: !item.isImmutableLocked)
-        credentialActionError = changed ? nil : L10n.tr(
-            "Could not change the immutable lock: \(item.path)",
-            "Nie udało się zmienić blokady niezmienności: \(item.path)"
-        )
-        refreshCredentialAudit()
+    public func toggleImmutableLock(for item: CredentialAuditItem, triggerEvent: NSEvent? = nil) {
+        let applyToggle: @MainActor (ProtectionCoordinator) -> Void = { coordinator in
+            let changed = coordinator.hardener.setImmutableLock(atPath: item.path, locked: !item.isImmutableLocked)
+            coordinator.credentialActionError = changed ? nil : L10n.tr(
+                "Could not change the immutable lock: \(item.path)",
+                "Nie udało się zmienić blokady niezmienności: \(item.path)"
+            )
+            coordinator.refreshCredentialAudit()
+        }
+        if item.isImmutableLocked && selfGuardEnabled {
+            performGuardedAction(
+                "Unlock immutable credential",
+                triggerEvent: triggerEvent,
+                reason: L10n.tr(
+                    "Remove immutable (uchg) lock from \(item.path).",
+                    "Zdejmij blokadę niezmienności (uchg) z pliku \(item.path)."
+                ),
+                perform: applyToggle
+            )
+            return
+        }
+        applyToggle(self)
     }
 
     public func setCanaryTrapEnabled(_ enabled: Bool, triggerEvent: NSEvent? = nil) {
@@ -4171,18 +4427,33 @@ public final class ProtectionCoordinator: ObservableObject {
         monitor.updateVaults(vaults, homeDirectory: homeDirectory, onDetection: makeTransferAwareDetectionCallback())
     }
 
-    public func acknowledgePersistenceChanges() {
-        var updated: [String: String] = [:]
-        for entry in persistenceEntries where entry.availability != .missing && !entry.sha256.isEmpty {
-            updated[entry.path] = entry.sha256
+    public func acknowledgePersistenceChanges(triggerEvent: NSEvent? = nil) {
+        let applyAck: @MainActor (ProtectionCoordinator) -> Void = { coordinator in
+            var updated: [String: String] = [:]
+            for entry in coordinator.persistenceEntries where entry.availability != .missing && !entry.sha256.isEmpty {
+                updated[entry.path] = entry.sha256
+            }
+            coordinator.baselineInitialized = true
+            coordinator.persistenceBaselineHashes = updated
+            coordinator.persistConfiguration()
+            coordinator.persistenceEntries = coordinator.hardener.scanPersistenceEntries(
+                homeDirectory: coordinator.homeDirectory,
+                baselineHashes: coordinator.persistenceBaselineHashes
+            )
         }
-        baselineInitialized = true
-        persistenceBaselineHashes = updated
-        persistConfiguration()
-        persistenceEntries = hardener.scanPersistenceEntries(
-            homeDirectory: homeDirectory,
-            baselineHashes: persistenceBaselineHashes
-        )
+        if selfGuardEnabled {
+            performGuardedAction(
+                "Approve startup baseline",
+                triggerEvent: triggerEvent,
+                reason: L10n.tr(
+                    "Accept modified LaunchAgent or shell startup files into the verified baseline.",
+                    "Zatwierdź zmienione agenty uruchamiania lub profile powłoki w bazie odniesienia."
+                ),
+                perform: applyAck
+            )
+            return
+        }
+        applyAck(self)
     }
 
     // MARK: - Live Benign Protection Self-Test
@@ -4269,7 +4540,8 @@ public final class ProtectionCoordinator: ObservableObject {
         guard !event.actor.arguments.isEmpty else { return event }
         var copy = event
         var redactedArgs = event.actor.arguments
-        let secretValueFlags: Set<String> = ["-p", "-w", "--password", "--passphrase", "--token", "--secret", "--api-key"]
+        let secretValueFlags: Set<String> = ["-p", "-w", "--password", "--passphrase", "--passwd", "--token", "--secret", "--api-key", "--apikey"]
+        let secretOptionSubstrings = ["password", "passphrase", "passwd", "token", "secret", "api-key", "api_key", "apikey"]
 
         let nonPasswordShortPBinaries: Set<String> = [
             "mkdir", "cp", "mv", "rm", "ln", "chmod", "chown",
@@ -4282,7 +4554,20 @@ public final class ProtectionCoordinator: ObservableObject {
             let arg = redactedArgs[idx]
             let lower = arg.lowercased()
 
-            if secretValueFlags.contains(lower), (idx + 1) < redactedArgs.count {
+            // Space-separated `-u user:pass` / `--user user:pass` basic-auth credentials (`curl`, `git`, etc.)
+            if (lower == "-u" || lower == "--user"), (idx + 1) < redactedArgs.count {
+                let creds = redactedArgs[idx + 1]
+                if !creds.hasPrefix("-"), let colonIdx = creds.firstIndex(of: ":") {
+                    redactedArgs[idx + 1] = String(creds[...colonIdx]) + "<REDACTED>"
+                    idx += 2
+                    continue
+                }
+            }
+
+            let isSpaceSeparatedSecretLongFlag = lower.hasPrefix("--")
+                && !lower.contains("=")
+                && secretOptionSubstrings.contains(where: { lower.contains($0) })
+            if (secretValueFlags.contains(lower) || isSpaceSeparatedSecretLongFlag), (idx + 1) < redactedArgs.count {
                 if lower == "-p" && nonPasswordShortPBinaries.contains(lowerProcName) {
                     idx += 1
                     continue
@@ -4296,20 +4581,54 @@ public final class ProtectionCoordinator: ObservableObject {
                 }
             }
 
-            if let eqIdx = arg.firstIndex(of: "=") {
-                let key = String(arg[..<eqIdx]).lowercased()
-                if secretValueFlags.contains(key) || key.contains("password") || key.contains("passphrase") || key.contains("token") || key.contains("secret") || key.contains("apikey") || key.contains("api_key") || key.contains("api-key") {
-                    redactedArgs[idx] = String(arg[...eqIdx]) + "<REDACTED>"
+            var updated = arg
+
+            // 1. URL userinfo credentials (`https://oauth2:glpat-secret@gitlab.com/...`, `postgres://user:pass@host/db`)
+            if updated.contains("://") && updated.contains("@") {
+                updated = updated.replacingOccurrences(
+                    of: #"(?i)\b([a-z][a-z0-9+.-]*://[^/\s:@]+:)([^@\s/]+)(@)"#,
+                    with: "$1<REDACTED>$3",
+                    options: .regularExpression
+                )
+            }
+
+            // 2. Direct `--flag=value` secret options (`--api-key=...`, `--client-secret=...`, `-p=...`)
+            if let eqIdx = updated.firstIndex(of: "=") {
+                let headKey = String(updated[..<eqIdx]).lowercased()
+                if (headKey.hasPrefix("-") && !headKey.contains(" ") && !headKey.contains("?"))
+                    && (secretValueFlags.contains(headKey) || secretOptionSubstrings.contains(where: { headKey.contains($0) })) {
+                    redactedArgs[idx] = String(updated[...eqIdx]) + "<REDACTED>"
                     idx += 1
                     continue
                 }
             }
 
-            var updated = arg
-            if lower.contains("bearer ") {
-                // Redact only the bearer token value while preserving header names, URLs, and touched paths
+            // 3. Multi-parameter URL query strings (`?format=json&access_token=Secret`) and inline assignments (`ENV=prod API_TOKEN=Secret`)
+            if updated.contains("=") {
                 updated = updated.replacingOccurrences(
-                    of: #"(?i)(\bbearer\s+)(?:"[^"]*"|'[^']*'|[^\s'"&;,\]})]+)"#,
+                    of: #"(?i)((?:^|[?&;\s"']|--)[a-z0-9_.-]*(?:password|passphrase|passwd|token|secret|api[_-]?key)\s*=\s*)(?:"[^"]*"|'[^']*'|[^\s&;'"\])}]+)"#,
+                    with: "$1<REDACTED>",
+                    options: .regularExpression
+                )
+            }
+
+            // 4. HTTP Authorization & API-key headers (`Authorization: Bearer/Basic/Token/Digest ...`, `X-API-Key: ...`, `Private-Token: ...`)
+            if updated.range(of: #"(?i)\b(?:authorization|proxy-authorization|x-api-key|api-key|private-token|x-auth-token)\s*:"#, options: .regularExpression) != nil {
+                updated = updated.replacingOccurrences(
+                    of: #"(?i)(\b(?:authorization|proxy-authorization)\s*:\s*(?:bearer|basic|token|digest)\s+)(?:"[^"]*"|'[^']*'|[^\s'"&;,\]})]+)"#,
+                    with: "$1<REDACTED_TOKEN>",
+                    options: .regularExpression
+                )
+                updated = updated.replacingOccurrences(
+                    of: #"(?i)(\b(?:x-api-key|api-key|private-token|x-auth-token)\s*:\s*)(?:"[^"]*"|'[^']*'|[^\s'"&;,\]})]+)"#,
+                    with: "$1<REDACTED_TOKEN>",
+                    options: .regularExpression
+                )
+            }
+            if updated.range(of: #"(?i)\bbearer\s+"#, options: .regularExpression) != nil {
+                // Redact standalone bearer token values (including tab whitespace) while preserving header names, URLs, and touched paths
+                updated = updated.replacingOccurrences(
+                    of: #"(?i)(\bbearer\s+)(?!<REDACTED_TOKEN>)(?:"[^"]*"|'[^']*'|[^\s'"&;,\]})]+)"#,
                     with: "$1<REDACTED_TOKEN>",
                     options: .regularExpression
                 )
@@ -4336,30 +4655,49 @@ public final class ProtectionCoordinator: ObservableObject {
 
     // MARK: - Autostart at macOS Login & Quit Confirmation
 
-    public func setLaunchAtLoginEnabled(_ enabled: Bool, executablePathOverride: String? = nil) {
-        let plistURL = autoStartManager.launchAgentPlistURL(homeDirectory: homeDirectory)
-        do {
-            try autoStartManager.setEnabled(
-                enabled,
-                executablePath: executablePathOverride ?? Bundle.main.executablePath,
-                homeDirectory: homeDirectory
-            )
-            if enabled, let hash = CodeSignatureInspector.sha256Hex(forFileAt: plistURL.path) {
-                persistenceBaselineHashes[plistURL.path] = hash
-                persistConfiguration()
-            } else if !enabled {
-                persistenceBaselineHashes.removeValue(forKey: plistURL.path)
-                persistConfiguration()
+    public func setLaunchAtLoginEnabled(
+        _ enabled: Bool,
+        executablePathOverride: String? = nil,
+        triggerEvent: NSEvent? = nil
+    ) {
+        let applyChange: @MainActor (ProtectionCoordinator) -> Void = { coordinator in
+            let plistURL = coordinator.autoStartManager.launchAgentPlistURL(homeDirectory: coordinator.homeDirectory)
+            do {
+                try coordinator.autoStartManager.setEnabled(
+                    enabled,
+                    executablePath: executablePathOverride ?? Bundle.main.executablePath,
+                    homeDirectory: coordinator.homeDirectory
+                )
+                if enabled, let hash = CodeSignatureInspector.sha256Hex(forFileAt: plistURL.path) {
+                    coordinator.persistenceBaselineHashes[plistURL.path] = hash
+                    coordinator.persistConfiguration()
+                } else if !enabled {
+                    coordinator.persistenceBaselineHashes.removeValue(forKey: plistURL.path)
+                    coordinator.persistConfiguration()
+                }
+                coordinator.syncLaunchAtLoginState()
+                coordinator.refreshSecurityPosture()
+            } catch {
+                coordinator.launchAtLoginEnabled = coordinator.autoStartManager.isEnabled(homeDirectory: coordinator.homeDirectory)
+                coordinator.launchAtLoginStatusNote = L10n.tr(
+                    "Failed to update LaunchAgent: \(error.localizedDescription)",
+                    "Nie udało się zaktualizować LaunchAgent: \(error.localizedDescription)"
+                )
             }
-            syncLaunchAtLoginState()
-            refreshSecurityPosture()
-        } catch {
-            launchAtLoginEnabled = autoStartManager.isEnabled(homeDirectory: homeDirectory)
-            launchAtLoginStatusNote = L10n.tr(
-                "Failed to update LaunchAgent: \(error.localizedDescription)",
-                "Nie udało się zaktualizować LaunchAgent: \(error.localizedDescription)"
-            )
         }
+        if !enabled && launchAtLoginEnabled && selfGuardEnabled {
+            performGuardedAction(
+                "Disable Launch at Login",
+                triggerEvent: triggerEvent,
+                reason: L10n.tr(
+                    "Disable ThieftBlock automatic launch at macOS login.",
+                    "Wyłącz automatyczne uruchamianie ThieftBlock przy logowaniu."
+                ),
+                perform: applyChange
+            )
+            return
+        }
+        applyChange(self)
     }
 
     private func syncLaunchAtLoginState() {
@@ -5080,6 +5418,9 @@ public final class ProtectionCoordinator: ObservableObject {
             )
         } catch {
             self.isRestartingForVerifiedUpdate = false
+            if self.selfGuardEnabled {
+                _ = self.selfGuardManager.registerActiveInstance()
+            }
             self.scheduleActivityHistorySave()
             if self.allowBackgroundUpdateSchedule {
                 if wasMonitoringBeforeInstall { self.startMonitoring() }
