@@ -92,7 +92,7 @@ struct IncidentReportExporter {
                 ? PolicyEngine.keychainMaintenanceKind(ProcessInspector.fastLastPathComponent(event.touchedPath)) : nil
             let interventionCode: String?
             switch event.intervention {
-            case .protectedSystemProcess, .failed: interventionCode = event.intervention?.rawValue
+            case .protectedSystemProcess, .activeInputEventTap, .failed: interventionCode = event.intervention?.rawValue
             default: interventionCode = nil
             }
             let context = Context(

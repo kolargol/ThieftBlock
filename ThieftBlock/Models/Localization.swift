@@ -269,6 +269,12 @@ public enum L10n {
             let localizedDur = RuleDuration(rawValue: inner)?.localizedTitle(lang: lang) ?? inner
             return "Dozwolono (\(localizedDur)) — dodano regułę"
         }
+        if note.hasPrefix("Unattended hold timed out (") && note.hasSuffix(") — terminated (SIGKILL)") {
+            let inner = note
+                .replacingOccurrences(of: "Unattended hold timed out (", with: "")
+                .replacingOccurrences(of: ") — terminated (SIGKILL)", with: "")
+            return "Przekroczono limit czasu wstrzymania (\(inner)) — zakończono (SIGKILL)"
+        }
         switch note {
         case "Denied & terminated (SIGKILL)":
             return "Odrzucono i zakończono (SIGKILL)"
@@ -284,6 +290,16 @@ public enum L10n {
             return "Dodano regułę zezwalającą na przyszły dostęp"
         case "Block rule added for future access":
             return "Dodano regułę blokującą przyszłe próby dostępu"
+        case "Resumed — switched to Watch Only":
+            return "Wznowiono — przełączono w tryb nadzoru"
+        case "Resumed — protection disabled":
+            return "Wznowiono — wyłączono ochronę"
+        case "Resumed — vault removed":
+            return "Wznowiono — usunięto sejf"
+        case "Resumed — authorized by updated vault policy":
+            return "Wznowiono — autoryzowano po aktualizacji sejfu"
+        case "Resumed — active macOS input tap detected":
+            return "Wznowiono — wykryto aktywny filtr wejścia macOS"
         default:
             return note
         }

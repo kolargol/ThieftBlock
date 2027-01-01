@@ -1,3 +1,4 @@
+import CoreGraphics
 import Darwin
 import Foundation
 
@@ -8,6 +9,7 @@ public enum InterceptOutcome: Equatable, Sendable {
     case processAlreadyExited
     case targetProcessRecycled
     case protectedSystemProcess
+    case activeInputEventTap
     case permissionDenied(Int32)
 }
 
@@ -15,6 +17,7 @@ public enum InterceptOutcome: Equatable, Sendable {
 /// or terminates (`SIGKILL`) unauthorized processes touching protected vaults.
 public final class ProcessInterceptor: @unchecked Sendable {
     public static let shared = ProcessInterceptor()
+    public typealias ActiveInputTapChecker = @Sendable (Int32) -> Bool
 
     private struct HeldProcessIdentity: Equatable {
         let startSec: UInt64
@@ -30,6 +33,7 @@ public final class ProcessInterceptor: @unchecked Sendable {
 
     private let lock = NSLock()
     private var heldProcesses: [Int32: HeldProcessIdentity] = [:]
+    private let activeInputTapChecker: ActiveInputTapChecker
 
     /// Critical system processes that must never be signaled when running from verified macOS system locations.
     private static let protectedSystemNames: Set<String> = [
@@ -82,7 +86,58 @@ public final class ProcessInterceptor: @unchecked Sendable {
         return paths
     }()
 
-    public init() {}
+    public init(
+        activeInputTapChecker: @escaping ActiveInputTapChecker = { ProcessInterceptor.holdsActiveSystemInputEventTap(pid: $0) }
+    ) {
+        self.activeInputTapChecker = activeInputTapChecker
+    }
+
+    private static let tapCacheLock = NSLock()
+    private static var cachedActiveTapPIDs: Set<Int32> = []
+    private static var cachedTapSnapshotUptime: TimeInterval = -1000
+
+    /// Queries WindowServer via `CGGetEventTapList` (cached for 200 ms) to detect whether `pid` owns an enabled,
+    /// synchronous filtering (`kCGEventTapOptionDefault`) `CGEventTap` intercepting global or ThieftBlock HID/session input.
+    /// Checked immediately *after* `SIGSTOP` so sub-millisecond `NOTE_EXEC` pre-freeze keeps zero WindowServer IPC
+    /// before `kill(pid, SIGSTOP)`, while any active input tap holder is resumed via `SIGCONT` within `< 0.5 ms`.
+    public static func holdsActiveSystemInputEventTap(pid: Int32) -> Bool {
+        guard pid > 1 else { return false }
+        let now = ProcessInfo.processInfo.systemUptime
+        tapCacheLock.lock()
+        if (now - cachedTapSnapshotUptime) <= 0.20 {
+            let hit = cachedActiveTapPIDs.contains(pid)
+            tapCacheLock.unlock()
+            return hit
+        }
+        tapCacheLock.unlock()
+
+        var activePIDs = Set<Int32>()
+        var tapCount: UInt32 = 0
+        if CGGetEventTapList(0, nil, &tapCount) == .success, tapCount > 0 {
+            let capacity = min(Int(tapCount) + 8, 512)
+            let buffer = UnsafeMutablePointer<CGEventTapInformation>.allocate(capacity: capacity)
+            defer { buffer.deallocate() }
+            var actualCount: UInt32 = 0
+            if CGGetEventTapList(UInt32(capacity), buffer, &actualCount) == .success {
+                let selfPID = getpid()
+                for idx in 0..<min(Int(actualCount), capacity) {
+                    let tap = buffer[idx]
+                    if tap.tappingProcess > 1,
+                       tap.enabled,
+                       tap.options == .defaultTap,
+                       (tap.processBeingTapped == 0 || tap.processBeingTapped == selfPID) {
+                        activePIDs.insert(tap.tappingProcess)
+                    }
+                }
+            }
+        }
+
+        tapCacheLock.lock()
+        cachedActiveTapPIDs = activePIDs
+        cachedTapSnapshotUptime = now
+        tapCacheLock.unlock()
+        return activePIDs.contains(pid)
+    }
 
     /// Verifies that `execPath` is BOTH a protected system daemon name AND resides on a genuine macOS system path
     /// (never trusting a basename in writable locations like `/tmp/Finder`, `/Users/Shared/secd`, `/opt/homebrew/bin/gpg-agent`,
@@ -639,6 +694,10 @@ public final class ProcessInterceptor: @unchecked Sendable {
                 _ = kill(pid, SIGCONT)
                 return .targetProcessRecycled
             }
+            if activeInputTapChecker(pid) {
+                _ = kill(pid, SIGCONT)
+                return .activeInputEventTap
+            }
             let resolvedStamp = stamp.executablePath.isEmpty
                 ? HeldProcessIdentity(
                     startSec: stamp.startSec,
@@ -742,6 +801,11 @@ public final class ProcessInterceptor: @unchecked Sendable {
         guard expected.startSec == info.pbi_start_tvsec, expected.startUsec == info.pbi_start_tvusec else {
             heldProcesses.removeValue(forKey: pid)
             return (.targetProcessRecycled, evidence)
+        }
+        if activeInputTapChecker(pid) {
+            _ = kill(pid, SIGCONT)
+            heldProcesses.removeValue(forKey: pid)
+            return (.activeInputEventTap, evidence)
         }
         evidence.observe(status: info.pbi_status)
         heldProcesses[pid]?.evidence = evidence

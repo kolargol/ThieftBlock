@@ -94,7 +94,7 @@ public enum ThreatKind: String, Codable, CaseIterable, Sendable {
 }
 
 public enum InterventionOutcome: String, Codable, Sendable {
-    case protectedSystemProcess
+    case protectedSystemProcess, activeInputEventTap
     case alertOnly, stopSent, suspended, killSent, exited, recycled, failed, resumeSent, openDenied, terminationBlocked, previousSession
 
     init(_ outcome: InterceptOutcome) {
@@ -105,6 +105,7 @@ public enum InterventionOutcome: String, Codable, Sendable {
         case .processAlreadyExited: self = .exited
         case .targetProcessRecycled: self = .recycled
         case .protectedSystemProcess: self = .protectedSystemProcess
+        case .activeInputEventTap: self = .activeInputEventTap
         case .permissionDenied: self = .failed
         }
     }
@@ -120,6 +121,8 @@ public enum InterventionOutcome: String, Codable, Sendable {
         case .recycled: return L10n.tr("PID reused", "PID zmieniony", lang: lang)
         case .protectedSystemProcess:
             return L10n.tr("Skipped — protected system process", "Pominięto — chroniony proces systemowy", lang: lang)
+        case .activeInputEventTap:
+            return L10n.tr("Skipped — active macOS input tap", "Pominięto — aktywny filtr wejścia macOS", lang: lang)
         case .failed: return L10n.tr("Action failed", "Błąd działania", lang: lang)
         case .openDenied: return L10n.tr("Open denied", "Odmowa otwarcia", lang: lang)
         case .terminationBlocked: return L10n.tr("Termination blocked", "Zablokowano zamknięcie", lang: lang)
@@ -316,7 +319,7 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
         self.isMuted = isMuted
         self.requiresVaultScopedApproval = requiresVaultScopedApproval
         self.matchedRuleID = matchedRuleID
-        let recordedVerdict: AccessVerdict = intervention == .alertOnly ? .alertOnly : verdict
+        let recordedVerdict: AccessVerdict = (intervention == .alertOnly || intervention == .activeInputEventTap) ? .alertOnly : verdict
         self.verdict = recordedVerdict
         self.initialVerdict = recordedVerdict
         self.threatKind = threatKind
@@ -392,7 +395,7 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
         case .killSent:
             return L10n.tr("ThieftBlock sent SIGKILL. The process may already have accessed protected data.",
                            "ThieftBlock wysłał SIGKILL. Proces mógł wcześniej uzyskać dostęp do chronionych danych.", lang: lang)
-        case .protectedSystemProcess, .openDenied, .terminationBlocked:
+        case .protectedSystemProcess, .activeInputEventTap, .openDenied, .terminationBlocked:
             return interventionExplanation(lang)
         default:
             return L10n.tr("Review the recorded evidence in Activity. No decision is pending for this event.",
@@ -400,7 +403,7 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
         }
     }
 
-    var canMuteAlert: Bool { isAlertOnlyEvent && !isSelfGuardNotice }
+    var canMuteAlert: Bool { isAlertOnlyEvent && !isSelfGuardNotice && intervention != .activeInputEventTap }
     var readerUnconfirmed: Bool { detectionLayer == "APFS Atime Sentinel" }
     public var isAlertOnlyEvent: Bool {
         !isProcessCurrentlyHeld && (verdict == .alertOnly || intervention == .alertOnly || readerUnconfirmed)
@@ -478,6 +481,9 @@ public struct AccessEvent: Codable, Identifiable, Equatable, Sendable {
         case .protectedSystemProcess:
             return L10n.tr("ThieftBlock skipped intervention to preserve macOS stability. File access may have occurred.",
                            "ThieftBlock pominął interwencję dla zachowania stabilności macOS. Mogło dojść do odczytu pliku.", lang: lang)
+        case .activeInputEventTap:
+            return L10n.tr("ThieftBlock skipped SIGSTOP because this process holds an active macOS input tap (freezing it would lock mouse or keyboard input). File access may have occurred.",
+                           "ThieftBlock pominął SIGSTOP, ponieważ proces utrzymuje aktywny filtr wejścia macOS (wstrzymanie zablokowałoby mysz lub klawiaturę). Mogło dojść do odczytu pliku.", lang: lang)
         case .openDenied:
             return L10n.tr("Open denied before descriptor return", "Odmowa otwarcia przed zwróceniem deskryptora", lang: lang)
         case .terminationBlocked:

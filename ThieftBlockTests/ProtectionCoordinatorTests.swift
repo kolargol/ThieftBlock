@@ -4075,4 +4075,225 @@ final class ProtectionCoordinatorTests: XCTestCase {
         coordinator.denyAndKillSiblingBatch(for: kc1)
         XCTAssertTrue(coordinator.pendingHeldEvents.isEmpty, "Batch Deny & Kill must terminate all held siblings from parent")
     }
+
+    // MARK: - Stage 3 Commit 3.2: CGEventTap Hold Fallback, Unattended Hold Timeout & Pending Hold Reconciliation
+
+    func testActiveInputEventTapDegradesToUnmutableAlertOnlyAndUnattendedHoldTimeoutFailsClosed() async throws {
+        final class TapState: @unchecked Sendable {
+            var activeTapPIDs: Set<Int32> = []
+        }
+        let tapState = TapState()
+        let interceptor = ProcessInterceptor { pid in
+            tapState.activeTapPIDs.contains(pid)
+        }
+        let storageDir = tempRoot.appendingPathComponent("stage3-tap-timeout", isDirectory: true)
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: tempRoot.path,
+            storageDirectory: storageDir,
+            interceptor: interceptor,
+            autoStartMonitoring: false
+        )
+        defer { coordinator.stopMonitoring() }
+
+        let tapChild = Process()
+        tapChild.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        tapChild.arguments = ["30"]
+        try tapChild.run()
+        let tapPID = tapChild.processIdentifier
+        defer {
+            if tapChild.isRunning {
+                _ = kill(tapPID, SIGCONT)
+                tapChild.terminate()
+            }
+        }
+        tapState.activeTapPIDs.insert(tapPID)
+        let tapBirth = try XCTUnwrap(ProcessInspector.birthTimestampMicroseconds(for: tapPID))
+
+        // 1. Active CGEventTap holder touching armed SSH vault falls back to `.alertOnly` (`.activeInputEventTap`)
+        //    without freezing input, cannot be muted by unknown-reader mute rules, and remains actionable for rules
+        let sshSecret = "\(tempRoot.path)/.ssh/id_ed25519"
+        let detect = coordinator.makeDetectionCallback()
+        let allowed = detect(
+            ProcessInfoRecord(
+                pid: tapPID,
+                executablePath: "/bin/sleep",
+                processName: "sleep",
+                startTimeMicroseconds: tapBirth
+            ),
+            sshSecret,
+            "reads",
+            "VNode/libproc",
+            false,
+            nil,
+            false
+        )
+        XCTAssertFalse(allowed)
+        for _ in 0..<40 where coordinator.accessLog.isEmpty {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let tapEvent = try XCTUnwrap(coordinator.accessLog.first)
+        XCTAssertEqual(tapEvent.verdict, .alertOnly)
+        XCTAssertEqual(tapEvent.intervention, .activeInputEventTap)
+        XCTAssertFalse(tapEvent.isProcessCurrentlyHeld)
+        XCTAssertFalse(tapEvent.canMuteAlert, "Active process holding input tap must not be mutable as an unknown-reader notice")
+        XCTAssertTrue(tapEvent.canManageFutureAccess)
+        XCTAssertTrue(coordinator.pendingHeldEvents.isEmpty)
+        XCTAssertFalse(interceptor.isProcessSuspended(pid: tapPID))
+
+        // 2. Unattended hold timeout persists in signed config and terminates expired holds fail-closed with SIGKILL (`CWE-636`)
+        coordinator.unattendedHoldTimeout = .denyAfter2Minutes
+        let reloaded = ProtectionCoordinator(
+            homeDirectory: tempRoot.path,
+            storageDirectory: storageDir,
+            interceptor: interceptor,
+            autoStartMonitoring: false
+        )
+        XCTAssertEqual(reloaded.unattendedHoldTimeout, .denyAfter2Minutes)
+
+        let heldChild = Process()
+        heldChild.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        heldChild.arguments = ["30"]
+        try heldChild.run()
+        let heldPID = heldChild.processIdentifier
+        defer {
+            if heldChild.isRunning {
+                _ = kill(heldPID, SIGCONT)
+                heldChild.terminate()
+            }
+        }
+        let heldBirth = try XCTUnwrap(ProcessInspector.birthTimestampMicroseconds(for: heldPID))
+        XCTAssertEqual(
+            interceptor.holdProcess(
+                pid: heldPID,
+                processName: "sleep",
+                executablePath: "/bin/sleep",
+                expectedStartTimeMicroseconds: heldBirth
+            ),
+            .held
+        )
+        let holdStart = Date()
+        let heldEvent = AccessEvent(
+            timestamp: holdStart,
+            actor: ProcessInfoRecord(
+                pid: heldPID,
+                executablePath: "/bin/sleep",
+                processName: "sleep",
+                startTimeMicroseconds: heldBirth
+            ),
+            vaultID: "shell.ssh",
+            vaultName: "SSH Keys (.ssh)",
+            vaultCategory: .shellCredential,
+            touchedPath: sshSecret,
+            verdict: .held,
+            threatKind: .unauthorizedVaultAccess,
+            reason: "Unattended hold",
+            isProcessCurrentlyHeld: true,
+            intervention: .suspended
+        )
+        coordinator.ingestDetectedEvent(heldEvent)
+        XCTAssertEqual(coordinator.pendingHeldEvents.count, 1)
+
+        // Before 2-minute deadline: still held
+        coordinator.checkHeldProcesses(now: holdStart.addingTimeInterval(119))
+        XCTAssertEqual(coordinator.pendingHeldEvents.count, 1)
+        XCTAssertTrue(interceptor.isProcessSuspended(pid: heldPID))
+
+        // At 2-minute deadline: fail-closed SIGKILL terminates hold and records bilingual resolution note
+        coordinator.checkHeldProcesses(now: holdStart.addingTimeInterval(121))
+        heldChild.waitUntilExit()
+        XCTAssertTrue(coordinator.pendingHeldEvents.isEmpty)
+        let resolvedRow = try XCTUnwrap(coordinator.accessLog.first { $0.id == heldEvent.id })
+        XCTAssertEqual(resolvedRow.verdict, .stopped)
+        XCTAssertEqual(resolvedRow.intervention, .killSent)
+        XCTAssertFalse(resolvedRow.isProcessCurrentlyHeld)
+        let note = try XCTUnwrap(resolvedRow.resolutionNote)
+        XCTAssertTrue(L10n.localizedResolutionNote(note, lang: .polish).contains("Przekroczono limit czasu wstrzymania"))
+    }
+
+    func testPendingHoldsReconcileAcrossModeSwitchesCustomVaultDeletionAndMultiVaultPIDs() throws {
+        let interceptor = ProcessInterceptor()
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: tempRoot.path,
+            storageDirectory: tempRoot.appendingPathComponent("stage3-reconcile"),
+            interceptor: interceptor,
+            autoStartMonitoring: false
+        )
+        defer { coordinator.stopMonitoring() }
+
+        let customFolder = tempRoot.appendingPathComponent("CustomSecrets", isDirectory: true)
+        try FileManager.default.createDirectory(at: customFolder, withIntermediateDirectories: true)
+        XCTAssertTrue(coordinator.addCustomVault(name: "MyVault", path: customFolder.path, allowedExecutables: []))
+        let customVault = try XCTUnwrap(coordinator.vaults.first { $0.category == .custom })
+
+        let child1 = Process()
+        child1.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        child1.arguments = ["30"]
+        try child1.run()
+        let pid1 = child1.processIdentifier
+        defer {
+            if child1.isRunning {
+                _ = kill(pid1, SIGCONT)
+                child1.terminate()
+            }
+        }
+        XCTAssertEqual(interceptor.holdProcess(pid: pid1, processName: "sleep", executablePath: "/bin/sleep"), .held)
+
+        // PID 1 is held on BOTH `customVault` AND `shell.ssh`
+        let customHold = AccessEvent(
+            actor: ProcessInfoRecord(pid: pid1, executablePath: "/bin/sleep", processName: "sleep"),
+            vaultID: customVault.id,
+            vaultName: customVault.name,
+            vaultCategory: .custom,
+            touchedPath: "\(customFolder.path)/token.txt",
+            verdict: .held,
+            threatKind: .unauthorizedVaultAccess,
+            reason: "Custom hold",
+            isProcessCurrentlyHeld: true,
+            intervention: .suspended
+        )
+        let sshHold = AccessEvent(
+            actor: ProcessInfoRecord(pid: pid1, executablePath: "/bin/sleep", processName: "sleep"),
+            vaultID: "shell.ssh",
+            vaultName: "SSH Keys (.ssh)",
+            vaultCategory: .shellCredential,
+            touchedPath: "\(tempRoot.path)/.ssh/id_ed25519",
+            verdict: .held,
+            threatKind: .unauthorizedVaultAccess,
+            reason: "SSH hold",
+            isProcessCurrentlyHeld: true,
+            intervention: .suspended
+        )
+        coordinator.ingestDetectedEvent(customHold)
+        coordinator.ingestDetectedEvent(sshHold)
+        XCTAssertEqual(coordinator.pendingHeldEvents.count, 2)
+
+        // 1. Deleting `customVault` resolves `customHold` immediately while keeping PID 1 frozen for `sshHold`!
+        coordinator.removeCustomVault(id: customVault.id)
+        XCTAssertEqual(coordinator.pendingHeldEvents.map(\.id), [sshHold.id])
+        XCTAssertTrue(interceptor.isProcessSuspended(pid: pid1), "PID must stay suspended while another armed vault hold remains")
+        let resolvedCustom = try XCTUnwrap(coordinator.accessLog.first { $0.id == customHold.id })
+        XCTAssertFalse(resolvedCustom.isProcessCurrentlyHeld)
+        XCTAssertEqual(resolvedCustom.resolutionNote, "Resumed — vault removed")
+
+        // 2. Switching `shell.ssh` vault mode to `.watchOnly` resumes PID 1 (`SIGCONT`) and clears `pendingHeldEvents`!
+        coordinator.setVaultMode(vaultID: "shell.ssh", mode: .watchOnly)
+        XCTAssertTrue(coordinator.pendingHeldEvents.isEmpty)
+        XCTAssertFalse(interceptor.isProcessSuspended(pid: pid1), "Process must be resumed when its last armed vault switches to Watch Only")
+        let resolvedSSH = try XCTUnwrap(coordinator.accessLog.first { $0.id == sshHold.id })
+        XCTAssertFalse(resolvedSSH.isProcessCurrentlyHeld)
+        XCTAssertEqual(resolvedSSH.verdict, .watched)
+        XCTAssertEqual(resolvedSSH.resolutionNote, "Resumed — switched to Watch Only")
+
+        // 3. Re-arming `shell.ssh`, freezing PID 1 again, and switching Global Mode `Armed -> Watch Only` also resumes immediately!
+        coordinator.setVaultMode(vaultID: "shell.ssh", mode: .armedHold)
+        XCTAssertEqual(interceptor.holdProcess(pid: pid1, processName: "sleep", executablePath: "/bin/sleep"), .held)
+        var secondSSHHold = sshHold
+        secondSSHHold.id = UUID()
+        coordinator.ingestDetectedEvent(secondSSHHold)
+        XCTAssertEqual(coordinator.pendingHeldEvents.count, 1)
+
+        coordinator.requestGlobalProtectionModeChange(.watchOnly)
+        XCTAssertTrue(coordinator.pendingHeldEvents.isEmpty)
+        XCTAssertFalse(interceptor.isProcessSuspended(pid: pid1))
+    }
 }

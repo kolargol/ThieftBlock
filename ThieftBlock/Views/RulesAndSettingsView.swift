@@ -275,6 +275,40 @@ public struct RulesAndSettingsView: View {
 
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
+                    Text(L10n.tr("Unattended Held Processes", "Nierozstrzygnięte wstrzymane procesy", lang: lang))
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(TBTheme.textPrimary)
+                    Text(
+                        L10n.tr(
+                            "Keep suspended processes waiting indefinitely, or automatically terminate (SIGKILL) unanswered holds so background locks are released.",
+                            "Pozostaw wstrzymane procesy do decyzji bez limitu czasu lub automatycznie kończ (SIGKILL) nierozstrzygnięte wstrzymania, zwalniając blokady plików.",
+                            lang: lang
+                        )
+                    )
+                        .font(.callout)
+                        .foregroundStyle(TBTheme.textSecondary)
+                        .lineLimit(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                Picker(
+                    L10n.tr("Unattended hold timeout", "Limit czasu wstrzymania", lang: lang),
+                    selection: $coordinator.unattendedHoldTimeout
+                ) {
+                    ForEach(UnattendedHoldTimeout.allCases) { option in
+                        Text(option.localizedTitle(lang: lang)).tag(option)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 265)
+                .layoutPriority(1)
+            }
+
+            Divider().overlay(TBTheme.hairline)
+
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
                     Text(
                         L10n.tr(
                             "Launch at Login",

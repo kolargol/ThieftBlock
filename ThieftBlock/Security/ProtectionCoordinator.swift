@@ -282,6 +282,15 @@ public final class ProtectionCoordinator: ObservableObject {
             pruneAccessLog()
         }
     }
+    @Published public var unattendedHoldTimeout: UnattendedHoldTimeout = .indefinite {
+        didSet {
+            guard oldValue != unattendedHoldTimeout else { return }
+            persistConfiguration()
+            if unattendedHoldTimeout.timeoutSeconds != nil && !pendingHeldEvents.isEmpty {
+                checkHeldProcesses()
+            }
+        }
+    }
     @Published public private(set) var autoUpdateStatus: AutoUpdateStatus = .idle
     @Published public private(set) var lastAutoUpdateError: AutoUpdateError?
     @Published public private(set) var stagedUpdateManifest: UpdateManifest?
@@ -421,6 +430,7 @@ public final class ProtectionCoordinator: ObservableObject {
         var autoUpdateEnabled: Bool?
         var appLanguage: AppLanguage?
         var activityLogRetention: ActivityLogRetention?
+        var unattendedHoldTimeout: UnattendedHoldTimeout?
         var approvedTransferDrives: [ApprovedTransferDrive]?
     }
 
@@ -1248,7 +1258,26 @@ public final class ProtectionCoordinator: ObservableObject {
         timer.resume()
     }
 
-    private func checkHeldProcesses() {
+    func checkHeldProcesses(now: Date = Date()) {
+        if let timeoutSec = unattendedHoldTimeout.timeoutSeconds {
+            let timedOutSnapshot = pendingHeldEvents.filter {
+                $0.isProcessCurrentlyHeld && now.timeIntervalSince($0.timestamp) >= timeoutSec
+            }
+            var timedOutPIDs = Set<Int32>()
+            for expired in timedOutSnapshot where timedOutPIDs.insert(expired.actor.pid).inserted {
+                let outcome = interceptor.terminateHeldProcess(pid: expired.actor.pid)
+                selfTestProcesses.removeValue(forKey: expired.actor.pid)
+                let note = "Unattended hold timed out (\(unattendedHoldTimeout.canonicalDurationTag)) — terminated (SIGKILL)"
+                updateEventState(
+                    eventID: expired.id,
+                    pid: expired.actor.pid,
+                    newVerdict: .stopped,
+                    note: note,
+                    outcome: outcome
+                )
+            }
+        }
+
         var checked = Set<Int32>()
         for event in accessLog where event.isProcessCurrentlyHeld {
             let pid = event.actor.pid
@@ -1264,11 +1293,16 @@ public final class ProtectionCoordinator: ObservableObject {
                 }
             }
             let note: String
+            var updatedVerdict: AccessVerdict = .watched
             switch outcome {
             case .held:
                 continue
             case .stopped:
                 note = evidence?.watchdogKillNote ?? L10n.tr("Watchdog sent SIGKILL.", "Strażnik wysłał SIGKILL.")
+                updatedVerdict = .stopped
+            case .activeInputEventTap:
+                note = "Resumed — active macOS input tap detected"
+                updatedVerdict = .alertOnly
             case .protectedSystemProcess, .permissionDenied:
                 if case .permissionDenied(let code) = outcome {
                     note = L10n.tr("Watchdog could not verify or enforce hold (\(code)).",
@@ -1285,9 +1319,10 @@ public final class ProtectionCoordinator: ObservableObject {
             case .processAlreadyExited, .targetProcessRecycled, .resumed:
                 note = L10n.tr("Original process no longer held.", "Pierwotny proces nie jest już wstrzymany.")
             }
-            updateEventState(eventID: event.id, pid: pid, newVerdict: outcome == .stopped ? .stopped : .watched,
+            updateEventState(eventID: event.id, pid: pid, newVerdict: updatedVerdict,
                              note: note, outcome: outcome)
-            if outcome == .stopped, let updated = accessLog.first(where: { $0.id == event.id }) {
+            if (outcome == .stopped || outcome == .activeInputEventTap),
+               let updated = accessLog.first(where: { $0.id == event.id }) {
                 onCriticalAlert?(updated)
             }
         }
@@ -2259,11 +2294,109 @@ public final class ProtectionCoordinator: ObservableObject {
         }
     }
 
+    /// Reconciles `pendingHeldEvents` whenever global mode, per-vault mode, or custom vault ownership/existence changes
+    /// so processes are never left frozen in `SIGSTOP` on a vault that is now `Watch Only`, `Disabled`, deleted,
+    /// or newly authorized — while preserving holds if the same PID still has an active hold on another armed vault.
+    private func reconcilePendingHoldsWithActivePolicy() {
+        guard !pendingHeldEvents.isEmpty else { return }
+
+        struct ReleasedHold {
+            let event: AccessEvent
+            let newVerdict: AccessVerdict
+            let note: String
+        }
+
+        var toRelease: [ReleasedHold] = []
+        var remainingActive: [AccessEvent] = []
+
+        for pending in pendingHeldEvents {
+            guard let vault = vaults.first(where: { $0.id == pending.vaultID }) else {
+                toRelease.append(ReleasedHold(event: pending, newVerdict: .watched, note: "Resumed — vault removed"))
+                continue
+            }
+            let effective = PolicyEngine.resolveEffectiveMode(globalMode: globalMode, vaultMode: vault.mode)
+            if effective == .disabled {
+                toRelease.append(ReleasedHold(event: pending, newVerdict: .watched, note: "Resumed — protection disabled"))
+                continue
+            }
+            if effective == .watchOnly {
+                toRelease.append(ReleasedHold(event: pending, newVerdict: .watched, note: "Resumed — switched to Watch Only"))
+                continue
+            }
+            if vault.category == .custom {
+                let reEvaluated = policyEngine.evaluateFileAccess(
+                    actor: pending.actor,
+                    touchedPath: pending.touchedPath,
+                    operation: pending.operation,
+                    detectionLayer: pending.detectionLayer,
+                    vaults: [vault],
+                    rules: trustRules,
+                    globalMode: globalMode,
+                    homeDirectory: homeDirectory
+                )
+                if reEvaluated == nil || reEvaluated?.verdict == .allowed || reEvaluated?.verdict == .watched {
+                    let verdict: AccessVerdict = (reEvaluated?.verdict == .allowed) ? .allowed : .watched
+                    toRelease.append(
+                        ReleasedHold(
+                            event: pending,
+                            newVerdict: verdict,
+                            note: "Resumed — authorized by updated vault policy"
+                        )
+                    )
+                    continue
+                }
+            }
+            remainingActive.append(pending)
+        }
+
+        guard !toRelease.isEmpty else { return }
+        let remainingPIDs = Set(remainingActive.map { $0.actor.pid })
+        var resumedPIDs = Set<Int32>()
+
+        for released in toRelease {
+            let pid = released.event.actor.pid
+            let vid = released.event.vaultID
+            deferredResumeRules[pid]?.removeAll { $0.vaultID == vid }
+            if deferredResumeRules[pid]?.isEmpty == true {
+                deferredResumeRules.removeValue(forKey: pid)
+            }
+
+            let outcome: InterceptOutcome?
+            if !remainingPIDs.contains(pid) && resumedPIDs.insert(pid).inserted {
+                outcome = resumeApprovedProcess(pid: pid)
+                if let testProc = selfTestProcesses.removeValue(forKey: pid) {
+                    Task {
+                        try? await Task.sleep(nanoseconds: 250_000_000)
+                        if testProc.isRunning { testProc.terminate() }
+                    }
+                }
+            } else {
+                outcome = nil
+            }
+
+            updateEventState(
+                eventID: released.event.id,
+                pid: pid,
+                vaultID: vid,
+                resolveAllVaultsForPID: false,
+                newVerdict: released.newVerdict,
+                note: released.note,
+                outcome: outcome
+            )
+        }
+
+        if !accessLog.contains(where: \.isProcessCurrentlyHeld) {
+            holdTimer?.cancel()
+            holdTimer = nil
+        }
+    }
+
     public func setVaultMode(vaultID: String, mode: VaultProtectionMode, triggerEvent: NSEvent? = nil) {
         guard let vault = vaults.first(where: { $0.id == vaultID }), vault.mode != mode else { return }
         let apply: @MainActor (ProtectionCoordinator) -> Void = { coordinator in
             guard let idx = coordinator.vaults.firstIndex(of: vault) else { return }
             coordinator.vaults[idx].mode = mode
+            coordinator.reconcilePendingHoldsWithActivePolicy()
             coordinator.monitor.updateVaults(coordinator.vaults, homeDirectory: coordinator.homeDirectory,
                                             onDetection: coordinator.makeTransferAwareDetectionCallback())
         }
@@ -2286,6 +2419,7 @@ public final class ProtectionCoordinator: ObservableObject {
         if mode == .disabled {
             pauseProtection()
         } else {
+            reconcilePendingHoldsWithActivePolicy()
             startMonitoring()
         }
     }
@@ -2560,6 +2694,7 @@ public final class ProtectionCoordinator: ObservableObject {
             coordinator.vaults[idx].appBundlePaths = built.appBundlePaths
             coordinator.vaults[idx].ownerMatcher = newMatcher
             coordinator.vaults[idx].allowsSystemMetadataIndexing = newIndexing
+            coordinator.reconcilePendingHoldsWithActivePolicy()
             coordinator.refreshCredentialAudit()
             coordinator.monitor.updateVaults(
                 coordinator.vaults,
@@ -2593,6 +2728,13 @@ public final class ProtectionCoordinator: ObservableObject {
         vaults.removeAll { $0.id == id && ($0.category == .custom || $0.category == .canaryTrap) }
         trustRules.removeAll { $0.vaultID == id }
         mutedAlerts.removeAll { $0.vaultID == id }
+        for pid in Array(deferredResumeRules.keys) {
+            deferredResumeRules[pid]?.removeAll { $0.vaultID == id }
+            if deferredResumeRules[pid]?.isEmpty == true {
+                deferredResumeRules.removeValue(forKey: pid)
+            }
+        }
+        reconcilePendingHoldsWithActivePolicy()
         refreshCredentialAudit()
         monitor.updateVaults(vaults, homeDirectory: homeDirectory, onDetection: makeTransferAwareDetectionCallback())
     }
@@ -4787,6 +4929,7 @@ public final class ProtectionCoordinator: ObservableObject {
             autoUpdateEnabled: autoUpdateEnabled,
             appLanguage: appLanguage,
             activityLogRetention: activityLogRetention,
+            unattendedHoldTimeout: unattendedHoldTimeout == .indefinite ? nil : unattendedHoldTimeout,
             approvedTransferDrives: approvedTransferDrives.isEmpty ? nil : approvedTransferDrives
         )
         do {
@@ -4865,6 +5008,7 @@ public final class ProtectionCoordinator: ObservableObject {
         self.autoUpdateEnabled = decoded.autoUpdateEnabled ?? true
         self.appLanguage = decoded.appLanguage ?? .system
         self.activityLogRetention = decoded.activityLogRetention ?? .threeDays
+        self.unattendedHoldTimeout = decoded.unattendedHoldTimeout ?? .indefinite
         self.approvedTransferDrives = decoded.approvedTransferDrives ?? []
     }
 }

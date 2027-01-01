@@ -85,6 +85,53 @@ public enum VaultProtectionMode: String, Codable, CaseIterable, Identifiable, Se
     }
 }
 
+/// Fail-closed auto-timeout policy for unanswered background `SIGSTOP` holds (`CWE-636`).
+/// Only offers indefinite hold (default) or automatic `SIGKILL` termination — never automatic approval.
+public enum UnattendedHoldTimeout: String, Codable, CaseIterable, Identifiable, Sendable {
+    case indefinite = "indefinite"
+    case denyAfter1Minute = "deny_1m"
+    case denyAfter2Minutes = "deny_2m"
+    case denyAfter5Minutes = "deny_5m"
+    case denyAfter15Minutes = "deny_15m"
+
+    public var id: String { rawValue }
+
+    public var timeoutSeconds: TimeInterval? {
+        switch self {
+        case .indefinite: return nil
+        case .denyAfter1Minute: return 60
+        case .denyAfter2Minutes: return 120
+        case .denyAfter5Minutes: return 300
+        case .denyAfter15Minutes: return 900
+        }
+    }
+
+    public var canonicalDurationTag: String {
+        switch self {
+        case .indefinite: return "indefinite"
+        case .denyAfter1Minute: return "1m"
+        case .denyAfter2Minutes: return "2m"
+        case .denyAfter5Minutes: return "5m"
+        case .denyAfter15Minutes: return "15m"
+        }
+    }
+
+    public func localizedTitle(lang: ResolvedLanguage = L10n.current) -> String {
+        switch self {
+        case .indefinite:
+            return L10n.tr("Keep on hold until decided", "Wstrzymuj bez limitu do podjęcia decyzji", lang: lang)
+        case .denyAfter1Minute:
+            return L10n.tr("Auto-deny & kill after 1 minute", "Odrzuć i zakończ po 1 minucie", lang: lang)
+        case .denyAfter2Minutes:
+            return L10n.tr("Auto-deny & kill after 2 minutes", "Odrzuć i zakończ po 2 minutach", lang: lang)
+        case .denyAfter5Minutes:
+            return L10n.tr("Auto-deny & kill after 5 minutes", "Odrzuć i zakończ po 5 minutach", lang: lang)
+        case .denyAfter15Minutes:
+            return L10n.tr("Auto-deny & kill after 15 minutes", "Odrzuć i zakończ po 15 minutach", lang: lang)
+        }
+    }
+}
+
 public struct OwnerMatcher: Codable, Equatable, Sendable {
     public var allowedBundleIDPrefixes: [String]
     public var allowedTeamIDs: Set<String>

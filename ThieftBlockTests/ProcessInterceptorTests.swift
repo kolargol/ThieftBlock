@@ -648,4 +648,75 @@ final class ProcessInterceptorTests: XCTestCase {
             "Attached tmux session with a TTY client under verified Warp terminal must pass history-host verification"
         )
     }
+
+    func testActiveInputEventTapSkipsSigstopAndAutoResumesWatchdogWithoutGrantingSigkillImmunity() async throws {
+        final class TapState: @unchecked Sendable {
+            var activeTapPIDs: Set<Int32> = []
+        }
+        let tapState = TapState()
+        let interceptor = ProcessInterceptor { pid in
+            tapState.activeTapPIDs.contains(pid)
+        }
+
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        child.arguments = ["30"]
+        try child.run()
+        let pid = child.processIdentifier
+        defer {
+            if child.isRunning {
+                _ = kill(pid, SIGCONT)
+                child.terminate()
+            }
+        }
+        let birthUs = try XCTUnwrap(ProcessInspector.birthTimestampMicroseconds(for: pid))
+
+        // 1. Process holding an active synchronous WindowServer CGEventTap must NEVER be frozen with SIGSTOP
+        tapState.activeTapPIDs.insert(pid)
+        XCTAssertEqual(
+            interceptor.holdProcess(
+                pid: pid,
+                processName: "sleep",
+                executablePath: "/bin/sleep",
+                expectedStartTimeMicroseconds: birthUs
+            ),
+            .activeInputEventTap
+        )
+        XCTAssertFalse(interceptor.isProcessSuspended(pid: pid))
+        XCTAssertFalse(interceptor.currentlyHeldPIDs().contains(pid))
+
+        // 2. Process frozen before enabling a tap, then observed holding an active tap on watchdog checkHold(),
+        //    is immediately unfrozen with SIGCONT and removed from heldProcesses!
+        tapState.activeTapPIDs.removeAll()
+        XCTAssertEqual(
+            interceptor.holdProcess(
+                pid: pid,
+                processName: "sleep",
+                executablePath: "/bin/sleep",
+                expectedStartTimeMicroseconds: birthUs
+            ),
+            .held
+        )
+        XCTAssertTrue(interceptor.isProcessSuspended(pid: pid))
+
+        tapState.activeTapPIDs.insert(pid)
+        try await Task.sleep(nanoseconds: 120_000_000)
+        let (watchdogOutcome, _) = interceptor.checkHold(pid: pid)
+        XCTAssertEqual(watchdogOutcome, .activeInputEventTap)
+        XCTAssertFalse(interceptor.isProcessSuspended(pid: pid))
+        XCTAssertFalse(interceptor.currentlyHeldPIDs().contains(pid))
+
+        // 3. Strict / manual Deny & Kill (`SIGKILL`) must NOT be bypassed by an active input tap (`CWE-863`)
+        XCTAssertEqual(
+            interceptor.terminateProcess(
+                pid: pid,
+                processName: "sleep",
+                executablePath: "/bin/sleep",
+                expectedStartTimeMicroseconds: birthUs
+            ),
+            .stopped
+        )
+        child.waitUntilExit()
+        XCTAssertFalse(child.isRunning)
+    }
 }
