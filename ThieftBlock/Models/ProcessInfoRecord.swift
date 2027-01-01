@@ -204,11 +204,11 @@ public struct ProcessInfoRecord: Codable, Equatable, Sendable {
         "ksh", "fish", "csh", "tcsh", "pwsh", "osascript", "awk", "gawk", "nawk", "lua", "tclsh", "pypy"
     ]
 
-    static func isScriptRunner(executablePath: String, processName: String) -> Bool {
+    public static func isScriptRunner(executablePath: String, processName: String) -> Bool {
         func recognized(_ name: String) -> Bool {
             let lower = name.lowercased()
             if scriptRunnerNames.contains(lower) { return true }
-            // Versioned runtimes such as python3.15, python3.13t and perl5.34.
+            // Versioned runtimes such as python3.15, python3.13t, ruby3.3, php8.4, and perl5.34.
             let base = lower.prefix { !$0.isNumber }
             guard base.count < lower.count, scriptRunnerNames.contains(String(base)) else { return false }
             let suffix = lower.dropFirst(base.count)
@@ -216,6 +216,25 @@ public struct ProcessInfoRecord: Codable, Equatable, Sendable {
             return version.allSatisfy { $0.isNumber || $0 == "." }
         }
         return recognized(ProcessInspector.fastLastPathComponent(executablePath)) || recognized(processName)
+    }
+
+    private static let socketCapableScriptBaseNames: Set<String> = [
+        "python", "python3", "pypy", "node", "nodejs", "bun", "deno", "ruby", "perl", "php"
+    ]
+
+    /// Recognizes general-purpose script runtimes with native `AF_UNIX` socket APIs (including versioned binaries
+    /// like `python3.15`, `ruby3.3`, `perl5.34`, `php8.4`), while excluding plain POSIX login shells (`zsh`, `bash`, `sh`).
+    public static func isSocketCapableScriptRuntime(processName: String, executablePath: String = "") -> Bool {
+        func recognized(_ name: String) -> Bool {
+            let lower = name.lowercased()
+            if socketCapableScriptBaseNames.contains(lower) { return true }
+            let base = lower.prefix { !$0.isNumber }
+            guard base.count < lower.count, socketCapableScriptBaseNames.contains(String(base)) else { return false }
+            let suffix = lower.dropFirst(base.count)
+            let version = base == "python" && suffix.last == "t" ? suffix.dropLast() : suffix
+            return version.allSatisfy { $0.isNumber || $0 == "." }
+        }
+        return recognized(processName) || (!executablePath.isEmpty && recognized(ProcessInspector.fastLastPathComponent(executablePath)))
     }
 
     var isScriptRunner: Bool {

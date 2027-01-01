@@ -269,12 +269,11 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         UInt32(bitPattern: NOTE_FORK) | UInt32(bitPattern: NOTE_EXEC) | NOTE_EXIT
 
     private static let preFreezeCLICandidateNames: Set<String> = [
-        "aws",
+        "aws", "az", "gh", "gcloud",
         "security", "osascript", "gpg", "gpg2", "op", "git", "git-credential-osxkeychain", "sftp",
         "lldb", "gdb", "gcore", "frida", "frida-trace", "dtrace", "vmmap", "heap",
         "mdfind", "find", "grep", "egrep", "fgrep", "rg", "tmutil", "mount_apfs",
-        "nc", "ncat", "netcat", "socat", "curl",
-        "sh", "bash", "zsh", "dash", "ksh", "fish", "python", "python3", "node", "bun", "ruby", "perl"
+        "nc", "ncat", "netcat", "socat", "curl"
     ]
 
     /// Incremental PID delta watcher: performs ONE `proc_listpids` syscall and only calls `proc_pidinfo` on
@@ -572,7 +571,11 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
             homeDirectory: home
         )
 
-        if !didPreFreeze && (!matches.isEmpty || Self.preFreezeCLICandidateNames.contains(fastProcName.lowercased())) {
+        let lowerFastName = fastProcName.lowercased()
+        let isPreFreezeCLICandidate = Self.preFreezeCLICandidateNames.contains(lowerFastName)
+            || lowerFastName.hasPrefix("gh-")
+            || ProcessInfoRecord.isScriptRunner(executablePath: fastExecPath, processName: fastProcName)
+        if !didPreFreeze && (!matches.isEmpty || isPreFreezeCLICandidate) {
             didPreFreeze = tryFreeze(matches.map(\.matchedPath))
         }
 

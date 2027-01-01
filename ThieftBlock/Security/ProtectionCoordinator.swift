@@ -239,7 +239,14 @@ public final class ProtectionCoordinator: ObservableObject {
                     source.cancel()
                     sessionExitSources.removeValue(forKey: id)
                 }
+                let removedAllowRule = oldValue.contains { prev in
+                    prev.action == .allow && !trustRules.contains(where: { $0.id == prev.id })
+                }
                 syncSnapshot()
+                if removedAllowRule {
+                    monitor.invalidateOpenDescriptorLatches()
+                }
+                scheduleNextRuleExpirationSweep()
                 persistConfiguration()
             } else {
                 scheduleRuleTelemetrySave()
@@ -413,6 +420,7 @@ public final class ProtectionCoordinator: ObservableObject {
     private var historyNeedsClear = false
     private var historySaveTask: Task<Void, Never>?
     private var ruleTelemetrySaveTask: Task<Void, Never>?
+    nonisolated(unsafe) private var ruleExpirationTask: Task<Void, Never>?
     private var historySaveGeneration = 0
     private var historySaveInProgress = false
     private var historySaveNeeded = false
@@ -516,6 +524,7 @@ public final class ProtectionCoordinator: ObservableObject {
         persistenceScan?.cancel()
         credentialScan?.cancel()
         ruleTelemetrySaveTask?.cancel()
+        ruleExpirationTask?.cancel()
     }
 
     // MARK: - Computed Dashboard Metrics
@@ -619,6 +628,8 @@ public final class ProtectionCoordinator: ObservableObject {
             ruleTelemetrySaveTask = nil
             persistConfiguration()
         }
+        ruleExpirationTask?.cancel()
+        ruleExpirationTask = nil
         autoUpdateTimer?.cancel()
         autoUpdateTimer = nil
         logRetentionTimer?.cancel()
@@ -775,20 +786,26 @@ public final class ProtectionCoordinator: ObservableObject {
                 arguments: arguments,
                 isInlineShell: isInlineShell
             ) != nil
-            let isFakeDialog = lowerName == "osascript"
-                && joinedLower.contains("display dialog")
-                && joinedLower.contains("hidden answer")
+            let isFakeDialog = (lowerName == "osascript" || (isInlineShell && joinedLower.contains("osascript")))
+                && PolicyEngine.containsOsascriptHiddenAnswerPrompt(joinedLower)
+                || (lowerName == "osascript" && PolicyEngine.hasOsascriptFileHiddenAnswerPrompt(arguments: arguments, homeDirectory: snap.homeDirectory))
             let isGPGSecretExport = (lowerName == "gpg" || lowerName == "gpg2")
                 && joinedLower.contains("--export-secret")
-            let is1PasswordDump = lowerName == "op" && (
-                joinedLower.contains("op://")
-                || joinedLower.contains(" read ")
-                || (joinedLower.contains("item get") && joinedLower.contains("--reveal"))
-                || joinedLower.contains("document get")
+            let is1PasswordDump = PolicyEngine.is1PasswordSecretExtractionCommand(
+                processName: processName,
+                arguments: arguments,
+                isInlineShell: isInlineShell
             )
-            let isGitCredentialDump = (lowerName == "git" && joinedLower.contains("credential") && joinedLower.contains("fill"))
+            let canonName = PolicyEngine.canonicalVersionedCLIToolName(processName).lowercased()
+            let cmdTokens = arguments.count > 1 ? Array(arguments.dropFirst()) : []
+            let isGHTokenDump = canonName == "gh" && PolicyEngine.isGitHubCLITokenExportCommand(cmdTokens)
+            let isGCloudTokenDump = canonName == "gcloud" && PolicyEngine.isGCloudTokenExportCommand(cmdTokens)
+            let isAzTokenDump = canonName == "az" && PolicyEngine.isAzureTokenExportCommand(cmdTokens)
+            let isGitCredentialDump = (lowerName == "git" && PolicyEngine.isGitCredentialFillInvocation(arguments: arguments))
             let isSFTPStdinBatch = (lowerName == "sftp" && PolicyEngine.isSFTPStdinBatchMode(arguments))
-            let heuristicHit = (isSecDump || isFakeDialog || isGPGSecretExport || is1PasswordDump || isGitCredentialDump || isSFTPStdinBatch)
+            let hasDirectCLIDump = isSecDump || isFakeDialog || isGPGSecretExport || is1PasswordDump
+                || isGHTokenDump || isGCloudTokenDump || isAzTokenDump || isGitCredentialDump || isSFTPStdinBatch
+            let heuristicHit = hasDirectCLIDump
                 ? nil
                 : ExfiltrationHeuristicEngine.evaluateCommandHeuristics(
                     processName: processName,
@@ -796,16 +813,20 @@ public final class ProtectionCoordinator: ObservableObject {
                     displayChain: processName
                 )
 
-            if isSecDump || isFakeDialog || isGPGSecretExport || is1PasswordDump || isGitCredentialDump || isSFTPStdinBatch || heuristicHit != nil {
+            if hasDirectCLIDump || heuristicHit != nil {
                 let targetVaultID: String = {
                     if let h = heuristicHit { return h.preferredVaultID }
                     if isSFTPStdinBatch { return "shell.ssh" }
                     if isGPGSecretExport { return "shell.gnupg" }
                     if is1PasswordDump { return "pm.1password" }
-                    if isGitCredentialDump { return "shell.tokens" }
+                    if isGitCredentialDump || isGHTokenDump { return "shell.tokens" }
+                    if isGCloudTokenDump || isAzTokenDump { return "shell.cloudkube" }
                     if isSecDump,
+                       lowerName == "security",
+                       let query = PolicyEngine.parseSecurityPasswordQuery(arguments),
+                       !query.hasExtraOperands,
                        let matched = snap.vaults.first(where: { v in
-                           v.mode != .disabled && v.keychainServiceLabels.contains { joinedLower.contains($0.lowercased()) }
+                           v.mode != .disabled && v.keychainServiceLabels.contains(query.service)
                        }) {
                         return matched.id
                     }
@@ -3496,6 +3517,22 @@ public final class ProtectionCoordinator: ObservableObject {
             if results.count >= 3 { break }
         }
         return results
+    }
+
+    private func scheduleNextRuleExpirationSweep() {
+        ruleExpirationTask?.cancel()
+        ruleExpirationTask = nil
+        let now = Date()
+        guard let earliestExpiry = trustRules.compactMap(\.expiresAt).min() else {
+            return
+        }
+        let delaySec = max(0.05, earliestExpiry.timeIntervalSince(now) + 0.05)
+        let nanos = UInt64(min(delaySec, 86_400) * 1_000_000_000)
+        ruleExpirationTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: nanos)
+            guard !Task.isCancelled, let self else { return }
+            self.purgeExpiredRules()
+        }
     }
 
     public func purgeExpiredRules() {

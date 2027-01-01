@@ -24,12 +24,6 @@ public struct PayloadTargetMatch: Equatable, Sendable {
 /// symlink targets, inline `-c`/`-e` code one-liners, and user script files (`./steal.sh`, `python3 steal.py`)
 /// to detect sub-millisecond CLI & script reads of protected secrets at `exec` time.
 public enum CommandPayloadAnalyzer {
-    private static let scriptInterpreters: Set<String> = [
-        "sh", "bash", "zsh", "dash", "ksh", "fish",
-        "python", "python3", "python3.11", "python3.12", "python3.13", "python3.14",
-        "node", "bun", "deno", "ruby", "perl", "php", "awk"
-    ]
-
     private static let optionPrefixes: [String] = [
         "if=", "of=", "--file=", "--in=", "--input=", "--key=",
         "--identity=", "--config=", "--database=", "--user-data-dir=",
@@ -84,19 +78,35 @@ public enum CommandPayloadAnalyzer {
         (".bash_history", ".bash_history"),
         (".psql_history", ".psql_history"),
         (".mysql_history", ".mysql_history"),
+        (".python_history", ".python_history"),
+        (".node_repl_history", ".node_repl_history"),
+        ("fish/fish_history", ".local/share/fish/fish_history"),
         ("Library/Safari", "Library/Safari"),
         ("Library/Cookies", "Library/Cookies"),
         ("Google/Chrome", "Library/Application Support/Google/Chrome"),
         ("Firefox/Profiles", "Library/Application Support/Firefox/Profiles"),
+        ("BraveSoftware/Brave-Browser", "Library/Application Support/BraveSoftware/Brave-Browser"),
+        ("Application Support/Microsoft Edge", "Library/Application Support/Microsoft Edge"),
+        ("Application Support/Arc/User Data", "Library/Application Support/Arc/User Data"),
+        ("com.operasoftware.Opera", "Library/Application Support/com.operasoftware.Opera"),
+        ("Application Support/Vivaldi", "Library/Application Support/Vivaldi"),
         ("2BUA8C4S2C.com.1password", "Library/Group Containers/2BUA8C4S2C.com.1password"),
         ("Application Support/1Password", "Library/Application Support/1Password"),
         ("Application Support/Proton Pass", "Library/Application Support/Proton Pass"),
         ("me.proton.pass", "Library/Containers/me.proton.pass.catalyst"),
+        ("com.maxgoedjen.Secretive.SecretAgent", "Library/Containers/com.maxgoedjen.Secretive.SecretAgent/Data/socket.ssh"),
         ("Library/Keychains", "Library/Keychains"),
         ("group.com.apple.notes", "Library/Group Containers/group.com.apple.notes"),
         ("NoteStore.sqlite", "Library/Group Containers/group.com.apple.notes"),
         ("Library/Messages", "Library/Messages"),
         ("Messages/chat.db", "Library/Messages"),
+        ("6N38VWS5BX.ru.keepcoder.Telegram", "Library/Group Containers/6N38VWS5BX.ru.keepcoder.Telegram"),
+        ("Application Support/Telegram Desktop", "Library/Application Support/Telegram Desktop"),
+        ("Application Support/discord", "Library/Application Support/discord"),
+        ("Application Support/Bitcoin", "Library/Application Support/Bitcoin"),
+        (".electrum/wallets", ".electrum/wallets"),
+        ("/.electrum", ".electrum"),
+        ("Application Support/Exodus", "Library/Application Support/Exodus"),
         ("Library/Mail", "Library/Mail"),
         // A bundle identifier alone is also a preferences domain or source-code search term.
         // Match container paths so an identifier cannot manufacture a mail storage access.
@@ -226,8 +236,10 @@ public enum CommandPayloadAnalyzer {
         }()
         let lowerProc = processName.lowercased()
         let isOsascript = (lowerProc == "osascript")
-        let isInterpreter = scriptInterpreters.contains(lowerProc)
-            || ProcessInfoRecord.isScriptRunner(executablePath: executablePath ?? processName, processName: processName)
+        let isInterpreter = ProcessInfoRecord.isScriptRunner(
+            executablePath: executablePath ?? processName,
+            processName: processName
+        )
         var results: [PayloadTargetMatch] = []
         var seenPaths: Set<String> = []
 
@@ -958,6 +970,36 @@ public enum CommandPayloadAnalyzer {
     /// Reads up to 512 KiB of an interpreter-executed script file without trusting spoofable filename extensions
     /// such as `.log`, `.csv`, `.tsv`, `.plist`, or `.png` (`CWE-693`), rejecting binary blobs and genuine structured
     /// data documents (valid XML plists and JSON/NDJSON) strictly by content.
+    private static func hasKnownBinaryMagic(_ data: Data) -> Bool {
+        guard data.count >= 4 else { return false }
+        let b0 = data[data.startIndex]
+        let b1 = data[data.startIndex + 1]
+        let b2 = data[data.startIndex + 2]
+        let b3 = data[data.startIndex + 3]
+        // Mach-O / Fat Mach-O, PNG, JPEG, ZIP/JAR, GZIP, PDF, SQLite, Apple binary plist (`bplist00`)
+        if (b0 == 0xCF && b1 == 0xFA && b2 == 0xED && b3 == 0xFE)
+            || (b0 == 0xCE && b1 == 0xFA && b2 == 0xED && b3 == 0xFE)
+            || (b0 == 0xFE && b1 == 0xED && b2 == 0xFA && (b3 == 0xCE || b3 == 0xCF))
+            || (b0 == 0xCA && b1 == 0xFE && b2 == 0xBA && (b3 == 0xBE || b3 == 0xBF))
+            || (b0 == 0x89 && b1 == 0x50 && b2 == 0x4E && b3 == 0x47)
+            || (b0 == 0xFF && b1 == 0xD8 && b2 == 0xFF)
+            || (b0 == 0x50 && b1 == 0x4B && (b2 == 0x03 || b2 == 0x05 || b2 == 0x07))
+            || (b0 == 0x1F && b1 == 0x8B)
+            || (b0 == 0x25 && b1 == 0x50 && b2 == 0x44 && b3 == 0x46) {
+            return true
+        }
+        if data.count >= 8 {
+            let head8 = String(decoding: data.prefix(8), as: UTF8.self)
+            if head8 == "bplist00" || head8.hasPrefix("SQLite ") {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Reads up to the first 512 KiB prefix of an interpreter-executed script file (including `> 512 KiB` padded scripts
+    /// and shell/makeself scripts with trailing post-`exit` NUL bytes — `CWE-693`), rejecting binary formats and genuine
+    /// structured data documents (valid XML plists and JSON/NDJSON) strictly by content.
     static func loadScriptFileHead(atPath path: String) -> String? {
         if (path.hasPrefix("/System/") && !path.hasPrefix(PolicyEngine.dataVolumeRoot + "/"))
             || (path.hasPrefix("/usr/") && !path.hasPrefix("/usr/local/"))
@@ -968,7 +1010,7 @@ public enum CommandPayloadAnalyzer {
         var st = stat()
         let limit = 524_288
         guard lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG,
-              st.st_size > 0, st.st_size <= limit else { return nil }
+              st.st_size > 0 else { return nil }
         let fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { return nil }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
@@ -976,14 +1018,37 @@ public enum CommandPayloadAnalyzer {
         var opened = stat()
         guard fstat(fd, &opened) == 0, (opened.st_mode & S_IFMT) == S_IFREG,
               opened.st_dev == st.st_dev, opened.st_ino == st.st_ino,
-              opened.st_size > 0, opened.st_size <= limit else { return nil }
+              opened.st_size > 0 else { return nil }
         guard let data = try? handle.read(upToCount: limit), !data.isEmpty else { return "" }
-        // Reject binary payloads containing NUL bytes (`SQLite format 3\0`, `bplist00`, tar headers, images, Mach-O)
-        // before UTF-8 decoding, since `0x00` is otherwise valid UTF-8.
-        if data.contains(0) {
+        if hasKnownBinaryMagic(data) {
             return ""
         }
-        guard let text = String(data: data, encoding: .utf8) else { return "" }
+
+        let text: String
+        if let firstNull = data.firstIndex(of: 0) {
+            // Inspect printable UTF-8 script prefix preceding trailing NUL padding / self-extracting binary payload (`CWE-693`).
+            let prefixSlice = data[..<firstNull]
+            guard prefixSlice.count >= 8,
+                  let decodedPrefix = String(data: Data(prefixSlice), encoding: .utf8),
+                  (decodedPrefix.contains("\n") || decodedPrefix.contains(";")) else {
+                return ""
+            }
+            var printableCount = 0
+            var totalScalars = 0
+            for s in decodedPrefix.unicodeScalars {
+                totalScalars += 1
+                if s.value == 0x09 || s.value == 0x0A || s.value == 0x0D || (s.value >= 0x20 && s.value != 0x7F) {
+                    printableCount += 1
+                }
+            }
+            guard totalScalars > 0, printableCount * 20 >= totalScalars * 19 else {
+                return ""
+            }
+            text = decodedPrefix
+        } else {
+            guard let decoded = String(data: data, encoding: .utf8) else { return "" }
+            text = decoded
+        }
 
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }

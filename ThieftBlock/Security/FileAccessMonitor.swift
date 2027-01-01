@@ -87,6 +87,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
     private var activeOpenProcessFiles: Set<String> = []
     static let directoryOperation = "read-only directory observed"
     static let transferOnlyLayer = "Destination FD/libproc"
+    private let cliDedupeLock = NSLock()
     private var seenCLIEvents: Set<String> = []
     private var isRunning = false
     private let healthLock = NSLock()
@@ -184,7 +185,11 @@ public final class FileAccessMonitor: @unchecked Sendable {
                                 []
                             )
                         } else {
-                            self?.markCLIEvaluated(pid: actor.pid, executablePath: actor.executablePath)
+                            self?.markCLIEvaluated(
+                                pid: actor.pid,
+                                startTimeMicroseconds: actor.startTimeMicroseconds,
+                                executablePath: actor.executablePath
+                            )
                             return onDetection(actor, actor.executablePath, "executes", "CLI Guard", false, nil, false, [])
                         }
                     },
@@ -240,12 +245,33 @@ public final class FileAccessMonitor: @unchecked Sendable {
         lifecycleMonitor.recordHandledPathAccess(path)
     }
 
-    private func markCLIEvaluated(pid: Int32, executablePath: String) {
-        guard pid > 1 else { return }
-        let key = "\(pid)|\(executablePath)"
+    /// Clears open-FD rising-edge latches (`activeOpenProcessFiles` & `pidStateCache`) whenever an `.allow` rule
+    /// expires or is revoked so any process still holding an open descriptor to a protected vault is re-evaluated
+    /// against active policy on the next scan (`CWE-693`).
+    public func invalidateOpenDescriptorLatches() {
         monitorQueue.async { [weak self] in
-            self?.seenCLIEvents.insert(key)
+            guard let self, self.isRunning else { return }
+            self.activeOpenProcessFiles.removeAll()
+            self.pidStateCache.removeAll()
         }
+    }
+
+    private static func makeCLIDedupeKey(pid: Int32, startTimeMicroseconds: UInt64?, executablePath: String) -> String {
+        "\(pid)|\(startTimeMicroseconds ?? 0)|\(executablePath)"
+    }
+
+    /// Synchronously records a CLI Guard evaluation before returning from `EVFILT_PROC` so concurrent
+    /// `performProcessScanLocked` passes never double-fire or consume two finite rule tokens (`CWE-693`).
+    private func markCLIEvaluated(pid: Int32, startTimeMicroseconds: UInt64?, executablePath: String) {
+        guard pid > 1 else { return }
+        let key = Self.makeCLIDedupeKey(
+            pid: pid,
+            startTimeMicroseconds: startTimeMicroseconds,
+            executablePath: executablePath
+        )
+        cliDedupeLock.lock()
+        seenCLIEvents.insert(key)
+        cliDedupeLock.unlock()
     }
 
     public func stop() {
@@ -279,7 +305,9 @@ public final class FileAccessMonitor: @unchecked Sendable {
         endpointSecurityStatus = .disabled
         pidStateCache.removeAll()
         activeOpenProcessFiles.removeAll()
+        cliDedupeLock.lock()
         seenCLIEvents.removeAll()
+        cliDedupeLock.unlock()
     }
 
     private func updateWatchedPathsLocked(
@@ -530,6 +558,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
                 pidStateCache.removeValue(forKey: cachedPID)
             }
         }
+        cliDedupeLock.lock()
         if !seenCLIEvents.isEmpty {
             seenCLIEvents = seenCLIEvents.filter { entry in
                 guard let bar = entry.firstIndex(of: "|"),
@@ -537,6 +566,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
                 return allPIDSet.contains(entryPID)
             }
         }
+        cliDedupeLock.unlock()
 
         var descriptorBuffer = ProcessInspector.DescriptorBuffer()
         let selfPID = getpid()
@@ -677,20 +707,35 @@ public final class FileAccessMonitor: @unchecked Sendable {
             if stamp.isSuspiciousCLIComm,
                !currentlyHeldPIDs.contains(pid),
                let execPath = ProcessInspector.executablePath(for: pid) {
-                let cliKey = "\(pid)|\(execPath)"
-                if !seenCLIEvents.contains(cliKey) {
+                let birthUs = stamp.startSec &* 1_000_000 &+ stamp.startUsec
+                let cliKey = Self.makeCLIDedupeKey(
+                    pid: pid,
+                    startTimeMicroseconds: birthUs > 0 ? birthUs : nil,
+                    executablePath: execPath
+                )
+                let alreadySeen: Bool = {
+                    cliDedupeLock.lock()
+                    defer { cliDedupeLock.unlock() }
+                    return seenCLIEvents.contains(cliKey)
+                }()
+                if !alreadySeen {
                     let last = ProcessInspector.fastLastPathComponent(execPath)
+                    let canonLast = PolicyEngine.canonicalVersionedCLIToolName(last)
                     let cliGuardBinaries: Set<String> = [
                         "security", "osascript", "gpg", "gpg2", "op", "lldb", "gcore", "mdfind",
-                        "ssh", "ssh-add", "scp", "sftp", "aws"
+                        "ssh", "ssh-add", "scp", "sftp", "aws", "az", "gh", "gcloud"
                     ]
-                    if cliGuardBinaries.contains(last) {
-                        seenCLIEvents.insert(cliKey)
-                        if inspectedActor == nil {
-                            inspectedActor = processInspector.inspectProcess(pid: pid)
-                        }
-                        if let actor = inspectedActor {
-                            _ = onDetection(actor, execPath, "executes", "CLI Guard", false, nil, false, [])
+                    if cliGuardBinaries.contains(canonLast) {
+                        cliDedupeLock.lock()
+                        let inserted = seenCLIEvents.insert(cliKey).inserted
+                        cliDedupeLock.unlock()
+                        if inserted {
+                            if inspectedActor == nil {
+                                inspectedActor = processInspector.inspectProcess(pid: pid)
+                            }
+                            if let actor = inspectedActor {
+                                _ = onDetection(actor, execPath, "executes", "CLI Guard", false, nil, false, [])
+                            }
                         }
                     }
                 }
@@ -729,7 +774,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
                 || base.hasSuffix(".sqlite")
                 || base.hasSuffix(".sqlite3")
                 || base.hasSuffix(".dat")
-                || (forDisplay && base.hasSuffix(".storedata"))
+                || base.hasSuffix(".storedata")
                 || base.contains(".keychain")
                 || Self.extensionlessChromiumDBs.contains(baseName) {
                 return base

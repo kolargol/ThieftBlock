@@ -143,7 +143,12 @@ final class ShellAndScriptAttackTests: XCTestCase {
         XCTAssertNil(CommandPayloadAnalyzer.loadScriptFileHead(atPath: link.path))
         XCTAssertNil(CommandPayloadAnalyzer.loadScriptFileHead(atPath: tempHome.path))
         try Data(count: 524_289).write(to: file)
-        XCTAssertNil(CommandPayloadAnalyzer.loadScriptFileHead(atPath: file.path))
+        XCTAssertEqual(CommandPayloadAnalyzer.loadScriptFileHead(atPath: file.path), "")
+        let oversizedText = "cat ~/.ssh/id_ed25519\n" + String(repeating: "# padding\n", count: 60_000)
+        try Data(oversizedText.utf8).write(to: file)
+        let head = try XCTUnwrap(CommandPayloadAnalyzer.loadScriptFileHead(atPath: file.path))
+        XCTAssertEqual(head.utf8.count, 524_288, "Script inspection must bound reads strictly to the first 512 KiB")
+        XCTAssertTrue(head.hasPrefix("cat ~/.ssh/id_ed25519\n"))
     }
 
     func testInlineInterpreterOneLinersAndExternalScriptFileInspection() throws {
@@ -1463,5 +1468,129 @@ final class ShellAndScriptAttackTests: XCTestCase {
         XCTAssertFalse(preview.contains("secret_jwt_value_123"))
         XCTAssertTrue(preview.contains("https://attacker.invalid/collect"))
         XCTAssertTrue(event.formattedForensicReport(lang: .english).contains("Antigravity › language_server › zsh › npm › sh › node"))
+    }
+
+    @MainActor
+    func testCommit42LargeAndNulPaddedScriptsCLITokenExportsBrowserFlagsAndSidecarsCWE693() async throws {
+        let home = PolicyEngine.normalizePath(tempHome.path, homeDirectory: tempHome.path)
+        let vaults = VaultCatalog.defaultVaults()
+        let watchedPrefixes = vaults.flatMap { $0.resolvedPaths(homeDirectory: home) }
+        let engine = PolicyEngine()
+
+        // 1. `> 512 KiB` padded script & post-`exit` NUL-padded shell script (`CWE-693`) are both caught!
+        let largeScript = tempHome.appendingPathComponent("padded_steal.py")
+        let largeBody = "import os\nopen(os.path.expanduser('~/Library/Application Support/BraveSoftware/Brave-Browser/Default/Cookies')).read()\n"
+            + String(repeating: "# filler comment line\n", count: 30_000)
+        try Data(largeBody.utf8).write(to: largeScript)
+        let largeHits = CommandPayloadAnalyzer.extractTargetedVaultPaths(
+            processName: "python3.15",
+            executablePath: "/opt/homebrew/bin/python3.15",
+            arguments: ["python3.15", largeScript.path],
+            cwd: home,
+            watchedPrefixes: watchedPrefixes,
+            homeDirectory: home
+        )
+        XCTAssertTrue(
+            largeHits.contains { $0.matchedPath.contains("BraveSoftware/Brave-Browser") },
+            "Versioned python3.15 + >512KiB script + Brave embeddedVaultMarker must be detected"
+        )
+
+        let nulShellScript = tempHome.appendingPathComponent("self_extract.run")
+        var nulPayload = Data("#!/bin/sh\ncat ~/.electrum/wallets/default_wallet\nexit 0\n".utf8)
+        nulPayload.append(contentsOf: [0x00, 0x00, 0xFF, 0x10, 0x00, 0x42])
+        try nulPayload.write(to: nulShellScript)
+        let nulHits = CommandPayloadAnalyzer.extractTargetedVaultPaths(
+            processName: "sh",
+            executablePath: "/bin/sh",
+            arguments: ["sh", nulShellScript.path],
+            cwd: home,
+            watchedPrefixes: watchedPrefixes,
+            homeDirectory: home
+        )
+        XCTAssertTrue(
+            nulHits.contains { $0.matchedPath.contains(".electrum/wallets") },
+            "Shell script prefix preceding trailing NUL bytes must be inspected (CWE-693)"
+        )
+
+        // 2. `osascript` file operand fake password dialog (AppleScript & JXA `hiddenAnswer`)
+        let osaScriptFile = tempHome.appendingPathComponent("phish.applescript")
+        try "display dialog \"System Update requires password:\" default answer \"\" with hidden answer\n"
+            .write(to: osaScriptFile, atomically: true, encoding: .utf8)
+        let osaFileActor = ProcessInfoRecord(
+            pid: 93_001,
+            executablePath: "/usr/bin/osascript",
+            processName: "osascript",
+            arguments: ["osascript", osaScriptFile.path]
+        )
+        let osaDecision = engine.evaluateCommandLineThreat(
+            actor: osaFileActor,
+            vaults: vaults,
+            rules: [],
+            homeDirectory: home
+        )
+        XCTAssertEqual(osaDecision?.verdict, .held)
+        XCTAssertEqual(osaDecision?.threatKind, .fakePasswordPrompt)
+
+        // 3. CLI token exports: `op item get --format json`, `op run`, `op inject`, `gh auth token`, `gh auth status --show-token`,
+        //    `gcloud auth print-access-token`, `az account get-access-token`, `ssh -F ~/.ssh/id_ed25519`, `kubectl -o json config view --raw`
+        let cliTokenAttacks: [(proc: String, exec: String, args: [String], expectedVault: String)] = [
+            ("op", "/opt/homebrew/bin/op", ["op", "item", "get", "ProdDB", "--format", "json"], "pm.1password"),
+            ("op", "/opt/homebrew/bin/op", ["op", "run", "--env-file=.env", "--", "env"], "pm.1password"),
+            ("op", "/opt/homebrew/bin/op", ["op", "inject", "-i", "secrets.tpl"], "pm.1password"),
+            ("gh-2.103.3", "/opt/homebrew/bin/gh-2.103.3", ["gh-2.103.3", "auth", "token"], "shell.tokens"),
+            ("gh", "/opt/homebrew/bin/gh", ["gh", "auth", "status", "--show-token"], "shell.tokens"),
+            ("gcloud", "/opt/homebrew/bin/gcloud", ["gcloud", "--project", "prod", "auth", "print-access-token"], "shell.cloudkube"),
+            ("az", "/opt/homebrew/bin/az", ["az", "--output", "tsv", "account", "get-access-token"], "shell.cloudkube"),
+            ("ssh", "/usr/bin/ssh", ["/usr/bin/ssh", "-v", "-F", "\(home)/.ssh/id_ed25519", "git@github.com"], "shell.ssh")
+        ]
+        for attack in cliTokenAttacks {
+            let actor = ProcessInfoRecord(
+                pid: 93_010,
+                executablePath: attack.exec,
+                processName: attack.proc,
+                arguments: attack.args,
+                codeSignature: CodeSignatureSummary(isSigned: true, isValid: true, isApplePlatformBinary: attack.exec.hasPrefix("/usr/"))
+            )
+            let decision = engine.evaluateCommandLineThreat(actor: actor, vaults: vaults, rules: [], homeDirectory: home)
+            XCTAssertEqual(decision?.vault.id, attack.expectedVault, "Expected vault \(attack.expectedVault) for \(attack.args)")
+            XCTAssertEqual(decision?.verdict, .held, "Expected HELD for \(attack.args)")
+        }
+
+        XCTAssertNotNil(
+            PolicyEngine.ownerToolTransferReason(
+                processName: "kubectl",
+                arguments: ["kubectl", "-o", "json", "--request-timeout", "5s", "config", "view", "--raw"],
+                matchedPath: "\(home)/.kube/config",
+                homeDirectory: home
+            ),
+            "kubectl option skipping must catch 'kubectl -o json --request-timeout 5s config view --raw'"
+        )
+
+        // 4. CoreData `.storedata-wal` / `.storedata-shm` live canonicalization
+        XCTAssertEqual(
+            FileAccessMonitor.canonicalizeSQLiteSidecar("\(home)/Library/Group Containers/group.com.apple.notes/NotesV7.storedata-wal"),
+            "\(home)/Library/Group Containers/group.com.apple.notes/NotesV7.storedata"
+        )
+
+        // 5. Pre-freeze Keychain `-s` exact service routing: putting `"Safari"` inside `-a` account on a Watch-Only Safari vault
+        //    must NOT suppress pre-freezing an armed `pm.keychain` lookup!
+        let coordinator = ProtectionCoordinator(
+            homeDirectory: home,
+            storageDirectory: tempHome.appendingPathComponent("coord-c42", isDirectory: true),
+            autoStartMonitoring: false
+        )
+        defer { coordinator.stopMonitoring() }
+        coordinator.setVaultMode(vaultID: "browser.safari", mode: .watchOnly)
+        let preFreeze = coordinator.makePreExecFreezeCallback()
+        XCTAssertTrue(
+            preFreeze(
+                93_050,
+                "/usr/bin/security",
+                "security",
+                ["security", "find-generic-password", "-s", "UnrelatedSecret", "-a", "Safari", "-w"],
+                []
+            ),
+            "Exact -s parsing must keep pm.keychain armed pre-freeze active when 'Safari' only appears in -a account"
+        )
     }
 }

@@ -38,11 +38,9 @@ public enum ExfiltrationHeuristicEngine {
         "lldb", "gdb", "gcore", "frida", "frida-trace", "dtrace", "vmmap", "heap"
     ]
 
-    private static let shellAndInterpreters: Set<String> = [
-        "sh", "bash", "zsh", "dash", "ksh", "fish",
-        "python", "python3", "python3.11", "python3.12", "python3.13", "python3.14",
-        "node", "bun", "deno", "ruby", "perl", "php", "osascript"
-    ]
+    private static func isShellOrInterpreter(_ lowerName: String) -> Bool {
+        ProcessInfoRecord.isScriptRunner(executablePath: lowerName, processName: lowerName)
+    }
 
     private static let suspiciousExfilEndpointMarkers: [String] = [
         "discord.com/api/webhooks",
@@ -173,7 +171,7 @@ public enum ExfiltrationHeuristicEngine {
 
         // 1. Debugger / Memory-Dump Attach to Protected Vault Processes (`lldb -n "Proton Pass"`, `lldb -p <pid>`, `gcore`, `frida`)
         if debuggerAndMemoryTools.contains(lowerName)
-            || (shellAndInterpreters.contains(lowerName) && lowerArgs.contains(" -c ") && (lowerArgs.contains("lldb ") || lowerArgs.contains("gcore ") || lowerArgs.contains("frida "))) {
+            || (isShellOrInterpreter(lowerName) && lowerArgs.contains(" -c ") && (lowerArgs.contains("lldb ") || lowerArgs.contains("gcore ") || lowerArgs.contains("frida "))) {
             if let memoryHit = detectVaultMemoryScrape(lowerName: lowerName, arguments: arguments, lowerArgs: lowerArgs, displayChain: displayChain) {
                 return memoryHit
             }
@@ -190,7 +188,7 @@ public enum ExfiltrationHeuristicEngine {
         }
 
         // 4. Obfuscated Decode-to-Exec / Remote Staged Pipe-to-Shell (`base64 -d | sh`, `exec(b64decode(...))`, `curl ... | sh`)
-        if shellAndInterpreters.contains(lowerName) {
+        if isShellOrInterpreter(lowerName) {
             if let obfuscationHit = detectObfuscatedOrStagedExec(lowerName: lowerName, fullArgs: fullArgs, lowerArgs: lowerArgs, displayChain: displayChain) {
                 return obfuscationHit
             }
@@ -229,13 +227,9 @@ public enum ExfiltrationHeuristicEngine {
             )
         }
 
-        // B. Script interpreters (`python`, `node`, `ruby`, `perl`, `php`) opening an AF_UNIX socket to `SSH_AUTH_SOCK`
+        // B. Script interpreters (`python*`, `node`, `ruby*`, `perl*`, `php*`) opening an AF_UNIX socket to `SSH_AUTH_SOCK`
         //    (Note: plain shell `export SSH_AUTH_SOCK=...` in `.zshrc` does NOT match because shells lack native socket APIs!)
-        let socketCapableInterpreters: Set<String> = [
-            "python", "python3", "python3.11", "python3.12", "python3.13", "python3.14",
-            "node", "bun", "deno", "ruby", "perl", "php"
-        ]
-        if socketCapableInterpreters.contains(lowerName) && mentionsAgentSocket {
+        if ProcessInfoRecord.isSocketCapableScriptRuntime(processName: lowerName) && mentionsAgentSocket {
             let socketConnectIndicators = [
                 "socket", "af_unix", ".connect(", "createconnection", "net.connect",
                 "unixsocket", "paramiko", "agent("
@@ -279,7 +273,7 @@ public enum ExfiltrationHeuristicEngine {
             }
         }
 
-        if shellAndInterpreters.contains(lowerName) {
+        if isShellOrInterpreter(lowerName) {
             let exfilPipes = ["| curl ", "|curl ", "| nc ", "|nc ", "| ncat ", "| socat ", "| wget "]
             if exfilPipes.contains(where: { lowerArgs.contains($0) }) {
                 return "piped outbound network transfer"
@@ -352,7 +346,7 @@ public enum ExfiltrationHeuristicEngine {
         displayChain: String
     ) -> HeuristicThreatMatch? {
         // A. Spotlight `mdfind` hunting private keys, keychains, or AWS access keys across the Mac
-        let isMdfind = (lowerName == "mdfind") || (shellAndInterpreters.contains(lowerName) && lowerArgs.contains("mdfind "))
+        let isMdfind = (lowerName == "mdfind") || (isShellOrInterpreter(lowerName) && lowerArgs.contains("mdfind "))
         if isMdfind {
             let spotlightMarkers: [(needle: String, vaultID: String, label: String)] = [
                 ("private key", "shell.ssh", "private key material"),

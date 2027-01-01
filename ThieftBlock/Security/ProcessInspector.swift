@@ -70,9 +70,39 @@ public final class ProcessInspector: @unchecked Sendable {
 
     private static let dangerousArgSubstrings: [String] = [
         "--remote-debugging-port",
+        "--remote-debugging-pipe",
+        "--remote-debugging-address",
         "--remote-allow-origins",
         "--headless"
     ]
+
+    /// Exact or `=`-prefixed browser automation / sideloaded-extension injection flags (`CWE-693`).
+    private static func detectDangerousArgumentFlags(in arguments: [String], into suspicious: inout [String]) {
+        func appendUnique(_ flag: String) {
+            if !suspicious.contains(flag) {
+                suspicious.append(flag)
+            }
+        }
+        for arg in arguments.dropFirst() {
+            for needle in dangerousArgSubstrings where arg.contains(needle) {
+                appendUnique(needle)
+            }
+            let lower = arg.lowercased()
+            if lower == "--load-extension" || lower.hasPrefix("--load-extension=") {
+                appendUnique("--load-extension")
+            } else if lower == "--disable-extensions-except" || lower.hasPrefix("--disable-extensions-except=") {
+                appendUnique("--disable-extensions-except")
+            } else if lower == "-marionette" || lower == "--marionette" {
+                appendUnique("-marionette")
+            } else if lower == "-start-debugger-server"
+                || lower == "--start-debugger-server"
+                || lower.hasPrefix("--start-debugger-server=") {
+                appendUnique("-start-debugger-server")
+            } else if lower == "-remote-debugging-port" || lower.hasPrefix("-remote-debugging-port=") {
+                appendUnique("--remote-debugging-port")
+            }
+        }
+    }
 
     private static let maxProcArgsBytes: Int = {
         var argMax: Int = 0
@@ -363,11 +393,7 @@ public final class ProcessInspector: @unchecked Sendable {
 
         let isElectronExec = Self.isElectronBundleExecutable(tokenExecPath)
         var suspicious = Self.detectSuspiciousEnvironmentFlags(in: envVars, isElectronExec: isElectronExec, executablePath: tokenExecPath)
-        for arg in args {
-            for needle in Self.dangerousArgSubstrings where arg.contains(needle) && !suspicious.contains(needle) {
-                suspicious.append(needle)
-            }
-        }
+        Self.detectDangerousArgumentFlags(in: args, into: &suspicious)
 
         let ancestry = Self.buildAncestry(startingFromPPID: Int32(bsd.pbi_ppid))
         let supplyChain = Self.detectSupplyChain(actorName: procName, actorArgs: args, ancestry: ancestry)
@@ -437,13 +463,7 @@ public final class ProcessInspector: @unchecked Sendable {
 
         let isElectronExec = Self.isElectronBundleExecutable(execPath)
         var suspicious = Self.detectSuspiciousEnvironmentFlags(in: envVars, isElectronExec: isElectronExec, executablePath: execPath)
-        for arg in args {
-            for needle in Self.dangerousArgSubstrings where arg.contains(needle) {
-                if !suspicious.contains(needle) {
-                    suspicious.append(needle)
-                }
-            }
-        }
+        Self.detectDangerousArgumentFlags(in: args, into: &suspicious)
 
         let ancestry = Self.buildAncestry(startingFromPPID: Int32(bsd.pbi_ppid))
         let supplyChain = Self.detectSupplyChain(
@@ -676,7 +696,7 @@ public final class ProcessInspector: @unchecked Sendable {
                 let first = cStr[0]
                 // 's'=115 ("security"/"ssh"/"ssh-add"/"scp"/"sftp"), 'o'=111 ("osascript"/"op"), 'g'=103 ("gpg"/"gpg2"/"gcore"), 'l'=108 ("lldb"), 'm'=109 ("mdfind")
                 switch first {
-                case 97: return strcmp(cStr, "aws") == 0
+                case 97: return strcmp(cStr, "aws") == 0 || strcmp(cStr, "az") == 0
                 case 115:
                     return strcmp(cStr, "security") == 0
                         || strcmp(cStr, "ssh") == 0
@@ -686,7 +706,12 @@ public final class ProcessInspector: @unchecked Sendable {
                 case 111:
                     return strcmp(cStr, "osascript") == 0 || strcmp(cStr, "op") == 0
                 case 103:
-                    return strcmp(cStr, "gpg") == 0 || strcmp(cStr, "gpg2") == 0 || strcmp(cStr, "gcore") == 0
+                    return strcmp(cStr, "gpg") == 0
+                        || strcmp(cStr, "gpg2") == 0
+                        || strcmp(cStr, "gcore") == 0
+                        || strcmp(cStr, "gh") == 0
+                        || strncmp(cStr, "gh-", 3) == 0
+                        || strcmp(cStr, "gcloud") == 0
                 case 108:
                     return strcmp(cStr, "lldb") == 0
                 case 109:
