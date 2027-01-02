@@ -459,7 +459,8 @@ public final class ProcessInspector: @unchecked Sendable {
             codeSignature: liveSig,
             supplyChainManager: supplyChain,
             sshAuthSockPath: resolvedSSHAuthSock,
-            startTimeMicroseconds: startTimeUs > 0 ? startTimeUs : nil
+            startTimeMicroseconds: startTimeUs > 0 ? startTimeUs : nil,
+            stdinRegularFilePath: Self.regularFileDescriptorPath(pid: pid, fd: STDIN_FILENO)
         )
     }
 
@@ -531,7 +532,8 @@ public final class ProcessInspector: @unchecked Sendable {
             codeSignature: sig,
             supplyChainManager: supplyChain,
             sshAuthSockPath: resolvedSSHAuthSock,
-            startTimeMicroseconds: startTimeUs > 0 ? startTimeUs : nil
+            startTimeMicroseconds: startTimeUs > 0 ? startTimeUs : nil,
+            stdinRegularFilePath: Self.regularFileDescriptorPath(pid: pid, fd: STDIN_FILENO)
         )
     }
 
@@ -566,6 +568,30 @@ public final class ProcessInspector: @unchecked Sendable {
             Int32(MemoryLayout<vnode_fdinfowithpath>.size)
         )
         guard sz == Int32(MemoryLayout<vnode_fdinfowithpath>.size) else { return nil }
+        let path = withUnsafePointer(to: &vnodeInfo.pvip.vip_path) { ptr in
+            ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { cStr in
+                String(cString: cStr)
+            }
+        }
+        return path.isEmpty ? nil : path
+    }
+
+    /// Resolves `fd` strictly when it points to a regular file vnode (`S_IFREG`), returning `nil` for TTY character
+    /// devices (`/dev/ttys*`), `/dev/null`, pipes, sockets, and directories (`CWE-78`, `CWE-693`).
+    public static func regularFileDescriptorPath(pid: Int32, fd: Int32) -> String? {
+        guard pid > 1, fd >= 0 else { return nil }
+        var vnodeInfo = vnode_fdinfowithpath()
+        let sz = proc_pidfdinfo(
+            pid,
+            fd,
+            PROC_PIDFDVNODEPATHINFO,
+            &vnodeInfo,
+            Int32(MemoryLayout<vnode_fdinfowithpath>.size)
+        )
+        guard sz == Int32(MemoryLayout<vnode_fdinfowithpath>.size),
+              (vnodeInfo.pvip.vip_vi.vi_stat.vst_mode & S_IFMT) == S_IFREG else {
+            return nil
+        }
         let path = withUnsafePointer(to: &vnodeInfo.pvip.vip_path) { ptr in
             ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { cStr in
                 String(cString: cStr)
@@ -863,8 +889,10 @@ public final class ProcessInspector: @unchecked Sendable {
 
     struct OpenDescriptorCandidates {
         var vaultPaths: [String] = []
+        var fdNumbers: [Int32] = []
         // Bind type and flags to the same descriptor observation, never to a later path lookup.
         var readOnlyDirectoryIndices: Set<Int> = []
+        var socketIndices: Set<Int> = []
         var readableVaultPaths: [String] = []
         var writableTransferPaths: [String] = []
     }
@@ -985,6 +1013,7 @@ public final class ProcessInspector: @unchecked Sendable {
                                 result.readOnlyDirectoryIndices.insert(result.vaultPaths.count)
                             }
                             result.vaultPaths.append(str)
+                            result.fdNumbers.append(fd.proc_fd)
                             if checkTransfers && vnodeInfo.pfi.fi_openflags & UInt32(FREAD) != 0 {
                                 result.readableVaultPaths.append(str)
                             }
@@ -1021,7 +1050,9 @@ public final class ProcessInspector: @unchecked Sendable {
                     }
                 }
                 if let matchedSock = maybeSocketPath {
+                    result.socketIndices.insert(result.vaultPaths.count)
                     result.vaultPaths.append(matchedSock)
+                    result.fdNumbers.append(fd.proc_fd)
                 }
             }
         }

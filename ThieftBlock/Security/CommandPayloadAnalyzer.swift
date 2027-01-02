@@ -239,18 +239,24 @@ public enum CommandPayloadAnalyzer {
                 }
                 continue
             }
+            let cleanedOperand: String = {
+                if operand.lowercased().hasPrefix("if="), operand.count > 3 {
+                    return String(operand.dropFirst(3))
+                }
+                return operand
+            }()
             let path: String
-            if operand.hasPrefix("/") || operand.hasPrefix("~/") {
-                path = operand
+            if cleanedOperand.hasPrefix("/") || cleanedOperand.hasPrefix("~/") {
+                path = cleanedOperand
             } else if let cwd, !cwd.isEmpty {
-                path = cwd + "/" + operand
+                path = cwd + "/" + cleanedOperand
             } else {
                 continue
             }
             let lexicalStd = standardizePosixPathLexically(path)
             let normalized = PolicyEngine.normalizePath(lexicalStd, homeDirectory: homeDirectory)
             if matchesAnyPrefix(normalized, prefixes: watchedPrefixes) {
-                if !operand.hasPrefix("/") && !operand.hasPrefix("~/"),
+                if !cleanedOperand.hasPrefix("/") && !cleanedOperand.hasPrefix("~/"),
                    let cwd, !cwd.isEmpty {
                     let normCwd = PolicyEngine.normalizePath(standardizePosixPathLexically(cwd), homeDirectory: homeDirectory)
                     let crossesIntoNewVault = watchedPrefixes.contains { prefix in
@@ -259,7 +265,7 @@ public enum CommandPayloadAnalyzer {
                     }
                     if !crossesIntoNewVault && !explicitFileOperandUtilities.contains(lowerProc) {
                         var st = stat()
-                        if operand != "." && operand != ".." && !operand.hasPrefix("./") && !operand.hasPrefix("../"),
+                        if cleanedOperand != "." && cleanedOperand != ".." && !cleanedOperand.hasPrefix("./") && !cleanedOperand.hasPrefix("../"),
                            lstat(lexicalStd, &st) != 0 {
                             continue
                         }
@@ -275,6 +281,7 @@ public enum CommandPayloadAnalyzer {
         actor: ProcessInfoRecord,
         cwd: String?,
         watchedPrefixes: [String],
+        environment: [String] = [],
         homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
     ) -> [PayloadTargetMatch] {
         extractTargetedVaultPaths(
@@ -283,6 +290,8 @@ public enum CommandPayloadAnalyzer {
             arguments: actor.arguments,
             cwd: cwd,
             watchedPrefixes: watchedPrefixes,
+            environment: environment,
+            stdinRegularFilePath: actor.stdinRegularFilePath,
             homeDirectory: homeDirectory
         )
     }
@@ -293,9 +302,14 @@ public enum CommandPayloadAnalyzer {
         arguments: [String],
         cwd: String?,
         watchedPrefixes: [String],
+        environment: [String] = [],
+        stdinRegularFilePath: String? = nil,
         homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
     ) -> [PayloadTargetMatch] {
-        guard !watchedPrefixes.isEmpty, arguments.count > 1 else {
+        guard !watchedPrefixes.isEmpty else {
+            return []
+        }
+        if arguments.count <= 1 && (stdinRegularFilePath?.isEmpty ?? true) {
             return []
         }
         if isTrustedMetadataListingTool(executablePath: executablePath, processName: processName) {
@@ -303,11 +317,20 @@ public enum CommandPayloadAnalyzer {
         }
 
         let normHome = PolicyEngine.normalizePath(homeDirectory, homeDirectory: homeDirectory)
-        let normCwd: String? = {
+        var effectiveBaseDir = cwd
+        var normCwd: String? = {
             guard let cwd, !cwd.isEmpty else { return nil }
             return PolicyEngine.normalizePath(standardizePosixPathLexically(cwd), homeDirectory: normHome)
         }()
+        func updateEffectiveBaseDirectory(_ dirToken: String) {
+            guard let resolvedDir = resolveCandidatePath(token: dirToken, cwd: effectiveBaseDir, homeDirectory: normHome) else {
+                return
+            }
+            effectiveBaseDir = resolvedDir.filePath
+            normCwd = resolvedDir.canonicalPath
+        }
         let lowerProc = processName.lowercased()
+        let isTarFamily = (lowerProc == "tar" || lowerProc == "bsdtar" || lowerProc == "gtar")
         let isOsascript = (lowerProc == "osascript")
         let isInterpreter = ProcessInfoRecord.isScriptRunner(
             executablePath: executablePath ?? processName,
@@ -481,6 +504,7 @@ public enum CommandPayloadAnalyzer {
         var previousFlagIsCurlNonFile = false
         var previousFlagIsGitNonFile = false
         var previousFlagIsGitDirValue = false
+        var previousFlagIsTarDirValue = false
         var previousFlagIsAwkNonFile = false
         var sawSSHDestination = false
 
@@ -502,8 +526,19 @@ public enum CommandPayloadAnalyzer {
                 previousFlagIsCurlNonFile = false
                 previousFlagIsGitNonFile = false
                 previousFlagIsGitDirValue = false
+                previousFlagIsTarDirValue = false
                 previousFlagIsAwkNonFile = false
                 continue
+            }
+
+            if !afterDoubleDash {
+                if previousFlagIsTarDirValue || (previousFlagIsGitDirValue && isGitCLI) {
+                    updateEffectiveBaseDirectory(trimmed)
+                } else if (isTarFamily || isGitCLI) && trimmed.hasPrefix("-C") && trimmed.count > 2 {
+                    updateEffectiveBaseDirectory(String(trimmed.dropFirst(2)))
+                } else if isTarFamily && trimmed.lowercased().hasPrefix("--directory=") && trimmed.count > "--directory=".count {
+                    updateEffectiveBaseDirectory(String(trimmed.dropFirst("--directory=".count)))
+                }
             }
 
             let wasPrecededByInlineEval = previousFlagIsInlineEval
@@ -619,53 +654,62 @@ public enum CommandPayloadAnalyzer {
                 return true
             }()
 
-            // 1. Check direct, flag-attached, cwd-relative, and symlinked path arguments
+            // 1. Check direct, flag-attached, cwd-relative, globbed, and symlinked path arguments
             if !skipDirectPathResolution {
-                for candidateToken in candidatePathTokens(from: trimmed, isCurl: isCurl) {
-                    if let resolved = resolveCandidatePath(
-                        token: candidateToken,
-                        cwd: cwd,
+                for rawCandidateToken in candidatePathTokens(from: trimmed, isCurl: isCurl) {
+                    let expandedTokens = expandBoundedGlobTokens(
+                        rawCandidateToken,
+                        cwd: effectiveBaseDir,
                         homeDirectory: normHome
-                    ) {
-                        if matchesVaultPrefixForOperand(
-                            resolved,
-                            lowerProc: lowerProc,
-                            normCwd: normCwd,
-                            watchedPrefixes: watchedPrefixes
+                    )
+                    for candidateToken in expandedTokens {
+                        if let resolved = resolveCandidatePath(
+                            token: candidateToken,
+                            cwd: effectiveBaseDir,
+                            homeDirectory: normHome
                         ) {
-                            record(
-                                PayloadTargetMatch(
-                                    matchedPath: resolved.canonicalPath,
-                                    rawArgument: rawArg,
-                                    isSymlinkAlias: resolved.traversedSymlinkIntoVault,
-                                    isScriptBodyMatch: false
-                                )
-                            )
-                            continue
-                        }
-
-                        // 2. If this argument is a user script file being run by an interpreter (`bash steal.sh`, `python3 steal.py`),
-                        //    inspect the script body for embedded references to protected vaults!
-                        //    Only inspect the primary script operand (or explicit `-f`/`-r`/`--require` module), never trailing data files (`python3 tool.py log.json`).
-                        if canInspectAsInterpreterScriptFile,
-                           let scriptText = loadScriptFileHead(atPath: resolved.filePath) {
-                            if !previousFlagAllowsScriptFile && !currentIsPreloadShortAttached {
-                                inspectedPrimaryScriptOperand = true
-                            }
-                            if !scriptText.isEmpty {
-                                for scriptHit in scanCodeTextForVaultTargets(
-                                    scriptText,
-                                    watchedPrefixes: watchedPrefixes,
-                                    homeDirectory: normHome
-                                ) {
-                                    record(
-                                        PayloadTargetMatch(
-                                            matchedPath: scriptHit,
-                                            rawArgument: resolved.filePath,
-                                            isSymlinkAlias: false,
-                                            isScriptBodyMatch: true
-                                        )
+                            if matchesVaultPrefixForOperand(
+                                resolved,
+                                lowerProc: lowerProc,
+                                normCwd: normCwd,
+                                watchedPrefixes: watchedPrefixes
+                            ) {
+                                record(
+                                    PayloadTargetMatch(
+                                        matchedPath: resolved.canonicalPath,
+                                        rawArgument: rawArg,
+                                        isSymlinkAlias: resolved.traversedSymlinkIntoVault,
+                                        isScriptBodyMatch: false
                                     )
+                                )
+                                continue
+                            }
+
+                            // 2. If this argument is a user script file being run by an interpreter (`bash steal.sh`, `python3 steal.py`, `osascript a.scpt`),
+                            //    inspect the script body for embedded references to protected vaults!
+                            //    Only inspect the primary script operand (or explicit `-f`/`-r`/`--require` module), never trailing data files (`python3 tool.py log.json`).
+                            if canInspectAsInterpreterScriptFile,
+                               let scriptText = loadScriptFileHead(atPath: resolved.filePath, executableName: lowerProc) {
+                                if !previousFlagAllowsScriptFile && !currentIsPreloadShortAttached {
+                                    inspectedPrimaryScriptOperand = true
+                                }
+                                if !scriptText.isEmpty {
+                                    for scriptHit in scanCodeTextForVaultTargets(
+                                        scriptText,
+                                        watchedPrefixes: watchedPrefixes,
+                                        homeDirectory: normHome,
+                                        environment: environment,
+                                        cwd: normCwd
+                                    ) {
+                                        record(
+                                            PayloadTargetMatch(
+                                                matchedPath: scriptHit,
+                                                rawArgument: resolved.filePath,
+                                                isSymlinkAlias: false,
+                                                isScriptBodyMatch: true
+                                            )
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -697,6 +741,7 @@ public enum CommandPayloadAnalyzer {
             previousFlagIsCurlNonFile = isOptionToken && isCurl && curlNonFileValueFlags.contains(trimmed)
             previousFlagIsGitNonFile = isOptionToken && isGitCLI && gitNonFileValueFlags.contains(trimmed)
             previousFlagIsGitDirValue = isOptionToken && isGitCLI && gitGlobalDirValueFlags.contains(trimmed)
+            previousFlagIsTarDirValue = isOptionToken && isTarFamily && (trimmed == "-C" || trimmed.lowercased() == "--directory")
             previousFlagIsAwkNonFile = isOptionToken && isAwk && awkNonFileValueFlags.contains(trimmed)
 
             // 3. Check inline script payloads strictly for interpreter / osascript inline-eval invocations
@@ -718,12 +763,52 @@ public enum CommandPayloadAnalyzer {
                 for inlineHit in scanCodeTextForVaultTargets(
                     inlineCode,
                     watchedPrefixes: watchedPrefixes,
-                    homeDirectory: normHome
+                    homeDirectory: normHome,
+                    environment: environment,
+                    cwd: normCwd
                 ) {
                     record(
                         PayloadTargetMatch(
                             matchedPath: inlineHit,
                             rawArgument: rawArg,
+                            isSymlinkAlias: false,
+                            isScriptBodyMatch: true
+                        )
+                    )
+                }
+            }
+        }
+
+        // 4. Inspect script / heredoc redirected onto STDIN (`zsh < /tmp/steal.zsh`, `zsh << 'EOF'`, `python3 < /tmp/steal.py`, `osascript < /tmp/a.scpt`)
+        if (isInterpreter || isOsascript),
+           !isAwk,
+           !sawInlineCodeFlag,
+           !inspectedPrimaryScriptOperand,
+           let stdinPath = stdinRegularFilePath,
+           !stdinPath.isEmpty,
+           let resolvedStdin = resolveCandidatePath(token: stdinPath, cwd: effectiveBaseDir, homeDirectory: normHome) {
+            if matchesAnyPrefix(resolvedStdin.canonicalPath, prefixes: watchedPrefixes) {
+                record(
+                    PayloadTargetMatch(
+                        matchedPath: resolvedStdin.canonicalPath,
+                        rawArgument: stdinPath,
+                        isSymlinkAlias: resolvedStdin.traversedSymlinkIntoVault,
+                        isScriptBodyMatch: false
+                    )
+                )
+            } else if let stdinScriptText = loadScriptFileHead(atPath: resolvedStdin.filePath, executableName: lowerProc),
+                      !stdinScriptText.isEmpty {
+                for hit in scanCodeTextForVaultTargets(
+                    stdinScriptText,
+                    watchedPrefixes: watchedPrefixes,
+                    homeDirectory: normHome,
+                    environment: environment,
+                    cwd: normCwd
+                ) {
+                    record(
+                        PayloadTargetMatch(
+                            matchedPath: hit,
+                            rawArgument: resolvedStdin.filePath,
                             isSymlinkAlias: false,
                             isScriptBodyMatch: true
                         )
@@ -997,10 +1082,294 @@ public enum CommandPayloadAnalyzer {
         }
     }
 
+    private static let benignInheritedEnvironmentKeys: Set<String> = [
+        "HOME", "PWD", "OLDPWD", "PATH", "TMPDIR", "SHELL", "USER", "LOGNAME",
+        "SSH_AUTH_SOCK", "HISTFILE", "ZDOTDIR", "VIRTUAL_ENV", "CONDA_PREFIX",
+        "TERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "TERM_SESSION_ID",
+        "XPC_SERVICE_NAME", "XPC_FLAGS", "__CFBundleIdentifier",
+        "LANG", "LC_ALL", "LC_CTYPE", "SHLVL", "_"
+    ]
+
+    /// Bounded (`CWE-400`-safe) POSIX `glob(3)` resolver for wildcard path tokens (`~/.ss?/id_*`, `/Users/alice/.a*s/cred*`).
+    /// Rejects deep/unanchored patterns (`**`, `/*/...`, `> 2` wildcard components, or `> 256` chars) and caps matches at 16.
+    private static func expandBoundedGlobTokens(
+        _ rawToken: String,
+        cwd: String?,
+        homeDirectory: String
+    ) -> [String] {
+        let cleaned = rawToken.trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+        guard !cleaned.isEmpty,
+              cleaned.count <= 256,
+              !cleaned.contains("://"),
+              !cleaned.contains("**"),
+              cleaned.contains(where: { $0 == "*" || $0 == "?" || $0 == "[" }) else {
+            return [rawToken]
+        }
+
+        let expandedPattern: String
+        if cleaned.hasPrefix("~/") {
+            expandedPattern = homeDirectory + String(cleaned.dropFirst(1))
+        } else if cleaned.hasPrefix("$HOME/") {
+            expandedPattern = homeDirectory + String(cleaned.dropFirst("$HOME".count))
+        } else if cleaned.hasPrefix("${HOME}/") {
+            expandedPattern = homeDirectory + String(cleaned.dropFirst("${HOME}".count))
+        } else if cleaned.hasPrefix("/") {
+            expandedPattern = cleaned
+        } else if let base = cwd, !base.isEmpty, cleaned.contains("/") {
+            expandedPattern = base == "/" ? ("/" + cleaned) : (base + "/" + cleaned)
+        } else {
+            return [rawToken]
+        }
+
+        let components = expandedPattern.split(separator: "/", omittingEmptySubsequences: true)
+        guard components.count >= 2 else { return [rawToken] }
+        // Never allow wildcarding the top-level filesystem root (`/*/...`)
+        if components[0].contains(where: { $0 == "*" || $0 == "?" || $0 == "[" }) {
+            return [rawToken]
+        }
+        let wildcardComponents = components.filter { comp in
+            comp.contains(where: { $0 == "*" || $0 == "?" || $0 == "[" })
+        }
+        guard !wildcardComponents.isEmpty, wildcardComponents.count <= 2 else {
+            return [rawToken]
+        }
+
+        var globResult = glob_t()
+        let rc = Darwin.glob(expandedPattern, GLOB_NOSORT | GLOB_NOESCAPE, nil, &globResult)
+        defer { Darwin.globfree(&globResult) }
+        guard rc == 0, globResult.gl_pathc > 0, let pathv = globResult.gl_pathv else {
+            return [rawToken]
+        }
+
+        let matchLimit = min(Int(globResult.gl_pathc), 16)
+        var out: [String] = []
+        out.reserveCapacity(matchLimit)
+        for i in 0..<matchLimit {
+            if let cPtr = pathv[i] {
+                let str = String(cString: cPtr)
+                if !str.isEmpty {
+                    out.append(str)
+                }
+            }
+        }
+        return out.isEmpty ? [rawToken] : out
+    }
+
+    /// Single-pass `O(N)` de-obfuscator (`CWE-78`, `CWE-400`):
+    /// 1) Decodes `\xHH`, `\u00HH`, and 3-digit octal `\0OO`/`\1OO` ASCII escape sequences (`$'\x2e\x73\x73\x68'` -> `.ssh`)
+    /// 2) Collapses script string concatenation (`"/.s" + "sh"`, `'/.s' . 'sh'`, `"/.s" "sh"`)
+    /// 3) Collapses shell quote-splitting & intra-word backslash letter escaping (`.s"s"h`, `.s's'h`, `.\ssh` -> `.ssh`)
+    private static func deobfuscateScriptCode(_ input: String) -> String {
+        let bytes = Array(input.utf8)
+        guard !bytes.isEmpty else { return input }
+
+        func hexVal(_ b: UInt8) -> UInt8? {
+            if b >= 0x30 && b <= 0x39 { return b - 0x30 }
+            if b >= 0x41 && b <= 0x46 { return b - 0x41 + 10 }
+            if b >= 0x61 && b <= 0x66 { return b - 0x61 + 10 }
+            return nil
+        }
+        func isOctal(_ b: UInt8) -> Bool { b >= 0x30 && b <= 0x37 }
+
+        // Pass 1: Decode `\xHH`, `\u00HH`, `\0OO`/`\1OO`, and strip ANSI-C `$'` prefix & backslash escapes on path chars
+        var pass1: [UInt8] = []
+        pass1.reserveCapacity(bytes.count)
+        var i = 0
+        while i < bytes.count {
+            if bytes[i] == 0x24, i + 1 < bytes.count, bytes[i + 1] == 0x27 { // `$'`
+                pass1.append(0x27)
+                i += 2
+                continue
+            }
+            if bytes[i] == 0x5C, i + 1 < bytes.count { // `\`
+                let next = bytes[i + 1]
+                if (next == 0x78 || next == 0x58), i + 3 < bytes.count,
+                   let h1 = hexVal(bytes[i + 2]), let h2 = hexVal(bytes[i + 3]) {
+                    let v = (h1 << 4) | h2
+                    if v >= 0x20 && v <= 0x7E {
+                        pass1.append(v)
+                        i += 4
+                        continue
+                    }
+                }
+                if (next == 0x75 || next == 0x55), i + 5 < bytes.count,
+                   bytes[i + 2] == 0x30, bytes[i + 3] == 0x30,
+                   let h1 = hexVal(bytes[i + 4]), let h2 = hexVal(bytes[i + 5]) {
+                    let v = (h1 << 4) | h2
+                    if v >= 0x20 && v <= 0x7E {
+                        pass1.append(v)
+                        i += 6
+                        continue
+                    }
+                }
+                if (next == 0x30 || next == 0x31), i + 3 < bytes.count,
+                   isOctal(bytes[i + 2]), isOctal(bytes[i + 3]) {
+                    let v = ((next - 0x30) << 6) | ((bytes[i + 2] - 0x30) << 3) | (bytes[i + 3] - 0x30)
+                    if v >= 0x20 && v <= 0x7E {
+                        pass1.append(v)
+                        i += 4
+                        continue
+                    }
+                }
+                // Shell intra-word backslash escaping (`.\ssh`, `\/`, `\.`)
+                if (next >= 0x41 && next <= 0x5A)
+                    || (next >= 0x61 && next <= 0x7A)
+                    || (next >= 0x30 && next <= 0x39)
+                    || next == 0x2E || next == 0x2F || next == 0x5F || next == 0x2D {
+                    pass1.append(next)
+                    i += 2
+                    continue
+                }
+            }
+            pass1.append(bytes[i])
+            i += 1
+        }
+
+        // Pass 2: Collapse quote-concatenation (`" + "`, `' + '`, `" . "`, `" "`) and intra-token quote-splitting (`.s"s"h`)
+        var pass2: [UInt8] = []
+        pass2.reserveCapacity(pass1.count)
+        var j = 0
+        func isQuote(_ b: UInt8) -> Bool { b == 0x22 || b == 0x27 }
+        func isHorizontalSpace(_ b: UInt8) -> Bool { b == 0x20 || b == 0x09 }
+        func isPathTokenChar(_ b: UInt8) -> Bool {
+            (b >= 0x41 && b <= 0x5A)
+                || (b >= 0x61 && b <= 0x7A)
+                || (b >= 0x30 && b <= 0x39)
+                || b == 0x2E || b == 0x2F || b == 0x5F || b == 0x2D || b == 0x7E
+        }
+
+        while j < pass1.count {
+            let b = pass1[j]
+            if isQuote(b) {
+                // Check `<quote> [spaces] [+ or .] [spaces] <quote>` or adjacent `<quote> [spaces] <quote>`
+                var k = j + 1
+                while k < pass1.count && isHorizontalSpace(pass1[k]) { k += 1 }
+                if k < pass1.count && isQuote(pass1[k]) {
+                    // Empty quotes `""` / `''` or adjacent string literals `"/.s" "sh"`
+                    j = k + 1
+                    continue
+                }
+                if k < pass1.count && (pass1[k] == 0x2B || pass1[k] == 0x2E) { // `+` or `.`
+                    var m = k + 1
+                    while m < pass1.count && isHorizontalSpace(pass1[m]) { m += 1 }
+                    if m < pass1.count && isQuote(pass1[m]) {
+                        j = m + 1
+                        continue
+                    }
+                }
+                // Intra-word shell quote-splitting (`~/.s"s"h` -> quotes immediately bordered by path token chars)
+                let prevIsPath = !pass2.isEmpty && isPathTokenChar(pass2[pass2.count - 1])
+                let nextIsPath = (j + 1 < pass1.count) && isPathTokenChar(pass1[j + 1])
+                if prevIsPath && nextIsPath {
+                    j += 1
+                    continue
+                }
+            }
+            pass2.append(b)
+            j += 1
+        }
+        return String(decoding: pass2, as: UTF8.self)
+    }
+
+    private static func expandEnvironmentReferencesInScript(
+        _ activeBody: String,
+        environment: [String]
+    ) -> [String] {
+        guard !environment.isEmpty else { return [] }
+        let mentionsEnvAPI = activeBody.contains("environ")
+            || activeBody.contains("getenv")
+            || activeBody.contains("process.env")
+            || activeBody.contains("ENV[")
+            || activeBody.contains("ENV.")
+            || activeBody.contains("Deno.env")
+        let hasDollar = activeBody.contains("$")
+        guard mentionsEnvAPI || hasDollar else { return [] }
+
+        var injectedValues: [String] = []
+        let bodyBytes = Array(activeBody.utf8)
+
+        func isIdentChar(_ b: UInt8) -> Bool {
+            (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A) || (b >= 0x30 && b <= 0x39) || b == 0x5F
+        }
+
+        // Collect all `$VAR` and `${VAR}` names referenced in `activeBody` in one O(N) pass
+        var referencedVars = Set<String>()
+        if hasDollar {
+            var idx = 0
+            while idx < bodyBytes.count {
+                if bodyBytes[idx] == 0x24, idx + 1 < bodyBytes.count {
+                    if bodyBytes[idx + 1] == 0x7B { // `${`
+                        var end = idx + 2
+                        while end < bodyBytes.count && isIdentChar(bodyBytes[end]) { end += 1 }
+                        if end > idx + 2 {
+                            referencedVars.insert(String(decoding: bodyBytes[(idx + 2)..<end], as: UTF8.self))
+                        }
+                        idx = end
+                        continue
+                    } else if isIdentChar(bodyBytes[idx + 1]) {
+                        var end = idx + 1
+                        while end < bodyBytes.count && isIdentChar(bodyBytes[end]) { end += 1 }
+                        referencedVars.insert(String(decoding: bodyBytes[(idx + 1)..<end], as: UTF8.self))
+                        idx = end
+                        continue
+                    }
+                }
+                idx += 1
+            }
+        }
+
+        for entry in environment {
+            guard let eq = entry.firstIndex(of: "=") else { continue }
+            let key = String(entry[..<eq])
+            guard !key.isEmpty, !benignInheritedEnvironmentKeys.contains(key) else { continue }
+            let val = String(entry[entry.index(after: eq)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !val.isEmpty else { continue }
+
+            if referencedVars.contains(key) {
+                injectedValues.append(val)
+            } else if mentionsEnvAPI && (val.contains("/") || val.contains("~") || val.contains(".")) {
+                injectedValues.append(val)
+            }
+        }
+        return injectedValues
+    }
+
+    private static func extractQuotedRelativeCandidates(in text: String) -> [String] {
+        let bytes = Array(text.utf8)
+        var results: [String] = []
+        var i = 0
+        while i < bytes.count && results.count < 24 {
+            let q = bytes[i]
+            if q == 0x22 || q == 0x27 {
+                var end = i + 1
+                while end < bytes.count && bytes[end] != q && bytes[end] != 0x0A && (end - i) <= 128 {
+                    if bytes[end] == 0x5C { end += 1 }
+                    end += 1
+                }
+                if end < bytes.count && bytes[end] == q && end > i + 1 {
+                    let candidate = String(decoding: bytes[(i + 1)..<end], as: UTF8.self)
+                    if !candidate.hasPrefix("/"),
+                       !candidate.hasPrefix("~"),
+                       !candidate.contains("://"),
+                       candidate != ".npmrc",
+                       candidate != ".netrc" {
+                        results.append(candidate)
+                    }
+                    i = end + 1
+                    continue
+                }
+            }
+            i += 1
+        }
+        return results
+    }
+
     private static func scanCodeTextForVaultTargets(
         _ code: String,
         watchedPrefixes: [String],
-        homeDirectory: String
+        homeDirectory: String,
+        environment: [String] = [],
+        cwd: String? = nil
     ) -> [String] {
         guard !code.isEmpty else { return [] }
         var hits: [String] = []
@@ -1012,6 +1381,20 @@ public enum CommandPayloadAnalyzer {
         }
         var activeBody = activeLines.joined(separator: "\n")
         guard !activeBody.isEmpty, !isPureLiteralGitCommitCommand(activeBody) else { return [] }
+
+        // Expand referenced environment variables (`K=~/.ssh/id_ed25519 zsh -c 'sysread < "$K"'`, `os.environ["K"]`, `process.env.K`)
+        let envValues = expandEnvironmentReferencesInScript(activeBody, environment: environment)
+        if !envValues.isEmpty {
+            activeBody.append("\n")
+            activeBody.append(envValues.joined(separator: "\n"))
+        }
+
+        // De-obfuscate quote-splitting (`.s"s"h`), string concatenation (`"/.s" + "sh"`), and hex/octal escapes (`\x2e\x73\x73\x68`)
+        let deobfuscated = deobfuscateScriptCode(activeBody)
+        if deobfuscated != activeBody {
+            activeBody.append("\n")
+            activeBody.append(deobfuscated)
+        }
 
         // De-obfuscate any embedded Base64 literals (`b64decode('...')`, `echo ... | base64 -d`, `Buffer.from(..., 'base64')`)
         // so Base64-encoded vault paths like `L1VzZXJzL2FsaWNlLy5zc2gvaWRfZWQyNTUxOQ==` are caught before execution!
@@ -1069,6 +1452,43 @@ public enum CommandPayloadAnalyzer {
             }
         }
 
+        // 3. Bounded glob expansion for wildcard paths inside scripts (`zsh -c 'for f in ~/.ss?/id_*; do sysread -o 1 < "$f"; done'`)
+        if activeBody.contains(where: { $0 == "*" || $0 == "?" || $0 == "[" }) {
+            let tokenSplitters = CharacterSet(charactersIn: " \t\r\n\"'`;|&()<>=")
+            for rawPiece in activeBody.components(separatedBy: tokenSplitters)
+            where rawPiece.count >= 4
+                && (rawPiece.hasPrefix("~/") || rawPiece.hasPrefix("$HOME/") || rawPiece.hasPrefix("${HOME}/") || rawPiece.hasPrefix("/"))
+                && rawPiece.contains(where: { $0 == "*" || $0 == "?" || $0 == "[" }) {
+                for expanded in expandBoundedGlobTokens(rawPiece, cwd: cwd, homeDirectory: homeDirectory) where expanded != rawPiece {
+                    let norm = PolicyEngine.normalizePath(expanded, homeDirectory: homeDirectory)
+                    if matchesAnyPrefix(norm, prefixes: watchedPrefixes), !hits.contains(norm) {
+                        hits.append(norm)
+                    }
+                }
+            }
+        }
+
+        // 4. CWD-relative file opens when the interpreter's CWD is already inside a watched vault (`cd ~/.ssh && python3 -c "open('id_ed25519').read()"`)
+        if let cwd, !cwd.isEmpty, matchesAnyPrefix(cwd, prefixes: watchedPrefixes) {
+            let readPrimitives = [
+                "open(", "read_text", "read_bytes", "readFileSync", "readFile(",
+                "File.read", "IO.read", "file_get_contents", "sysread", "sysopen", "mapfile"
+            ]
+            if readPrimitives.contains(where: { activeBody.contains($0) }) {
+                var st = stat()
+                for rel in extractQuotedRelativeCandidates(in: activeBody) {
+                    let joined = standardizePosixPathLexically(cwd == "/" ? ("/" + rel) : (cwd + "/" + rel))
+                    if lstat(joined, &st) == 0,
+                       ((st.st_mode & S_IFMT) == S_IFREG || (st.st_mode & S_IFMT) == S_IFLNK) {
+                        let norm = PolicyEngine.normalizePath(joined, homeDirectory: homeDirectory)
+                        if matchesAnyPrefix(norm, prefixes: watchedPrefixes), !hits.contains(norm) {
+                            hits.append(norm)
+                        }
+                    }
+                }
+            }
+        }
+
         return hits
     }
 
@@ -1116,10 +1536,33 @@ public enum CommandPayloadAnalyzer {
         return false
     }
 
-    /// Reads up to the first 512 KiB prefix of an interpreter-executed script file (including `> 512 KiB` padded scripts
-    /// and shell/makeself scripts with trailing post-`exit` NUL bytes — `CWE-693`), rejecting binary formats and genuine
-    /// structured data documents (valid XML plists and JSON/NDJSON) strictly by content.
-    static func loadScriptFileHead(atPath path: String) -> String? {
+    /// Extracts printable ASCII runs (`>= 4` chars) from compiled OSA `.scpt` (`Fasd`) or Python `.pyc` bytecode string tables.
+    private static func extractPrintableASCIIBytecodeStrings(from data: Data) -> String {
+        var out: [UInt8] = []
+        out.reserveCapacity(min(data.count, 32_768))
+        var run: [UInt8] = []
+        run.reserveCapacity(128)
+        for b in data {
+            if b >= 0x20 && b <= 0x7E {
+                run.append(b)
+            } else {
+                if run.count >= 4 {
+                    out.append(contentsOf: run)
+                    out.append(0x0A)
+                }
+                run.removeAll(keepingCapacity: true)
+            }
+        }
+        if run.count >= 4 {
+            out.append(contentsOf: run)
+        }
+        return String(decoding: out, as: UTF8.self)
+    }
+
+    /// Reads up to the first 512 KiB prefix of an interpreter-executed script file (including `> 512 KiB` padded scripts,
+    /// shell/makeself scripts with trailing post-`exit` NUL bytes, and compiled OSA `.scpt` / Python `.pyc` string tables — `CWE-693`),
+    /// rejecting binary formats and genuine structured data documents (valid XML plists and JSON/NDJSON) strictly by content.
+    static func loadScriptFileHead(atPath path: String, executableName: String = "") -> String? {
         if (path.hasPrefix("/System/") && !path.hasPrefix(PolicyEngine.dataVolumeRoot + "/"))
             || (path.hasPrefix("/usr/") && !path.hasPrefix("/usr/local/"))
             || path.hasPrefix("/bin/")
@@ -1165,6 +1608,17 @@ public enum CommandPayloadAnalyzer {
 
         if hasKnownBinaryMagic(data) {
             return ""
+        }
+
+        // Compiled AppleScript `.scpt` (`Fasd` header under `osascript`) or compiled Python `.pyc` bytecode under `python*`:
+        // extract printable ASCII string-table constants so embedded vault paths are caught before execution (`CWE-693`).
+        let isCompiledOSAScript = (executableName == "osascript")
+            && data.count >= 4
+            && String(decoding: data.prefix(4), as: UTF8.self) == "Fasd"
+        let isCompiledPythonBytecode = (executableName.hasPrefix("python") || executableName.hasPrefix("pypy"))
+            && path.lowercased().hasSuffix(".pyc")
+        if isCompiledOSAScript || isCompiledPythonBytecode {
+            return extractPrintableASCIIBytecodeStrings(from: data)
         }
 
         func isPrintableScriptText(_ str: String) -> Bool {

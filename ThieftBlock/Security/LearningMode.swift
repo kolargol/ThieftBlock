@@ -349,7 +349,8 @@ enum LearningCandidateEvaluator {
             arguments: args,
             matchedPath: touchedPath,
             homeDirectory: homeDirectory,
-            isDirectFileOpen: true
+            isDirectFileOpen: true,
+            stdinRegularFilePath: actor.stdinRegularFilePath
         ) != nil {
             return true
         }

@@ -129,6 +129,7 @@ public struct ProcessInfoRecord: Codable, Equatable, Sendable {
     public var supplyChainManager: String?
     public var sshAuthSockPath: String?
     public var startTimeMicroseconds: UInt64?
+    public var stdinRegularFilePath: String?
 
     var hasBoundApprovalIdentity: Bool {
         if codeSignature.isApplePlatformBinary && codeSignature.isValid && !codeSignature.isAdHoc { return true }
@@ -182,7 +183,8 @@ public struct ProcessInfoRecord: Codable, Equatable, Sendable {
         codeSignature: CodeSignatureSummary = CodeSignatureSummary(),
         supplyChainManager: String? = nil,
         sshAuthSockPath: String? = nil,
-        startTimeMicroseconds: UInt64? = nil
+        startTimeMicroseconds: UInt64? = nil,
+        stdinRegularFilePath: String? = nil
     ) {
         self.pid = pid
         self.ppid = ppid
@@ -196,6 +198,7 @@ public struct ProcessInfoRecord: Codable, Equatable, Sendable {
         self.supplyChainManager = supplyChainManager
         self.sshAuthSockPath = sshAuthSockPath
         self.startTimeMicroseconds = startTimeMicroseconds
+        self.stdinRegularFilePath = stdinRegularFilePath
     }
 
     private static let scriptRunnerNames: Set<String> = [

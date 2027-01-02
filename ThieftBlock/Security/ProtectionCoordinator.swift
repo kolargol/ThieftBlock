@@ -877,7 +877,8 @@ public final class ProtectionCoordinator: ObservableObject {
                         processName: processName,
                         arguments: arguments,
                         matchedPath: path,
-                        homeDirectory: snap.homeDirectory
+                        homeDirectory: snap.homeDirectory,
+                        stdinRegularFilePath: ProcessInspector.regularFileDescriptorPath(pid: pid, fd: STDIN_FILENO)
                     ) != nil {
                         return true
                     }
@@ -904,7 +905,11 @@ public final class ProtectionCoordinator: ObservableObject {
             ) != nil
             let isFakeDialog = (lowerName == "osascript" || (isInlineShell && joinedLower.contains("osascript")))
                 && PolicyEngine.containsOsascriptHiddenAnswerPrompt(joinedLower)
-                || (lowerName == "osascript" && PolicyEngine.hasOsascriptFileHiddenAnswerPrompt(arguments: arguments, homeDirectory: snap.homeDirectory))
+                || (lowerName == "osascript" && PolicyEngine.hasOsascriptFileHiddenAnswerPrompt(
+                    arguments: arguments,
+                    stdinRegularFilePath: ProcessInspector.regularFileDescriptorPath(pid: pid, fd: STDIN_FILENO),
+                    homeDirectory: snap.homeDirectory
+                ))
             let isGPGSecretExport = (lowerName == "gpg" || lowerName == "gpg2")
                 && joinedLower.contains("--export-secret")
             let is1PasswordDump = PolicyEngine.is1PasswordSecretExtractionCommand(

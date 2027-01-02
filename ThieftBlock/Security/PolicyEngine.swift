@@ -365,7 +365,8 @@ public final class PolicyEngine: @unchecked Sendable {
                    arguments: actor.arguments,
                    matchedPath: touchedPath,
                    homeDirectory: homeDirectory,
-                   isDirectFileOpen: true
+                   isDirectFileOpen: true,
+                   stdinRegularFilePath: actor.stdinRegularFilePath
                ) {
                 return PolicyDecision(
                     vault: vault,
@@ -498,7 +499,8 @@ public final class PolicyEngine: @unchecked Sendable {
                matchedPath: match.matchedPath,
                rawArgument: match.rawArgument,
                homeDirectory: homeDirectory,
-               isDirectFileOpen: match.isScriptBodyMatch && actor.processName.lowercased() == "sftp"
+               isDirectFileOpen: match.isScriptBodyMatch && actor.processName.lowercased() == "sftp",
+               stdinRegularFilePath: actor.stdinRegularFilePath
            ) {
             let effectiveMode = Self.resolveEffectiveMode(globalMode: globalMode, vaultMode: decision.vault.mode)
             decision.verdict = Self.unauthorizedVerdict(for: effectiveMode)
@@ -696,7 +698,8 @@ public final class PolicyEngine: @unchecked Sendable {
         matchedPath: String,
         rawArgument: String? = nil,
         homeDirectory: String,
-        isDirectFileOpen: Bool = false
+        isDirectFileOpen: Bool = false,
+        stdinRegularFilePath: String? = nil
     ) -> String? {
         let resolvedCLI = resolveOwnerTransferCLI(processName: processName, arguments: arguments)
         let tool = resolvedCLI.tool
@@ -705,6 +708,21 @@ public final class PolicyEngine: @unchecked Sendable {
         let normHome = normalizePath(homeDirectory, homeDirectory: homeDirectory)
         let normMatched = normalizePath(matchedPath, homeDirectory: normHome)
         let displayPath = (normMatched as NSString).abbreviatingWithTildeInPath
+
+        // Owner network/cloud CLIs never read their own local credentials via redirected STDIN (`FD 0`);
+        // redirecting a protected secret onto STDIN (`ssh host 'cat > k' < ~/.ssh/id_ed25519`,
+        // `aws s3 cp - s3://b/k < ~/.aws/credentials`, `gh gist create - < ~/.config/gh/hosts.yml`) streams the file out (`CWE-863`).
+        if let rawStdin = stdinRegularFilePath, !rawStdin.isEmpty,
+           !ProcessInspector.isSSHAgentSocketPath(normMatched, homeDirectory: normHome) {
+            let normStdin = normalizePath(rawStdin, homeDirectory: normHome)
+            let matchesVaultStdin = normStdin == normMatched
+                || normStdin.hasPrefix(normMatched + "/")
+                || normMatched.hasPrefix(normStdin + "/")
+            let isSSHExplicitStdinConfig = (tool == "ssh" && normStdin.hasSuffix("/.ssh/config") && arguments.contains("-F"))
+            if matchesVaultStdin && !isSSHExplicitStdinConfig {
+                return "had protected credential file \(displayPath) redirected onto standard input for streaming"
+            }
+        }
 
         // OpenSSH `sftp` and `scp` delegate SSH authentication to a child `/usr/bin/ssh` process, and `git` delegates SSH
         // transport/signing to `ssh`/`ssh-keygen`; if `sftp` or `scp` directly opens a vault file descriptor (or `git` directly
@@ -1216,9 +1234,32 @@ public final class PolicyEngine: @unchecked Sendable {
 
     static func hasOsascriptFileHiddenAnswerPrompt(
         arguments: [String],
+        stdinRegularFilePath: String? = nil,
         homeDirectory: String
     ) -> Bool {
-        guard arguments.count >= 2 else { return false }
+        func fileContainsHiddenAnswerPrompt(_ rawPath: String) -> Bool {
+            let expanded = rawPath.hasPrefix("~/")
+                ? homeDirectory + String(rawPath.dropFirst(1))
+                : rawPath
+            guard expanded.hasPrefix("/") else { return false }
+            // Check plain-text `.applescript` / `.js` JXA script files AND ASCII literals inside compiled `.scpt` files
+            let fd = open(expanded, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
+            guard fd >= 0 else { return false }
+            defer { close(fd) }
+            var st = stat()
+            guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_size > 0 else {
+                return false
+            }
+            let cap = min(Int(st.st_size), 262_144)
+            var buf = [UInt8](repeating: 0, count: cap)
+            let n = Darwin.read(fd, &buf, cap)
+            guard n > 0 else { return false }
+            // Replace NUL/binary bytes with spaces so both plain UTF-8 scripts and compiled `.scpt` string tables scan cleanly
+            let asciiClean = String(decoding: buf.prefix(n).map { ($0 >= 0x20 && $0 < 0x7F) || $0 == 0x0A ? $0 : 0x20 }, as: UTF8.self)
+                .lowercased()
+            return containsOsascriptHiddenAnswerPrompt(asciiClean)
+        }
+
         let osaValFlags: Set<String> = ["-l", "-s"]
         var idx = 1
         while idx < arguments.count {
@@ -1238,26 +1279,13 @@ public final class PolicyEngine: @unchecked Sendable {
                 idx += 1
                 continue
             }
-            let expanded = arg.hasPrefix("~/")
-                ? homeDirectory + String(arg.dropFirst(1))
-                : arg
-            guard expanded.hasPrefix("/") else { return false }
-            // Check plain-text `.applescript` / `.js` JXA script files AND ASCII literals inside compiled `.scpt` files
-            let fd = open(expanded, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
-            guard fd >= 0 else { return false }
-            defer { close(fd) }
-            var st = stat()
-            guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_size > 0 else {
-                return false
-            }
-            let cap = min(Int(st.st_size), 262_144)
-            var buf = [UInt8](repeating: 0, count: cap)
-            let n = Darwin.read(fd, &buf, cap)
-            guard n > 0 else { return false }
-            // Replace NUL/binary bytes with spaces so both plain UTF-8 scripts and compiled `.scpt` string tables scan cleanly
-            let asciiClean = String(decoding: buf.prefix(n).map { ($0 >= 0x20 && $0 < 0x7F) || $0 == 0x0A ? $0 : 0x20 }, as: UTF8.self)
-                .lowercased()
-            return containsOsascriptHiddenAnswerPrompt(asciiClean)
+            return fileContainsHiddenAnswerPrompt(arg)
+        }
+        if idx < arguments.count {
+            return fileContainsHiddenAnswerPrompt(arguments[idx])
+        }
+        if let stdinPath = stdinRegularFilePath, !stdinPath.isEmpty {
+            return fileContainsHiddenAnswerPrompt(stdinPath)
         }
         return false
     }
@@ -1400,7 +1428,11 @@ public final class PolicyEngine: @unchecked Sendable {
             && Self.containsOsascriptHiddenAnswerPrompt(lowerArgs)
         ) || (
             name == "osascript"
-            && Self.hasOsascriptFileHiddenAnswerPrompt(arguments: actor.arguments, homeDirectory: homeDirectory)
+            && Self.hasOsascriptFileHiddenAnswerPrompt(
+                arguments: actor.arguments,
+                stdinRegularFilePath: actor.stdinRegularFilePath,
+                homeDirectory: homeDirectory
+            )
         )
         if isOsascriptHiddenPrompt {
             guard let keychainVault = vaults.first(where: { $0.id == "pm.keychain" && $0.mode != .disabled }) else {

@@ -22,6 +22,14 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         _ payloadMatch: PayloadTargetMatch?
     ) -> Bool
 
+    /// Returns `true` when an inherited or subshell-opened vault file/socket descriptor was allowed/watched, `false` when held/stopped.
+    public typealias OpenDescriptorCallback = @Sendable (
+        _ actor: ProcessInfoRecord,
+        _ rawPath: String,
+        _ isReadOnlyDirectory: Bool,
+        _ isSocket: Bool
+    ) -> Bool
+
     public typealias AtimeReadCallback = @Sendable (
         _ actor: ProcessInfoRecord,
         _ touchedPath: String
@@ -73,6 +81,8 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         var executablePath: String
         var arguments: [String]
         var cwd: String?
+        var openVaultFDPaths: [String]
+        var stdinRegularFile: String?
         var operandStamps: [OperandFileStamp]
         var operandStampsSaturated: Bool
         var awaitingTrailingNoteExecFromFork: Bool
@@ -107,6 +117,7 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
     private var resyncTickCount: UInt64 = 0
     private var evaluatedExecStates: [Int32: EvaluatedExecState] = [:]
     private var watchedPrefixes: [String] = []
+    private var watchedCPrefixes: [[UInt8]] = []
     private var activeVaults: [ProtectedVault] = []
     private var homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
 
@@ -131,6 +142,7 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         shouldPreemptivelyFreeze: PreExecFreezeCheck? = nil,
         isAuthorizedAtimeReader: AuthorizedAtimeReaderCheck? = nil,
         onSSHAgentLifecycleEvent: (@Sendable () -> Void)? = nil,
+        onOpenDescriptor: OpenDescriptorCallback? = nil,
         onExecOrPayload: @escaping ExecPayloadCallback,
         onAtimeSecretRead: @escaping AtimeReadCallback
     ) {
@@ -168,6 +180,7 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
             self?.runKeventLoop(
                 kq: newKq,
                 shouldPreemptivelyFreeze: shouldPreemptivelyFreeze,
+                onOpenDescriptor: onOpenDescriptor,
                 onExecOrPayload: onExecOrPayload
             )
         }
@@ -235,8 +248,13 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
 
     public func addWatchedSocketPaths(_ socketPaths: [String]) {
         stateLock.lock()
+        var changed = false
         for sock in socketPaths where !watchedPrefixes.contains(sock) {
             watchedPrefixes.append(sock)
+            changed = true
+        }
+        if changed {
+            watchedCPrefixes = ProcessInspector.buildWatchedCPrefixes(from: watchedPrefixes)
         }
         stateLock.unlock()
     }
@@ -269,6 +287,8 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         lastObservedAtimeNS.removeAll()
         trackedAtimeFiles.removeAll()
         customAtimeFiles.removeAll()
+        watchedPrefixes.removeAll()
+        watchedCPrefixes.removeAll()
         activeVaults.removeAll()
         onSSHAgentLifecycleEvent = nil
         stateLock.unlock()
@@ -376,6 +396,7 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
     private func runKeventLoop(
         kq: Int32,
         shouldPreemptivelyFreeze: PreExecFreezeCheck?,
+        onOpenDescriptor: OpenDescriptorCallback?,
         onExecOrPayload: @escaping ExecPayloadCallback
     ) {
         let noteFork = UInt32(bitPattern: NOTE_FORK)
@@ -440,6 +461,7 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
                             pid: childPID,
                             isForkEvent: true,
                             shouldPreemptivelyFreeze: shouldPreemptivelyFreeze,
+                            onOpenDescriptor: onOpenDescriptor,
                             onExecOrPayload: onExecOrPayload
                         )
                     }
@@ -450,6 +472,7 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
                         pid: pid,
                         isForkEvent: false,
                         shouldPreemptivelyFreeze: shouldPreemptivelyFreeze,
+                        onOpenDescriptor: onOpenDescriptor,
                         onExecOrPayload: onExecOrPayload
                     )
                 }
@@ -475,10 +498,62 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         "ssh-agent", "gpg-agent", "com.maxgoedjen.Secretive.SecretAgent", "1Password"
     ]
 
+    private static func isShellHistoryPath(_ rawPath: String, homeDirectory: String) -> Bool {
+        let normHome = PolicyEngine.normalizePath(homeDirectory, homeDirectory: homeDirectory)
+        let norm = PolicyEngine.normalizePath(rawPath, homeDirectory: normHome)
+        let name = ProcessInspector.fastLastPathComponent(norm)
+        if name.hasSuffix("_history") || name.hasSuffix(".history") || name.hasSuffix(".historynew") || name == "fish_history" {
+            return true
+        }
+        return norm.contains("/.zsh_sessions/") || norm.contains("/.bash_sessions/")
+    }
+
+    /// Drops `fd >= 3` internal `shell.history` descriptors inherited by a non-exec'd forked subshell from its
+    /// interactive parent shell (`ppid`), while retaining all `FD 0..2` redirections (`$(< ~/.zsh_history)`) and all
+    /// non-history protected vaults (`~/.ssh`, `~/.aws`, browsers, keychains, custom vaults).
+    private static func filterInheritedParentHistoryDescriptors(
+        _ candidates: ProcessInspector.OpenDescriptorCandidates,
+        childPID: Int32,
+        cPrefixes: [[UInt8]],
+        homeDirectory: String
+    ) -> ProcessInspector.OpenDescriptorCandidates {
+        guard !candidates.vaultPaths.isEmpty else { return candidates }
+        var bsd = proc_bsdinfo()
+        let bsdSize = Int32(MemoryLayout<proc_bsdinfo>.size)
+        let parentPID: Int32 = (proc_pidinfo(childPID, PROC_PIDTBSDINFO, 0, &bsd, bsdSize) == bsdSize)
+            ? Int32(bsd.pbi_ppid) : 0
+        var parentOpenPaths: Set<String>?
+
+        var filtered = ProcessInspector.OpenDescriptorCandidates()
+        filtered.writableTransferPaths = candidates.writableTransferPaths
+        for (idx, rawPath) in candidates.vaultPaths.enumerated() {
+            let fdNum = idx < candidates.fdNumbers.count ? candidates.fdNumbers[idx] : 0
+            if fdNum >= 3, parentPID > 1, isShellHistoryPath(rawPath, homeDirectory: homeDirectory) {
+                if parentOpenPaths == nil {
+                    parentOpenPaths = Set(ProcessInspector.openCandidateVaultPaths(for: parentPID, cPrefixes: cPrefixes))
+                }
+                if parentOpenPaths?.contains(rawPath) == true {
+                    continue
+                }
+            }
+            let newIdx = filtered.vaultPaths.count
+            if candidates.readOnlyDirectoryIndices.contains(idx) {
+                filtered.readOnlyDirectoryIndices.insert(newIdx)
+            }
+            if candidates.socketIndices.contains(idx) {
+                filtered.socketIndices.insert(newIdx)
+            }
+            filtered.vaultPaths.append(rawPath)
+            filtered.fdNumbers.append(fdNum)
+        }
+        return filtered
+    }
+
     private func inspectLiveProcess(
         pid: Int32,
         isForkEvent: Bool,
         shouldPreemptivelyFreeze: PreExecFreezeCheck?,
+        onOpenDescriptor: OpenDescriptorCallback?,
         onExecOrPayload: @escaping ExecPayloadCallback
     ) {
         guard pid > 1, pid != getpid() else { return }
@@ -497,9 +572,12 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         guard !fastProcName.isEmpty, fastProcName != "/" else { return }
 
         var fastArgs = ProcessInspector.argumentsOnly(for: pid)
+        var descriptorBuffer = ProcessInspector.DescriptorBuffer()
+        var subshellPreScannedOpenFD: ProcessInspector.OpenDescriptorCandidates?
 
         // A shell child may still have its parent's image, or exec may be publishing argv.
-        // Retry immediately before yielding. Only poll longer for a shell fork handoff.
+        // Retry immediately before yielding. If a forked shell child never calls `execve` (e.g. `$(< ~/.ssh/id_ed25519)`
+        // or `( zmodload zsh/system && while sysread -o 1; do :; done < ~/.ssh/id_ed25519 )`), probe its open vault FDs!
         let needsShellForkHandoff = isForkEvent && (
             ProcessInterceptor.isKnownLoginShellPath(fastExecPath)
             || (fastArgs.isEmpty && !Self.isGUIBundleOrSystemDaemonPath(fastExecPath))
@@ -508,10 +586,22 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
             let initialForkPath = fastExecPath
             let initialForkArgs = fastArgs
             var transitionedToCommand = false
-            let attempts = needsShellForkHandoff ? 32 : 2
+            var detectedSubshellOpen = false
+            stateLock.lock()
+            let forkCPrefixes = watchedCPrefixes
+            let forkHome = homeDirectory
+            stateLock.unlock()
+
+            let attempts = needsShellForkHandoff ? 64 : 2
             for attempt in 0..<attempts {
-                if attempt >= 2 { usleep(12) }
-                guard var updatedPath = ProcessInspector.executablePath(for: pid), !updatedPath.isEmpty else {
+                if attempt >= 48 {
+                    usleep(20)
+                } else if attempt >= 4 {
+                    sched_yield()
+                }
+                guard ProcessInspector.birthTimestampMicroseconds(for: pid) == fastBirthUs,
+                      var updatedPath = ProcessInspector.executablePath(for: pid),
+                      !updatedPath.isEmpty else {
                     return
                 }
                 var updatedName = ProcessInspector.fastLastPathComponent(updatedPath)
@@ -534,14 +624,99 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
                     transitionedToCommand = true
                     break
                 }
+
+                // Check whether a forked child opened a protected vault descriptor (`$(< key)`, `( zmodload zsh/system && sysread < key )`,
+                // or `pbcopy < key` right before `execve`). A tight 16-syscall (~20 µs, zero-usleep) `proc_pidpath` handoff spin
+                // lets `open() -> dup2() -> execve()` transition cleanly to the target binary (`pbcopy`, `more`) while catching
+                // non-exec subshells before they can exit.
+                if needsShellForkHandoff && attempt >= 2 && onOpenDescriptor != nil && !forkCPrefixes.isEmpty {
+                    let rawSubshellFDs = ProcessInspector.openDescriptorCandidates(
+                        for: pid,
+                        buffer: &descriptorBuffer,
+                        vaultCPrefixes: forkCPrefixes,
+                        transferDestCPrefixes: []
+                    )
+                    if !rawSubshellFDs.vaultPaths.isEmpty {
+                        let filteredSubshellFDs = Self.filterInheritedParentHistoryDescriptors(
+                            rawSubshellFDs,
+                            childPID: pid,
+                            cPrefixes: forkCPrefixes,
+                            homeDirectory: forkHome
+                        )
+                        if !filteredSubshellFDs.vaultPaths.isEmpty {
+                            for _ in 0..<16 {
+                                guard let postFDPath = ProcessInspector.executablePath(for: pid),
+                                      !postFDPath.isEmpty else {
+                                    break
+                                }
+                                if postFDPath != initialForkPath {
+                                    fastExecPath = postFDPath
+                                    fastProcName = ProcessInspector.fastLastPathComponent(postFDPath)
+                                    for _ in 0..<4 {
+                                        let postArgs = ProcessInspector.argumentsOnly(for: pid)
+                                        if !postArgs.isEmpty {
+                                            fastArgs = postArgs
+                                            break
+                                        }
+                                    }
+                                    transitionedToCommand = true
+                                    break
+                                }
+                            }
+                            subshellPreScannedOpenFD = filteredSubshellFDs
+                            detectedSubshellOpen = true
+                            break
+                        }
+                    }
+                }
             }
-            if needsShellForkHandoff && !transitionedToCommand {
+            if needsShellForkHandoff && !transitionedToCommand && !detectedSubshellOpen {
                 return
             }
         }
 
         let now = Date()
         let cwd = ProcessInspector.currentWorkingDirectory(for: pid)
+        stateLock.lock()
+        let prefixes = watchedPrefixes
+        let cPrefixes = watchedCPrefixes
+        let home = homeDirectory
+        let sshAgentCallback = Self.sshAgentHostProcessNames.contains(fastProcName) ? onSSHAgentLifecycleEvent : nil
+        stateLock.unlock()
+
+        sshAgentCallback?()
+
+        // Inspect inherited or shell-redirected open descriptors (`pbcopy < ~/.ssh/id_ed25519`, `< ~/.ssh/id_rsa`, `3< key`)
+        // in kernel memory (<10 µs, zero disk I/O) before deduplicating or starting SecStaticCode validation.
+        let fastOpenFD: ProcessInspector.OpenDescriptorCandidates = {
+            if let pre = subshellPreScannedOpenFD { return pre }
+            guard onOpenDescriptor != nil, !cPrefixes.isEmpty else {
+                return ProcessInspector.OpenDescriptorCandidates()
+            }
+            let raw = ProcessInspector.openDescriptorCandidates(
+                for: pid,
+                buffer: &descriptorBuffer,
+                vaultCPrefixes: cPrefixes,
+                transferDestCPrefixes: []
+            )
+            if isForkEvent && ProcessInterceptor.isKnownLoginShellPath(fastExecPath) {
+                return Self.filterInheritedParentHistoryDescriptors(
+                    raw,
+                    childPID: pid,
+                    cPrefixes: cPrefixes,
+                    homeDirectory: home
+                )
+            }
+            return raw
+        }()
+
+        let lowerFastName = fastProcName.lowercased()
+        let isFastScriptRunner = ProcessInfoRecord.isScriptRunner(executablePath: fastExecPath, processName: fastProcName)
+        let isFastScriptOrOsa = isFastScriptRunner || lowerFastName == "osascript"
+        let fastStdinRegularFile = isFastScriptOrOsa
+            ? ProcessInspector.regularFileDescriptorPath(pid: pid, fd: STDIN_FILENO)
+            : nil
+
         stateLock.lock()
         let candidatePrev: EvaluatedExecState? = {
             guard !fastArgs.isEmpty,
@@ -551,17 +726,14 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
                   (isForkEvent || prev.awaitingTrailingNoteExecFromFork),
                   prev.executablePath == fastExecPath,
                   prev.arguments == fastArgs,
-                  prev.cwd == cwd else {
+                  prev.cwd == cwd,
+                  prev.openVaultFDPaths == fastOpenFD.vaultPaths,
+                  prev.stdinRegularFile == fastStdinRegularFile else {
                 return nil
             }
             return prev
         }()
-        let prefixes = watchedPrefixes
-        let home = homeDirectory
-        let sshAgentCallback = Self.sshAgentHostProcessNames.contains(fastProcName) ? onSSHAgentLifecycleEvent : nil
         stateLock.unlock()
-
-        sshAgentCallback?()
 
         if let prev = candidatePrev,
            !prev.operandStampsSaturated,
@@ -576,7 +748,7 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
             return
         }
 
-        // Phase 2: Stop direct readers before realpath, script loading and signature inspection.
+        // Phase 2: Stop direct & redirected-FD readers before realpath, script loading and signature inspection.
         func tryFreeze(_ paths: [String]) -> Bool {
             guard let freezeCheck = shouldPreemptivelyFreeze,
                   freezeCheck(pid, fastExecPath, fastProcName, fastArgs, paths) else { return false }
@@ -588,7 +760,12 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
             ) == .held
         }
         var didPreFreeze = false
-        if shouldPreemptivelyFreeze != nil,
+        if !fastOpenFD.vaultPaths.isEmpty {
+            let normFDPaths = fastOpenFD.vaultPaths.map { PolicyEngine.normalizePath($0, homeDirectory: home) }
+            didPreFreeze = tryFreeze(normFDPaths)
+        }
+        if !didPreFreeze,
+           shouldPreemptivelyFreeze != nil,
            (Self.explicitOperandFileUtilities.contains(fastProcName)
             && !CommandPayloadAnalyzer.isTrustedMetadataListingTool(executablePath: fastExecPath, processName: fastProcName)),
            let target = CommandPayloadAnalyzer.directVaultOperand(
@@ -601,19 +778,23 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
            ) {
             didPreFreeze = tryFreeze([target])
         }
+        let fastEnv: [String] = (isFastScriptOrOsa && (fastArgs.count > 1 || fastStdinRegularFile != nil))
+            ? ProcessInspector.argumentsAndEnvironment(for: pid).env
+            : []
         let matches = CommandPayloadAnalyzer.extractTargetedVaultPaths(
             processName: fastProcName,
             executablePath: fastExecPath,
             arguments: fastArgs,
             cwd: cwd,
             watchedPrefixes: prefixes,
+            environment: fastEnv,
+            stdinRegularFilePath: fastStdinRegularFile,
             homeDirectory: home
         )
 
-        let lowerFastName = fastProcName.lowercased()
         let isPreFreezeCLICandidate = Self.preFreezeCLICandidateNames.contains(lowerFastName)
             || lowerFastName.hasPrefix("gh-")
-            || ProcessInfoRecord.isScriptRunner(executablePath: fastExecPath, processName: fastProcName)
+            || isFastScriptRunner
         if !didPreFreeze && (!matches.isEmpty || isPreFreezeCLICandidate) {
             didPreFreeze = tryFreeze(matches.map(\.matchedPath))
         }
@@ -647,21 +828,51 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         }
 
         // If execve() replaced the process image between Phase 1 and Phase 3 (e.g. forked `zsh` -> `/usr/bin/less`),
-        // re-evaluate command payload targets against the actual executed binary so non-interpreter commands
-        // like `less log.json` never inherit transient shell-interpreter script-body matches.
+        // re-evaluate command payload targets and open descriptors against the actual executed binary so non-interpreter
+        // commands like `less log.json` never inherit transient shell-interpreter script-body matches.
         let effectiveCwd: String?
         let effectiveMatches: [PayloadTargetMatch]
+        let effectiveOpenFD: ProcessInspector.OpenDescriptorCandidates
         if actor.executablePath != fastExecPath || actor.processName != fastProcName || actor.arguments != fastArgs {
             effectiveCwd = ProcessInspector.currentWorkingDirectory(for: pid) ?? cwd
+            let actorLower = actor.processName.lowercased()
+            let actorEnv: [String] = (actor.isScriptRunner || actorLower == "osascript")
+                ? ProcessInspector.argumentsAndEnvironment(for: pid).env
+                : []
             effectiveMatches = CommandPayloadAnalyzer.extractTargetedVaultPaths(
                 actor: actor,
                 cwd: effectiveCwd,
                 watchedPrefixes: prefixes,
+                environment: actorEnv,
                 homeDirectory: home
             )
+            if onOpenDescriptor != nil, !cPrefixes.isEmpty {
+                let refreshedFD = ProcessInspector.openDescriptorCandidates(
+                    for: pid,
+                    buffer: &descriptorBuffer,
+                    vaultCPrefixes: cPrefixes,
+                    transferDestCPrefixes: []
+                )
+                effectiveOpenFD = refreshedFD
+                if !didPreFreeze, !refreshedFD.vaultPaths.isEmpty,
+                   let freezeCheck = shouldPreemptivelyFreeze {
+                    let normRefreshed = refreshedFD.vaultPaths.map { PolicyEngine.normalizePath($0, homeDirectory: home) }
+                    if freezeCheck(pid, actor.executablePath, actor.processName, actor.arguments, normRefreshed) {
+                        didPreFreeze = ProcessInterceptor.shared.holdProcess(
+                            pid: pid,
+                            processName: actor.processName,
+                            executablePath: actor.executablePath,
+                            expectedStartTimeMicroseconds: actor.startTimeMicroseconds ?? fastBirthUs
+                        ) == .held
+                    }
+                }
+            } else {
+                effectiveOpenFD = fastOpenFD
+            }
         } else {
             effectiveCwd = cwd
             effectiveMatches = matches
+            effectiveOpenFD = fastOpenFD
         }
 
         let operandSnapshot = !actor.arguments.isEmpty
@@ -675,6 +886,8 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
                 executablePath: actor.executablePath,
                 arguments: actor.arguments,
                 cwd: effectiveCwd,
+                openVaultFDPaths: effectiveOpenFD.vaultPaths,
+                stdinRegularFile: actor.stdinRegularFilePath,
                 operandStamps: operandSnapshot.stamps,
                 operandStampsSaturated: operandSnapshot.saturated,
                 awaitingTrailingNoteExecFromFork: isForkEvent,
@@ -694,11 +907,33 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
             allPermitted = false
         }
 
-        // 2. Evaluate file, symlink, relative-cwd, inline `-c`, and external script targets
+        // 2. Evaluate file, symlink, relative-cwd, inline `-c`, stdin-redirected script, and external script targets
+        var reportedNormalizedPaths = Set<String>()
         for match in effectiveMatches {
+            let normMatch = PolicyEngine.normalizePath(match.matchedPath, homeDirectory: home)
+            reportedNormalizedPaths.insert(normMatch)
             recordHandledPathAccess(match.matchedPath)
             if !onExecOrPayload(actor, match) {
                 allPermitted = false
+            }
+        }
+
+        // 3. Evaluate inherited / shell-redirected open vault descriptors (`pbcopy < ~/.ssh/id_ed25519`, `< ~/.ssh/id_rsa`, `$(< key)`)
+        if let onOpenDescriptor, !effectiveOpenFD.vaultPaths.isEmpty {
+            var seenPassDescriptors = Set<String>()
+            for (idx, rawPath) in effectiveOpenFD.vaultPaths.enumerated() {
+                let isDir = effectiveOpenFD.readOnlyDirectoryIndices.contains(idx)
+                let isSock = effectiveOpenFD.socketIndices.contains(idx)
+                let normFDPath = PolicyEngine.normalizePath(rawPath, homeDirectory: home)
+                let passKey = "\(isDir ? "d" : (isSock ? "s" : "f"))|\(normFDPath)"
+                guard seenPassDescriptors.insert(passKey).inserted else { continue }
+                if reportedNormalizedPaths.contains(normFDPath) && actor.stdinRegularFilePath == nil {
+                    continue
+                }
+                recordHandledPathAccess(normFDPath)
+                if !onOpenDescriptor(actor, rawPath, isDir, isSock) {
+                    allPermitted = false
+                }
             }
         }
 
@@ -933,6 +1168,7 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         }
 
         watchedPrefixes = prefixes
+        watchedCPrefixes = ProcessInspector.buildWatchedCPrefixes(from: prefixes)
         activeVaults = vaults
         trackedAtimeFiles = discreteFiles
 
@@ -1032,8 +1268,13 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
 
     private static let explicitOperandFileUtilities: Set<String> = [
         "cat", "head", "tail", "sed", "awk", "grep", "egrep", "fgrep", "rg",
-        "touch", "mkdir", "rm", "cp", "mv", "chmod", "chown", "stat", "ls",
-        "wc", "sort", "uniq", "tr", "cut", "tee"
+        "touch", "mkdir", "rm", "cp", "mv", "ln", "chmod", "chown", "stat", "ls",
+        "wc", "sort", "uniq", "tr", "cut", "tee",
+        "pbcopy", "more", "less", "base64", "xxd", "hexdump", "od", "strings",
+        "dd", "openssl", "sqlite3", "plutil", "tar", "bsdtar", "gtar",
+        "zip", "gzip", "bzip2", "xz", "zstd", "rsync", "ditto", "pax", "cpio",
+        "iconv", "nl", "pr", "fold", "fmt", "rev", "paste", "diff", "cmp",
+        "shasum", "md5", "ul", "col"
     ]
 
     /// Selects the most recent executed actor ONLY when its explicit command-line operands or inline script payload

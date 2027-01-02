@@ -105,9 +105,15 @@ public final class FileAccessMonitor: @unchecked Sendable {
     private var powerSaveThrottled = false
     private var sshSocketRefreshScheduled = false
     private var watchedPrefixes: [String] = []
+    private var _watchedPrefixesSnapshot: [String] = []
     private var watchedCPrefixes: [[UInt8]] = []
     private var transferDestCPrefixes: [[UInt8]] = []
     private let stateLock = NSLock()
+    private let preEvaluatedFDLock = NSLock()
+    /// Thread-safe rising-edge latch for open descriptors already allowed/watched at `EVFILT_PROC` time
+    /// (`pid|birthUs|imageToken|kind|policyPath`), preventing `performProcessScanLocked` from double-consuming
+    /// finite grants (`remainingUses == 1`) while still re-evaluating on any `execve()` image change (`CWE-863`).
+    private var preEvaluatedProcDescriptors: Set<String> = []
     private var _activeHomeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
     private var _endpointSecurityStatus: EndpointSecurityStatus = .disabled
     private var _hasFullDiskAccess: Bool = false
@@ -226,6 +232,16 @@ public final class FileAccessMonitor: @unchecked Sendable {
                     onSSHAgentLifecycleEvent: { [weak self] in
                         self?.scheduleEventDrivenSSHAgentSocketRefresh()
                     },
+                    onOpenDescriptor: { [weak self] actor, rawPath, isReadOnlyDirectory, isSocket in
+                        guard let self else { return true }
+                        return self.handleLiveOpenDescriptorFromProcEvent(
+                            actor: actor,
+                            rawPath: rawPath,
+                            isReadOnlyDirectory: isReadOnlyDirectory,
+                            isSocket: isSocket,
+                            onDetection: onDetection
+                        )
+                    },
                     onExecOrPayload: { [weak self] actor, payloadMatch in
                         if let match = payloadMatch {
                             return onDetection(
@@ -336,6 +352,8 @@ public final class FileAccessMonitor: @unchecked Sendable {
             addedNewSocket = true
         }
         if addedNewSocket {
+            let snapshotCopy = watchedPrefixes
+            stateLock.withLock { _watchedPrefixesSnapshot = snapshotCopy }
             watchedCPrefixes = ProcessInspector.buildWatchedCPrefixes(from: watchedPrefixes)
             lifecycleMonitor.addWatchedSocketPaths(discoveredSockets)
         }
@@ -368,6 +386,9 @@ public final class FileAccessMonitor: @unchecked Sendable {
     /// expires or is revoked so any process still holding an open descriptor to a protected vault is re-evaluated
     /// against active policy on the next scan (`CWE-693`).
     public func invalidateOpenDescriptorLatches() {
+        preEvaluatedFDLock.withLock {
+            preEvaluatedProcDescriptors.removeAll()
+        }
         monitorQueue.async { [weak self] in
             guard let self, self.isRunning else { return }
             self.activeOpenProcessFiles.removeAll()
@@ -424,6 +445,8 @@ public final class FileAccessMonitor: @unchecked Sendable {
         esBridge.stop()
         lifecycleMonitor.stop()
         endpointSecurityStatus = .disabled
+        stateLock.withLock { _watchedPrefixesSnapshot.removeAll() }
+        preEvaluatedFDLock.withLock { preEvaluatedProcDescriptors.removeAll() }
         pidStateCache.removeAll()
         activeOpenProcessFiles.removeAll()
         cliDedupeLock.lock()
@@ -531,8 +554,10 @@ public final class FileAccessMonitor: @unchecked Sendable {
         }
 
         watchedPrefixes = prefixes
+        stateLock.withLock { _watchedPrefixesSnapshot = prefixes }
         watchedCPrefixes = ProcessInspector.buildWatchedCPrefixes(from: prefixes)
         // Force a fresh FD & policy pass across all user PIDs whenever watched vaults or modes change
+        preEvaluatedFDLock.withLock { preEvaluatedProcDescriptors.removeAll() }
         pidStateCache.removeAll()
         activeOpenProcessFiles.removeAll()
         return true
@@ -687,6 +712,15 @@ public final class FileAccessMonitor: @unchecked Sendable {
             }
         }
         cliDedupeLock.unlock()
+        preEvaluatedFDLock.lock()
+        if !preEvaluatedProcDescriptors.isEmpty {
+            preEvaluatedProcDescriptors = preEvaluatedProcDescriptors.filter { entry in
+                guard let bar = entry.firstIndex(of: "|"),
+                      let entryPID = Int32(entry[..<bar]) else { return false }
+                return allPIDSet.contains(entryPID)
+            }
+        }
+        preEvaluatedFDLock.unlock()
 
         var descriptorBuffer = ProcessInspector.DescriptorBuffer()
         let selfPID = getpid()
@@ -792,7 +826,13 @@ public final class FileAccessMonitor: @unchecked Sendable {
                         continue
                     }
 
-                    let wasAlreadyOpenBefore = sameExecutableImage && activeOpenProcessFiles.contains(openKey)
+                    let birthUs = stamp.startSec &* 1_000_000 &+ stamp.startUsec
+                    let preEvalKey = "\(pid)|\(birthUs)|\(activeImageToken)|\(directory ? "d" : "f")|\(policyPath)"
+                    let wasPreEvaluatedAtExec = birthUs > 0 && preEvaluatedFDLock.withLock {
+                        preEvaluatedProcDescriptors.contains(preEvalKey)
+                    }
+                    let wasAlreadyOpenBefore = (sameExecutableImage && activeOpenProcessFiles.contains(openKey))
+                        || wasPreEvaluatedAtExec
                     let effectiveWritableDests = readableSources.contains(normPath)
                         ? (wasAlreadyOpenBefore ? newDestinations : allDestinations) : []
                     if wasAlreadyOpenBefore && effectiveWritableDests.isEmpty { continue }
@@ -902,19 +942,57 @@ public final class FileAccessMonitor: @unchecked Sendable {
         return path
     }
 
-    /// Normalizes a candidate open-FD path while preserving any path that directly matches an explicit single-file vault
-    /// (such as a custom vault protecting `secret-journal` or `backup.sqlite-wal`), preventing sidecar stripping from
-    /// dropping monitored descriptors outside directory vaults (CWE-863).
-    private func resolveWatchedVaultPath(_ rawPath: String) -> String {
+    private func handleLiveOpenDescriptorFromProcEvent(
+        actor: ProcessInfoRecord,
+        rawPath: String,
+        isReadOnlyDirectory: Bool,
+        isSocket: Bool,
+        onDetection: DetectionCallback
+    ) -> Bool {
+        let prefixesSnapshot = stateLock.withLock { _watchedPrefixesSnapshot }
+        let homeSnapshot = activeHomeDirectory
+        let normPath = Self.resolveWatchedVaultPath(rawPath, watchedPrefixes: prefixesSnapshot)
+        guard Self.matchesWatchedPrefix(normPath, in: prefixesSnapshot) else {
+            return true
+        }
+        let policyPath = Self.descriptorPolicyPath(raw: rawPath, normalized: normPath)
+        lifecycleMonitor.recordHandledPathAccess(normPath)
+        let isAgentSock = isSocket || ProcessInspector.isSSHAgentSocketPath(normPath, homeDirectory: homeSnapshot)
+        let verifiedDirectory = isReadOnlyDirectory
+            && !isAgentSock
+            && rawPath == normPath
+            && (actor.startTimeMicroseconds ?? 0) > 0
+            && ProcessInspector.birthTimestampMicroseconds(for: actor.pid) == actor.startTimeMicroseconds
+        let operation = isAgentSock ? "connects" : (verifiedDirectory ? Self.directoryOperation : "open file observed")
+        let layer = isAgentSock ? "UNIX Socket/libproc" : "VNode/libproc"
+        let permitted = onDetection(actor, policyPath, operation, layer, false, nil, false, [])
+        if permitted, let birthUs = actor.startTimeMicroseconds, birthUs > 0 {
+            let imageToken = Self.liveExecutableImageToken(for: actor.pid)
+            let preEvalKey = "\(actor.pid)|\(birthUs)|\(imageToken)|\(isReadOnlyDirectory ? "d" : "f")|\(policyPath)"
+            preEvaluatedFDLock.withLock {
+                _ = preEvaluatedProcDescriptors.insert(preEvalKey)
+            }
+        }
+        return permitted
+    }
+
+    private static func resolveWatchedVaultPath(_ rawPath: String, watchedPrefixes: [String]) -> String {
         let rawNorm = PolicyEngine.normalizePath(rawPath, homeDirectory: "")
         if watchedPrefixes.contains(rawNorm) {
             return rawNorm
         }
-        let canonical = Self.canonicalizeSQLiteSidecar(rawNorm)
-        if canonical != rawNorm && !matchesWatchedPrefix(canonical) && matchesWatchedPrefix(rawNorm) {
+        let canonical = canonicalizeSQLiteSidecar(rawNorm)
+        if canonical != rawNorm && !matchesWatchedPrefix(canonical, in: watchedPrefixes) && matchesWatchedPrefix(rawNorm, in: watchedPrefixes) {
             return rawNorm
         }
         return canonical
+    }
+
+    /// Normalizes a candidate open-FD path while preserving any path that directly matches an explicit single-file vault
+    /// (such as a custom vault protecting `secret-journal` or `backup.sqlite-wal`), preventing sidecar stripping from
+    /// dropping monitored descriptors outside directory vaults (CWE-863).
+    private func resolveWatchedVaultPath(_ rawPath: String) -> String {
+        Self.resolveWatchedVaultPath(rawPath, watchedPrefixes: watchedPrefixes)
     }
 
     // Keep sidecar grouping for real databases. Trimming or stripping a suffix must
@@ -961,13 +1039,17 @@ public final class FileAccessMonitor: @unchecked Sendable {
         return execPath
     }
 
-    private func matchesWatchedPrefix(_ path: String) -> Bool {
-        for prefix in watchedPrefixes {
+    private static func matchesWatchedPrefix(_ path: String, in prefixes: [String]) -> Bool {
+        for prefix in prefixes {
             if PolicyEngine.pathMatchesVaultPrefix(path, vaultPrefix: prefix) {
                 return true
             }
         }
         return false
+    }
+
+    private func matchesWatchedPrefix(_ path: String) -> Bool {
+        Self.matchesWatchedPrefix(path, in: watchedPrefixes)
     }
 
     public static func probeFullDiskAccess(
