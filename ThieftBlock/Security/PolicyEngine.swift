@@ -2842,6 +2842,27 @@ public final class PolicyEngine: @unchecked Sendable {
         return nil
     }
 
+    static func violatesMultiToolVaultScoping(
+        actor: ProcessInfoRecord,
+        vault: ProtectedVault,
+        touchedPath: String,
+        homeDirectory: String
+    ) -> Bool {
+        let multiToolScopedVaultIDs: Set<String> = [
+            "shell.tokens", "shell.cloudkube", "shell.ai_agents", "shell.cloud_clis", "shell.aws"
+        ]
+        guard multiToolScopedVaultIDs.contains(vault.id),
+              let scopedCLI = resolveScopedRuleCLITool(for: actor, in: vault) else {
+            return false
+        }
+        return !cliMatchesScopedVaultTarget(
+            processName: scopedCLI,
+            vaultID: vault.id,
+            touchedPath: touchedPath,
+            homeDirectory: homeDirectory
+        )
+    }
+
     private static let dangerousSecuritySubcommands: Set<String> = [
         "dump-keychain",
         "find-generic-password",

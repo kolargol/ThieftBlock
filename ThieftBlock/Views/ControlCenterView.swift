@@ -5,6 +5,7 @@ public enum ControlCenterTab: String, CaseIterable, Identifiable, Sendable {
     case hardening = "Protection"
     case vaults = "Vaults"
     case rules = "Rules"
+    case learning = "Learning Mode"
     case workspaces = "AI Workspaces"
     case transfers = "Transfer Audit"
     case permissions = "File Permissions"
@@ -30,7 +31,7 @@ public enum ControlCenterTab: String, CaseIterable, Identifiable, Sendable {
     var group: Group {
         switch self {
         case .accessLog, .hardening: return .monitoring
-        case .vaults, .rules, .workspaces, .transfers: return .access
+        case .vaults, .rules, .learning, .workspaces, .transfers: return .access
         case .permissions, .signatures, .startup: return .checks
         case .settings: return .app
         }
@@ -42,6 +43,7 @@ public enum ControlCenterTab: String, CaseIterable, Identifiable, Sendable {
         case .vaults: return "lock.square.stack"
         case .hardening: return "shield.lefthalf.filled"
         case .rules: return "checklist"
+        case .learning: return "graduationcap"
         case .workspaces: return "folder.badge.gearshape"
         case .transfers: return "externaldrive"
         case .permissions: return "key.horizontal"
@@ -58,6 +60,7 @@ public enum ControlCenterTab: String, CaseIterable, Identifiable, Sendable {
         case .vaults: return "Sejfy"
         case .hardening: return "Ochrona"
         case .rules: return "Reguły"
+        case .learning: return "Tryb nauki"
         case .workspaces: return "Obszary AI"
         case .transfers: return "Audyt transferów"
         case .permissions: return "Uprawnienia plików"
@@ -96,10 +99,16 @@ public struct ControlCenterView: View {
                         Button(badge) { coordinator.selectedTab = .settings }
                             .buttonStyle(.link)
                     }
-                    Label(coordinator.globalMode.localizedShortLabel(lang: lang),
-                          systemImage: coordinator.globalMode == .disabled ? "shield.slash" : "shield")
+                    Label(
+                        coordinator.isLearningModeActive
+                            ? L10n.tr("Learning Mode", "Tryb nauki", lang: lang)
+                            : coordinator.globalMode.localizedShortLabel(lang: lang),
+                        systemImage: coordinator.isLearningModeActive
+                            ? "graduationcap.fill"
+                            : (coordinator.globalMode == .disabled ? "shield.slash" : "shield")
+                    )
                         .font(.callout)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(coordinator.isLearningModeActive ? TBTheme.accent : .secondary)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding()
@@ -116,6 +125,7 @@ public struct ControlCenterView: View {
                 switch coordinator.selectedTab {
                 case .accessLog: LiveAccessLogView(coordinator: coordinator)
                 case .vaults: VaultsView(coordinator: coordinator)
+                case .learning: LearningModeView(coordinator: coordinator)
                 case .hardening, .workspaces, .transfers, .permissions, .signatures, .startup:
                     HardeningAndIdentityView(coordinator: coordinator)
                         .id(coordinator.selectedTab)
@@ -138,6 +148,7 @@ public struct ControlCenterView: View {
     private func sidebarRow(_ tab: ControlCenterTab, lang: ResolvedLanguage) -> some View {
         let count = switch tab {
         case .accessLog: coordinator.pendingHeldEvents.count
+        case .learning: coordinator.learningSidebarBadgeCount
         case .permissions: coordinator.insecureCredentialsCount
         case .signatures: coordinator.hijackedAppsCount
         case .startup: coordinator.startupChangeCount

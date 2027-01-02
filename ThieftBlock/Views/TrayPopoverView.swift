@@ -73,6 +73,41 @@ public struct TrayPopoverView: View {
                 .accessibilityLabel(L10n.tr("Protection mode", "Tryb ochrony", lang: lang))
                 .accessibilityValue(coordinator.globalMode.localizedTitle(lang: lang))
             }
+            if coordinator.isLearningModeActive {
+                HStack(spacing: 8) {
+                    Label(
+                        L10n.tr("Learning Mode active", "Tryb nauki aktywny", lang: lang),
+                        systemImage: "graduationcap.fill"
+                    )
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(TBTheme.accent)
+                    Spacer()
+                    Button(L10n.tr("Review…", "Przejrzyj…", lang: lang)) {
+                        onOpenControlCenter(.learning)
+                    }
+                    .controlSize(.small)
+                }
+            } else if coordinator.isLearningReviewPending {
+                let eligibleCount = coordinator.learningSession.eligibleCandidates.count
+                HStack(spacing: 8) {
+                    Label(
+                        L10n.tr(
+                            "Learning finished (\(eligibleCount) to review)",
+                            "Koniec nauki (do przeglądu: \(eligibleCount))",
+                            lang: lang
+                        ),
+                        systemImage: "checkmark.shield.fill"
+                    )
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(TBTheme.good)
+                    Spacer()
+                    Button(L10n.tr("Select Rules…", "Wybierz reguły…", lang: lang)) {
+                        onOpenControlCenter(.learning)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+            }
             if let error = coordinator.configurationWarning {
                 HStack {
                     Label(error, systemImage: "exclamationmark.triangle.fill")

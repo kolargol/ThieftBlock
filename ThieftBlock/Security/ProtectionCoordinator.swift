@@ -420,8 +420,24 @@ public final class ProtectionCoordinator: ObservableObject {
         }
     }
     @Published public private(set) var transferDestinationSnapshot: TransferDestinationSnapshot
+    @Published public private(set) var learningSession: LearningSessionState = LearningSessionState()
+    @Published public private(set) var lastLearningPromotionNotice: String?
+
+    public var isLearningModeActive: Bool {
+        learningSession.phase == .active
+    }
+
+    public var isLearningReviewPending: Bool {
+        learningSession.phase == .pendingReview
+    }
+
+    public var learningSidebarBadgeCount: Int {
+        guard learningSession.phase == .pendingReview else { return 0 }
+        return learningSession.eligibleCandidates.count
+    }
 
     public var onCriticalAlert: ((AccessEvent) -> Void)?
+    public var onLearningReviewReady: (() -> Void)?
 
     public let homeDirectory: String
     private let storageDirectory: URL
@@ -452,12 +468,15 @@ public final class ProtectionCoordinator: ObservableObject {
     private var refreshDestinationsAgain = false
     private var hasCustomTransferSnapshotOverride = false
     private var isUpdateCheckInFlight: Bool = false
+    private let autoStartMonitoringEnabled: Bool
     private let allowBackgroundUpdateSchedule: Bool
     private var activitySessionStarted = false
     private var historyStore: ActivityHistoryStore?
     private var historyNeedsClear = false
     nonisolated(unsafe) private var historySaveTask: Task<Void, Never>?
     private var ruleTelemetrySaveTask: Task<Void, Never>?
+    private var learningCandidateSaveTask: Task<Void, Never>?
+    nonisolated(unsafe) private var learningTimer: DispatchSourceTimer?
     nonisolated(unsafe) private var ruleExpirationTask: Task<Void, Never>?
     nonisolated(unsafe) private var selfGuardStatusRefreshTask: Task<Void, Never>?
     private var historySaveGeneration = 0
@@ -479,6 +498,7 @@ public final class ProtectionCoordinator: ObservableObject {
         var activityLogRetention: ActivityLogRetention?
         var unattendedHoldTimeout: UnattendedHoldTimeout?
         var approvedTransferDrives: [ApprovedTransferDrive]?
+        var learningSession: LearningSessionState?
     }
 
     public init(
@@ -491,7 +511,8 @@ public final class ProtectionCoordinator: ObservableObject {
         autoUpdateManager: AutoUpdateManager = AutoUpdateManager(),
         selfGuardManager: SelfGuardManager = SelfGuardManager(),
         monitor: FileAccessMonitor = FileAccessMonitor(),
-        autoStartMonitoring: Bool = true
+        autoStartMonitoring: Bool = true,
+        enableInitialLearningOnFreshInstall: Bool = false
     ) {
         self.homeDirectory = homeDirectory
         let defaultStorage = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
@@ -504,6 +525,7 @@ public final class ProtectionCoordinator: ObservableObject {
         self.autoUpdateManager = autoUpdateManager
         self.selfGuardManager = selfGuardManager
         self.monitor = monitor
+        self.autoStartMonitoringEnabled = autoStartMonitoring
         self.allowBackgroundUpdateSchedule = autoStartMonitoring
             && !AppRuntime.isXCTestHost
 
@@ -527,7 +549,9 @@ public final class ProtectionCoordinator: ObservableObject {
             )
         )
 
-        loadConfigurationIfPresent()
+        loadConfigurationIfPresent(enableInitialLearningOnFreshInstall: enableInitialLearningOnFreshInstall)
+        reconcileLearningSession(now: Date(), notifyUI: false)
+        configureLearningExpirationTimer()
         if !approvedTransferDrives.isEmpty {
             self.transferDestinationSnapshot = self.transferDestinationSnapshot.withApprovedDriveIDs(
                 Set(approvedTransferDrives.map(\.id))
@@ -563,6 +587,8 @@ public final class ProtectionCoordinator: ObservableObject {
         persistenceScan?.cancel()
         credentialScan?.cancel()
         ruleTelemetrySaveTask?.cancel()
+        learningCandidateSaveTask?.cancel()
+        learningTimer?.cancel()
         ruleExpirationTask?.cancel()
         selfGuardStatusRefreshTask?.cancel()
         historySaveTask?.cancel()
@@ -683,6 +709,13 @@ public final class ProtectionCoordinator: ObservableObject {
             ruleTelemetrySaveTask = nil
             persistConfiguration()
         }
+        if learningCandidateSaveTask != nil {
+            learningCandidateSaveTask?.cancel()
+            learningCandidateSaveTask = nil
+            persistConfiguration()
+        }
+        learningTimer?.cancel()
+        learningTimer = nil
         ruleExpirationTask?.cancel()
         ruleExpirationTask = nil
         selfGuardStatusRefreshTask?.cancel()
@@ -1346,6 +1379,13 @@ public final class ProtectionCoordinator: ObservableObject {
         let insertionIndex = accessLog.firstIndex { $0.timestamp <= event.timestamp } ?? accessLog.endIndex
         accessLog.insert(event, at: insertionIndex)
         pruneAccessLog()
+
+        if learningSession.phase == .active {
+            reconcileLearningSession(now: Date(), notifyUI: true)
+            if learningSession.phase == .active {
+                recordLearningObservation(event)
+            }
+        }
 
         if event.verdict.isThreat && !isMutedAlertOnly {
             if event.isProcessCurrentlyHeld {
@@ -2605,12 +2645,24 @@ public final class ProtectionCoordinator: ObservableObject {
     #endif
 
     private func setGlobalProtectionMode(_ mode: VaultProtectionMode) {
+        if learningSession.phase == .active && mode != .watchOnly {
+            learningTimer?.cancel()
+            learningTimer = nil
+            learningCandidateSaveTask?.cancel()
+            learningCandidateSaveTask = nil
+            if mode == .armedHold || mode == .strictStop {
+                learningSession.postLearningMode = mode
+            }
+            learningSession.phase = learningSession.candidates.isEmpty ? .inactive : .pendingReview
+        }
         globalMode = mode
         if mode == .disabled {
             pauseProtection()
         } else {
             reconcilePendingHoldsWithActivePolicy()
-            startMonitoring()
+            if autoStartMonitoringEnabled {
+                startMonitoring()
+            }
         }
     }
 
@@ -4190,6 +4242,11 @@ public final class ProtectionCoordinator: ObservableObject {
     }
 
     func flushActivityHistory() {
+        if learningCandidateSaveTask != nil {
+            learningCandidateSaveTask?.cancel()
+            learningCandidateSaveTask = nil
+            persistConfiguration()
+        }
         guard let historyStore, !historyNeedsClear else { return }
         historySaveTask?.cancel()
         historySaveTask = nil
@@ -4254,6 +4311,7 @@ public final class ProtectionCoordinator: ObservableObject {
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                self.reconcileLearningSession(now: Date(), notifyUI: true)
                 let fda = self.monitor.refreshFullDiskAccessStatus()
                 let fdaChanged = (fda != self.hasFullDiskAccess)
                 if fdaChanged {
@@ -4274,6 +4332,7 @@ public final class ProtectionCoordinator: ObservableObject {
         timer.schedule(deadline: .now() + .seconds(1800), repeating: .seconds(1800), leeway: .seconds(120))
         timer.setEventHandler { [weak self] in
             guard let self else { return }
+            self.reconcileLearningSession(now: Date(), notifyUI: true)
             self.pruneAccessLog()
             self.purgeExpiredRules()
             self.refreshSecurityPosture()
@@ -4290,6 +4349,7 @@ public final class ProtectionCoordinator: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.monitor.setPowerSaveThrottled(false)
+                self.reconcileLearningSession(now: Date(), notifyUI: true)
                 self.pruneAccessLog()
                 self.purgeExpiredRules()
                 self.refreshSecurityPosture()
@@ -4338,7 +4398,7 @@ public final class ProtectionCoordinator: ObservableObject {
         case .signatures: refreshSignatures()
         case .startup: refreshPersistence()
         case .transfers: refreshTransferDestinations()
-        case .accessLog, .vaults, .rules, .workspaces, .settings: break
+        case .accessLog, .vaults, .rules, .learning, .workspaces, .settings: break
         }
     }
 
@@ -5627,7 +5687,8 @@ public final class ProtectionCoordinator: ObservableObject {
             appLanguage: appLanguage,
             activityLogRetention: activityLogRetention,
             unattendedHoldTimeout: unattendedHoldTimeout == .indefinite ? nil : unattendedHoldTimeout,
-            approvedTransferDrives: approvedTransferDrives.isEmpty ? nil : approvedTransferDrives
+            approvedTransferDrives: approvedTransferDrives.isEmpty ? nil : approvedTransferDrives,
+            learningSession: (learningSession.phase == .inactive && learningSession.candidates.isEmpty) ? nil : learningSession
         )
         do {
             let data = try JSONEncoder().encode(payload)
@@ -5644,7 +5705,7 @@ public final class ProtectionCoordinator: ObservableObject {
         }
     }
 
-    private func loadConfigurationIfPresent() {
+    private func loadConfigurationIfPresent(enableInitialLearningOnFreshInstall: Bool = false) {
         do {
             let directory = configFileURL.deletingLastPathComponent()
             let storageFD = try SecureFileIO.openVerifiedOwnedDirectory(
@@ -5666,6 +5727,18 @@ public final class ProtectionCoordinator: ObservableObject {
             refreshLegacySettingsWarning()
             if created {
                 configurationKey = key
+                if enableInitialLearningOnFreshInstall && !hasUnsignedLegacySettings {
+                    let now = Date()
+                    learningSession = LearningSessionState(
+                        phase: .active,
+                        duration: .twentyFourHours,
+                        startedAt: now,
+                        endsAt: now.addingTimeInterval(LearningDuration.twentyFourHours.seconds),
+                        postLearningMode: .armedHold,
+                        candidates: []
+                    )
+                    globalMode = .watchOnly
+                }
                 persistConfiguration()
             } else {
                 guard let rawData = try SecureFileIO.readOwnedRegularFile(
@@ -5723,5 +5796,355 @@ public final class ProtectionCoordinator: ObservableObject {
         self.activityLogRetention = decoded.activityLogRetention ?? .threeDays
         self.unattendedHoldTimeout = decoded.unattendedHoldTimeout ?? .indefinite
         self.approvedTransferDrives = decoded.approvedTransferDrives ?? []
+        self.learningSession = decoded.learningSession ?? LearningSessionState()
+    }
+
+    // MARK: - Learning Mode Lifecycle & Candidate Promotion (`v1.8.0`)
+
+    private func scheduleLearningCandidateSave() {
+        guard learningCandidateSaveTask == nil else { return }
+        learningCandidateSaveTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.learningCandidateSaveTask = nil
+            self.persistConfiguration()
+        }
+    }
+
+    private func configureLearningExpirationTimer() {
+        learningTimer?.cancel()
+        learningTimer = nil
+        guard learningSession.phase == .active, let endsAt = learningSession.endsAt else {
+            return
+        }
+        let remaining = endsAt.timeIntervalSinceNow
+        if remaining <= 0 {
+            completeActiveLearningWindow(now: Date(), notifyUI: false)
+            return
+        }
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        let delayMs = max(50, Int((remaining * 1000.0).rounded(.up)))
+        timer.schedule(deadline: .now() + .milliseconds(delayMs), leeway: .milliseconds(250))
+        timer.setEventHandler { [weak self] in
+            self?.reconcileLearningSession(now: Date(), notifyUI: true)
+        }
+        learningTimer = timer
+        timer.resume()
+    }
+
+    public func reconcileLearningSession(now: Date = Date(), notifyUI: Bool = true) {
+        guard learningSession.phase == .active,
+              let endsAt = learningSession.endsAt,
+              now >= endsAt else {
+            return
+        }
+        completeActiveLearningWindow(now: now, notifyUI: notifyUI)
+    }
+
+    private func completeActiveLearningWindow(now: Date = Date(), notifyUI: Bool) {
+        learningTimer?.cancel()
+        learningTimer = nil
+        learningCandidateSaveTask?.cancel()
+        learningCandidateSaveTask = nil
+
+        let restoreMode: VaultProtectionMode = (learningSession.postLearningMode == .strictStop)
+            ? .strictStop
+            : .armedHold
+        learningSession.phase = .pendingReview
+        learningSession.endsAt = min(learningSession.endsAt ?? now, now)
+        globalMode = restoreMode
+        reconcilePendingHoldsWithActivePolicy()
+        if autoStartMonitoringEnabled {
+            startMonitoring()
+        }
+        persistConfiguration()
+        if notifyUI {
+            onLearningReviewReady?()
+        }
+    }
+
+    private func recordLearningObservation(_ event: AccessEvent) {
+        guard learningSession.phase == .active else { return }
+        let targetVault = vaults.first(where: { $0.id == event.vaultID })
+        guard let classified = LearningCandidateEvaluator.classify(
+            event: event,
+            vault: targetVault,
+            existingRules: trustRules,
+            homeDirectory: homeDirectory,
+            now: event.timestamp
+        ) else {
+            return
+        }
+
+        if let idx = learningSession.candidates.firstIndex(where: { $0.id == classified.id }) {
+            learningSession.candidates[idx].observationCount += 1
+            if event.timestamp >= learningSession.candidates[idx].lastObservedAt {
+                learningSession.candidates[idx].lastObservedAt = event.timestamp
+                learningSession.candidates[idx].sampleTouchedPath = classified.sampleTouchedPath
+                if let preview = classified.sampleCommandPreview {
+                    learningSession.candidates[idx].sampleCommandPreview = preview
+                }
+            }
+            scheduleLearningCandidateSave()
+            return
+        }
+
+        // Prevent unbounded growth and defend against excluded-noise eviction of eligible candidates (`CWE-400`)
+        if learningSession.candidates.count >= LearningSessionState.maxStoredCandidates {
+            if let excludedIdx = learningSession.candidates.enumerated()
+                .filter({ !$0.element.isEligible })
+                .min(by: { lhs, rhs in
+                    if lhs.element.observationCount != rhs.element.observationCount {
+                        return lhs.element.observationCount < rhs.element.observationCount
+                    }
+                    return lhs.element.lastObservedAt < rhs.element.lastObservedAt
+                })?.offset {
+                learningSession.candidates.remove(at: excludedIdx)
+            } else if !classified.isEligible {
+                return
+            } else if let oldestIdx = learningSession.candidates.enumerated()
+                .min(by: { $0.element.lastObservedAt < $1.element.lastObservedAt })?.offset {
+                learningSession.candidates.remove(at: oldestIdx)
+            }
+        }
+
+        learningSession.candidates.append(classified)
+        scheduleLearningCandidateSave()
+    }
+
+    public func requestStartLearningMode(
+        duration: LearningDuration = .twentyFourHours,
+        resetExistingRules: Bool = false,
+        keepDenyRules: Bool = true,
+        now: Date = Date(),
+        triggerEvent: NSEvent? = nil,
+        onCompletion: (@MainActor (Bool) -> Void)? = nil
+    ) {
+        let executeStart: @MainActor (ProtectionCoordinator) -> Void = { coordinator in
+            coordinator.learningTimer?.cancel()
+            coordinator.learningTimer = nil
+            coordinator.learningCandidateSaveTask?.cancel()
+            coordinator.learningCandidateSaveTask = nil
+            coordinator.lastLearningPromotionNotice = nil
+
+            if resetExistingRules {
+                if keepDenyRules {
+                    coordinator.trustRules.removeAll { $0.action == .allow }
+                } else {
+                    coordinator.trustRules.removeAll()
+                }
+            }
+
+            let targetPostMode: VaultProtectionMode = (coordinator.globalMode == .strictStop)
+                ? .strictStop
+                : .armedHold
+            coordinator.learningSession = LearningSessionState(
+                phase: .active,
+                duration: duration,
+                startedAt: now,
+                endsAt: now.addingTimeInterval(duration.seconds),
+                postLearningMode: targetPostMode,
+                candidates: []
+            )
+            coordinator.globalMode = .watchOnly
+            coordinator.reconcilePendingHoldsWithActivePolicy()
+            if coordinator.autoStartMonitoringEnabled {
+                coordinator.startMonitoring()
+            }
+            coordinator.configureLearningExpirationTimer()
+            coordinator.persistConfiguration()
+            onCompletion?(true)
+        }
+
+        if selfGuardEnabled {
+            let lang = L10n.current
+            let actionTitle = resetExistingRules ? "Reset rules & start Learning Mode" : "Start Learning Mode"
+            let reason = resetExistingRules
+                ? L10n.tr(
+                    "Reset custom trust rules and switch ThieftBlock into Learning Mode (\(duration.localizedShortLabel(lang: .english))).",
+                    "Wyczyść reguły użytkownika i przełącz ThieftBlock w Tryb nauki (\(duration.localizedShortLabel(lang: .polish))).",
+                    lang: lang
+                )
+                : L10n.tr(
+                    "Switch ThieftBlock into Learning Mode (\(duration.localizedShortLabel(lang: .english))).",
+                    "Przełącz ThieftBlock w Tryb nauki (\(duration.localizedShortLabel(lang: .polish))).",
+                    lang: lang
+                )
+            performGuardedAction(
+                actionTitle,
+                triggerEvent: triggerEvent,
+                reason: reason,
+                requireOwner: true,
+                onRejected: { onCompletion?(false) },
+                perform: executeStart
+            )
+            return
+        }
+
+        executeStart(self)
+    }
+
+    public func endLearningModeAndReview(now: Date = Date()) {
+        guard learningSession.phase == .active else { return }
+        lastLearningPromotionNotice = nil
+        completeActiveLearningWindow(now: now, notifyUI: false)
+    }
+
+    public func cancelLearningMode() {
+        learningTimer?.cancel()
+        learningTimer = nil
+        learningCandidateSaveTask?.cancel()
+        learningCandidateSaveTask = nil
+        lastLearningPromotionNotice = nil
+
+        let shouldRestoreMode = (learningSession.phase == .active)
+        let restoreMode: VaultProtectionMode = (learningSession.postLearningMode == .strictStop)
+            ? .strictStop
+            : .armedHold
+        learningSession = LearningSessionState()
+        if shouldRestoreMode {
+            globalMode = restoreMode
+            reconcilePendingHoldsWithActivePolicy()
+            if autoStartMonitoringEnabled {
+                startMonitoring()
+            }
+        }
+        persistConfiguration()
+    }
+
+    public func dismissLearningReview() {
+        guard learningSession.phase == .pendingReview else { return }
+        learningCandidateSaveTask?.cancel()
+        learningCandidateSaveTask = nil
+        lastLearningPromotionNotice = nil
+        learningSession = LearningSessionState()
+        persistConfiguration()
+    }
+
+    public func removeLearningCandidate(id: String) {
+        guard let idx = learningSession.candidates.firstIndex(where: { $0.id == id }) else { return }
+        learningSession.candidates.remove(at: idx)
+        persistConfiguration()
+    }
+
+    public func applySelectedLearnedRules(
+        candidateIDs: Set<String>,
+        finishReview: Bool = true,
+        now: Date = Date(),
+        triggerEvent: NSEvent? = nil,
+        executableInspector: @escaping (String) -> CodeSignatureSummary = { path in
+            CodeSignatureInspector.shared.inspect(executableOrBundlePath: path)
+        },
+        scriptHashReader: @escaping (String) -> String? = { path in
+            CodeSignatureInspector.sha256Hex(forFileAt: path)
+        },
+        onCompletion: (@MainActor (LearningPromotionOutcome?) -> Void)? = nil
+    ) {
+        let selected = learningSession.eligibleCandidates.filter { candidateIDs.contains($0.id) }
+        guard !selected.isEmpty else {
+            onCompletion?(LearningPromotionOutcome(createdRulesCount: 0, skippedTamperedOrMissingNames: []))
+            return
+        }
+
+        let executePromotion: @MainActor (ProtectionCoordinator) -> Void = { coordinator in
+            coordinator.learningCandidateSaveTask?.cancel()
+            coordinator.learningCandidateSaveTask = nil
+
+            let liveSelected = coordinator.learningSession.eligibleCandidates.filter { candidateIDs.contains($0.id) }
+            var createdCount = 0
+            var promotedIDs = Set<String>()
+            var skippedNames: [String] = []
+
+            for candidate in liveSelected {
+                guard let targetVault = coordinator.vaults.first(where: { $0.id == candidate.vaultID }),
+                      let builtRule = LearningCandidateEvaluator.verifyAndBuildPermanentRule(
+                          for: candidate,
+                          targetVault: targetVault,
+                          homeDirectory: coordinator.homeDirectory,
+                          now: now,
+                          executableInspector: executableInspector,
+                          scriptHashReader: scriptHashReader
+                      ) else {
+                    skippedNames.append(candidate.displaySubject)
+                    continue
+                }
+
+                coordinator.trustRules.removeAll { existing in
+                    existing.action == .allow
+                        && existing.allowedPID == nil
+                        && existing.keychainLookup == nil
+                        && existing.workspaceScope == nil
+                        && existing.executablePath == builtRule.executablePath
+                        && existing.pinnedScriptPath == builtRule.pinnedScriptPath
+                        && existing.vaultID == builtRule.vaultID
+                }
+                coordinator.trustRules.insert(builtRule, at: 0)
+                promotedIDs.insert(candidate.id)
+                createdCount += 1
+            }
+
+            if !promotedIDs.isEmpty {
+                coordinator.learningSession.candidates.removeAll { promotedIDs.contains($0.id) }
+                coordinator.reconcilePendingHoldsWithActivePolicy()
+            }
+
+            let lang = L10n.current
+            if !skippedNames.isEmpty {
+                let joined = skippedNames.prefix(3).joined(separator: ", ")
+                coordinator.lastLearningPromotionNotice = L10n.tr(
+                    "Added \(createdCount) rule(s). Skipped \(skippedNames.count) item(s) whose on-disk signature or script hash changed: \(joined).",
+                    "Dodano reguł: \(createdCount). Pominięto pozycje (\(skippedNames.count)), których podpis lub skrót skryptu zmienił się na dysku: \(joined).",
+                    lang: lang
+                )
+            } else {
+                coordinator.lastLearningPromotionNotice = L10n.tr(
+                    "Saved \(createdCount) permanent vault-scoped trust rule(s).",
+                    "Zapisano stałe reguły zaufania ograniczone do sejfów: \(createdCount).",
+                    lang: lang
+                )
+            }
+
+            if finishReview && skippedNames.isEmpty {
+                if coordinator.learningSession.phase == .active {
+                    coordinator.learningTimer?.cancel()
+                    coordinator.learningTimer = nil
+                    let restoreMode: VaultProtectionMode = (coordinator.learningSession.postLearningMode == .strictStop)
+                        ? .strictStop
+                        : .armedHold
+                    coordinator.globalMode = restoreMode
+                    coordinator.reconcilePendingHoldsWithActivePolicy()
+                    if coordinator.autoStartMonitoringEnabled {
+                        coordinator.startMonitoring()
+                    }
+                }
+                coordinator.learningSession = LearningSessionState()
+            }
+
+            coordinator.persistConfiguration()
+            onCompletion?(LearningPromotionOutcome(
+                createdRulesCount: createdCount,
+                skippedTamperedOrMissingNames: skippedNames
+            ))
+        }
+
+        if selfGuardEnabled {
+            let lang = L10n.current
+            let reason = L10n.tr(
+                "Approve \(selected.count) permanent vault-scoped trust rule(s) from Learning Mode.",
+                "Zatwierdź stałe reguły zaufania z Trybu nauki (\(selected.count)).",
+                lang: lang
+            )
+            performGuardedAction(
+                "Approve learned rules",
+                triggerEvent: triggerEvent,
+                reason: reason,
+                requireOwner: true,
+                onRejected: { onCompletion?(nil) },
+                perform: executePromotion
+            )
+            return
+        }
+
+        executePromotion(self)
     }
 }

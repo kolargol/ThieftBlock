@@ -40,6 +40,9 @@
 		SG1000017FE0412BA4C01801 /* SelfGuardProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = SG1000027FE0412BA4C01802 /* SelfGuardProtocol.swift */; };
 		SG1000037FE0412BA4C01803 /* SelfGuardProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = SG1000027FE0412BA4C01802 /* SelfGuardProtocol.swift */; };
 		SG1000047FE0412BA4C01804 /* SelfGuardManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = SG1000057FE0412BA4C01805 /* SelfGuardManager.swift */; };
+		LM1000017FE0412BA4C01901 /* LearningMode.swift in Sources */ = {isa = PBXBuildFile; fileRef = LM1000027FE0412BA4C01902 /* LearningMode.swift */; };
+		LM1000037FE0412BA4C01903 /* LearningModeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = LM1000047FE0412BA4C01904 /* LearningModeView.swift */; };
+		LM1000057FE0412BA4C01905 /* LearningModeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = LM1000067FE0412BA4C01906 /* LearningModeTests.swift */; };
 		SG1000067FE0412BA4C01806 /* main.swift in Sources */ = {isa = PBXBuildFile; fileRef = SG1000077FE0412BA4C01807 /* main.swift */; };
 		SG1000117FE0412BA4C01811 /* thieftblock-guardd in Embed Helper Executables */ = {isa = PBXBuildFile; fileRef = SG1000107FE0412BA4C01810 /* thieftblock-guardd */; settings = {ATTRIBUTES = (CodeSignOnCopy, ); }; };
 		BE1C00077FE0412BA4C01507 /* IncidentInvestigationView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BE1C00087FE0412BA4C01508 /* IncidentInvestigationView.swift */; };
@@ -133,6 +136,9 @@
 		BE1C00467FE0412BA4C01702 /* TransferAudit.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "TransferAudit.swift"; path = "ThieftBlock/Security/TransferAudit.swift"; sourceTree = "<group>"; };
 		SG1000027FE0412BA4C01802 /* SelfGuardProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "SelfGuardProtocol.swift"; path = "ThieftBlock/Security/SelfGuardProtocol.swift"; sourceTree = "<group>"; };
 		SG1000057FE0412BA4C01805 /* SelfGuardManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "SelfGuardManager.swift"; path = "ThieftBlock/Security/SelfGuardManager.swift"; sourceTree = "<group>"; };
+		LM1000027FE0412BA4C01902 /* LearningMode.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "LearningMode.swift"; path = "ThieftBlock/Security/LearningMode.swift"; sourceTree = "<group>"; };
+		LM1000047FE0412BA4C01904 /* LearningModeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "LearningModeView.swift"; path = "ThieftBlock/Views/LearningModeView.swift"; sourceTree = "<group>"; };
+		LM1000067FE0412BA4C01906 /* LearningModeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "LearningModeTests.swift"; path = "ThieftBlockTests/LearningModeTests.swift"; sourceTree = "<group>"; };
 		SG1000077FE0412BA4C01807 /* main.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "main.swift"; path = "ThieftBlockGuardDaemon/main.swift"; sourceTree = "<group>"; };
 		BE1C00087FE0412BA4C01508 /* IncidentInvestigationView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "IncidentInvestigationView.swift"; path = "ThieftBlock/Views/IncidentInvestigationView.swift"; sourceTree = "<group>"; };
 		76F2FA898F305D1CE11F1324 /* Theme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "Theme.swift"; path = "ThieftBlock/Views/Theme.swift"; sourceTree = "<group>"; };
@@ -236,6 +242,8 @@
 				BE1C00467FE0412BA4C01702 /* TransferAudit.swift */,
 				SG1000027FE0412BA4C01802 /* SelfGuardProtocol.swift */,
 				SG1000057FE0412BA4C01805 /* SelfGuardManager.swift */,
+				LM1000027FE0412BA4C01902 /* LearningMode.swift */,
+				LM1000047FE0412BA4C01904 /* LearningModeView.swift */,
 				BE1C00087FE0412BA4C01508 /* IncidentInvestigationView.swift */,
 				76F2FA898F305D1CE11F1324 /* Theme.swift */,
 				49C7172A5CD647673F16748E /* CriticalAlertCardView.swift */,
@@ -270,6 +278,7 @@
 				BE1C00387FE0412BA4C01604 /* AgentProtectionTests.swift */,
 				BE1C00487FE0412BA4C01704 /* TransferAuditTests.swift */,
 				SG1000097FE0412BA4C01809 /* SelfGuardTests.swift */,
+				LM1000067FE0412BA4C01906 /* LearningModeTests.swift */,
 			);
 			name = ThieftBlockTests;
 			sourceTree = "<group>";
@@ -455,6 +464,8 @@
 				98D09EC5CBFF6A8E5154C059 /* VaultsView.swift in Sources */,
 				E7954852C7C97B90CEB2E79F /* HardeningAndIdentityView.swift in Sources */,
 				88A68212575B8E85B2180B6E /* RulesAndSettingsView.swift in Sources */,
+				LM1000017FE0412BA4C01901 /* LearningMode.swift in Sources */,
+				LM1000037FE0412BA4C01903 /* LearningModeView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -477,6 +488,7 @@
 				BE1C00377FE0412BA4C01603 /* AgentProtectionTests.swift in Sources */,
 				BE1C00477FE0412BA4C01703 /* TransferAuditTests.swift in Sources */,
 				SG1000087FE0412BA4C01808 /* SelfGuardTests.swift in Sources */,
+				LM1000057FE0412BA4C01905 /* LearningModeTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

@@ -35,7 +35,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        let liveCoordinator = ProtectionCoordinator(autoStartMonitoring: true)
+        let liveCoordinator = ProtectionCoordinator(
+            autoStartMonitoring: true,
+            enableInitialLearningOnFreshInstall: true
+        )
         self.coordinator = liveCoordinator
         self.menuBarController = MenuBarController(coordinator: liveCoordinator)
     }

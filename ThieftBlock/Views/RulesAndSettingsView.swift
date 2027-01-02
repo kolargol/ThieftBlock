@@ -168,6 +168,7 @@ public struct RulesAndSettingsView: View {
     @ObservedObject var coordinator: ProtectionCoordinator
     @ObservedObject private var l10n = LocalizationManager.shared
     @State private var showingAddRuleSheet = false
+    @State private var showingLearningResetSheet = false
 
     public init(coordinator: ProtectionCoordinator) {
         self.coordinator = coordinator
@@ -198,6 +199,9 @@ public struct RulesAndSettingsView: View {
         }
         .sheet(isPresented: $showingAddRuleSheet) {
             ManualTrustRuleSheet(coordinator: coordinator, isPresented: $showingAddRuleSheet)
+        }
+        .sheet(isPresented: $showingLearningResetSheet) {
+            LearningResetSheet(coordinator: coordinator, isPresented: $showingLearningResetSheet, lang: lang)
         }
     }
 
@@ -339,6 +343,77 @@ public struct RulesAndSettingsView: View {
                 ))
                 .toggleStyle(.switch)
                 .labelsHidden()
+                .layoutPriority(1)
+            }
+
+            Divider().overlay(TBTheme.hairline)
+
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 8) {
+                        Text(
+                            L10n.tr(
+                                "Learning Mode & Rule Baseline",
+                                "Tryb nauki i baza reguł",
+                                lang: lang
+                            )
+                        )
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(TBTheme.textPrimary)
+
+                        if coordinator.isLearningModeActive {
+                            ProtectionStatusBadge(
+                                title: L10n.tr("Active", "Aktywny", lang: lang),
+                                tint: TBTheme.accent
+                            )
+                        } else if coordinator.isLearningReviewPending {
+                            ProtectionStatusBadge(
+                                title: L10n.tr("Review Ready", "Do przeglądu", lang: lang),
+                                tint: TBTheme.good
+                            )
+                        }
+                    }
+
+                    Text(
+                        L10n.tr(
+                            "Observe your normal workflow without holds, or clear existing custom rules and learn a fresh least-privilege baseline from scratch.",
+                            "Obserwuj codzienną pracę bez wstrzymań lub wyczyść istniejące reguły użytkownika i zbuduj nową bazę reguł od zera.",
+                            lang: lang
+                        )
+                    )
+                    .font(.callout)
+                    .foregroundStyle(TBTheme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                VStack(alignment: .trailing, spacing: 6) {
+                    Button {
+                        coordinator.selectedTab = .learning
+                    } label: {
+                        Text(
+                            coordinator.isLearningReviewPending
+                                ? L10n.tr("Review Learned Rules…", "Przejrzyj wykryte reguły…", lang: lang)
+                                : L10n.tr("Open Learning Mode…", "Otwórz Tryb nauki…", lang: lang)
+                        )
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Button {
+                        showingLearningResetSheet = true
+                    } label: {
+                        Text(
+                            L10n.tr(
+                                "Reset Rules & Learn from Scratch…",
+                                "Wyczyść reguły i ucz się od nowa…",
+                                lang: lang
+                            )
+                        )
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
                 .layoutPriority(1)
             }
 

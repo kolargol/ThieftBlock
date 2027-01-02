@@ -83,6 +83,9 @@ public final class MenuBarController: NSObject {
         coordinator.onCriticalAlert = { [weak controller] event in
             controller?.presentAlert(for: event)
         }
+        coordinator.onLearningReviewReady = { [weak self] in
+            self?.openControlCenter(tab: .learning)
+        }
     }
 
     private var lastStatusState: (mode: VaultProtectionMode, heldCount: Int, updateReady: String?, lang: ResolvedLanguage)?
@@ -145,6 +148,12 @@ public final class MenuBarController: NSObject {
             button.toolTip = L10n.tr(
                 "ThieftBlock — \(mode.localizedTitle(lang: lang)) · Update v\(ver) ready to install",
                 "ThieftBlock — \(mode.localizedTitle(lang: lang)) · Aktualizacja v\(ver) gotowa do instalacji",
+                lang: lang
+            )
+        } else if coordinator.isLearningModeActive {
+            button.toolTip = L10n.tr(
+                "ThieftBlock — Learning Mode (Watch Only)",
+                "ThieftBlock — Tryb nauki (Tylko nadzór)",
                 lang: lang
             )
         } else {
