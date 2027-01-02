@@ -576,13 +576,11 @@ public struct CriticalAlertCardView: View {
 
             HStack(spacing: 8) {
                 if actionState.isAllowOnceOnly && !hasBatchAllow {
-                    Button {
+                    Button(L10n.tr("Allow Once", "Zezwól raz", lang: lang)) {
                         onAllow(.once, false)
-                    } label: {
-                        Text(L10n.tr("Allow Once", "Zezwól raz", lang: lang))
-                            .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.bordered)
+                    .fixedSize()
                     .disabled(!actionState.hasAnyAllowAction || dwellLocked)
                     .help(actionState.inlineNotice ?? "")
                 } else {
@@ -600,9 +598,9 @@ public struct CriticalAlertCardView: View {
                         }
                     } label: {
                         Text(L10n.tr("Allow", "Zezwól", lang: lang))
-                            .frame(maxWidth: .infinity)
                     }
                     .menuStyle(.borderedButton)
+                    .fixedSize()
                     .disabled(!actionState.hasAnyAllowAction || dwellLocked)
                     .help(actionState.inlineNotice ?? actionState.allowMenuTooltip ?? "")
                 }
@@ -629,25 +627,24 @@ public struct CriticalAlertCardView: View {
                         }
                     } label: {
                         Text(L10n.tr("Deny & Kill", "Zablokuj", lang: lang))
-                            .frame(maxWidth: .infinity)
                     } primaryAction: {
                         onDenyKill()
                     }
                     .menuStyle(.borderedButton)
+                    .fixedSize()
                     .tint(.red)
                     .disabled(dwellLocked)
                 } else {
-                    Button(role: .destructive, action: onDenyKill) {
-                        Text(L10n.tr("Deny & Kill", "Zablokuj", lang: lang))
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(.red)
-                    .disabled(dwellLocked)
+                    Button(L10n.tr("Deny & Kill", "Zablokuj", lang: lang), role: .destructive, action: onDenyKill)
+                        .buttonStyle(.bordered)
+                        .fixedSize()
+                        .tint(.red)
+                        .disabled(dwellLocked)
                 }
 
                 Button(L10n.tr("Details", "Szczegóły", lang: lang), action: onViewDetails)
                     .buttonStyle(.bordered)
+                    .fixedSize()
             }
             .controlSize(.regular)
         }

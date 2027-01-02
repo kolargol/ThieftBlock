@@ -6,20 +6,25 @@ struct PendingDecisionMenu: View {
     let select: (AccessEvent) -> Void
 
     var body: some View {
-        Menu {
-            ForEach(events) { event in
-                Button("PID \(event.actor.pid) · \(event.localizedAlertHeadline(lang: lang))") {
-                    select(event)
+        let title = L10n.tr("Pending decisions: \(events.count)", "Oczekujące decyzje: \(events.count)", lang: lang)
+        if events.count > 1 {
+            Menu {
+                ForEach(events) { event in
+                    Button("PID \(event.actor.pid) · \(event.localizedAlertHeadline(lang: lang))") {
+                        select(event)
+                    }
                 }
+            } label: {
+                Label(title, systemImage: "pause.circle.fill")
             }
-        } label: {
-            Label(L10n.tr("Pending decisions: \(events.count)", "Oczekujące decyzje: \(events.count)", lang: lang),
-                  systemImage: "pause.circle.fill")
+            .menuStyle(.borderedButton)
+            .controlSize(.small)
+            .fixedSize()
+        } else {
+            Label(title, systemImage: "pause.circle.fill")
                 .foregroundStyle(TBTheme.warning)
-                .font(.headline)
+                .font(.subheadline.weight(.semibold))
         }
-        .menuStyle(.borderlessButton)
-        .fixedSize()
     }
 }
 
@@ -46,32 +51,43 @@ public struct TrayPopoverView: View {
         let selectedPending = pending.first(where: { $0.id == selectedPendingID }) ?? pending.first
         let recent = AccessLogGrouping.recentActivity(events: coordinator.accessLog)
         VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Label("ThieftBlock", systemImage: coordinator.globalMode == .disabled ? "shield.slash" : "shield")
+            HStack(spacing: 8) {
+                Image(systemName: coordinator.globalMode == .disabled ? "shield.slash" : "shield.lefthalf.filled")
+                    .foregroundStyle(coordinator.globalMode.modeTint)
+                    .accessibilityHidden(true)
+                Text("ThieftBlock")
                     .font(.headline)
                 Spacer()
-                Menu {
-                    Picker(L10n.tr("Protection mode", "Tryb ochrony", lang: lang), selection: Binding(
-                        get: { coordinator.globalMode },
-                        set: { coordinator.requestGlobalProtectionModeChange($0, triggerEvent: NSApp.currentEvent, allowVerifiedMenuSession: true) }
-                    )) {
-                        ForEach(VaultProtectionMode.allCases) { mode in
-                            Text(mode.localizedTitle(lang: lang)).tag(mode)
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(coordinator.globalMode.modeTint)
+                        .frame(width: 7, height: 7)
+                        .accessibilityHidden(true)
+                    Menu {
+                        Picker(L10n.tr("Protection mode", "Tryb ochrony", lang: lang), selection: Binding(
+                            get: { coordinator.globalMode },
+                            set: { coordinator.requestGlobalProtectionModeChange($0, triggerEvent: NSApp.currentEvent, allowVerifiedMenuSession: true) }
+                        )) {
+                            ForEach(VaultProtectionMode.allCases) { mode in
+                                Text(mode.localizedTitle(lang: lang)).tag(mode)
+                            }
                         }
+                        .pickerStyle(.inline)
+                        .labelsHidden()
+                        if !pending.isEmpty {
+                            Divider()
+                            Text(L10n.tr("Turning off resumes held processes.", "Wyłączenie wznawia wstrzymane procesy.", lang: lang))
+                        }
+                    } label: {
+                        Text(coordinator.globalMode.localizedShortLabel(lang: lang))
                     }
-                    .pickerStyle(.inline)
-                    if !pending.isEmpty {
-                        Divider()
-                        Text(L10n.tr("Turning off resumes held processes.", "Wyłączenie wznawia wstrzymane procesy.", lang: lang))
-                    }
-                } label: {
-                    ProtectionStatusBadge(title: coordinator.globalMode.localizedShortLabel(lang: lang),
-                                          tint: coordinator.globalMode.modeTint)
+                    .menuStyle(.borderedButton)
+                    .controlSize(.regular)
+                    .fixedSize()
+                    .help(coordinator.globalMode.localizedTitle(lang: lang))
+                    .accessibilityLabel(L10n.tr("Protection mode", "Tryb ochrony", lang: lang))
+                    .accessibilityValue(coordinator.globalMode.localizedTitle(lang: lang))
                 }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
-                .accessibilityLabel(L10n.tr("Protection mode", "Tryb ochrony", lang: lang))
-                .accessibilityValue(coordinator.globalMode.localizedTitle(lang: lang))
             }
             if coordinator.isLearningModeActive {
                 HStack(spacing: 8) {

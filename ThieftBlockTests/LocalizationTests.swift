@@ -289,6 +289,62 @@ final class LocalizationTests: XCTestCase {
         XCTAssertTrue(polishReport.contains("ThieftBlock — Analiza zdarzenia"))
         XCTAssertTrue(polishReport.contains("Pęk kluczy macOS"))
         XCTAssertTrue(polishReport.contains("WSTRZYMANO"))
+
+        // 4. Unsigned held alert ("Code identity unavailable" -> single `Allow Once` button) keeps compact button sizing
+        //    matching `Allow` menu alerts, and `TrayPopoverView` bordered mode menu fits across all global modes in EN & PL.
+        func findSegmentedControlX(in view: NSView, relativeTo root: NSView) -> CGFloat? {
+            if view is NSSegmentedControl {
+                return view.convert(view.bounds, to: root).minX
+            }
+            for child in view.subviews {
+                if let found = findSegmentedControlX(in: child, relativeTo: root) {
+                    return found
+                }
+            }
+            return nil
+        }
+
+        for langPref in [AppLanguage.english, .polish] {
+            coordinator.appLanguage = langPref
+            let alertWindow = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 440, height: 360),
+                styleMask: [.borderless],
+                backing: .buffered,
+                defer: false
+            )
+            let unsignedCard = NSHostingView(
+                rootView: CriticalAlertCardView(
+                    event: sampleHeldEvent,
+                    onAllow: { _, _ in },
+                    onDenyKill: {},
+                    onDenyBlockPermanently: {},
+                    onViewDetails: {},
+                    onDismiss: {}
+                )
+            )
+            alertWindow.contentView = unsignedCard
+            unsignedCard.layoutSubtreeIfNeeded()
+            if let denyOriginX = findSegmentedControlX(in: unsignedCard, relativeTo: unsignedCard) {
+                // With 20pt leading padding + 8pt spacing, a compact `Allow Once` button places `Deny & Kill` well under 165pt
+                // (previously `.frame(maxWidth: .infinity)` stretched `Allow Once` to >200pt, pushing `Deny & Kill` past 230pt).
+                XCTAssertLessThan(denyOriginX, 165, "Allow Once button stretched excessively in \(langPref): denyOriginX=\(denyOriginX)")
+            } else {
+                XCTFail("Expected Deny & Kill split menu control in CriticalAlertCardView for \(langPref)")
+            }
+
+            for mode in VaultProtectionMode.allCases {
+                coordinator.requestGlobalProtectionModeChange(mode)
+                let pop = NSHostingView(
+                    rootView: TrayPopoverView(
+                        coordinator: coordinator,
+                        onOpenControlCenter: { _ in },
+                        onQuit: {}
+                    )
+                )
+                XCTAssertEqual(pop.fittingSize.width, 380)
+                XCTAssertLessThan(pop.fittingSize.height, 500)
+            }
+        }
     }
 
     func testDynamicBilingualEventReasonsSelfGuardNoticesCredentialLabelsAndDescriptorBudget() {
