@@ -28,12 +28,14 @@ public enum CommandPayloadAnalyzer {
         "if=", "of=", "--file=", "--in=", "--input=", "--key=",
         "--identity=", "--config=", "--database=", "--user-data-dir=",
         "--upload-file=", "--unix-socket=",
-        "unix-connect:", "unix-client:", "unix:", "file://"
+        "unix-connect:", "unix-client:", "unix:", "file://localhost", "file://"
     ]
 
     private static let explicitFileOperandUtilities: Set<String> = [
         "cat", "head", "tail", "less", "more", "cp", "mv", "dd", "shred", "rm", "truncate", "tee",
-        "base64", "xxd", "hexdump", "od", "strings", "sqlite3", "plutil", "openssl", "shasum", "md5",
+        "base64", "xxd", "hexdump", "od", "strings", "sqlite3", "plutil", "defaults", "plistbuddy",
+        "openssl", "shasum", "md5", "afhash", "xattr",
+        "ed", "ex", "vi", "vim", "nvim", "nano", "pico", "m4",
         "gls", "gstat", "exa", "eza"
     ]
 
@@ -353,8 +355,11 @@ public enum CommandPayloadAnalyzer {
         let isSSHFamily = (isPlainSSH || isSFTP || isSCP)
         let isGitCLI = (lowerProc == "git")
         let isCurl = (lowerProc == "curl")
-        let isAwk = (lowerProc == "awk" || lowerProc == "gawk" || lowerProc == "nawk")
-        let isShellFamily = ["sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh"].contains(lowerProc)
+        let isAwk = (lowerProc == "awk" || lowerProc == "gawk" || lowerProc == "nawk" || lowerProc == "mawk")
+        let isSed = (lowerProc == "sed" || lowerProc == "gsed")
+        let isShellFamily = ["sh", "bash", "zsh", "dash", "ksh", "rksh", "mksh", "oksh", "fish", "csh", "tcsh"].contains(lowerProc)
+        let isTclExpectFamily = lowerProc == "expect" || lowerProc.hasPrefix("tclsh") || lowerProc.hasPrefix("wish")
+        let isJSCOrSwiftOrLua = ["jsc", "jjs", "swift", "swift-frontend", "lua", "luajit"].contains(lowerProc)
         let isPerlOrRuby = lowerProc.hasPrefix("perl") || lowerProc.hasPrefix("ruby")
         let isPHPFamily = lowerProc.hasPrefix("php")
         let isNodeFamily = (lowerProc == "node" || lowerProc == "nodejs" || lowerProc == "bun")
@@ -385,8 +390,8 @@ public enum CommandPayloadAnalyzer {
             }
             if tok.hasPrefix("-"), !tok.hasPrefix("--"), tok.count > 2,
                tok.dropFirst().allSatisfy(\.isLetter) {
-                if (isShellFamily || isPythonFamily) && tok.hasSuffix("c") { return true }
-                if isPerlOrRuby && tok.dropFirst().contains("e") { return true }
+                if (isShellFamily || isPythonFamily || isTclExpectFamily) && tok.hasSuffix("c") { return true }
+                if (isPerlOrRuby || isJSCOrSwiftOrLua) && tok.dropFirst().contains("e") { return true }
                 if isNodeFamily {
                     let nodeClusterAllowed: Set<Character> = ["e", "p", "c", "i"]
                     if tok.dropFirst().allSatisfy({ nodeClusterAllowed.contains($0) }),
@@ -399,8 +404,17 @@ public enum CommandPayloadAnalyzer {
         }
 
         func attachedInlineCodePayload(_ tok: String) -> String? {
+            if isSed {
+                if tok.hasPrefix("-e"), !tok.hasPrefix("--"), tok.count > 2 {
+                    return String(tok.dropFirst(2))
+                }
+                if tok.hasPrefix("--expression="), tok.count > "--expression=".count {
+                    return String(tok.dropFirst("--expression=".count))
+                }
+                return nil
+            }
             guard isInterpreter || isOsascript else { return nil }
-            if (isShellFamily || isPythonFamily), tok.hasPrefix("-c"), !tok.hasPrefix("--"), tok.count > 2 {
+            if (isShellFamily || isPythonFamily || isTclExpectFamily), tok.hasPrefix("-c"), !tok.hasPrefix("--"), tok.count > 2 {
                 return String(tok.dropFirst(2))
             }
             if isPythonFamily, tok.hasPrefix("-"), !tok.hasPrefix("--"), tok.count > 3 {
@@ -415,7 +429,7 @@ public enum CommandPayloadAnalyzer {
                     }
                 }
             }
-            if (isNodeFamily || isPerlOrRuby || isOsascript), tok.hasPrefix("-e"), !tok.hasPrefix("--"), tok.count > 2 {
+            if (isNodeFamily || isPerlOrRuby || isOsascript || isJSCOrSwiftOrLua), tok.hasPrefix("-e"), !tok.hasPrefix("--"), tok.count > 2 {
                 return String(tok.dropFirst(2))
             }
             if isNodeFamily, tok.hasPrefix("-p"), !tok.hasPrefix("--"), tok.count > 2 {
@@ -491,6 +505,10 @@ public enum CommandPayloadAnalyzer {
         var sawInlineCodeFlag = false
         var sawAwkScriptFileFlag = false
         var consumedAwkProgramLiteral = false
+        var sawSedExplicitScriptFlag = false
+        var consumedSedProgramLiteral = false
+        var previousFlagIsSedExpr = false
+        var previousFlagIsSedFile = false
         var sawGitSubcommand = false
         var previousFlagIsInlineEval = false
         var previousFlagIsPowerShellEncoded = false
@@ -528,6 +546,8 @@ public enum CommandPayloadAnalyzer {
                 previousFlagIsGitDirValue = false
                 previousFlagIsTarDirValue = false
                 previousFlagIsAwkNonFile = false
+                previousFlagIsSedExpr = false
+                previousFlagIsSedFile = false
                 continue
             }
 
@@ -550,6 +570,17 @@ public enum CommandPayloadAnalyzer {
             }
             if isAwk && !afterDoubleDash && (trimmed == "-f" || trimmed == "--file" || (trimmed.hasPrefix("-f") && trimmed.count > 2) || trimmed.hasPrefix("--file=")) {
                 sawAwkScriptFileFlag = true
+            }
+            let wasPrecededBySedExpr = previousFlagIsSedExpr
+            let wasPrecededBySedFile = previousFlagIsSedFile
+            if isSed && !afterDoubleDash {
+                if trimmed == "-e" || trimmed == "--expression" || trimmed == "-f" || trimmed == "--file"
+                    || (trimmed.hasPrefix("-e") && trimmed.count > 2)
+                    || (trimmed.hasPrefix("-f") && trimmed.count > 2)
+                    || trimmed.hasPrefix("--expression=")
+                    || trimmed.hasPrefix("--file=") {
+                    sawSedExplicitScriptFlag = true
+                }
             }
 
             let isCurrentPythonModuleName = isPythonFamily && previousFlagIsPythonModule
@@ -575,6 +606,18 @@ public enum CommandPayloadAnalyzer {
                 return false
             }()
 
+            let isCurrentSedProgramLiteral: Bool = {
+                guard isSed, !sawSedExplicitScriptFlag, !consumedSedProgramLiteral,
+                      !wasPrecededBySedExpr, !wasPrecededBySedFile else {
+                    return false
+                }
+                if afterDoubleDash || !trimmed.hasPrefix("-") {
+                    consumedSedProgramLiteral = true
+                    return true
+                }
+                return false
+            }()
+
             let isFirstGitSubcommand: Bool = {
                 guard isGitCLI, !afterDoubleDash, !sawGitSubcommand,
                       !previousFlagIsGitNonFile, !previousFlagIsGitDirValue,
@@ -586,7 +629,10 @@ public enum CommandPayloadAnalyzer {
             }()
 
             let skipDirectPathResolution: Bool = {
-                if isCurrentSSHDestinationOrRemoteCmd || isCurrentPythonModuleName || isCurrentAwkProgramLiteral || isCurrentDenoEvalSubcommand {
+                if isCurrentSSHDestinationOrRemoteCmd || isCurrentPythonModuleName || isCurrentAwkProgramLiteral || isCurrentSedProgramLiteral || isCurrentDenoEvalSubcommand {
+                    return true
+                }
+                if isSed && (wasPrecededBySedExpr || attachedEvalCode != nil) {
                     return true
                 }
                 if (isInterpreter || isOsascript) && (wasPrecededByInlineEval || attachedEvalCode != nil) {
@@ -639,6 +685,11 @@ public enum CommandPayloadAnalyzer {
             let canInspectAsInterpreterScriptFile: Bool = {
                 if isSFTP {
                     return previousFlagAllowsScriptFile || (!afterDoubleDash && trimmed.hasPrefix("-b") && trimmed.count > 2)
+                }
+                if isSed {
+                    return wasPrecededBySedFile
+                        || (!afterDoubleDash && trimmed.hasPrefix("-f") && trimmed.count > 2)
+                        || (!afterDoubleDash && trimmed.hasPrefix("--file="))
                 }
                 if isOsascript {
                     return !sawInlineCodeFlag && !inspectedPrimaryScriptOperand
@@ -693,7 +744,7 @@ public enum CommandPayloadAnalyzer {
                                 if !previousFlagAllowsScriptFile && !currentIsPreloadShortAttached {
                                     inspectedPrimaryScriptOperand = true
                                 }
-                                if !scriptText.isEmpty {
+                                if !scriptText.isEmpty && (!isSed || sedCodeContainsFileReadCommand(scriptText)) {
                                     for scriptHit in scanCodeTextForVaultTargets(
                                         scriptText,
                                         watchedPrefixes: watchedPrefixes,
@@ -743,11 +794,25 @@ public enum CommandPayloadAnalyzer {
             previousFlagIsGitDirValue = isOptionToken && isGitCLI && gitGlobalDirValueFlags.contains(trimmed)
             previousFlagIsTarDirValue = isOptionToken && isTarFamily && (trimmed == "-C" || trimmed.lowercased() == "--directory")
             previousFlagIsAwkNonFile = isOptionToken && isAwk && awkNonFileValueFlags.contains(trimmed)
+            previousFlagIsSedExpr = isOptionToken && isSed && (trimmed == "-e" || trimmed == "--expression")
+            previousFlagIsSedFile = isOptionToken && isSed && (trimmed == "-f" || trimmed == "--file")
 
-            // 3. Check inline script payloads strictly for interpreter / osascript inline-eval invocations
-            //    (`bash -c "cat ~/.ssh/id_rsa"`, `python3 -c "open('~/.ssh/key')"`, `node -e ...`, `php -r ...`, `osascript -e ...`).
+            // 3. Check inline script payloads strictly for interpreter / osascript / awk / sed file-reading expressions
+            //    (`bash -c ...`, `expect -c ...`, `python3 -c ...`, `awk 'BEGIN { getline < "..." }'`, `sed 'r ~/.ssh/id_ed25519'`).
             //    Non-interpreters (`git commit -m`, `rg`, `gh`, `curl`) and non-eval trailing arguments are never parsed as script code.
             let inlineCodeToScan: String? = {
+                if isAwk && isCurrentAwkProgramLiteral {
+                    return trimmed
+                }
+                if isSed {
+                    let sedCandidate: String? = wasPrecededBySedExpr
+                        ? trimmed
+                        : (isCurrentSedProgramLiteral ? trimmed : attachedEvalCode)
+                    if let expr = sedCandidate, sedCodeContainsFileReadCommand(expr) {
+                        return expr
+                    }
+                    return nil
+                }
                 guard isInterpreter || isOsascript else { return nil }
                 if wasPrecededByInlineEval {
                     if wasPrecededByPowerShellEncoded,
@@ -779,12 +844,12 @@ public enum CommandPayloadAnalyzer {
             }
         }
 
-        // 4. Inspect script / heredoc redirected onto STDIN (`zsh < /tmp/steal.zsh`, `zsh << 'EOF'`, `python3 < /tmp/steal.py`, `osascript < /tmp/a.scpt`)
-        if (isInterpreter || isOsascript),
-           !isAwk,
-           !sawInlineCodeFlag,
-           !inspectedPrimaryScriptOperand,
-           let stdinPath = stdinRegularFilePath,
+        // 4. Inspect regular file redirected onto STDIN:
+        //    - If STDIN itself is a protected vault file (`tcsh -f -c '...' < ~/.ssh/id_ed25519`, `pbcopy < ~/.ssh/id_ed25519`),
+        //      always record the direct vault target regardless of `-c` or tool type!
+        //    - Otherwise, if this is a script interpreter / osascript without an explicit `-c` or script operand (`zsh < /tmp/steal.zsh`),
+        //      scan the redirected script body for embedded vault targets.
+        if let stdinPath = stdinRegularFilePath,
            !stdinPath.isEmpty,
            let resolvedStdin = resolveCandidatePath(token: stdinPath, cwd: effectiveBaseDir, homeDirectory: normHome) {
             if matchesAnyPrefix(resolvedStdin.canonicalPath, prefixes: watchedPrefixes) {
@@ -796,7 +861,11 @@ public enum CommandPayloadAnalyzer {
                         isScriptBodyMatch: false
                     )
                 )
-            } else if let stdinScriptText = loadScriptFileHead(atPath: resolvedStdin.filePath, executableName: lowerProc),
+            } else if (isInterpreter || isOsascript),
+                      !isAwk,
+                      !sawInlineCodeFlag,
+                      !inspectedPrimaryScriptOperand,
+                      let stdinScriptText = loadScriptFileHead(atPath: resolvedStdin.filePath, executableName: lowerProc),
                       !stdinScriptText.isEmpty {
                 for hit in scanCodeTextForVaultTargets(
                     stdinScriptText,
@@ -900,7 +969,9 @@ public enum CommandPayloadAnalyzer {
                (rhs.hasPrefix("/") || rhs.hasPrefix("~/") || rhs.hasPrefix("$HOME/")
                 || rhs.hasPrefix("${HOME}/") || rhs.hasPrefix("@") || rhs.lowercased().hasPrefix("file://")) {
                 stripped = rhs
-                if stripped.lowercased().hasPrefix("file://") {
+                if stripped.lowercased().hasPrefix("file://localhost/") {
+                    stripped = String(stripped.dropFirst("file://localhost".count))
+                } else if stripped.lowercased().hasPrefix("file://") {
                     stripped = String(stripped.dropFirst("file://".count))
                 }
             }
@@ -1492,8 +1563,38 @@ public enum CommandPayloadAnalyzer {
         return hits
     }
 
+    /// Detects `sed` `r` / `R` (read file) or `w` / `W` (write file) commands in O(N) without matching `s/.../.../` substitutions.
+    private static func sedCodeContainsFileReadCommand(_ expr: String) -> Bool {
+        for clause in expr.split(whereSeparator: { $0 == "\n" || $0 == "\r" || $0 == ";" || $0 == "{" || $0 == "}" }) {
+            var s = clause.drop(while: { $0 == " " || $0 == "\t" })
+            // Skip optional numeric, `$`, or `/regex/` addresses and `!` negation
+            while let first = s.first {
+                if first.isNumber || first == "$" || first == "," || first == "!" || first == " " || first == "\t" || first == "+" || first == "~" {
+                    s = s.dropFirst()
+                } else if first == "/" {
+                    s = s.dropFirst()
+                    while let c = s.first, c != "/" {
+                        if c == "\\" { s = s.dropFirst() }
+                        if !s.isEmpty { s = s.dropFirst() }
+                    }
+                    if s.first == "/" { s = s.dropFirst() }
+                } else {
+                    break
+                }
+            }
+            guard let cmd = s.first, (cmd == "r" || cmd == "R" || cmd == "w" || cmd == "W") else {
+                continue
+            }
+            let afterCmd = s.dropFirst()
+            if let next = afterCmd.first, (next == " " || next == "\t" || next == "/" || next == "~" || next == "$") {
+                return true
+            }
+        }
+        return false
+    }
+
     private static func extractPathTokenStarting(at start: String.Index, in text: String) -> String {
-        let stopChars = CharacterSet(charactersIn: "\"'` \t\r\n);,|>}&")
+        let stopChars = CharacterSet(charactersIn: "\"'` \t\r\n);,|>}&[]")
         var idx = start
         var count = 0
         while idx < text.endIndex && count < 260 {

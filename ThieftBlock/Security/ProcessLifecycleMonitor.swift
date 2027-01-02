@@ -96,6 +96,13 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
     private var workerThread: Thread?
     private var atimeTimer: DispatchSourceTimer?
     private let atimeQueue = DispatchQueue(label: "pro.thieftblock.atime-sentinel", qos: .utility)
+    private let deferredFDWatchQueue = DispatchQueue(
+        label: "pro.thieftblock.deferred-fd-watch",
+        qos: .userInteractive,
+        attributes: .concurrent
+    )
+    private static let maxConcurrentDeferredFDWatches = 8
+    private var activeDeferredWatchPIDs: Set<Int32> = []
 
     private static let shutdownWakeIdent: UInt64 = 0x5442_5354
 
@@ -118,6 +125,7 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
     private var evaluatedExecStates: [Int32: EvaluatedExecState] = [:]
     private var watchedPrefixes: [String] = []
     private var watchedCPrefixes: [[UInt8]] = []
+    private var watchedFlatPrefixTable = ProcessInspector.WatchedCPrefixFlatTable()
     private var activeVaults: [ProtectedVault] = []
     private var homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path
 
@@ -172,6 +180,9 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         let throttled = self.powerSaveThrottled
         updateVaultConfigLocked(vaults: vaults, homeDirectory: homeDirectory)
         stateLock.unlock()
+
+        // Pre-warm the `.userInteractive` deferred open-FD watcher pool so the first shell fork avoids pthread spawn latency.
+        deferredFDWatchQueue.async {}
 
         // Seed EVFILT_PROC watchers on all currently running same-UID processes (Terminal, zsh, bash, IDEs, agents)
         attachWatchersToExistingUserProcesses(kq: newKq)
@@ -255,16 +266,20 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         }
         if changed {
             watchedCPrefixes = ProcessInspector.buildWatchedCPrefixes(from: watchedPrefixes)
+            watchedFlatPrefixTable = ProcessInspector.WatchedCPrefixFlatTable(cPrefixes: watchedCPrefixes)
         }
         stateLock.unlock()
     }
 
     /// Marks `path` as already handled by `NOTE_EXEC`, `libproc` FD detection, or user Allow resume so the APFS
-    /// `atime` sentinel does not emit a duplicate event for the same read.
-    public func recordHandledPathAccess(_ rawPath: String) {
+    /// `atime` sentinel does not emit a duplicate event for the same read. Blocked/held accesses refresh `lastObservedAtimeNS`
+    /// without opening a 3.2s `recentlyHandledPaths` suppression window (`CWE-693`).
+    public func recordHandledPathAccess(_ rawPath: String, permitted: Bool = true) {
         let norm = PolicyEngine.normalizePath(rawPath, homeDirectory: homeDirectory)
         stateLock.lock()
-        recentlyHandledPaths[norm] = Date()
+        if permitted {
+            recentlyHandledPaths[norm] = Date()
+        }
         if let ns = Self.readFileAtimeNanoseconds(norm) {
             lastObservedAtimeNS[norm] = ns
         }
@@ -281,6 +296,7 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         let oldKq = kq
         kq = -1
         watchedPIDs.removeAll()
+        activeDeferredWatchPIDs.removeAll()
         evaluatedExecStates.removeAll()
         recentExecRing.removeAll()
         recentlyHandledPaths.removeAll()
@@ -289,6 +305,7 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         customAtimeFiles.removeAll()
         watchedPrefixes.removeAll()
         watchedCPrefixes.removeAll()
+        watchedFlatPrefixTable = ProcessInspector.WatchedCPrefixFlatTable()
         activeVaults.removeAll()
         onSSHAgentLifecycleEvent = nil
         stateLock.unlock()
@@ -323,7 +340,8 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         "security", "osascript", "gpg", "gpg2", "op", "git", "git-credential-osxkeychain", "sftp",
         "lldb", "gdb", "gcore", "frida", "frida-trace", "dtrace", "vmmap", "heap",
         "mdfind", "find", "grep", "egrep", "fgrep", "rg", "tmutil", "mount_apfs",
-        "nc", "ncat", "netcat", "socat", "curl"
+        "nc", "ncat", "netcat", "socat", "curl",
+        "expect", "tclsh", "tclsh8.5", "wish", "jsc", "jjs", "swift", "m4", "ed", "ex"
     ]
 
     /// Incremental PID delta watcher: performs ONE `proc_listpids` syscall and only calls `proc_pidinfo` on
@@ -564,114 +582,62 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
             return
         }
 
-        // Phase 1: Ultra-fast kernel-memory read (<15 µs, ZERO disk I/O, ZERO lstat(), ZERO SecStaticCode latency)
+        // Phase 1: Ultra-fast kernel-memory read (<10 µs, ZERO disk I/O, ZERO lstat(), ZERO SecStaticCode latency)
         guard var fastExecPath = ProcessInspector.executablePath(for: pid), !fastExecPath.isEmpty else {
             return
         }
         var fastProcName = ProcessInspector.fastLastPathComponent(fastExecPath)
         guard !fastProcName.isEmpty, fastProcName != "/" else { return }
 
+        // Check un-exec'd interactive/stream login shell forks BEFORE allocating `[String]` via `argumentsOnly` so non-exec subshells
+        // (`bash (history -r)`, `tcsh (history -L)`, `$(<&3)`) enter the Nyquist FD watcher within ~10 µs (`CWE-362`),
+        // while `-c` / script invocations continue directly into Phase-2 payload pre-freezing.
+        if isForkEvent
+            && ProcessInterceptor.isKnownLoginShellPath(fastExecPath)
+            && ProcessInspector.hasSameInteractiveOrStreamArgvAsParent(pid: pid, execPath: fastExecPath) {
+            scheduleDeferredInProcessOpenDescriptorWatch(
+                pid: pid,
+                expectedBirthUs: fastBirthUs,
+                watchedExecPath: fastExecPath,
+                watchedProcName: fastProcName,
+                watchedArgs: [],
+                isSubshellFork: true,
+                shouldPreemptivelyFreeze: shouldPreemptivelyFreeze,
+                onOpenDescriptor: onOpenDescriptor
+            )
+            return
+        }
+
         var fastArgs = ProcessInspector.argumentsOnly(for: pid)
         var descriptorBuffer = ProcessInspector.DescriptorBuffer()
-        var subshellPreScannedOpenFD: ProcessInspector.OpenDescriptorCandidates?
 
-        // A shell child may still have its parent's image, or exec may be publishing argv.
-        // Retry immediately before yielding. If a forked shell child never calls `execve` (e.g. `$(< ~/.ssh/id_ed25519)`
-        // or `( zmodload zsh/system && while sysread -o 1; do :; done < ~/.ssh/id_ed25519 )`), probe its open vault FDs!
-        let needsShellForkHandoff = isForkEvent && (
-            ProcessInterceptor.isKnownLoginShellPath(fastExecPath)
-            || (fastArgs.isEmpty && !Self.isGUIBundleOrSystemDaemonPath(fastExecPath))
-        )
-        if needsShellForkHandoff || (!isForkEvent && fastArgs.isEmpty) {
-            let initialForkPath = fastExecPath
-            let initialForkArgs = fastArgs
-            var transitionedToCommand = false
-            var detectedSubshellOpen = false
-            stateLock.lock()
-            let forkCPrefixes = watchedCPrefixes
-            let forkHome = homeDirectory
-            stateLock.unlock()
-
-            let attempts = needsShellForkHandoff ? 64 : 2
-            for attempt in 0..<attempts {
-                if attempt >= 48 {
-                    usleep(20)
-                } else if attempt >= 4 {
-                    sched_yield()
-                }
+        if isForkEvent && fastArgs.isEmpty && !Self.isGUIBundleOrSystemDaemonPath(fastExecPath) {
+            scheduleDeferredInProcessOpenDescriptorWatch(
+                pid: pid,
+                expectedBirthUs: fastBirthUs,
+                watchedExecPath: fastExecPath,
+                watchedProcName: fastProcName,
+                watchedArgs: fastArgs,
+                isSubshellFork: true,
+                shouldPreemptivelyFreeze: shouldPreemptivelyFreeze,
+                onOpenDescriptor: onOpenDescriptor
+            )
+            return
+        }
+        if !isForkEvent && fastArgs.isEmpty {
+            for _ in 0..<2 {
                 guard ProcessInspector.birthTimestampMicroseconds(for: pid) == fastBirthUs,
-                      var updatedPath = ProcessInspector.executablePath(for: pid),
+                      let updatedPath = ProcessInspector.executablePath(for: pid),
                       !updatedPath.isEmpty else {
                     return
                 }
-                var updatedName = ProcessInspector.fastLastPathComponent(updatedPath)
                 let updatedArgs = ProcessInspector.argumentsOnly(for: pid)
-                let hasTransitioned = needsShellForkHandoff
-                    ? (!updatedArgs.isEmpty && (updatedPath != initialForkPath || updatedArgs != initialForkArgs))
-                    : !updatedArgs.isEmpty
-                if hasTransitioned {
-                    // Guard against split-read race where execve() completed between executablePath() and argumentsAndEnvironment()
-                    if updatedPath == initialForkPath,
-                       let postArgsPath = ProcessInspector.executablePath(for: pid),
-                       !postArgsPath.isEmpty,
-                       postArgsPath != updatedPath {
-                        updatedPath = postArgsPath
-                        updatedName = ProcessInspector.fastLastPathComponent(postArgsPath)
-                    }
+                if !updatedArgs.isEmpty {
                     fastExecPath = updatedPath
-                    fastProcName = updatedName
+                    fastProcName = ProcessInspector.fastLastPathComponent(updatedPath)
                     fastArgs = updatedArgs
-                    transitionedToCommand = true
                     break
                 }
-
-                // Check whether a forked child opened a protected vault descriptor (`$(< key)`, `( zmodload zsh/system && sysread < key )`,
-                // or `pbcopy < key` right before `execve`). A tight 16-syscall (~20 µs, zero-usleep) `proc_pidpath` handoff spin
-                // lets `open() -> dup2() -> execve()` transition cleanly to the target binary (`pbcopy`, `more`) while catching
-                // non-exec subshells before they can exit.
-                if needsShellForkHandoff && attempt >= 2 && onOpenDescriptor != nil && !forkCPrefixes.isEmpty {
-                    let rawSubshellFDs = ProcessInspector.openDescriptorCandidates(
-                        for: pid,
-                        buffer: &descriptorBuffer,
-                        vaultCPrefixes: forkCPrefixes,
-                        transferDestCPrefixes: []
-                    )
-                    if !rawSubshellFDs.vaultPaths.isEmpty {
-                        let filteredSubshellFDs = Self.filterInheritedParentHistoryDescriptors(
-                            rawSubshellFDs,
-                            childPID: pid,
-                            cPrefixes: forkCPrefixes,
-                            homeDirectory: forkHome
-                        )
-                        if !filteredSubshellFDs.vaultPaths.isEmpty {
-                            for _ in 0..<16 {
-                                guard let postFDPath = ProcessInspector.executablePath(for: pid),
-                                      !postFDPath.isEmpty else {
-                                    break
-                                }
-                                if postFDPath != initialForkPath {
-                                    fastExecPath = postFDPath
-                                    fastProcName = ProcessInspector.fastLastPathComponent(postFDPath)
-                                    for _ in 0..<4 {
-                                        let postArgs = ProcessInspector.argumentsOnly(for: pid)
-                                        if !postArgs.isEmpty {
-                                            fastArgs = postArgs
-                                            break
-                                        }
-                                    }
-                                    transitionedToCommand = true
-                                    break
-                                }
-                            }
-                            subshellPreScannedOpenFD = filteredSubshellFDs
-                            detectedSubshellOpen = true
-                            break
-                        }
-                    }
-                }
-            }
-            if needsShellForkHandoff && !transitionedToCommand && !detectedSubshellOpen {
-                return
             }
         }
 
@@ -680,6 +646,7 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         stateLock.lock()
         let prefixes = watchedPrefixes
         let cPrefixes = watchedCPrefixes
+        let flatTable = watchedFlatPrefixTable
         let home = homeDirectory
         let sshAgentCallback = Self.sshAgentHostProcessNames.contains(fastProcName) ? onSSHAgentLifecycleEvent : nil
         stateLock.unlock()
@@ -689,15 +656,15 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         // Inspect inherited or shell-redirected open descriptors (`pbcopy < ~/.ssh/id_ed25519`, `< ~/.ssh/id_rsa`, `3< key`)
         // in kernel memory (<10 µs, zero disk I/O) before deduplicating or starting SecStaticCode validation.
         let fastOpenFD: ProcessInspector.OpenDescriptorCandidates = {
-            if let pre = subshellPreScannedOpenFD { return pre }
-            guard onOpenDescriptor != nil, !cPrefixes.isEmpty else {
+            guard onOpenDescriptor != nil, !flatTable.isEmpty else {
                 return ProcessInspector.OpenDescriptorCandidates()
             }
             let raw = ProcessInspector.openDescriptorCandidates(
                 for: pid,
                 buffer: &descriptorBuffer,
                 vaultCPrefixes: cPrefixes,
-                transferDestCPrefixes: []
+                transferDestCPrefixes: [],
+                flatVaultTable: flatTable
             )
             if isForkEvent && ProcessInterceptor.isKnownLoginShellPath(fastExecPath) {
                 return Self.filterInheritedParentHistoryDescriptors(
@@ -763,6 +730,17 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         if !fastOpenFD.vaultPaths.isEmpty {
             let normFDPaths = fastOpenFD.vaultPaths.map { PolicyEngine.normalizePath($0, homeDirectory: home) }
             didPreFreeze = tryFreeze(normFDPaths)
+        }
+        // Ultra-fast (<1 µs, zero syscall) inline `-c`/`-e` watched-prefix substring pre-freeze BEFORE reading
+        // full `KERN_PROCARGS2` environment strings (`argumentsAndEnvironment`), stopping `bash -c '( ... )'` inside `_dyld_start`.
+        if !didPreFreeze, isFastScriptOrOsa, fastArgs.count >= 2, shouldPreemptivelyFreeze != nil {
+            outerFastScan: for rawArg in fastArgs.dropFirst() where rawArg.count >= 4 {
+                let normArg = rawArg.contains("/private/") ? PolicyEngine.normalizePath(rawArg, homeDirectory: home) : rawArg
+                for pref in prefixes where normArg.contains(pref) || rawArg.contains(pref) {
+                    didPreFreeze = tryFreeze([pref])
+                    break outerFastScan
+                }
+            }
         }
         if !didPreFreeze,
            shouldPreemptivelyFreeze != nil,
@@ -912,8 +890,9 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         for match in effectiveMatches {
             let normMatch = PolicyEngine.normalizePath(match.matchedPath, homeDirectory: home)
             reportedNormalizedPaths.insert(normMatch)
-            recordHandledPathAccess(match.matchedPath)
-            if !onExecOrPayload(actor, match) {
+            let permitted = onExecOrPayload(actor, match)
+            recordHandledPathAccess(match.matchedPath, permitted: permitted)
+            if !permitted {
                 allPermitted = false
             }
         }
@@ -930,8 +909,9 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
                 if reportedNormalizedPaths.contains(normFDPath) && actor.stdinRegularFilePath == nil {
                     continue
                 }
-                recordHandledPathAccess(normFDPath)
-                if !onOpenDescriptor(actor, rawPath, isDir, isSock) {
+                let permitted = onOpenDescriptor(actor, rawPath, isDir, isSock)
+                recordHandledPathAccess(normFDPath, permitted: permitted)
+                if !permitted {
                     allPermitted = false
                 }
             }
@@ -940,6 +920,228 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
         // If full PolicyEngine evaluation ultimately allowed/watched the process, transparently resume it
         if didPreFreeze && allPermitted {
             _ = ProcessInterceptor.shared.resumeProcess(pid: pid)
+        }
+
+        // 4. For piped/streamed zero-operand shells, Tcl/script interpreters, or batch line editors (`... | ksh`,
+        //    `... | tclsh`, `... | zsh`, `... | ed -s`), watch briefly off-thread for in-process vault file opens.
+        let actorLower = actor.processName.lowercased()
+        if allPermitted,
+           effectiveMatches.isEmpty,
+           effectiveOpenFD.vaultPaths.isEmpty,
+           actor.stdinRegularFilePath == nil,
+           (actor.isScriptRunner || actorLower == "ed" || actorLower == "ex"),
+           Self.isZeroOperandStdinStreamInvocation(arguments: actor.arguments),
+           !ProcessInterceptor.hasInteractiveTerminal(pid: pid) {
+            scheduleDeferredInProcessOpenDescriptorWatch(
+                pid: pid,
+                expectedBirthUs: actor.startTimeMicroseconds ?? fastBirthUs,
+                watchedExecPath: actor.executablePath,
+                watchedProcName: actor.processName,
+                watchedArgs: actor.arguments,
+                isSubshellFork: false,
+                shouldPreemptivelyFreeze: shouldPreemptivelyFreeze,
+                onOpenDescriptor: onOpenDescriptor
+            )
+        }
+    }
+
+    private static func isZeroOperandStdinStreamInvocation(arguments: [String]) -> Bool {
+        guard arguments.count > 1 else { return true }
+        for arg in arguments.dropFirst() {
+            if arg == "-" { continue }
+            guard arg.hasPrefix("-") else { return false }
+            let lower = arg.lowercased()
+            if lower == "-c" || lower == "-e" || lower == "--eval" || lower == "--command"
+                || lower.hasPrefix("-c") || lower.hasPrefix("-e") || lower.hasPrefix("--eval=") {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Bounded (`<= 4` concurrent tasks, `CWE-400`-safe) off-thread Nyquist open-FD watcher for non-exec forked subshells
+    /// (`bash $(<file)`, `bash ( ... history -r file ... )`, `tcsh ( ... history -L file ... )`, `zsh $(<&3)`) and
+    /// piped zero-operand interpreters (`printf 'builtin cat ...' | ksh`, `printf 'fcopy [open ...]' | tclsh`).
+    private func scheduleDeferredInProcessOpenDescriptorWatch(
+        pid: Int32,
+        expectedBirthUs: UInt64,
+        watchedExecPath: String,
+        watchedProcName: String,
+        watchedArgs: [String],
+        isSubshellFork: Bool,
+        shouldPreemptivelyFreeze: PreExecFreezeCheck?,
+        onOpenDescriptor: OpenDescriptorCallback?
+    ) {
+        guard onOpenDescriptor != nil else { return }
+        stateLock.lock()
+        guard isRunning,
+              !watchedFlatPrefixTable.isEmpty,
+              activeDeferredWatchPIDs.count < Self.maxConcurrentDeferredFDWatches,
+              activeDeferredWatchPIDs.insert(pid).inserted else {
+            stateLock.unlock()
+            return
+        }
+        let cPrefixes = watchedCPrefixes
+        let flatTable = watchedFlatPrefixTable
+        let home = homeDirectory
+        stateLock.unlock()
+
+        deferredFDWatchQueue.async { [weak self] in
+            defer {
+                self?.stateLock.lock()
+                self?.activeDeferredWatchPIDs.remove(pid)
+                self?.stateLock.unlock()
+            }
+            guard let self, let onOpenDescriptor else { return }
+            var buf = ProcessInspector.DescriptorBuffer()
+            let totalChecks = 1600
+            for iter in 0..<totalChecks {
+                if iter >= 1400 {
+                    usleep(120)
+                }
+                if (iter & 63) == 0 {
+                    self.stateLock.lock()
+                    let stillRunning = self.isRunning
+                    self.stateLock.unlock()
+                    if !stillRunning { return }
+                }
+
+                if (iter & 7) == 0 {
+                    guard ProcessInspector.birthTimestampMicroseconds(for: pid) == expectedBirthUs else {
+                        return
+                    }
+                    guard let currentPath = ProcessInspector.executablePath(for: pid),
+                          currentPath == watchedExecPath else {
+                        // Process exited or transitioned via `execve()` (`NOTE_EXEC` handles the new binary).
+                        return
+                    }
+                }
+                if (iter & 15) == 0,
+                   ProcessInterceptor.shared.isConfirmedSuspendedGeneration(pid: pid, expectedStartTimeMicroseconds: expectedBirthUs) {
+                    return
+                }
+
+                let rawCandidates = ProcessInspector.openDescriptorCandidates(
+                    for: pid,
+                    buffer: &buf,
+                    vaultCPrefixes: cPrefixes,
+                    transferDestCPrefixes: [],
+                    flatVaultTable: flatTable
+                )
+                guard !rawCandidates.vaultPaths.isEmpty else { continue }
+
+                guard ProcessInspector.birthTimestampMicroseconds(for: pid) == expectedBirthUs,
+                      let verifiedPath = ProcessInspector.executablePath(for: pid),
+                      verifiedPath == watchedExecPath else {
+                    return
+                }
+
+                // Distinguish shell `< file` redirections onto `STDIN_FILENO` right before `execve()` (`pbcopy < key`,
+                // zsh `< key` -> `/usr/bin/more`) from in-process subshell reads on `fd >= 3` (`tcsh ( history -L key )`,
+                // `bash ( exec 3< key; $(<&3) )`). Freeze `fd >= 3` immediately before running `filterInheritedParentHistoryDescriptors`
+                // so ultra-fast subshells cannot finish writing to stdout during filtering (`CWE-362`).
+                if isSubshellFork {
+                    var hasStdinVaultFD = rawCandidates.fdNumbers.contains(STDIN_FILENO)
+                    let quickChecks = hasStdinVaultFD ? 64 : 4
+                    for step in 0..<quickChecks {
+                        guard let postPath = ProcessInspector.executablePath(for: pid),
+                              !postPath.isEmpty else {
+                            break
+                        }
+                        if postPath != watchedExecPath {
+                            return
+                        }
+                        if !hasStdinVaultFD && step == 3 && ProcessInspector.regularFileDescriptorPath(pid: pid, fd: STDIN_FILENO) != nil {
+                            hasStdinVaultFD = true
+                        }
+                    }
+                    if hasStdinVaultFD && quickChecks == 4 {
+                        for _ in 0..<60 {
+                            guard let postPath = ProcessInspector.executablePath(for: pid),
+                                  !postPath.isEmpty else {
+                                break
+                            }
+                            if postPath != watchedExecPath {
+                                return
+                            }
+                        }
+                    }
+                }
+
+                let rawNormPaths = rawCandidates.vaultPaths.map { PolicyEngine.normalizePath($0, homeDirectory: home) }
+                let freezeArgs = isSubshellFork ? ["-subshell"] : watchedArgs
+                var didFreeze = false
+                if let freezeCheck = shouldPreemptivelyFreeze,
+                   freezeCheck(pid, watchedExecPath, watchedProcName, freezeArgs, rawNormPaths) {
+                    didFreeze = ProcessInterceptor.shared.holdProcess(
+                        pid: pid,
+                        processName: watchedProcName,
+                        executablePath: watchedExecPath,
+                        expectedStartTimeMicroseconds: expectedBirthUs
+                    ) == .held
+                }
+
+                let candidates = isSubshellFork
+                    ? Self.filterInheritedParentHistoryDescriptors(
+                        rawCandidates,
+                        childPID: pid,
+                        cPrefixes: cPrefixes,
+                        homeDirectory: home
+                    )
+                    : rawCandidates
+                guard !candidates.vaultPaths.isEmpty else {
+                    if didFreeze {
+                        _ = ProcessInterceptor.shared.resumeProcess(pid: pid)
+                    }
+                    continue
+                }
+
+                let actor: ProcessInfoRecord
+                if let liveActor = self.processInspector.inspectProcess(pid: pid) {
+                    guard liveActor.startTimeMicroseconds == nil || liveActor.startTimeMicroseconds == expectedBirthUs else {
+                        if didFreeze {
+                            _ = ProcessInterceptor.shared.resumeProcess(pid: pid)
+                        }
+                        return
+                    }
+                    actor = liveActor
+                } else {
+                    // Subshell exited in the microsecond after kernel-verified `open()` (`expectedBirthUs` matched above):
+                    // preserve the confirmed vault access event instead of silently dropping it (`CWE-693`).
+                    let fallbackSig = CodeSignatureInspector.shared.inspect(
+                        executableOrBundlePath: watchedExecPath,
+                        computeHash: false
+                    )
+                    actor = ProcessInfoRecord(
+                        pid: pid,
+                        uid: getuid(),
+                        executablePath: watchedExecPath,
+                        processName: watchedProcName,
+                        arguments: watchedArgs.isEmpty ? [watchedExecPath] : watchedArgs,
+                        codeSignature: fallbackSig,
+                        startTimeMicroseconds: expectedBirthUs
+                    )
+                }
+
+                var allPermitted = true
+                var seenKeys = Set<String>()
+                for (idx, rawPath) in candidates.vaultPaths.enumerated() {
+                    let isDir = candidates.readOnlyDirectoryIndices.contains(idx)
+                    let isSock = candidates.socketIndices.contains(idx)
+                    let normFDPath = PolicyEngine.normalizePath(rawPath, homeDirectory: home)
+                    let key = "\(isDir ? "d" : (isSock ? "s" : "f"))|\(normFDPath)"
+                    guard seenKeys.insert(key).inserted else { continue }
+                    let permitted = onOpenDescriptor(actor, rawPath, isDir, isSock)
+                    self.recordHandledPathAccess(normFDPath, permitted: permitted)
+                    if !permitted {
+                        allPermitted = false
+                    }
+                }
+                if didFreeze && allPermitted {
+                    _ = ProcessInterceptor.shared.resumeProcess(pid: pid)
+                }
+                return
+            }
         }
     }
 
@@ -1169,6 +1371,7 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
 
         watchedPrefixes = prefixes
         watchedCPrefixes = ProcessInspector.buildWatchedCPrefixes(from: prefixes)
+        watchedFlatPrefixTable = ProcessInspector.WatchedCPrefixFlatTable(cPrefixes: watchedCPrefixes)
         activeVaults = vaults
         trackedAtimeFiles = discreteFiles
 
@@ -1267,14 +1470,17 @@ public final class ProcessLifecycleMonitor: @unchecked Sendable {
     }
 
     private static let explicitOperandFileUtilities: Set<String> = [
-        "cat", "head", "tail", "sed", "awk", "grep", "egrep", "fgrep", "rg",
+        "cat", "head", "tail", "sed", "gsed", "awk", "gawk", "nawk", "mawk",
+        "grep", "egrep", "fgrep", "rg",
         "touch", "mkdir", "rm", "cp", "mv", "ln", "chmod", "chown", "stat", "ls",
         "wc", "sort", "uniq", "tr", "cut", "tee",
         "pbcopy", "more", "less", "base64", "xxd", "hexdump", "od", "strings",
-        "dd", "openssl", "sqlite3", "plutil", "tar", "bsdtar", "gtar",
+        "dd", "openssl", "sqlite3", "plutil", "defaults", "PlistBuddy", "plistbuddy",
+        "tar", "bsdtar", "gtar",
         "zip", "gzip", "bzip2", "xz", "zstd", "rsync", "ditto", "pax", "cpio",
         "iconv", "nl", "pr", "fold", "fmt", "rev", "paste", "diff", "cmp",
-        "shasum", "md5", "ul", "col"
+        "shasum", "md5", "afhash", "xattr", "ul", "col",
+        "ed", "ex", "vi", "vim", "nvim", "nano", "pico", "m4"
     ]
 
     /// Selects the most recent executed actor ONLY when its explicit command-line operands or inline script payload

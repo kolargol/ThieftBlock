@@ -293,14 +293,16 @@ enum LearningCandidateEvaluator {
     private static let maxSampleTextLength = 220
 
     private static let shellsAndGenericLaunchers: Set<String> = [
-        "sh", "bash", "zsh", "fish", "dash", "ksh", "csh", "tcsh", "pwsh",
+        "sh", "bash", "zsh", "fish", "dash", "ksh", "rksh", "mksh", "oksh", "csh", "tcsh", "pwsh",
         "env", "nohup", "timeout", "caffeinate", "arch", "xcrun", "open",
-        "xargs", "expect", "osascript", "login", "su", "sudo", "doas",
+        "xargs", "expect", "tclsh", "wish", "jsc", "jjs", "m4",
+        "osascript", "login", "su", "sudo", "doas",
         "launchctl", "screen", "tmux"
     ]
 
     private static let extraBroadOrDangerousTools: Set<String> = [
-        "awk", "gawk", "nawk", "mawk", "xattr", "sftp", "scp",
+        "awk", "gawk", "nawk", "mawk", "sed", "gsed", "ed", "ex", "vi", "vim", "nvim",
+        "xattr", "afhash", "sftp", "scp",
         "dtrace", "dtruss", "sample", "heap", "vmmap", "atos", "frida", "cycript"
     ]
 

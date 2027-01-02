@@ -107,6 +107,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
     private var watchedPrefixes: [String] = []
     private var _watchedPrefixesSnapshot: [String] = []
     private var watchedCPrefixes: [[UInt8]] = []
+    private var watchedFlatPrefixTable = ProcessInspector.WatchedCPrefixFlatTable()
     private var transferDestCPrefixes: [[UInt8]] = []
     private let stateLock = NSLock()
     private let preEvaluatedFDLock = NSLock()
@@ -355,6 +356,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
             let snapshotCopy = watchedPrefixes
             stateLock.withLock { _watchedPrefixesSnapshot = snapshotCopy }
             watchedCPrefixes = ProcessInspector.buildWatchedCPrefixes(from: watchedPrefixes)
+            watchedFlatPrefixTable = ProcessInspector.WatchedCPrefixFlatTable(cPrefixes: watchedCPrefixes)
             lifecycleMonitor.addWatchedSocketPaths(discoveredSockets)
         }
     }
@@ -556,6 +558,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
         watchedPrefixes = prefixes
         stateLock.withLock { _watchedPrefixesSnapshot = prefixes }
         watchedCPrefixes = ProcessInspector.buildWatchedCPrefixes(from: prefixes)
+        watchedFlatPrefixTable = ProcessInspector.WatchedCPrefixFlatTable(cPrefixes: watchedCPrefixes)
         // Force a fresh FD & policy pass across all user PIDs whenever watched vaults or modes change
         preEvaluatedFDLock.withLock { preEvaluatedProcDescriptors.removeAll() }
         pidStateCache.removeAll()
@@ -728,6 +731,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
         let kernelBlocking = endpointSecurityStatus.isKernelBlockingActive
         let initialScan = healthLock.withLock { health.lastScan == nil }
         let cPrefixes = watchedCPrefixes
+        let flatTable = watchedFlatPrefixTable
         let destCPrefixes = transferDestCPrefixes
         var currentScanOpenFiles: Set<String> = []
 
@@ -794,7 +798,8 @@ public final class FileAccessMonitor: @unchecked Sendable {
                     hintFDCount: stamp.openFDCount,
                     buffer: &descriptorBuffer,
                     vaultCPrefixes: cPrefixes,
-                    transferDestCPrefixes: destCPrefixes
+                    transferDestCPrefixes: destCPrefixes,
+                    flatVaultTable: flatTable
                 )
                 let activeImageToken = !candidates.vaultPaths.isEmpty ? ensureLiveImageToken() : ""
                 let sameExecutableImage = sameProcessInstance
@@ -956,7 +961,6 @@ public final class FileAccessMonitor: @unchecked Sendable {
             return true
         }
         let policyPath = Self.descriptorPolicyPath(raw: rawPath, normalized: normPath)
-        lifecycleMonitor.recordHandledPathAccess(normPath)
         let isAgentSock = isSocket || ProcessInspector.isSSHAgentSocketPath(normPath, homeDirectory: homeSnapshot)
         let verifiedDirectory = isReadOnlyDirectory
             && !isAgentSock
@@ -966,6 +970,7 @@ public final class FileAccessMonitor: @unchecked Sendable {
         let operation = isAgentSock ? "connects" : (verifiedDirectory ? Self.directoryOperation : "open file observed")
         let layer = isAgentSock ? "UNIX Socket/libproc" : "VNode/libproc"
         let permitted = onDetection(actor, policyPath, operation, layer, false, nil, false, [])
+        lifecycleMonitor.recordHandledPathAccess(normPath, permitted: permitted)
         if permitted, let birthUs = actor.startTimeMicroseconds, birthUs > 0 {
             let imageToken = Self.liveExecutableImageToken(for: actor.pid)
             let preEvalKey = "\(actor.pid)|\(birthUs)|\(imageToken)|\(isReadOnlyDirectory ? "d" : "f")|\(policyPath)"

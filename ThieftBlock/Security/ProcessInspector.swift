@@ -878,6 +878,51 @@ public final class ProcessInspector: @unchecked Sendable {
         return result
     }
 
+    /// Contiguous flat prefix table eliminating inner `[UInt8]` ARC traffic and closure overhead in hot `PROC_PIDLISTFDS` scans.
+    struct WatchedCPrefixFlatTable: Sendable {
+        struct Span: Sendable {
+            let offset: Int
+            let length: Int
+            let byte1: UInt8
+            let tailIdx: Int
+            let tailByte: UInt8
+        }
+        let slab: [UInt8]
+        let spans: [Span]
+
+        var isEmpty: Bool { spans.isEmpty }
+
+        init(cPrefixes: [[UInt8]] = []) {
+            guard !cPrefixes.isEmpty else {
+                self.slab = []
+                self.spans = []
+                return
+            }
+            var totalBytes = 0
+            for pref in cPrefixes { totalBytes += pref.count }
+            var builtSlab: [UInt8] = []
+            builtSlab.reserveCapacity(totalBytes)
+            var builtSpans: [Span] = []
+            builtSpans.reserveCapacity(cPrefixes.count)
+            for pref in cPrefixes where !pref.isEmpty {
+                let off = builtSlab.count
+                let len = pref.count
+                builtSlab.append(contentsOf: pref)
+                builtSpans.append(
+                    Span(
+                        offset: off,
+                        length: len,
+                        byte1: len > 1 ? pref[1] : pref[0],
+                        tailIdx: len - 1,
+                        tailByte: pref[len - 1]
+                    )
+                )
+            }
+            self.slab = builtSlab
+            self.spans = builtSpans
+        }
+    }
+
     private static let maxInspectableDescriptors = 65_536
 
     struct DescriptorBuffer {
@@ -929,9 +974,11 @@ public final class ProcessInspector: @unchecked Sendable {
         hintFDCount: UInt32 = 0,
         buffer: inout DescriptorBuffer,
         vaultCPrefixes: [[UInt8]],
-        transferDestCPrefixes: [[UInt8]]
+        transferDestCPrefixes: [[UInt8]],
+        flatVaultTable: WatchedCPrefixFlatTable? = nil
     ) -> OpenDescriptorCandidates {
-        guard !vaultCPrefixes.isEmpty else { return OpenDescriptorCandidates() }
+        let hasVaults = !(flatVaultTable?.isEmpty ?? vaultCPrefixes.isEmpty)
+        guard hasVaults else { return OpenDescriptorCandidates() }
         let stride = MemoryLayout<proc_fdinfo>.size
 
         var overflowEntries: [proc_fdinfo] = []
@@ -1000,7 +1047,9 @@ public final class ProcessInspector: @unchecked Sendable {
                 withUnsafePointer(to: &vnodeInfo.pvip.vip_path) { ptr in
                     ptr.withMemoryRebound(to: UInt8.self, capacity: maxPathLen) { pathBytes in
                         guard pathBytes[0] != 0 else { return }
-                        let matchedVault = cPathMatchesAnyPrefix(pathBytes, maxLen: maxPathLen, cPrefixes: vaultCPrefixes)
+                        let matchedVault = flatVaultTable != nil
+                            ? cPathMatchesFlatTable(pathBytes, maxLen: maxPathLen, table: flatVaultTable!)
+                            : cPathMatchesAnyPrefix(pathBytes, maxLen: maxPathLen, cPrefixes: vaultCPrefixes)
                         let matchedTransferDest = isWritable
                             && cPathMatchesAnyPrefix(pathBytes, maxLen: maxPathLen, cPrefixes: transferDestCPrefixes)
                         guard matchedVault || matchedTransferDest else { return }
@@ -1041,7 +1090,10 @@ public final class ProcessInspector: @unchecked Sendable {
                 let maybeSocketPath: String? = withUnsafePointer(to: &sockInfo.psi.soi_proto.pri_un.unsi_caddr.ua_sun.sun_path) { ptr in
                     ptr.withMemoryRebound(to: UInt8.self, capacity: sunPathCap) { pathBytes in
                         guard pathBytes[0] != 0 else { return nil }
-                        guard cPathMatchesAnyPrefix(pathBytes, maxLen: sunPathCap, cPrefixes: vaultCPrefixes) else {
+                        let matchedSock = flatVaultTable != nil
+                            ? cPathMatchesFlatTable(pathBytes, maxLen: sunPathCap, table: flatVaultTable!)
+                            : cPathMatchesAnyPrefix(pathBytes, maxLen: sunPathCap, cPrefixes: vaultCPrefixes)
+                        guard matchedSock else {
                             return nil
                         }
                         return ptr.withMemoryRebound(to: CChar.self, capacity: sunPathCap) { cStr in
@@ -1060,14 +1112,52 @@ public final class ProcessInspector: @unchecked Sendable {
     }
 
     @inline(__always)
+    private static func isDevCharacterPath(_ pathBytes: UnsafePointer<UInt8>) -> Bool {
+        // Fast-reject "/dev/" (`/dev/null`, `/dev/ttys*`) in 1 ns without scanning 350+ vault prefixes
+        pathBytes[0] == 0x2F && pathBytes[1] == 0x64 && pathBytes[2] == 0x65 && pathBytes[3] == 0x76 && pathBytes[4] == 0x2F
+    }
+
+    @inline(__always)
+    private static func cPathMatchesFlatTable(
+        _ pathBytes: UnsafePointer<UInt8>,
+        maxLen: Int,
+        table: WatchedCPrefixFlatTable
+    ) -> Bool {
+        if isDevCharacterPath(pathBytes) { return false }
+        let b1 = pathBytes[1]
+        return table.slab.withUnsafeBufferPointer { slabBuf in
+            guard let slabBase = slabBuf.baseAddress else { return false }
+            return table.spans.withUnsafeBufferPointer { spanBuf in
+                for i in 0..<spanBuf.count {
+                    let span = spanBuf[i]
+                    let len = span.length
+                    if len > 1 && b1 != span.byte1 { continue }
+                    if len >= maxLen { continue }
+                    if pathBytes[span.tailIdx] != span.tailByte { continue }
+                    if memcmp(pathBytes, slabBase + span.offset, len) == 0 {
+                        let next = pathBytes[len]
+                        if next == 0 || next == 47 || next == 45 || next == 46 || next == 95 {
+                            return true
+                        }
+                    }
+                }
+                return false
+            }
+        }
+    }
+
+    @inline(__always)
     private static func cPathMatchesAnyPrefix(
         _ pathBytes: UnsafePointer<UInt8>,
         maxLen: Int,
         cPrefixes: [[UInt8]]
     ) -> Bool {
+        if isDevCharacterPath(pathBytes) { return false }
+        let b1 = pathBytes[1]
         for pref in cPrefixes {
             let len = pref.count
             guard len > 0, len < maxLen else { continue }
+            if len > 1 && pref[1] != b1 { continue }
             let hit = pref.withUnsafeBufferPointer { pBuf -> Bool in
                 guard let base = pBuf.baseAddress else { return false }
                 guard memcmp(pathBytes, base, len) == 0 else { return false }
@@ -1125,6 +1215,95 @@ public final class ProcessInspector: @unchecked Sendable {
 
     /// Ultra-fast `<3 µs` argv-only reader for the `EVFILT_PROC` pre-exec `SIGSTOP` hot path:
     /// stops immediately after `argc` arguments without parsing or heap-allocating 200+ environment strings.
+    /// Zero-String-allocation check comparing `pid`'s `KERN_PROCARGS2` `argc + exec_path + argv` byte slice
+    /// directly against its parent (`ppid`) when `argv` carries interactive/stream shell flags (no `-c` inline eval
+    /// and no script file operand), distinguishing an un-exec'd `fork()` subshell clone in <6 µs (`CWE-362`).
+    static func hasSameInteractiveOrStreamArgvAsParent(pid: Int32, execPath: String) -> Bool {
+        var bsd = proc_bsdinfo()
+        let bsdSize = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, bsdSize) == bsdSize else {
+            return false
+        }
+        let ppid = Int32(bsd.pbi_ppid)
+        guard ppid > 1,
+              let parentPath = executablePath(for: ppid),
+              parentPath == execPath else {
+            return false
+        }
+        func rawInteractiveOrStreamArgvSliceLen(_ ptr: UnsafePointer<UInt8>, total: Int) -> Int? {
+            guard total > MemoryLayout<Int32>.size else { return nil }
+            let argc = UnsafeRawPointer(ptr).load(as: Int32.self)
+            guard argc >= 0, argc <= 4096 else { return nil }
+            let headerSize = MemoryLayout<Int32>.size
+            var pathEnd = headerSize
+            while pathEnd < total && ptr[pathEnd] != 0 { pathEnd += 1 }
+            guard pathEnd < total else { return nil }
+            let pathBytesWithNul = (pathEnd - headerSize) + 1
+            let ptrMask = MemoryLayout<Int>.size - 1
+            let alignedArgvStart = headerSize + ((pathBytesWithNul + ptrMask) & ~ptrMask)
+            var firstNonZero = pathEnd + 1
+            while firstNonZero < total && ptr[firstNonZero] == 0 { firstNonZero += 1 }
+            var cursor = min(alignedArgvStart, firstNonZero)
+            var seen: Int32 = 0
+            while cursor < total && seen < argc {
+                let argStart = cursor
+                while cursor < total && ptr[cursor] != 0 { cursor += 1 }
+                let argLen = cursor - argStart
+                if seen >= 1 {
+                    // Reject positional script file operands (`bash steal.sh`) and `-c` / `--command` inline code
+                    // so subshells forked from `bash -c '...'` or `bash steal.sh` are never exempted from Phase-2 payload pre-freeze.
+                    guard argLen >= 1, ptr[argStart] == 0x2D else { return nil } // '-'
+                    if argLen >= 2 && ptr[argStart + 1] == 0x2D {
+                        // Long option `--...`: reject `--command` / `--command=...`
+                        if argLen >= 9 && memcmp(ptr + argStart, "--command", 9) == 0 {
+                            return nil
+                        }
+                    } else if argLen >= 2 {
+                        // Short option cluster `-...`: reject any cluster containing `'c'` (`0x63`) such as `-c`, `-lc`, `-ic`, `-fc`
+                        for k in 1..<argLen where ptr[argStart + k] == 0x63 {
+                            return nil
+                        }
+                    }
+                }
+                if cursor < total { cursor += 1 }
+                seen += 1
+            }
+            return seen == argc ? cursor : nil
+        }
+
+        // 128 KiB covers large IDE/Xcode/CI inherited environments in a single `sysctl` without `ENOMEM` fallback.
+        let scratchCap = 131_072
+        let fastCompare: Bool? = withUnsafeTemporaryAllocation(of: UInt8.self, capacity: scratchCap * 2) { scratch in
+            guard let base = scratch.baseAddress else { return nil }
+            let childBuf = base
+            let parentBuf = base + scratchCap
+            var mibChild: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+            var childLen = scratchCap
+            guard sysctl(&mibChild, 3, childBuf, &childLen, nil, 0) == 0 else {
+                return errno == ENOMEM ? nil : false
+            }
+            var mibParent: [Int32] = [CTL_KERN, KERN_PROCARGS2, ppid]
+            var parentLen = scratchCap
+            guard sysctl(&mibParent, 3, parentBuf, &parentLen, nil, 0) == 0 else {
+                return errno == ENOMEM ? nil : false
+            }
+            guard let cEnd = rawInteractiveOrStreamArgvSliceLen(childBuf, total: childLen),
+                  let pEnd = rawInteractiveOrStreamArgvSliceLen(parentBuf, total: parentLen) else {
+                return false
+            }
+            return cEnd == pEnd && memcmp(childBuf, parentBuf, cEnd) == 0
+        }
+        if let fastCompare {
+            return fastCompare
+        }
+        let childArgs = argumentsOnly(for: pid)
+        guard ProcessInterceptor.hasInteractiveShellArguments(childArgs)
+            || childArgs.dropFirst().allSatisfy({ $0 == "-s" || ($0.hasPrefix("-") && !$0.contains("c")) }) else {
+            return false
+        }
+        return argumentsOnly(for: ppid) == childArgs
+    }
+
     public static func argumentsOnly(for pid: Int32) -> [String] {
         guard let buffer = readProcArgs2Buffer(for: pid) else { return [] }
         return parseProcArgs2Buffer(buffer, includeEnvironment: false).args

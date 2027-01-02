@@ -204,7 +204,12 @@ public struct ProcessInfoRecord: Codable, Equatable, Sendable {
     private static let scriptRunnerNames: Set<String> = [
         "python", "python3", "python3.11", "python3.12", "python3.13", "python3.14",
         "node", "nodejs", "bun", "deno", "ruby", "perl", "php", "sh", "bash", "zsh", "dash",
-        "ksh", "fish", "csh", "tcsh", "pwsh", "osascript", "awk", "gawk", "nawk", "lua", "tclsh", "pypy"
+        "ksh", "rksh", "mksh", "oksh", "fish", "csh", "tcsh", "pwsh", "osascript",
+        "awk", "gawk", "nawk", "mawk", "lua", "luajit",
+        "tclsh", "expect", "wish",
+        "jsc", "jjs", "swift", "swift-frontend",
+        "m4", "rscript", "julia", "groovy", "elixir", "escript", "guile", "racket",
+        "pypy"
     ]
 
     public static func isScriptRunner(executablePath: String, processName: String) -> Bool {
@@ -222,7 +227,8 @@ public struct ProcessInfoRecord: Codable, Equatable, Sendable {
     }
 
     private static let socketCapableScriptBaseNames: Set<String> = [
-        "python", "python3", "pypy", "node", "nodejs", "bun", "deno", "ruby", "perl", "php"
+        "python", "python3", "pypy", "node", "nodejs", "bun", "deno", "ruby", "perl", "php",
+        "tclsh", "expect", "wish", "lua", "luajit", "swift", "julia"
     ]
 
     /// Recognizes general-purpose script runtimes with native `AF_UNIX` socket APIs (including versioned binaries
@@ -254,9 +260,10 @@ public struct ProcessInfoRecord: Codable, Equatable, Sendable {
         "curl", "wget", "nc", "ncat", "netcat", "socat", "telnet", "ftp", "tftp",
         "sqlite3", "plutil", "defaults", "plistbuddy", "xmllint", "jq", "yq",
         "base64", "base32", "openssl", "xxd", "hexdump", "strings", "uuencode",
-        "grep", "egrep", "fgrep", "rg", "ag", "ack", "find", "xargs", "sed",
+        "grep", "egrep", "fgrep", "rg", "ag", "ack", "find", "xargs", "sed", "gsed",
+        "ed", "ex", "vi", "vim", "nvim", "nano", "pico", "m4",
         "pbcopy", "pbpaste", "screencapture",
-        "security", "lldb", "gcore", "mdfind", "script"
+        "security", "lldb", "gcore", "mdfind", "script", "afhash", "xattr"
     ]
 
     public static func isGenericReaderOrExfiltrationLOLBin(

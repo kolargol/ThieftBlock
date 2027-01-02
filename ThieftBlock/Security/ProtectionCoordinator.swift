@@ -805,7 +805,11 @@ public final class ProtectionCoordinator: ObservableObject {
                 return false
             }
             // The writable Data volume is not part of the sealed system volume.
-            if executablePath.hasPrefix("/System/") && PolicyEngine.isAppleSystemBinaryPath(executablePath) {
+            // Framework CLI script runtimes under `/System/Library/Frameworks/` (e.g. `JavaScriptCore.framework/.../jsc`)
+            // must still be pre-frozen whenever they target any protected vault (`CWE-693`).
+            if executablePath.hasPrefix("/System/")
+                && PolicyEngine.isAppleSystemBinaryPath(executablePath)
+                && !ProcessInfoRecord.isScriptRunner(executablePath: executablePath, processName: processName) {
                 // Only pre-freeze a system app for an enforcing custom target that has not designated it as an owner.
                 guard executablePath.hasPrefix("/System/Applications/") else { return false }
                 return matchedVaultPaths.contains { path in

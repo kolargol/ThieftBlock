@@ -68,11 +68,15 @@ public final class ProcessInterceptor: @unchecked Sendable {
 
     private static let loginShellPaths: Set<String> = {
         var paths: Set<String> = [
-            "/bin/zsh", "/bin/bash", "/bin/sh",
+            "/bin/zsh", "/bin/bash", "/bin/sh", "/bin/ksh", "/bin/tcsh", "/bin/csh", "/bin/dash",
             "/opt/homebrew/bin/zsh", "/opt/homebrew/bin/bash", "/opt/homebrew/bin/fish",
-            "/usr/local/bin/zsh", "/usr/local/bin/bash", "/usr/local/bin/fish"
+            "/opt/homebrew/bin/ksh", "/opt/homebrew/bin/mksh", "/opt/homebrew/bin/tcsh", "/opt/homebrew/bin/dash",
+            "/usr/local/bin/zsh", "/usr/local/bin/bash", "/usr/local/bin/fish",
+            "/usr/local/bin/ksh", "/usr/local/bin/mksh", "/usr/local/bin/tcsh", "/usr/local/bin/dash"
         ]
-        let allowedShellNames: Set<String> = ["zsh", "bash", "fish", "sh"]
+        let allowedShellNames: Set<String> = [
+            "zsh", "bash", "fish", "sh", "ksh", "rksh", "mksh", "oksh", "tcsh", "csh", "dash"
+        ]
         if let configured = try? String(contentsOfFile: "/etc/shells", encoding: .utf8) {
             for rawLine in configured.split(whereSeparator: \.isNewline) {
                 let line = rawLine.trimmingCharacters(in: .whitespaces)
@@ -612,13 +616,13 @@ public final class ProcessInterceptor: @unchecked Sendable {
         rootOwnershipVerifier: (String) -> Bool = PolicyEngine.isRootProtectedExecutablePath
     ) -> Bool {
         guard isInteractiveShellSession(pid: pid, executablePath: executablePath, arguments: arguments),
+              hasTrustedTerminalHost(pid: pid),
               hasVerifiedShellBinaryIdentity(
                   pid: pid,
                   executablePath: executablePath,
                   codeSignature: codeSignature,
                   rootOwnershipVerifier: rootOwnershipVerifier
-              ),
-              hasTrustedTerminalHost(pid: pid) else {
+              ) else {
             return false
         }
         return true
